@@ -1,0 +1,69 @@
+use crate::error::{AgentError, Result};
+use crate::event::AgentEvent;
+use crate::question::QuestionBroker;
+use crate::types::{SessionId, ToolCall, ToolResult};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+#[derive(Clone)]
+pub struct ToolContext {
+    pub session_id: SessionId,
+    pub working_dir: PathBuf,
+    pub cancel: CancellationToken,
+    pub question_broker: Arc<QuestionBroker>,
+    pub events: broadcast::Sender<AgentEvent>,
+}
+
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn definition(&self) -> ToolDefinition;
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult>;
+}
+
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: RwLock<BTreeMap<String, Arc<dyn Tool>>>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn register(&self, tool: Arc<dyn Tool>) {
+        let name = tool.definition().name;
+        let mut guard = self.tools.write().expect("tool registry poisoned");
+        guard.insert(name, tool);
+    }
+
+    pub fn unregister(&self, name: &str) {
+        let mut guard = self.tools.write().expect("tool registry poisoned");
+        guard.remove(name);
+    }
+
+    pub fn get(&self, name: &str) -> Result<Arc<dyn Tool>> {
+        let guard = self.tools.read().expect("tool registry poisoned");
+        guard
+            .get(name)
+            .cloned()
+            .ok_or_else(|| AgentError::ToolNotFound(name.to_string()))
+    }
+
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        let guard = self.tools.read().expect("tool registry poisoned");
+        guard.values().map(|t| t.definition()).collect()
+    }
+}

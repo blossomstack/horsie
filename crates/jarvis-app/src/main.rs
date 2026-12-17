@@ -1,0 +1,137 @@
+mod app;
+mod settings;
+mod timeline;
+
+use app::JarvisApp;
+use gpui::{
+    App, Application, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions, prelude::*,
+    px, size,
+};
+use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component_assets::Assets;
+use jarvis_core::{Agent, ExtensionHost, ProviderRegistry, ToolRegistry};
+use jarvis_extensions::{
+    CoreToolsExtension, ProjectContextExtension, SessionStore, SessionStoreExtension,
+};
+use jarvis_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
+use settings::AppSettings;
+use std::borrow::Cow;
+use std::sync::Arc;
+
+const BRAIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg>"#;
+
+struct JarvisAssets;
+
+impl AssetSource for JarvisAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == "icons/brain.svg" {
+            return Ok(Some(Cow::Borrowed(BRAIN_SVG)));
+        }
+        Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        Assets.list(path)
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime"),
+    );
+
+    let data_dir = SessionStore::default_data_dir();
+    let store = SessionStore::open(&data_dir).expect("failed to initialize session store");
+    let app_settings = AppSettings::load(&data_dir);
+    let _ = store.purge_expired_archived_sessions(app_settings.archive_retention_days);
+    let initial_theme = app_settings.theme.clone();
+    let initial_thinking = app_settings.thinking_level;
+    let initial_space_id = app_settings.last_space_id.clone();
+    let initial_archive_retention_days = app_settings.archive_retention_days;
+
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+
+    let vertex_provider = Arc::new(VertexProvider::new(app_settings.vertex));
+    let openai_provider = Arc::new(OpenAiCompatibleProvider::new(app_settings.openai));
+    let anthropic_provider = Arc::new(AnthropicProvider::new(app_settings.anthropic));
+
+    providers.register(vertex_provider.clone());
+    providers.register(openai_provider.clone());
+    providers.register(anthropic_provider.clone());
+
+    let extensions = ExtensionHost::new(tools, providers);
+    extensions
+        .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+        .expect("failed to register SessionStoreExtension");
+    extensions
+        .register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+        .expect("failed to register ProjectContextExtension");
+    extensions
+        .register_extension(Arc::new(CoreToolsExtension))
+        .expect("failed to register CoreToolsExtension");
+
+    let agent = Agent::new(extensions);
+
+    Application::new().with_assets(JarvisAssets).run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        JarvisApp::register_keybindings(cx);
+        let mode = if initial_theme == "light" {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        Theme::change(mode, None, cx);
+
+        let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
+        let agent = agent.clone();
+        let store = store.clone();
+        let data_dir = data_dir.clone();
+        let runtime = runtime.clone();
+        let vertex_provider = vertex_provider.clone();
+        let openai_provider = openai_provider.clone();
+        let anthropic_provider = anthropic_provider.clone();
+        let initial_theme = initial_theme.clone();
+        let initial_space_id = initial_space_id.clone();
+
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| {
+                    JarvisApp::new(
+                        agent,
+                        store,
+                        data_dir,
+                        runtime,
+                        vertex_provider,
+                        openai_provider,
+                        anthropic_provider,
+                        initial_theme,
+                        initial_thinking,
+                        initial_space_id,
+                        initial_archive_retention_days,
+                        window,
+                        cx,
+                    )
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        )
+        .expect("failed to open Jarvis window");
+
+        cx.activate(true);
+    });
+}
