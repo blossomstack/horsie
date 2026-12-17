@@ -17,6 +17,9 @@ pub enum AgentError {
     #[error("blocked by hook: {0}")]
     HookBlocked(String),
 
+    #[error("Subagent limit reached: this session has already used {used} of {limit} allowed subagents.")]
+    SubagentLimitReached { used: usize, limit: usize },
+
     #[error("session interrupted")]
     Interrupted,
 

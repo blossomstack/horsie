@@ -1,6 +1,7 @@
 use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
 use crate::question::QuestionBroker;
+use crate::subagent::SubagentExecutor;
 use crate::types::{SessionId, ToolCall, ToolResult};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,7 @@ pub struct ToolContext {
     pub cancel: CancellationToken,
     pub question_broker: Arc<QuestionBroker>,
     pub events: broadcast::Sender<AgentEvent>,
+    pub subagent_executor: Option<Arc<dyn SubagentExecutor>>,
 }
 
 #[async_trait]

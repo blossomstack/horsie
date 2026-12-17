@@ -1,4 +1,4 @@
-use jarvis_core::ThinkingLevel;
+use jarvis_core::{DEFAULT_MAX_SUBAGENTS_PER_SESSION, ThinkingLevel};
 use jarvis_providers::{AnthropicConfig, OpenAiConfig, VertexConfig};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,10 @@ fn default_archive_retention_days() -> u32 {
     DEFAULT_ARCHIVE_RETENTION_DAYS
 }
 
+fn default_max_subagents_per_session() -> usize {
+    DEFAULT_MAX_SUBAGENTS_PER_SESSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_theme")]
@@ -23,6 +27,8 @@ pub struct AppSettings {
     pub last_space_id: Option<String>,
     #[serde(default = "default_archive_retention_days")]
     pub archive_retention_days: u32,
+    #[serde(default = "default_max_subagents_per_session")]
+    pub max_subagents_per_session: usize,
     #[serde(default)]
     pub vertex: VertexConfig,
     #[serde(default)]
@@ -38,6 +44,7 @@ impl Default for AppSettings {
             thinking_level: ThinkingLevel::Medium,
             last_space_id: None,
             archive_retention_days: DEFAULT_ARCHIVE_RETENTION_DAYS,
+            max_subagents_per_session: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
             vertex: VertexConfig::default(),
             openai: OpenAiConfig::default(),
             anthropic: AnthropicConfig::default(),
@@ -98,6 +105,10 @@ mod tests {
         assert_eq!(parsed.theme, "light");
         assert_eq!(parsed.last_space_id, None);
         assert_eq!(parsed.archive_retention_days, DEFAULT_ARCHIVE_RETENTION_DAYS);
+        assert_eq!(
+            parsed.max_subagents_per_session,
+            DEFAULT_MAX_SUBAGENTS_PER_SESSION
+        );
     }
 
     #[test]
@@ -110,10 +121,12 @@ mod tests {
 
         let mut settings = AppSettings::default();
         settings.archive_retention_days = 14;
+        settings.max_subagents_per_session = 6;
         settings.save(&dir).expect("save settings");
 
         let loaded = AppSettings::load(&dir);
         assert_eq!(loaded.archive_retention_days, 14);
+        assert_eq!(loaded.max_subagents_per_session, 6);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,8 +1,10 @@
+use crate::scheduler::{ScheduleKind, ScheduledTask, format_utc_sortable};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use jarvis_core::{
-    AgentError, BotMeta, Extension, ExtensionContext, Hook, Message, ProjectMeta, Result, Role,
-    SessionEntry, SessionId, SessionMeta, SpaceMeta, ThinkingLevel, new_id,
+    AgentError, AgentEvent, BotMeta, ContentBlock, Extension, ExtensionContext, Hook, IssueMeta,
+    IssueStatus, Message, ProjectMeta, Result, Role, SessionEntry, SessionId, SessionMeta,
+    SpaceMeta, StopReason, ThinkingLevel, new_id,
 };
 use rusqlite::{Connection, params};
 use std::fs::{File, OpenOptions};
@@ -11,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_SPACE_ID: &str = "default";
+pub const ROOT_SPACE_ID: &str = "__jarvis_root__";
+pub const BUILTIN_JARVIS_BOT_ID: &str = "jarvis-root-bot";
+pub const BUILTIN_JARVIS_SESSION_ID: &str = "bot-jarvis-root-bot";
 
 /// Stores spaces, projects, and session index/metadata in SQLite,
 /// and session history in per-session `.jsonl` files.
@@ -40,7 +45,8 @@ impl SessionStore {
                 default_provider_id TEXT,
                 default_model_id TEXT,
                 default_thinking_level TEXT,
-                default_project_id TEXT
+                default_project_id TEXT,
+                hidden INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY,
@@ -61,7 +67,9 @@ impl SessionStore {
                 jsonl_path TEXT NOT NULL,
                 message_count INTEGER NOT NULL DEFAULT 0,
                 archived_at TEXT,
-                is_bot INTEGER NOT NULL DEFAULT 0
+                is_bot INTEGER NOT NULL DEFAULT 0,
+                parent_session_id TEXT,
+                parent_tool_call_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
             CREATE TABLE IF NOT EXISTS pending_messages (
@@ -99,7 +107,25 @@ impl SessionStore {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_issues_space ON issues(space_id, updated_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_issues_space ON issues(space_id, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                label TEXT,
+                prompt TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                interval_secs INTEGER,
+                cron_expr TEXT,
+                timezone TEXT NOT NULL DEFAULT 'local',
+                next_run_at TEXT,
+                last_run_at TEXT,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                max_runs INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
+            CREATE INDEX IF NOT EXISTS idx_schedules_session ON schedules(session_id, created_at DESC);",
         )
         .map_err(|e| AgentError::Storage(format!("failed to init sqlite schema: {e}")))?;
 
@@ -108,6 +134,7 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_model_id TEXT", []);
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_thinking_level TEXT", []);
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_project_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE spaces ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN space_id TEXT NOT NULL DEFAULT 'default'",
             [],
@@ -116,6 +143,19 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived_at TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN parent_tool_call_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id, created_at ASC)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_parent_tool_call ON sessions(parent_tool_call_id)",
             [],
         );
         let _ = conn.execute(
@@ -127,14 +167,28 @@ impl SessionStore {
             [],
         );
 
-        // Ensure at least one default space exists
-        let space_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM spaces", [], |r| r.get(0))
+        // Ensure the hidden root space exists for built-in system bots (like Jarvis).
+        let now_str = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO spaces (id, name, created_at, hidden) VALUES (?1, ?2, ?3, 1)",
+            params![ROOT_SPACE_ID, "Root", now_str],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to ensure root space: {e}")))?;
+        let _ = conn.execute(
+            "UPDATE spaces SET hidden = 1 WHERE id = ?1",
+            params![ROOT_SPACE_ID],
+        );
+
+        // Ensure at least one visible default space exists
+        let visible_space_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM spaces WHERE hidden = 0", [], |r| {
+                r.get(0)
+            })
             .unwrap_or(0);
-        if space_count == 0 {
+        if visible_space_count == 0 {
             let now = Utc::now().to_rfc3339();
             conn.execute(
-                "INSERT INTO spaces (id, name, created_at) VALUES (?1, ?2, ?3)",
+                "INSERT INTO spaces (id, name, created_at, hidden) VALUES (?1, ?2, ?3, 0)",
                 params![DEFAULT_SPACE_ID, "Default", now],
             )
             .map_err(|e| AgentError::Storage(format!("failed to create default space: {e}")))?;
@@ -160,7 +214,9 @@ impl SessionStore {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, created_at, default_provider_id, default_model_id, default_thinking_level, default_project_id
-                 FROM spaces ORDER BY created_at ASC",
+                 FROM spaces
+                 WHERE hidden = 0
+                 ORDER BY created_at ASC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
@@ -218,6 +274,31 @@ impl SessionStore {
         })
     }
 
+    pub fn rename_space(&self, space_id: &str, new_name: impl Into<String>) -> Result<SpaceMeta> {
+        if space_id == ROOT_SPACE_ID {
+            return Err(AgentError::Storage(
+                "Cannot rename the hidden root space".to_string(),
+            ));
+        }
+        let name = new_name.into().trim().to_string();
+        if name.is_empty() {
+            return Err(AgentError::Storage("Space name cannot be empty".to_string()));
+        }
+        let updated = {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "UPDATE spaces SET name = ?1 WHERE id = ?2 AND hidden = 0",
+                params![name, space_id],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to rename space: {e}")))?
+        };
+        if updated == 0 {
+            return Err(AgentError::Storage(format!("Space '{space_id}' not found")));
+        }
+        self.get_space(space_id)?
+            .ok_or_else(|| AgentError::Storage(format!("Space '{space_id}' not found")))
+    }
+
     pub fn update_space_defaults(
         &self,
         space_id: &str,
@@ -249,7 +330,51 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn get_space(&self, space_id: &str) -> Result<Option<SpaceMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, created_at, default_provider_id, default_model_id, default_thinking_level, default_project_id
+                 FROM spaces WHERE id = ?1",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![space_id], |row| {
+                let created_str: String = row.get(2)?;
+                let thinking_str: Option<String> = row.get(5)?;
+                let default_thinking_level = thinking_str.and_then(|s| match s.as_str() {
+                    "off" => Some(ThinkingLevel::Off),
+                    "low" => Some(ThinkingLevel::Low),
+                    "medium" => Some(ThinkingLevel::Medium),
+                    "high" => Some(ThinkingLevel::High),
+                    _ => None,
+                });
+                Ok(SpaceMeta {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    created_at: DateTime::parse_from_rfc3339(&created_str)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                    default_provider_id: row.get(3)?,
+                    default_model_id: row.get(4)?,
+                    default_thinking_level,
+                    default_project_id: row.get(6)?,
+                })
+            })
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if let Some(r) = rows.next() {
+            Ok(Some(r.map_err(|e| AgentError::Storage(e.to_string()))?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn delete_space(&self, space_id: &str) -> Result<()> {
+        if space_id == ROOT_SPACE_ID {
+            return Err(AgentError::Storage(
+                "Cannot delete the hidden root space".to_string(),
+            ));
+        }
         let spaces = self.list_spaces()?;
         if spaces.len() <= 1 {
             return Err(AgentError::Storage(
@@ -262,7 +387,7 @@ impl SessionStore {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at
+                    "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                      FROM sessions
                      WHERE space_id = ?1",
                 )
@@ -430,6 +555,8 @@ impl SessionStore {
             id: id.clone(),
             space_id: space_id.clone(),
             project_id: project_id.clone(),
+            parent_session_id: None,
+            parent_tool_call_id: None,
             title: title.clone(),
             created_at: now,
             updated_at: now,
@@ -475,13 +602,132 @@ impl SessionStore {
         Ok(meta)
     }
 
+    pub fn create_subagent_session(&self, meta: &SessionMeta) -> Result<SessionMeta> {
+        let parent = meta
+            .parent_session_id
+            .as_deref()
+            .and_then(|pid| self.get_session(pid).ok().flatten());
+        let space_id = parent
+            .as_ref()
+            .map(|p| p.space_id.clone())
+            .unwrap_or_else(|| meta.space_id.clone());
+        let project_id = parent
+            .as_ref()
+            .and_then(|p| p.project_id.clone())
+            .or_else(|| meta.project_id.clone());
+        let jsonl_path = if meta.jsonl_path.as_os_str().is_empty() {
+            self.sessions_dir.join(format!("{}.jsonl", meta.id))
+        } else {
+            meta.jsonl_path.clone()
+        };
+
+        let persisted = SessionMeta {
+            id: meta.id.clone(),
+            space_id,
+            project_id,
+            parent_session_id: meta.parent_session_id.clone(),
+            parent_tool_call_id: meta.parent_tool_call_id.clone(),
+            title: meta.title.clone(),
+            created_at: meta.created_at,
+            updated_at: meta.updated_at,
+            provider_id: meta.provider_id.clone(),
+            model_id: meta.model_id.clone(),
+            working_dir: meta.working_dir.clone(),
+            jsonl_path: jsonl_path.clone(),
+            message_count: 0,
+            archived_at: None,
+        };
+
+        self.append_entry(
+            &jsonl_path,
+            &SessionEntry::SessionCreated {
+                id: persisted.id.clone(),
+                title: persisted.title.clone(),
+                provider_id: persisted.provider_id.clone(),
+                model_id: persisted.model_id.clone(),
+                working_dir: persisted.working_dir.clone(),
+                created_at: persisted.created_at,
+            },
+        )?;
+
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, parent_session_id, parent_tool_call_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12)",
+            params![
+                persisted.id,
+                persisted.space_id,
+                persisted.project_id,
+                persisted.title,
+                persisted.created_at.to_rfc3339(),
+                persisted.updated_at.to_rfc3339(),
+                persisted.provider_id,
+                persisted.model_id,
+                persisted.working_dir.to_string_lossy().as_ref(),
+                persisted.jsonl_path.to_string_lossy().as_ref(),
+                persisted.parent_session_id,
+                persisted.parent_tool_call_id,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to insert subagent session: {e}")))?;
+
+        Ok(persisted)
+    }
+
+    pub fn list_subagent_sessions(&self, parent_session_id: &str) -> Result<Vec<SessionMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
+                 FROM sessions
+                 WHERE parent_session_id = ?1
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![parent_session_id], Self::row_to_session_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_subagent_session_by_tool_call(
+        &self,
+        parent_tool_call_id: &str,
+    ) -> Result<Option<SessionMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
+                 FROM sessions
+                 WHERE parent_tool_call_id = ?1
+                 LIMIT 1",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        let mut rows = stmt
+            .query_map(params![parent_tool_call_id], Self::row_to_session_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        if let Some(row) = rows.next() {
+            Ok(Some(row.map_err(|e| AgentError::Storage(e.to_string()))?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
-                 WHERE archived_at IS NULL
+                 WHERE archived_at IS NULL AND is_bot = 0 AND parent_session_id IS NULL
                  ORDER BY updated_at DESC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -501,9 +747,9 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
-                 WHERE space_id = ?1 AND archived_at IS NULL
+                 WHERE space_id = ?1 AND archived_at IS NULL AND is_bot = 0 AND parent_session_id IS NULL
                  ORDER BY updated_at DESC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -523,9 +769,9 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
-                 WHERE archived_at IS NOT NULL
+                 WHERE archived_at IS NOT NULL AND is_bot = 0 AND parent_session_id IS NULL
                  ORDER BY archived_at DESC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -545,7 +791,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions WHERE id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -573,10 +819,14 @@ impl SessionStore {
                 .ok()
                 .map(|d| d.with_timezone(&Utc))
         });
+        let parent_session_id: Option<String> = row.get(12)?;
+        let parent_tool_call_id: Option<String> = row.get(13)?;
         Ok(SessionMeta {
             id: row.get(0)?,
             space_id: row.get(1)?,
             project_id: row.get(2)?,
+            parent_session_id,
+            parent_tool_call_id,
             title: row.get(3)?,
             created_at: DateTime::parse_from_rfc3339(&created_str)
                 .map(|d| d.with_timezone(&Utc))
@@ -659,11 +909,162 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Creates a new session in the same space and project containing all messages
+    /// up to and including `message_id`. When `message_id` is an assistant message
+    /// that invoked tools, any immediately following `Role::Tool` result messages
+    /// are also included so the forked history remains valid for all LLM providers.
+    pub fn fork_session_from_message(
+        &self,
+        source_session_id: &str,
+        message_id: &str,
+    ) -> Result<SessionMeta> {
+        let Some(source_meta) = self.get_session(source_session_id)? else {
+            return Err(AgentError::Storage(format!(
+                "session not found: {source_session_id}"
+            )));
+        };
+
+        let all_messages = self.load_messages(source_session_id)?;
+        let Some(target_idx) = all_messages.iter().position(|m| m.id == message_id) else {
+            return Err(AgentError::Storage(format!(
+                "message not found in session: {message_id}"
+            )));
+        };
+
+        let mut end_idx = target_idx;
+        if all_messages[target_idx].role == Role::Assistant {
+            while end_idx + 1 < all_messages.len() && all_messages[end_idx + 1].role == Role::Tool {
+                end_idx += 1;
+            }
+        }
+
+        let base_title = source_meta
+            .title
+            .strip_suffix(" (Fork)")
+            .unwrap_or(&source_meta.title);
+        let fork_title = format!("{base_title} (Fork)");
+
+        let mut forked_meta = self.create_session_in_space(
+            source_meta.space_id,
+            source_meta.project_id,
+            Some(fork_title),
+            source_meta.provider_id,
+            source_meta.model_id,
+            source_meta.working_dir,
+        )?;
+
+        let forked_slice = &all_messages[..=end_idx];
+        for orig in forked_slice {
+            let mut cloned = orig.clone();
+            cloned.id = new_id();
+            self.append_entry(
+                &forked_meta.jsonl_path,
+                &SessionEntry::Message { message: cloned },
+            )?;
+        }
+
+        let now = Utc::now();
+        let count = forked_slice.len();
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "UPDATE sessions SET message_count = ?1, updated_at = ?2 WHERE id = ?3",
+                params![count as i64, now.to_rfc3339(), forked_meta.id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+
+        forked_meta.message_count = count;
+        forked_meta.updated_at = now;
+        Ok(forked_meta)
+    }
+
     pub fn record_interrupted(&self, session_id: &str) -> Result<()> {
         let Some(meta) = self.get_session(session_id)? else {
             return Ok(());
         };
         self.append_entry(&meta.jsonl_path, &SessionEntry::Interrupted { at: Utc::now() })
+    }
+
+    pub fn record_error(&self, session_id: &str, message: &str) -> Result<()> {
+        let Some(meta) = self.get_session(session_id)? else {
+            return Ok(());
+        };
+        self.append_entry(
+            &meta.jsonl_path,
+            &SessionEntry::Error {
+                message: message.to_string(),
+                at: Utc::now(),
+            },
+        )
+    }
+
+    pub fn record_turn_stopped(
+        &self,
+        session_id: &str,
+        stop_reason: &StopReason,
+    ) -> Result<()> {
+        let Some(meta) = self.get_session(session_id)? else {
+            return Ok(());
+        };
+        self.append_entry(
+            &meta.jsonl_path,
+            &SessionEntry::TurnStopped {
+                stop_reason: stop_reason.clone(),
+                at: Utc::now(),
+            },
+        )
+    }
+
+    /// Loads any error / abnormal-stop / interruption notices recorded after the last message.
+    pub fn load_trailing_notices(&self, session_id: &str) -> Result<Vec<(String, bool)>> {
+        let Some(meta) = self.get_session(session_id)? else {
+            return Ok(Vec::new());
+        };
+        if !meta.jsonl_path.exists() {
+            return Ok(Vec::new());
+        }
+        let file = File::open(&meta.jsonl_path)?;
+        let reader = BufReader::new(file);
+        let mut notices = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<SessionEntry>(trimmed) {
+                match entry {
+                    SessionEntry::Message { .. } | SessionEntry::Compacted { .. } => {
+                        notices.clear();
+                    }
+                    SessionEntry::Interrupted { .. } => {
+                        notices.push(("Session interrupted by user.".to_string(), false));
+                    }
+                    SessionEntry::Error { message, .. } => {
+                        notices.push((message, true));
+                    }
+                    SessionEntry::TurnStopped { stop_reason, .. } => match stop_reason {
+                        StopReason::MaxTokens => {
+                            notices.push((
+                                "Stopped: model reached maximum output token limit (MAX_TOKENS)."
+                                    .to_string(),
+                                true,
+                            ));
+                        }
+                        StopReason::Other(reason) => {
+                            notices.push((
+                                format!("Stopped unexpectedly: {reason}"),
+                                true,
+                            ));
+                        }
+                        _ => {}
+                    },
+                    SessionEntry::SessionCreated { .. } | SessionEntry::MetaUpdated { .. } => {}
+                }
+            }
+        }
+        Ok(notices)
     }
 
     pub fn update_session_model(
@@ -739,11 +1140,21 @@ impl SessionStore {
     }
 
     pub fn delete_session(&self, session_id: &SessionId) -> Result<()> {
+        let children = self.list_subagent_sessions(session_id).unwrap_or_default();
+        for child in children {
+            let _ = self.delete_session(&child.id);
+        }
+
         let meta = self.get_session(session_id)?;
         {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             conn.execute(
                 "DELETE FROM pending_messages WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM schedules WHERE session_id = ?1",
                 params![session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -859,6 +1270,423 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn clear_pending_messages(&self, session_id: &str) -> Result<()> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "DELETE FROM pending_messages WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- Schedules (persisted timers, intervals, and cron wake-ups) ----
+
+    fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
+        let id: String = row.get(0)?;
+        let session_id: String = row.get(1)?;
+        let label: Option<String> = row.get(2)?;
+        let prompt: String = row.get(3)?;
+        let kind_str: String = row.get(4)?;
+        let interval_secs: Option<i64> = row.get(5)?;
+        let cron_expr: Option<String> = row.get(6)?;
+        let timezone: String = row.get(7)?;
+        let next_run_raw: Option<String> = row.get(8)?;
+        let last_run_raw: Option<String> = row.get(9)?;
+        let run_count: i64 = row.get(10)?;
+        let max_runs: Option<i64> = row.get(11)?;
+        let enabled: i64 = row.get(12)?;
+        let created_raw: String = row.get(13)?;
+
+        let kind = match kind_str.as_str() {
+            "interval" => ScheduleKind::Interval {
+                interval_secs: interval_secs.unwrap_or(60).max(1) as u64,
+            },
+            "cron" => ScheduleKind::Cron {
+                expr: cron_expr.unwrap_or_default(),
+                timezone,
+            },
+            _ => ScheduleKind::Once,
+        };
+
+        let parse_dt = |s: String| -> Option<DateTime<Utc>> {
+            DateTime::parse_from_rfc3339(&s)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+        };
+
+        Ok(ScheduledTask {
+            id,
+            session_id,
+            label,
+            prompt,
+            kind,
+            next_run_at: next_run_raw.and_then(parse_dt),
+            last_run_at: last_run_raw.and_then(parse_dt),
+            run_count: run_count.max(0) as u64,
+            max_runs: max_runs.map(|v| v.max(0) as u64),
+            enabled: enabled != 0,
+            created_at: parse_dt(created_raw).unwrap_or_else(Utc::now),
+        })
+    }
+
+    pub fn create_schedule(&self, task: &ScheduledTask) -> Result<()> {
+        let (interval_secs, cron_expr, timezone) = match &task.kind {
+            ScheduleKind::Once => (None, None, "local".to_string()),
+            ScheduleKind::Interval { interval_secs } => {
+                (Some(*interval_secs as i64), None, "local".to_string())
+            }
+            ScheduleKind::Cron { expr, timezone } => {
+                (None, Some(expr.clone()), timezone.clone())
+            }
+        };
+
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO schedules (
+                id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
+                next_run_at, last_run_at, run_count, max_runs, enabled, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                task.id,
+                task.session_id,
+                task.label,
+                task.prompt,
+                task.kind.kind_str(),
+                interval_secs,
+                cron_expr,
+                timezone,
+                task.next_run_at.map(format_utc_sortable),
+                task.last_run_at.map(format_utc_sortable),
+                task.run_count as i64,
+                task.max_runs.map(|m| m as i64),
+                if task.enabled { 1i64 } else { 0i64 },
+                format_utc_sortable(task.created_at),
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to create schedule: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_schedules(
+        &self,
+        session_id: &str,
+        include_disabled: bool,
+    ) -> Result<Vec<ScheduledTask>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let sql = if include_disabled {
+            "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
+                    next_run_at, last_run_at, run_count, max_runs, enabled, created_at
+             FROM schedules
+             WHERE session_id = ?1
+             ORDER BY created_at DESC"
+        } else {
+            "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
+                    next_run_at, last_run_at, run_count, max_runs, enabled, created_at
+             FROM schedules
+             WHERE session_id = ?1 AND enabled = 1
+             ORDER BY next_run_at ASC"
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![session_id], Self::row_to_schedule)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_schedule(
+        &self,
+        session_id: &str,
+        schedule_id: &str,
+    ) -> Result<Option<ScheduledTask>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let res = conn.query_row(
+            "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
+                    next_run_at, last_run_at, run_count, max_runs, enabled, created_at
+             FROM schedules
+             WHERE session_id = ?1 AND id = ?2",
+            params![session_id, schedule_id],
+            Self::row_to_schedule,
+        );
+        match res {
+            Ok(task) => Ok(Some(task)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AgentError::Storage(e.to_string())),
+        }
+    }
+
+    pub fn delete_schedule(&self, session_id: &str, schedule_id: &str) -> Result<bool> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let affected = conn
+            .execute(
+                "DELETE FROM schedules WHERE session_id = ?1 AND id = ?2",
+                params![session_id, schedule_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
+    pub fn set_schedule_enabled(
+        &self,
+        session_id: &str,
+        schedule_id: &str,
+        enabled: bool,
+        next_run_at: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let affected = conn
+            .execute(
+                "UPDATE schedules
+                 SET enabled = ?3, next_run_at = ?4
+                 WHERE session_id = ?1 AND id = ?2",
+                params![
+                    session_id,
+                    schedule_id,
+                    if enabled { 1i64 } else { 0i64 },
+                    next_run_at.map(format_utc_sortable),
+                ],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
+    /// Atomically claims all enabled schedules whose `next_run_at <= now`, advancing `run_count`,
+    /// `last_run_at`, and `next_run_at` (or disabling one-shot / exhausted schedules) before returning.
+    pub fn claim_due_schedules(&self, now: DateTime<Utc>) -> Result<Vec<ScheduledTask>> {
+        let now_str = format_utc_sortable(now);
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
+                        next_run_at, last_run_at, run_count, max_runs, enabled, created_at
+                 FROM schedules
+                 WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1
+                 ORDER BY next_run_at ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![now_str], Self::row_to_schedule)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        let mut due = Vec::new();
+        for row in rows {
+            due.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        drop(stmt);
+
+        for task in &mut due {
+            let new_count = task.run_count + 1;
+            let next_run = task.compute_next_run_after(now, new_count);
+            let still_enabled = next_run.is_some();
+
+            conn.execute(
+                "UPDATE schedules
+                 SET run_count = ?2, last_run_at = ?3, next_run_at = ?4, enabled = ?5
+                 WHERE id = ?1",
+                params![
+                    task.id,
+                    new_count as i64,
+                    now_str,
+                    next_run.map(format_utc_sortable),
+                    if still_enabled { 1i64 } else { 0i64 },
+                ],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+            task.run_count = new_count;
+            task.last_run_at = Some(now);
+            task.next_run_at = next_run;
+            task.enabled = still_enabled;
+        }
+
+        Ok(due)
+    }
+
+    // ---- Bots ----
+
+    fn thinking_to_str(level: ThinkingLevel) -> &'static str {
+        match level {
+            ThinkingLevel::Off => "off",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+        }
+    }
+
+    fn str_to_thinking(s: &str) -> ThinkingLevel {
+        match s {
+            "off" => ThinkingLevel::Off,
+            "low" => ThinkingLevel::Low,
+            "high" => ThinkingLevel::High,
+            _ => ThinkingLevel::Medium,
+        }
+    }
+
+    fn row_to_bot_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotMeta> {
+        let thinking_str: String = row.get(7)?;
+        let wd: String = row.get(8)?;
+        let bd: String = row.get(9)?;
+        let threshold: i64 = row.get(10)?;
+        let paused: i64 = row.get(11)?;
+        let created_str: String = row.get(12)?;
+        let updated_str: String = row.get(13)?;
+        Ok(BotMeta {
+            id: row.get(0)?,
+            space_id: row.get(1)?,
+            session_id: row.get(2)?,
+            name: row.get(3)?,
+            icon: row.get(4)?,
+            provider_id: row.get(5)?,
+            model_id: row.get(6)?,
+            thinking_level: Self::str_to_thinking(&thinking_str),
+            working_dir: PathBuf::from(wd),
+            bot_dir: PathBuf::from(bd),
+            auto_compact_threshold: threshold.max(10) as usize,
+            paused: paused != 0,
+            created_at: DateTime::parse_from_rfc3339(&created_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            updated_at: DateTime::parse_from_rfc3339(&updated_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_bot(
+        &self,
+        space_id: impl Into<String>,
+        name: impl Into<String>,
+        icon: impl Into<String>,
+        initial_prompt: impl AsRef<str>,
+        provider_id: impl Into<String>,
+        model_id: impl Into<String>,
+        thinking_level: ThinkingLevel,
+        working_dir: PathBuf,
+    ) -> Result<BotMeta> {
+        let id = new_id();
+        let session_id = format!("bot-{id}");
+        let space_id = space_id.into();
+        let name = {
+            let trimmed = name.into().trim().to_string();
+            if trimmed.is_empty() {
+                "New Bot".to_string()
+            } else {
+                trimmed
+            }
+        };
+        let icon = {
+            let trimmed = icon.into().trim().to_string();
+            if trimmed.is_empty() {
+                "🤖".to_string()
+            } else {
+                trimmed
+            }
+        };
+        let provider_id = provider_id.into();
+        let model_id = model_id.into();
+        let now = Utc::now();
+
+        let bot_dir = self.bots_dir.join(&id);
+        std::fs::create_dir_all(&bot_dir)?;
+        let jsonl_path = bot_dir.join("history.jsonl");
+
+        // Write local agent.md and memory.md inside the bot folder
+        let prompt_trimmed = initial_prompt.as_ref().trim();
+        let agent_md = if prompt_trimmed.is_empty() {
+            format!(
+                "# {name}\n\nYou are {name}, a persistent background agent.\n\
+                 Maintain important long-term context in `memory.md` inside your bot folder.\n"
+            )
+        } else {
+            format!("# {name}\n\n{prompt_trimmed}\n")
+        };
+        std::fs::write(bot_dir.join("agent.md"), agent_md)?;
+
+        let memory_md = format!(
+            "# {name} Memory\n\n\
+             Persistent notes, learned preferences, and compacted summaries.\n"
+        );
+        std::fs::write(bot_dir.join("memory.md"), memory_md)?;
+
+        self.append_entry(
+            &jsonl_path,
+            &SessionEntry::SessionCreated {
+                id: session_id.clone(),
+                title: name.clone(),
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                working_dir: working_dir.clone(),
+                created_at: now,
+            },
+        )?;
+
+        let auto_compact_threshold = 40usize;
+        let meta = BotMeta {
+            id: id.clone(),
+            space_id: space_id.clone(),
+            session_id: session_id.clone(),
+            name: name.clone(),
+            icon: icon.clone(),
+            provider_id: provider_id.clone(),
+            model_id: model_id.clone(),
+            thinking_level,
+            working_dir: working_dir.clone(),
+            bot_dir: bot_dir.clone(),
+            auto_compact_threshold,
+            paused: false,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, is_bot)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1)",
+            params![
+                meta.session_id,
+                meta.space_id,
+                meta.name,
+                meta.created_at.to_rfc3339(),
+                meta.updated_at.to_rfc3339(),
+                meta.provider_id,
+                meta.model_id,
+                meta.working_dir.to_string_lossy().as_ref(),
+                jsonl_path.to_string_lossy().as_ref(),
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to insert bot backing session: {e}")))?;
+
+        conn.execute(
+            "INSERT INTO bots (id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13)",
+            params![
+                meta.id,
+                meta.space_id,
+                meta.session_id,
+                meta.name,
+                meta.icon,
+                meta.provider_id,
+                meta.model_id,
+                Self::thinking_to_str(meta.thinking_level),
+                meta.working_dir.to_string_lossy().as_ref(),
+                meta.bot_dir.to_string_lossy().as_ref(),
+                meta.auto_compact_threshold as i64,
+                meta.created_at.to_rfc3339(),
+                meta.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to insert bot: {e}")))?;
+
+        Ok(meta)
+    }
+
     pub fn list_bots_in_space(&self, space_id: &str) -> Result<Vec<BotMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
@@ -870,41 +1698,7 @@ impl SessionStore {
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![space_id], |row| {
-                let thinking_str: String = row.get(7)?;
-                let thinking_level = match thinking_str.as_str() {
-                    "off" => ThinkingLevel::Off,
-                    "low" => ThinkingLevel::Low,
-                    "high" => ThinkingLevel::High,
-                    _ => ThinkingLevel::Medium,
-                };
-                let wd: String = row.get(8)?;
-                let bd: String = row.get(9)?;
-                let threshold: i64 = row.get(10)?;
-                let paused: i64 = row.get(11)?;
-                let created_str: String = row.get(12)?;
-                let updated_str: String = row.get(13)?;
-                Ok(BotMeta {
-                    id: row.get(0)?,
-                    space_id: row.get(1)?,
-                    session_id: row.get(2)?,
-                    name: row.get(3)?,
-                    icon: row.get(4)?,
-                    provider_id: row.get(5)?,
-                    model_id: row.get(6)?,
-                    thinking_level,
-                    working_dir: PathBuf::from(wd),
-                    bot_dir: PathBuf::from(bd),
-                    auto_compact_threshold: threshold.max(0) as usize,
-                    paused: paused != 0,
-                    created_at: DateTime::parse_from_rfc3339(&created_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    updated_at: DateTime::parse_from_rfc3339(&updated_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            })
+            .query_map(params![space_id], Self::row_to_bot_meta)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
@@ -913,13 +1707,511 @@ impl SessionStore {
         Ok(out)
     }
 
-    pub fn clear_pending_messages(&self, session_id: &str) -> Result<()> {
+    pub fn get_bot(&self, bot_id: &str) -> Result<Option<BotMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at
+                 FROM bots WHERE id = ?1",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![bot_id], Self::row_to_bot_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if let Some(row) = rows.next() {
+            Ok(Some(row.map_err(|e| AgentError::Storage(e.to_string()))?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_bot_by_session_id(&self, session_id: &str) -> Result<Option<BotMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at
+                 FROM bots WHERE session_id = ?1",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![session_id], Self::row_to_bot_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if let Some(row) = rows.next() {
+            Ok(Some(row.map_err(|e| AgentError::Storage(e.to_string()))?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn update_bot(&self, bot: &BotMeta) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "DELETE FROM pending_messages WHERE session_id = ?1",
-            params![session_id],
+            "UPDATE bots
+             SET name = ?1, icon = ?2, provider_id = ?3, model_id = ?4, thinking_level = ?5,
+                 working_dir = ?6, auto_compact_threshold = ?7, paused = ?8, updated_at = ?9
+             WHERE id = ?10",
+            params![
+                bot.name,
+                bot.icon,
+                bot.provider_id,
+                bot.model_id,
+                Self::thinking_to_str(bot.thinking_level),
+                bot.working_dir.to_string_lossy().as_ref(),
+                bot.auto_compact_threshold as i64,
+                if bot.paused { 1 } else { 0 },
+                now,
+                bot.id,
+            ],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE sessions
+             SET title = ?1, provider_id = ?2, model_id = ?3, working_dir = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                bot.name,
+                bot.provider_id,
+                bot.model_id,
+                bot.working_dir.to_string_lossy().as_ref(),
+                now,
+                bot.session_id,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Ensure the built-in Jarvis bot exists inside the hidden root space.
+    /// Idempotent: returns the existing bot if already initialized.
+    pub fn ensure_builtin_jarvis_bot(
+        &self,
+        default_provider_id: impl Into<String>,
+        default_model_id: impl Into<String>,
+        default_thinking_level: ThinkingLevel,
+        default_working_dir: PathBuf,
+    ) -> Result<BotMeta> {
+        if let Some(existing) = self.get_bot(BUILTIN_JARVIS_BOT_ID)? {
+            std::fs::create_dir_all(&existing.bot_dir)?;
+            let agent_md_path = existing.bot_dir.join("agent.md");
+            if !agent_md_path.exists() {
+                std::fs::write(&agent_md_path, Self::default_jarvis_agent_md())?;
+            }
+            let memory_md_path = existing.bot_dir.join("memory.md");
+            if !memory_md_path.exists() {
+                std::fs::write(
+                    &memory_md_path,
+                    "# Jarvis Memory\n\nPersistent notes, user preferences, and compacted summaries.\n",
+                )?;
+            }
+            return Ok(existing);
+        }
+
+        let id = BUILTIN_JARVIS_BOT_ID.to_string();
+        let session_id = BUILTIN_JARVIS_SESSION_ID.to_string();
+        let name = "Jarvis".to_string();
+        let icon = "✨".to_string();
+        let provider_id = default_provider_id.into();
+        let model_id = default_model_id.into();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let bot_dir = self.bots_dir.join(&id);
+        std::fs::create_dir_all(&bot_dir)?;
+        let jsonl_path = bot_dir.join("history.jsonl");
+
+        let agent_md_path = bot_dir.join("agent.md");
+        if !agent_md_path.exists() {
+            std::fs::write(&agent_md_path, Self::default_jarvis_agent_md())?;
+        }
+        let memory_md_path = bot_dir.join("memory.md");
+        if !memory_md_path.exists() {
+            std::fs::write(
+                &memory_md_path,
+                "# Jarvis Memory\n\nPersistent notes, user preferences, and compacted summaries.\n",
+            )?;
+        }
+        if !jsonl_path.exists() {
+            File::create(&jsonl_path)?;
+        }
+
+        let thinking_str = match default_thinking_level {
+            ThinkingLevel::Off => "off",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+        };
+        let auto_compact_threshold: usize = 40;
+
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, is_bot)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1)",
+                params![
+                    session_id,
+                    ROOT_SPACE_ID,
+                    name,
+                    now_str,
+                    now_str,
+                    provider_id,
+                    model_id,
+                    default_working_dir.to_string_lossy().as_ref(),
+                    jsonl_path.to_string_lossy().as_ref(),
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create built-in jarvis session: {e}")))?;
+
+            conn.execute(
+                "INSERT INTO bots (id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13)",
+                params![
+                    id,
+                    ROOT_SPACE_ID,
+                    session_id,
+                    name,
+                    icon,
+                    provider_id,
+                    model_id,
+                    thinking_str,
+                    default_working_dir.to_string_lossy().as_ref(),
+                    bot_dir.to_string_lossy().as_ref(),
+                    auto_compact_threshold as i64,
+                    now_str,
+                    now_str,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create built-in jarvis bot: {e}")))?;
+        }
+
+        Ok(BotMeta {
+            id,
+            space_id: ROOT_SPACE_ID.to_string(),
+            session_id,
+            name,
+            icon,
+            provider_id,
+            model_id,
+            thinking_level: default_thinking_level,
+            working_dir: default_working_dir,
+            bot_dir,
+            auto_compact_threshold,
+            paused: false,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    fn default_jarvis_agent_md() -> &'static str {
+        "# Jarvis (Built-in Root Assistant)\n\n\
+         You are Jarvis, the built-in system assistant living in the hidden root space.\n\
+         You have dedicated management tools to inspect and configure Jarvis itself:\n\
+         - `jarvis_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
+         - `jarvis_spaces`: list, create, update defaults, switch, or delete spaces.\n\
+         - `jarvis_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
+         - `jarvis_models`: list, add, or remove candidate models on any provider.\n\
+         - `jarvis_projects`: list, add, or delete projects.\n\
+         - `jarvis_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
+         - `jarvis_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
+         Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n"
+    }
+
+    pub fn delete_bot(&self, bot_id: &str) -> Result<()> {
+        if bot_id == BUILTIN_JARVIS_BOT_ID {
+            return Err(AgentError::Storage(
+                "Cannot delete the built-in Jarvis bot".to_string(),
+            ));
+        }
+        let bot = self.get_bot(bot_id)?;
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            if let Some(ref b) = bot {
+                conn.execute(
+                    "DELETE FROM pending_messages WHERE session_id = ?1",
+                    params![b.session_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+                conn.execute("DELETE FROM sessions WHERE id = ?1", params![b.session_id])
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+            }
+            conn.execute(
+                "UPDATE issues SET assigned_bot_id = NULL WHERE assigned_bot_id = ?1",
+                params![bot_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            conn.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        if let Some(b) = bot {
+            if b.bot_dir.exists() {
+                let _ = std::fs::remove_dir_all(&b.bot_dir);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_bot_agent_md(&self, bot: &BotMeta) -> String {
+        std::fs::read_to_string(bot.bot_dir.join("agent.md")).unwrap_or_default()
+    }
+
+    pub fn write_bot_agent_md(&self, bot: &BotMeta, content: &str) -> Result<()> {
+        std::fs::create_dir_all(&bot.bot_dir)?;
+        std::fs::write(bot.bot_dir.join("agent.md"), content)?;
+        Ok(())
+    }
+
+    pub fn read_bot_memory_md(&self, bot: &BotMeta) -> String {
+        std::fs::read_to_string(bot.bot_dir.join("memory.md")).unwrap_or_default()
+    }
+
+    pub fn write_bot_memory_md(&self, bot: &BotMeta, content: &str) -> Result<()> {
+        std::fs::create_dir_all(&bot.bot_dir)?;
+        std::fs::write(bot.bot_dir.join("memory.md"), content)?;
+        Ok(())
+    }
+
+    /// Compacts older messages of a session into a single summary message while keeping the
+    /// most recent `keep_recent` messages intact. If the session belongs to a bot, also
+    /// appends the summary to the bot's `memory.md`.
+    pub fn compact_session_history(
+        &self,
+        session_id: &str,
+        keep_recent: usize,
+        summary_text: Option<String>,
+    ) -> Result<usize> {
+        let Some(meta) = self.get_session(session_id)? else {
+            return Ok(0);
+        };
+        let messages = self.load_messages(session_id)?;
+        if messages.len() <= keep_recent.max(2) {
+            return Ok(0);
+        }
+        let split_at = messages.len().saturating_sub(keep_recent);
+        let older = &messages[..split_at];
+        let recent = &messages[split_at..];
+
+        let summary = summary_text
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let mut lines = Vec::new();
+                lines.push(format!(
+                    "[Compacted {} earlier messages at {}]",
+                    older.len(),
+                    Utc::now().format("%Y-%m-%d %H:%M UTC")
+                ));
+                for m in older.iter().rev().take(12).rev() {
+                    let role = match m.role {
+                        Role::User => "User",
+                        Role::Assistant => "Assistant",
+                        Role::System => "System",
+                        Role::Tool => "Tool",
+                    };
+                    let txt = m.plain_text();
+                    let snippet: String = txt.trim().chars().take(180).collect();
+                    if !snippet.is_empty() {
+                        lines.push(format!("- {role}: {}", snippet.replace('\n', " ")));
+                    }
+                }
+                lines.join("\n")
+            });
+
+        let summary_msg = Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: format!(
+                    "<compacted_history count=\"{}\">\n{}\n</compacted_history>",
+                    older.len(),
+                    summary
+                ),
+            }],
+        );
+
+        let now = Utc::now();
+        let mut new_entries = Vec::with_capacity(recent.len() + 3);
+        new_entries.push(SessionEntry::SessionCreated {
+            id: meta.id.clone(),
+            title: meta.title.clone(),
+            provider_id: meta.provider_id.clone(),
+            model_id: meta.model_id.clone(),
+            working_dir: meta.working_dir.clone(),
+            created_at: meta.created_at,
+        });
+        new_entries.push(SessionEntry::Compacted {
+            summary: summary.clone(),
+            compacted_messages: older.len(),
+            at: now,
+        });
+        new_entries.push(SessionEntry::Message {
+            message: summary_msg,
+        });
+        for msg in recent {
+            new_entries.push(SessionEntry::Message {
+                message: msg.clone(),
+            });
+        }
+
+        if let Some(parent) = meta.jsonl_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = File::create(&meta.jsonl_path)?;
+        for entry in &new_entries {
+            let line = serde_json::to_string(entry)?;
+            writeln!(file, "{line}")?;
+        }
+
+        let new_count = (recent.len() + 1) as i64;
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "UPDATE sessions SET message_count = ?1, updated_at = ?2 WHERE id = ?3",
+                params![new_count, now.to_rfc3339(), session_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+
+        // Append compacted snapshot to bot's memory.md if this is a bot session
+        if let Ok(Some(bot)) = self.get_bot_by_session_id(session_id) {
+            let memory_path = bot.bot_dir.join("memory.md");
+            let mut existing = std::fs::read_to_string(&memory_path).unwrap_or_default();
+            if !existing.ends_with('\n') && !existing.is_empty() {
+                existing.push('\n');
+            }
+            existing.push_str(&format!(
+                "\n## Compaction ({})\n{}\n",
+                now.format("%Y-%m-%d %H:%M UTC"),
+                summary
+            ));
+            let _ = std::fs::write(&memory_path, existing);
+        }
+
+        Ok(older.len())
+    }
+
+    // ---- Issues (Kanban) ----
+
+    fn row_to_issue_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueMeta> {
+        let status_str: String = row.get(4)?;
+        let created_str: String = row.get(6)?;
+        let updated_str: String = row.get(7)?;
+        Ok(IssueMeta {
+            id: row.get(0)?,
+            space_id: row.get(1)?,
+            title: row.get(2)?,
+            description: row.get(3)?,
+            status: IssueStatus::from_str_lossy(&status_str),
+            assigned_bot_id: row.get(5)?,
+            created_at: DateTime::parse_from_rfc3339(&created_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            updated_at: DateTime::parse_from_rfc3339(&updated_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+        })
+    }
+
+    pub fn list_issues_in_space(&self, space_id: &str) -> Result<Vec<IssueMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, title, description, status, assigned_bot_id, created_at, updated_at
+                 FROM issues
+                 WHERE space_id = ?1
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![space_id], Self::row_to_issue_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_issue(
+        &self,
+        space_id: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        status: IssueStatus,
+        assigned_bot_id: Option<String>,
+    ) -> Result<IssueMeta> {
+        let id = new_id();
+        let space_id = space_id.into();
+        let title = {
+            let t = title.into().trim().to_string();
+            if t.is_empty() {
+                "Untitled Issue".to_string()
+            } else {
+                t
+            }
+        };
+        let description = description.into();
+        let now = Utc::now();
+        let meta = IssueMeta {
+            id: id.clone(),
+            space_id: space_id.clone(),
+            title: title.clone(),
+            description: description.clone(),
+            status,
+            assigned_bot_id: assigned_bot_id.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO issues (id, space_id, title, description, status, assigned_bot_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                meta.id,
+                meta.space_id,
+                meta.title,
+                meta.description,
+                meta.status.as_str(),
+                meta.assigned_bot_id,
+                meta.created_at.to_rfc3339(),
+                meta.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to insert issue: {e}")))?;
+        Ok(meta)
+    }
+
+    pub fn update_issue(&self, issue: &IssueMeta) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE issues
+             SET title = ?1, description = ?2, status = ?3, assigned_bot_id = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                issue.title,
+                issue.description,
+                issue.status.as_str(),
+                issue.assigned_bot_id,
+                now,
+                issue.id,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn move_issue(&self, issue_id: &str, status: IssueStatus) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE issues SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status.as_str(), now, issue_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_issue(&self, issue_id: &str) -> Result<()> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute("DELETE FROM issues WHERE id = ?1", params![issue_id])
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -947,12 +2239,35 @@ impl Hook for SessionPersistenceHook {
         "jarvis.session_persistence"
     }
 
+    async fn on_session_created(&self, meta: &SessionMeta) -> Result<()> {
+        if meta.parent_session_id.is_some() {
+            let _ = self.store.create_subagent_session(meta)?;
+        }
+        Ok(())
+    }
+
     async fn on_message_appended(&self, session_id: &str, message: &Message) -> Result<()> {
         self.store.append_message(session_id, message)
     }
 
     async fn on_interrupted(&self, session_id: &str) -> Result<()> {
         self.store.record_interrupted(session_id)
+    }
+
+    async fn on_event(&self, event: &AgentEvent) -> Result<()> {
+        match event {
+            AgentEvent::Error {
+                session_id,
+                message,
+            } => self.store.record_error(session_id, message),
+            AgentEvent::TurnEnd {
+                session_id,
+                stop_reason,
+            } if matches!(stop_reason, StopReason::MaxTokens | StopReason::Other(_)) => {
+                self.store.record_turn_stopped(session_id, stop_reason)
+            }
+            _ => Ok(()),
+        }
     }
 }
 

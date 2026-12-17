@@ -1,7 +1,14 @@
+pub mod background_jobs;
 pub mod core_tools;
 pub mod project_context;
+pub mod scheduler;
 pub mod session_store;
 
+pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
 pub use core_tools::CoreToolsExtension;
 pub use project_context::{ProjectContextExtension, load_agent_markdown};
-pub use session_store::{SessionStore, SessionStoreExtension};
+pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
+pub use session_store::{
+    BUILTIN_JARVIS_BOT_ID, BUILTIN_JARVIS_SESSION_ID, DEFAULT_SPACE_ID, ROOT_SPACE_ID,
+    SessionStore, SessionStoreExtension,
+};

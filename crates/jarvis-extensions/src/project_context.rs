@@ -67,6 +67,47 @@ impl Hook for ProjectContextHook {
         session_id: &str,
         request: &mut ModelRequest,
     ) -> Result<HookAction> {
+        let mut prompt = request.system_prompt.take().unwrap_or_default();
+
+        // If this session belongs to a persistent Bot, inject its local agent.md and memory.md
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            let agent_md_path = bot.bot_dir.join("agent.md");
+            let memory_md_path = bot.bot_dir.join("memory.md");
+            let agent_md = self.store.read_bot_agent_md(&bot);
+            let memory_md = self.store.read_bot_memory_md(&bot);
+
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(&format!(
+                "<bot_identity name=\"{}\" icon=\"{}\" bot_dir=\"{}\">\n\
+                 You are a persistent background bot named \"{}\". \
+                 Your persistent files live in `{}` (`agent.md` for your instructions and `memory.md` for long-term memory). \
+                 You may read or update `memory.md` when you learn important facts to remember across compactions.\n\
+                 </bot_identity>",
+                bot.name,
+                bot.icon,
+                bot.bot_dir.display(),
+                bot.name,
+                bot.bot_dir.display()
+            ));
+
+            if !agent_md.trim().is_empty() {
+                prompt.push_str(&format!(
+                    "\n\n<bot_agent_instructions path=\"{}\">\n{}\n</bot_agent_instructions>",
+                    agent_md_path.display(),
+                    agent_md.trim()
+                ));
+            }
+            if !memory_md.trim().is_empty() {
+                prompt.push_str(&format!(
+                    "\n\n<bot_memory path=\"{}\">\n{}\n</bot_memory>",
+                    memory_md_path.display(),
+                    memory_md.trim()
+                ));
+            }
+        }
+
         let working_dir = self
             .store
             .get_session(session_id)
@@ -76,11 +117,6 @@ impl Hook for ProjectContextHook {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
         let docs = load_agent_markdown(&working_dir);
-        if docs.is_empty() {
-            return Ok(HookAction::Continue);
-        }
-
-        let mut prompt = request.system_prompt.take().unwrap_or_default();
         for (path, content) in docs {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
@@ -91,7 +127,10 @@ impl Hook for ProjectContextHook {
                 content
             ));
         }
-        request.system_prompt = Some(prompt);
+
+        if !prompt.is_empty() {
+            request.system_prompt = Some(prompt);
+        }
 
         Ok(HookAction::Continue)
     }

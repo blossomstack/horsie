@@ -1,17 +1,21 @@
 mod app;
+mod jarvis_tools;
+mod markdown_table;
 mod settings;
 mod timeline;
 
 use app::JarvisApp;
+use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use gpui::{
     App, Application, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions, prelude::*,
     px, size,
 };
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::{Root, Theme, ThemeMode, TitleBar};
 use gpui_component_assets::Assets;
 use jarvis_core::{Agent, ExtensionHost, ProviderRegistry, ToolRegistry};
 use jarvis_extensions::{
-    CoreToolsExtension, ProjectContextExtension, SessionStore, SessionStoreExtension,
+    CoreToolsExtension, ProjectContextExtension, ScheduleExtension, SessionStore,
+    SessionStoreExtension,
 };
 use jarvis_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
 use settings::AppSettings;
@@ -58,6 +62,7 @@ fn main() {
     let initial_thinking = app_settings.thinking_level;
     let initial_space_id = app_settings.last_space_id.clone();
     let initial_archive_retention_days = app_settings.archive_retention_days;
+    let initial_max_subagents_per_session = app_settings.max_subagents_per_session;
 
     let tools = ToolRegistry::new();
     let providers = ProviderRegistry::new();
@@ -70,6 +75,16 @@ fn main() {
     providers.register(openai_provider.clone());
     providers.register(anthropic_provider.clone());
 
+    let (state_changes_tx, _) = tokio::sync::broadcast::channel::<JarvisStateChange>(64);
+    let admin_ctx = JarvisAdminContext::new(
+        store.clone(),
+        data_dir.clone(),
+        vertex_provider.clone(),
+        openai_provider.clone(),
+        anthropic_provider.clone(),
+        state_changes_tx.clone(),
+    );
+
     let extensions = ExtensionHost::new(tools, providers);
     extensions
         .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
@@ -80,6 +95,12 @@ fn main() {
     extensions
         .register_extension(Arc::new(CoreToolsExtension))
         .expect("failed to register CoreToolsExtension");
+    extensions
+        .register_extension(Arc::new(ScheduleExtension::new(store.clone())))
+        .expect("failed to register ScheduleExtension");
+    extensions
+        .register_extension(Arc::new(JarvisAdminExtension::new(admin_ctx)))
+        .expect("failed to register JarvisAdminExtension");
 
     let agent = Agent::new(extensions);
 
@@ -103,10 +124,15 @@ fn main() {
         let anthropic_provider = anthropic_provider.clone();
         let initial_theme = initial_theme.clone();
         let initial_space_id = initial_space_id.clone();
+        let state_changes_tx = state_changes_tx.clone();
+
+        let mut titlebar = TitleBar::title_bar_options();
+        titlebar.title = Some(SharedString::from("Jarvis"));
 
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(titlebar),
                 ..Default::default()
             },
             move |window, cx| {
@@ -119,10 +145,12 @@ fn main() {
                         vertex_provider,
                         openai_provider,
                         anthropic_provider,
+                        state_changes_tx,
                         initial_theme,
                         initial_thinking,
                         initial_space_id,
                         initial_archive_retention_days,
+                        initial_max_subagents_per_session,
                         window,
                         cx,
                     )

@@ -4,6 +4,7 @@ pub mod event;
 pub mod extension;
 pub mod provider;
 pub mod question;
+pub mod subagent;
 pub mod tool;
 pub mod types;
 
@@ -16,6 +17,10 @@ pub use provider::{
     ProviderRegistry,
 };
 pub use question::QuestionBroker;
+pub use subagent::{
+    DEFAULT_MAX_SUBAGENTS_PER_SESSION, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT,
+    SUBAGENT_TOOL_NAME, SubagentExecutor, SubagentOutcome, SubagentRequest, SubagentTracker,
+};
 pub use tool::{Tool, ToolContext, ToolDefinition, ToolRegistry};
 pub use types::{
     BotMeta, ContentBlock, FileAttachment, ImageAttachment, IssueMeta, IssueStatus, Message,

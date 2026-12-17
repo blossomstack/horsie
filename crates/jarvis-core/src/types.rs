@@ -401,6 +401,10 @@ pub struct SessionMeta {
     pub space_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<ToolCallId>,
     pub title: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -435,6 +439,14 @@ pub enum SessionEntry {
         updated_at: DateTime<Utc>,
     },
     Interrupted {
+        at: DateTime<Utc>,
+    },
+    Error {
+        message: String,
+        at: DateTime<Utc>,
+    },
+    TurnStopped {
+        stop_reason: StopReason,
         at: DateTime<Utc>,
     },
     Compacted {

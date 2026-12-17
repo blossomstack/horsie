@@ -1,3 +1,7 @@
+use crate::jarvis_tools::JarvisStateChange;
+use crate::markdown_table::{
+    MarkdownTable, is_table_separator_line, parse_markdown_table, render_markdown_table,
+};
 use crate::settings::AppSettings;
 use crate::timeline::{
     ActivityEntry, AskUserStatus, TimelineItem, build_timeline, tool_call_brief,
@@ -6,9 +10,10 @@ use base64::Engine as _;
 use futures::StreamExt;
 use futures::channel::mpsc as futures_mpsc;
 use gpui::{
-    App, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, ImageFormat, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, ScrollHandle,
-    SharedString, Subscription, Window, actions, div, img, prelude::*, px, rgb, rgba,
+    AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, ImageFormat,
+    KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, ScrollHandle, SharedString, Subscription,
+    Window, actions, div, img, list, prelude::*, px, rgb, rgba,
 };
 
 actions!(
@@ -31,13 +36,17 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Enter, Input, InputEvent, InputState, Paste};
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, Theme, ThemeMode};
-use jarvis_core::{
-    Agent, AgentEvent, AgentRunConfig, ContentBlock, FileAttachment, ImageAttachment, Message,
-    ProjectMeta, QuestionAnswer, QuestionOption, QuestionRequest, Role, SessionMeta, SpaceMeta,
-    StopReason, ThinkingLevel, ToolCall, ToolResult, is_image_path,
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, Theme, ThemeMode,
+    TitleBar,
 };
-use jarvis_extensions::SessionStore;
+use jarvis_core::{
+    Agent, AgentEvent, AgentRunConfig, BotMeta, ContentBlock, FileAttachment, ImageAttachment,
+    IssueMeta, IssueStatus, Message, ProjectMeta, QuestionAnswer, QuestionOption, QuestionRequest,
+    Role, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, ToolCall,
+    ToolResult, is_image_path,
+};
+use jarvis_extensions::{ScheduledTask, SessionStore};
 use jarvis_providers::{
     AnthropicProvider, OpenAiCompatibleProvider, VertexProvider, detect_adc_status,
 };
@@ -146,15 +155,18 @@ fn preview_one_line(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Splits markdown into individual paragraphs / fenced code blocks so double-clicking
-/// selects just the clicked paragraph or code block rather than the whole message.
+/// Splits markdown into individual paragraphs / fenced code blocks / GFM tables so
+/// double-clicking selects just the clicked block and tables can use our custom renderer.
 fn split_markdown_blocks(text: &str) -> Vec<String> {
     let normalized = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
     let mut blocks = Vec::new();
     let mut current: Vec<&str> = Vec::new();
     let mut in_fence = false;
+    let mut i = 0;
 
-    for line in normalized.lines() {
+    while i < lines.len() {
+        let line = lines[i];
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
             if in_fence {
@@ -170,11 +182,36 @@ fn split_markdown_blocks(text: &str) -> Vec<String> {
                 current.push(line);
                 in_fence = true;
             }
+            i += 1;
             continue;
         }
 
         if in_fence {
             current.push(line);
+            i += 1;
+            continue;
+        }
+
+        // Detect a GFM table starting at line `i` even without surrounding blank lines.
+        if i + 1 < lines.len() && trimmed.contains('|') && is_table_separator_line(lines[i + 1]) {
+            if !current.is_empty() {
+                blocks.push(current.join("\n"));
+                current.clear();
+            }
+            let mut table_lines = vec![lines[i], lines[i + 1]];
+            i += 2;
+            while i < lines.len() {
+                let row_trimmed = lines[i].trim();
+                if row_trimmed.is_empty()
+                    || row_trimmed.starts_with("```")
+                    || !row_trimmed.contains('|')
+                {
+                    break;
+                }
+                table_lines.push(lines[i]);
+                i += 1;
+            }
+            blocks.push(table_lines.join("\n"));
             continue;
         }
 
@@ -186,6 +223,7 @@ fn split_markdown_blocks(text: &str) -> Vec<String> {
         } else {
             current.push(line);
         }
+        i += 1;
     }
 
     if !current.is_empty() {
@@ -195,13 +233,17 @@ fn split_markdown_blocks(text: &str) -> Vec<String> {
     blocks
 }
 
-/// Splits user input lines so each non-empty line/paragraph is individually selectable.
-fn split_user_paragraphs(text: &str) -> Vec<String> {
-    text.replace("\r\n", "\n")
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-        .map(ToString::to_string)
+/// Parses markdown text into cached markdown / GFM table blocks.
+fn parse_markdown_blocks(text: &str) -> Vec<CachedMarkdownBlock> {
+    split_markdown_blocks(text)
+        .into_iter()
+        .map(|block| {
+            if let Some(table) = parse_markdown_table(&block) {
+                CachedMarkdownBlock::Table { raw: block, table }
+            } else {
+                CachedMarkdownBlock::Markdown(block)
+            }
+        })
         .collect()
 }
 
@@ -565,6 +607,9 @@ impl SelectItem for ProjectOption {
 enum ActiveView {
     Chat,
     NewSession,
+    Bot,
+    NewBot,
+    Issues,
     Settings,
 }
 
@@ -615,6 +660,111 @@ struct SessionRunState {
     suppressed_interrupts: usize,
 }
 
+impl SessionRunState {
+    fn is_idle(&self) -> bool {
+        !self.is_running
+            && self.cancel_token.is_none()
+            && self.live_thinking.is_empty()
+            && self.live_text.is_empty()
+            && self.live_running_tool.is_none()
+            && self.notices.is_empty()
+            && self.pending_question.is_none()
+            && self.pending_messages.is_empty()
+            && self.suppressed_interrupts == 0
+    }
+}
+
+enum CachedMarkdownBlock {
+    Table {
+        raw: String,
+        table: MarkdownTable,
+    },
+    Markdown(String),
+}
+
+enum CachedTimelineItem {
+    UserMessage {
+        id: String,
+        message_id: String,
+        text: String,
+        blocks: Arc<Vec<CachedMarkdownBlock>>,
+        images: Vec<ImageAttachment>,
+        files: Vec<FileAttachment>,
+        pending: bool,
+    },
+    ActivityGroup {
+        id: String,
+        entries: Vec<ActivityEntry>,
+        in_progress: bool,
+        live_status: Option<String>,
+    },
+    AskUser {
+        id: String,
+        prompt: String,
+        options: Vec<QuestionOption>,
+        allow_multiple: bool,
+        allow_freeform: bool,
+        status: AskUserStatus,
+    },
+    AssistantText {
+        id: String,
+        message_id: Option<String>,
+        text: String,
+        blocks: Arc<Vec<CachedMarkdownBlock>>,
+    },
+    Notice {
+        id: String,
+        text: String,
+        is_error: bool,
+    },
+}
+
+impl CachedTimelineItem {
+    fn unchanged_key(&self) -> (&str, usize, bool) {
+        match self {
+            Self::UserMessage {
+                id, text, pending, ..
+            } => (id.as_str(), text.len(), *pending),
+            Self::ActivityGroup {
+                id,
+                entries,
+                in_progress,
+                live_status,
+            } => (
+                id.as_str(),
+                entries.len().wrapping_mul(31) + live_status.as_ref().map(|s| s.len()).unwrap_or(0),
+                *in_progress,
+            ),
+            Self::AskUser { id, status, .. } => (
+                id.as_str(),
+                match status {
+                    AskUserStatus::Pending => 0,
+                    AskUserStatus::Declined => 1,
+                    AskUserStatus::Answered(a) => 2 + a.len(),
+                },
+                matches!(status, AskUserStatus::Pending),
+            ),
+            Self::AssistantText { id, text, .. } => (id.as_str(), text.len(), false),
+            Self::Notice { id, text, is_error } => (id.as_str(), text.len(), *is_error),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TimelineFingerprint {
+    session_id: Option<String>,
+    messages_len: usize,
+    first_message_id: Option<String>,
+    last_message_id: Option<String>,
+    live_thinking_len: usize,
+    live_text_len: usize,
+    live_tool_id: Option<String>,
+    pending_question_id: Option<String>,
+    notices_len: usize,
+    pending_messages_len: usize,
+    last_pending_id: Option<String>,
+}
+
 pub struct JarvisApp {
     agent: Arc<Agent>,
     store: Arc<SessionStore>,
@@ -630,6 +780,7 @@ pub struct JarvisApp {
     theme_mode: String, // "dark" | "light"
     thinking_level: ThinkingLevel,
     archive_retention_days: u32,
+    max_subagents_per_session: usize,
 
     // Spaces, Projects & Session state
     spaces: Vec<SpaceMeta>,
@@ -639,6 +790,45 @@ pub struct JarvisApp {
     sessions: Vec<SessionMeta>,
     active_session: Option<SessionMeta>,
     messages: Vec<Message>,
+
+    // Read-only right sidebar for inspecting a subagent session
+    active_subagent_session: Option<SessionMeta>,
+    subagent_messages: Vec<Message>,
+    subagent_scroll_handle: ScrollHandle,
+    subagent_panel_width: f32,
+    resizing_subagent_panel: bool,
+
+    // Bots (persistent background agents scoped to a space)
+    bots: Vec<BotMeta>,
+    active_bot: Option<BotMeta>,
+    bots_section_collapsed: bool,
+    sessions_section_collapsed: bool,
+    bot_settings_open: bool,
+    new_bot_name_input: Entity<InputState>,
+    new_bot_icon: String,
+    new_bot_prompt_input: Entity<InputState>,
+    new_bot_error: Option<String>,
+    bot_edit_name_input: Entity<InputState>,
+    bot_edit_icon: String,
+    bot_edit_agent_md_input: Entity<InputState>,
+    bot_edit_memory_md_input: Entity<InputState>,
+    bot_settings_feedback: Option<String>,
+
+    // Built-in floating Jarvis root bot (lives in hidden root space)
+    jarvis_bot: BotMeta,
+    jarvis_panel_open: bool,
+    jarvis_messages: Vec<Message>,
+    jarvis_scroll_handle: ScrollHandle,
+    jarvis_composer_input: Entity<InputState>,
+    jarvis_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    jarvis_question_input: Entity<InputState>,
+
+    // Issues + Kanban board (scoped to a space)
+    issues: Vec<IssueMeta>,
+    selected_issue_id: Option<String>,
+    new_issue_title_input: Entity<InputState>,
+    issue_edit_title_input: Entity<InputState>,
+    issue_edit_desc_input: Entity<InputState>,
 
     // New Session draft selectors (in main content area, defaulted from active space)
     new_session_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
@@ -661,7 +851,11 @@ pub struct JarvisApp {
     // Double-click / triple-click selection + copy feedback
     app_focus_handle: FocusHandle,
     selection_focus_handle: FocusHandle,
-    chat_scroll_handle: ScrollHandle,
+    chat_list_state: ListState,
+    cached_timeline: Vec<CachedTimelineItem>,
+    cached_timeline_fingerprint: TimelineFingerprint,
+    parsed_markdown_blocks: HashMap<String, (usize, Arc<Vec<CachedMarkdownBlock>>)>,
+    pending_scroll_to_bottom: bool,
     selected_message: Option<(String, String)>, // (message_id, plain_text)
     copied_session_id: bool,
     copied_message: Option<(String, &'static str)>, // (timeline_item_id, "text" | "markdown")
@@ -670,6 +864,7 @@ pub struct JarvisApp {
     composer_input: Entity<InputState>,
     pending_attachments: Vec<PendingAttachment>,
     preview_image: Option<(PathBuf, String)>,
+    expanded_table: Option<(MarkdownTable, String)>,
     model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
     vertex_discovered_models: Vec<String>,
@@ -692,7 +887,10 @@ pub struct JarvisApp {
     anthropic_api_key_input: Entity<InputState>,
 
     new_space_input: Entity<InputState>,
+    renaming_space_id: Option<String>,
+    rename_space_input: Entity<InputState>,
     archive_retention_days_input: Entity<InputState>,
+    max_subagents_per_session_input: Entity<InputState>,
     settings_feedback: Option<String>,
 
     _subscriptions: Vec<Subscription>,
@@ -724,10 +922,12 @@ impl JarvisApp {
         vertex_provider: Arc<VertexProvider>,
         openai_provider: Arc<OpenAiCompatibleProvider>,
         anthropic_provider: Arc<AnthropicProvider>,
+        state_changes_tx: tokio::sync::broadcast::Sender<JarvisStateChange>,
         initial_theme: String,
         initial_thinking: ThinkingLevel,
         initial_space_id: Option<String>,
         initial_archive_retention_days: u32,
+        initial_max_subagents_per_session: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -764,6 +964,12 @@ impl JarvisApp {
         let sessions = store
             .list_sessions_in_space(&active_space_id)
             .unwrap_or_default();
+        let bots = store
+            .list_bots_in_space(&active_space_id)
+            .unwrap_or_default();
+        let issues = store
+            .list_issues_in_space(&active_space_id)
+            .unwrap_or_default();
         let active_session = sessions.first().cloned();
         let messages = active_session
             .as_ref()
@@ -772,6 +978,36 @@ impl JarvisApp {
 
         let new_space_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("New space name (e.g. Work, Personal)")
+        });
+        let rename_space_input = cx.new(|cx| InputState::new(window, cx).placeholder("Space name"));
+        let new_bot_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Bot name (e.g. Reviewer, Ops Bot)")
+        });
+        let new_bot_prompt_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .auto_grow(4, 12)
+                .placeholder("Instructions for this bot (saved to agent.md in its local bot folder)…")
+        });
+        let bot_edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
+        let bot_edit_agent_md_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .auto_grow(6, 14)
+                .placeholder("Bot instructions (agent.md)")
+        });
+        let bot_edit_memory_md_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .auto_grow(6, 14)
+                .placeholder("Persistent bot memory (memory.md)")
+        });
+        let new_issue_title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Add a new issue title and press Enter…")
+        });
+        let issue_edit_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Issue title"));
+        let issue_edit_desc_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .auto_grow(4, 12)
+                .placeholder("Issue description, acceptance criteria, or notes…")
         });
 
         // Build provider catalog options (for Settings) vs curated Candidate Models (for Sessions)
@@ -944,6 +1180,22 @@ impl JarvisApp {
             },
         );
 
+        let max_subagents_per_session_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("4");
+            s.set_value(initial_max_subagents_per_session.to_string(), window, cx);
+            s
+        });
+
+        let sub_max_subagents = cx.subscribe_in(
+            &max_subagents_per_session_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.persist_all_settings(cx);
+                }
+            },
+        );
+
         let sub_q = cx.subscribe_in(&question_input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_question_answer(window, cx);
@@ -1087,6 +1339,16 @@ impl JarvisApp {
             },
         );
 
+        let sub_rename_space = cx.subscribe_in(
+            &rename_space_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_rename_space(window, cx);
+                }
+            },
+        );
+
         // Bridge broadcast AgentEvents from Tokio -> GPUI foreground executor
         let (ev_tx, mut ev_rx) = futures_mpsc::unbounded::<AgentEvent>();
         let mut broadcast_rx = agent.subscribe();
@@ -1127,6 +1389,138 @@ impl JarvisApp {
             }
         }
 
+        // Initialize the built-in Jarvis bot in the hidden root space
+        let jarvis_candidate_models = Self::build_candidate_model_options(
+            &vertex_provider,
+            &openai_provider,
+            &anthropic_provider,
+        );
+        let (jarvis_def_provider, jarvis_def_model) = jarvis_candidate_models
+            .first()
+            .map(|o| o.value.clone())
+            .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()));
+        let jarvis_bot = store
+            .ensure_builtin_jarvis_bot(
+                jarvis_def_provider,
+                jarvis_def_model,
+                initial_thinking,
+                data_dir.clone(),
+            )
+            .expect("failed to initialize built-in Jarvis bot");
+        let jarvis_messages = store
+            .load_messages(&jarvis_bot.session_id)
+            .unwrap_or_default();
+        let jarvis_composer_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder("Ask Jarvis to manage spaces, models, bots, settings…")
+        });
+        let jarvis_question_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Type an answer and press Enter…")
+        });
+        let jarvis_model_ix = jarvis_candidate_models
+            .iter()
+            .position(|o| o.value.0 == jarvis_bot.provider_id && o.value.1 == jarvis_bot.model_id)
+            .map(IndexPath::new)
+            .or_else(|| {
+                if jarvis_candidate_models.is_empty() {
+                    None
+                } else {
+                    Some(IndexPath::new(0))
+                }
+            });
+        let jarvis_model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(jarvis_candidate_models),
+                jarvis_model_ix,
+                window,
+                cx,
+            )
+        });
+
+        let sub_jarvis_model = cx.subscribe_in(
+            &jarvis_model_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some((provider_id, model_id))) = event {
+                    this.jarvis_bot.provider_id = provider_id.clone();
+                    this.jarvis_bot.model_id = model_id.clone();
+                    let _ = this.store.update_bot(&this.jarvis_bot);
+                    cx.notify();
+                }
+            },
+        );
+        let sub_jarvis_q = cx.subscribe_in(
+            &jarvis_question_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_jarvis_question_answer(window, cx);
+                }
+            },
+        );
+
+        // Subscribe to live state-change notifications from Jarvis admin tools
+        let mut state_rx = state_changes_tx.subscribe();
+        let (sc_tx, mut sc_rx) = futures_mpsc::unbounded::<JarvisStateChange>();
+        runtime.spawn(async move {
+            loop {
+                match state_rx.recv().await {
+                    Ok(change) => {
+                        if sc_tx.unbounded_send(change).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(change) = sc_rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.handle_jarvis_state_change(change, window, cx);
+                });
+            }
+        })
+        .detach();
+
+        // Background scheduler loop: polls due one-shot, interval, and cron wake-ups every second
+        let sched_store = store.clone();
+        let (sched_tx, mut sched_rx) = futures_mpsc::unbounded::<ScheduledTask>();
+        runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if let Ok(due) = sched_store.claim_due_schedules(chrono::Utc::now()) {
+                    for task in due {
+                        if sched_tx.unbounded_send(task).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(task) = sched_rx.next().await {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.handle_scheduled_wakeup(task, cx);
+                });
+            }
+        })
+        .detach();
+
+        let sub_new_issue = cx.subscribe_in(
+            &new_issue_title_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.create_issue_from_input(window, cx);
+                }
+            },
+        );
+
         let mut app = Self {
             agent,
             store,
@@ -1140,6 +1534,7 @@ impl JarvisApp {
             theme_mode: initial_theme,
             thinking_level: initial_thinking,
             archive_retention_days: initial_archive_retention_days,
+            max_subagents_per_session: initial_max_subagents_per_session,
             spaces,
             active_space_id,
             space_select,
@@ -1147,6 +1542,37 @@ impl JarvisApp {
             sessions,
             active_session,
             messages,
+            active_subagent_session: None,
+            subagent_messages: Vec::new(),
+            subagent_scroll_handle: ScrollHandle::new(),
+            subagent_panel_width: 460.0,
+            resizing_subagent_panel: false,
+            bots,
+            active_bot: None,
+            bots_section_collapsed: false,
+            sessions_section_collapsed: false,
+            bot_settings_open: false,
+            new_bot_name_input,
+            new_bot_icon: "🤖".to_string(),
+            new_bot_prompt_input,
+            new_bot_error: None,
+            bot_edit_name_input,
+            bot_edit_icon: "🤖".to_string(),
+            bot_edit_agent_md_input,
+            bot_edit_memory_md_input,
+            bot_settings_feedback: None,
+            jarvis_bot,
+            jarvis_panel_open: false,
+            jarvis_messages,
+            jarvis_scroll_handle: ScrollHandle::new(),
+            jarvis_composer_input,
+            jarvis_model_select,
+            jarvis_question_input,
+            issues,
+            selected_issue_id: None,
+            new_issue_title_input,
+            issue_edit_title_input,
+            issue_edit_desc_input,
             new_session_project_select,
             new_session_model_select,
             new_session_thinking_select,
@@ -1160,17 +1586,18 @@ impl JarvisApp {
             expanded_items: HashSet::new(),
             app_focus_handle: cx.focus_handle(),
             selection_focus_handle: cx.focus_handle(),
-            chat_scroll_handle: {
-                let handle = ScrollHandle::new();
-                handle.scroll_to_bottom();
-                handle
-            },
+            chat_list_state: ListState::new(0, ListAlignment::Top, px(300.0)),
+            cached_timeline: Vec::new(),
+            cached_timeline_fingerprint: TimelineFingerprint::default(),
+            parsed_markdown_blocks: HashMap::new(),
+            pending_scroll_to_bottom: false,
             selected_message: None,
             copied_session_id: false,
             copied_message: None,
             composer_input,
             pending_attachments: Vec::new(),
             preview_image: None,
+            expanded_table: None,
             model_select,
             thinking_select,
             vertex_discovered_models: Vec::new(),
@@ -1187,11 +1614,15 @@ impl JarvisApp {
             anthropic_base_url_input,
             anthropic_api_key_input,
             new_space_input,
+            renaming_space_id: None,
+            rename_space_input,
             archive_retention_days_input,
+            max_subagents_per_session_input,
             settings_feedback: None,
             _subscriptions: vec![
                 sub_q,
                 sub_archive_retention,
+                sub_max_subagents,
                 sub_model,
                 sub_thinking,
                 sub_theme,
@@ -1200,10 +1631,14 @@ impl JarvisApp {
                 sub_an_model,
                 sub_space,
                 sub_new_space,
+                sub_rename_space,
                 sub_sp_def_proj,
                 sub_sp_def_model,
                 sub_sp_def_thinking,
                 sub_ns_model,
+                sub_new_issue,
+                sub_jarvis_model,
+                sub_jarvis_q,
             ],
         };
 
@@ -1307,6 +1742,18 @@ impl JarvisApp {
         });
         self.new_session_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
+        });
+        let jarvis_selected_ix = candidate_models
+            .iter()
+            .position(|o| {
+                o.value.0 == self.jarvis_bot.provider_id && o.value.1 == self.jarvis_bot.model_id
+            })
+            .map(IndexPath::new);
+        self.jarvis_model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
+            if let Some(ix) = jarvis_selected_ix {
+                state.set_selected_index(Some(ix), window, cx);
+            }
         });
         self.space_default_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(candidate_models), window, cx);
@@ -1638,7 +2085,21 @@ impl JarvisApp {
             .store
             .list_sessions_in_space(&self.active_space_id)
             .unwrap_or_default();
+        self.bots = self
+            .store
+            .list_bots_in_space(&self.active_space_id)
+            .unwrap_or_default();
+        self.issues = self
+            .store
+            .list_issues_in_space(&self.active_space_id)
+            .unwrap_or_default();
+        self.active_bot = None;
+        self.bot_settings_open = false;
+        self.selected_issue_id = None;
         self.active_session = self.sessions.first().cloned();
+        if matches!(self.active_view, ActiveView::Bot | ActiveView::NewBot) {
+            self.active_view = ActiveView::Chat;
+        }
         self.messages = self
             .active_session
             .as_ref()
@@ -1692,10 +2153,64 @@ impl JarvisApp {
                 .store
                 .list_sessions_in_space(&self.active_space_id)
                 .unwrap_or_default();
+            self.bots = self
+                .store
+                .list_bots_in_space(&self.active_space_id)
+                .unwrap_or_default();
+            self.issues = self
+                .store
+                .list_issues_in_space(&self.active_space_id)
+                .unwrap_or_default();
+            self.active_bot = None;
+            self.selected_issue_id = None;
             self.active_session = self.sessions.first().cloned();
             self.messages.clear();
             self.settings_feedback = Some(format!("Created space \"{}\"", space.name));
             cx.notify();
+        }
+    }
+
+    fn start_rename_space(
+        &mut self,
+        space_id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.renaming_space_id = Some(space_id);
+        self.rename_space_input.update(cx, |s, cx| {
+            s.set_value(current_name, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_rename_space(&mut self, cx: &mut Context<Self>) {
+        self.renaming_space_id = None;
+        cx.notify();
+    }
+
+    fn commit_rename_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space_id) = self.renaming_space_id.clone() else {
+            return;
+        };
+        let name = self.rename_space_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.settings_feedback = Some("Space name cannot be empty".to_string());
+            cx.notify();
+            return;
+        }
+        match self.store.rename_space(&space_id, name) {
+            Ok(space) => {
+                self.renaming_space_id = None;
+                self.sync_space_select(window, cx);
+                self.settings_feedback = Some(format!("Renamed space to \"{}\"", space.name));
+                cx.notify();
+            }
+            Err(err) => {
+                self.settings_feedback = Some(err.to_string());
+                cx.notify();
+            }
         }
     }
 
@@ -1704,6 +2219,9 @@ impl JarvisApp {
             self.settings_feedback = Some(err.to_string());
             cx.notify();
             return;
+        }
+        if self.renaming_space_id.as_deref() == Some(space_id.as_str()) {
+            self.renaming_space_id = None;
         }
         self.spaces = self.store.list_spaces().unwrap_or_default();
         if self.active_space_id == space_id {
@@ -1715,6 +2233,16 @@ impl JarvisApp {
                 .store
                 .list_sessions_in_space(&self.active_space_id)
                 .unwrap_or_default();
+            self.bots = self
+                .store
+                .list_bots_in_space(&self.active_space_id)
+                .unwrap_or_default();
+            self.issues = self
+                .store
+                .list_issues_in_space(&self.active_space_id)
+                .unwrap_or_default();
+            self.active_bot = None;
+            self.selected_issue_id = None;
             self.active_session = self.sessions.first().cloned();
             self.messages = self
                 .active_session
@@ -1776,17 +2304,37 @@ impl JarvisApp {
                 .store
                 .list_pending_messages(&session_id)
                 .unwrap_or_default();
-            if !pending.is_empty() || self.session_runs.contains_key(&session_id) {
-                self.session_runs
-                    .entry(session_id.clone())
-                    .or_default()
-                    .pending_messages = pending;
+            let trailing_notices = self
+                .store
+                .load_trailing_notices(&session_id)
+                .unwrap_or_default();
+            if !pending.is_empty()
+                || !trailing_notices.is_empty()
+                || self.session_runs.contains_key(&session_id)
+            {
+                let run = self.session_runs.entry(session_id.clone()).or_default();
+                run.pending_messages = pending;
+                if !run.is_running && run.notices.is_empty() && !trailing_notices.is_empty() {
+                    run.notices = trailing_notices;
+                }
+            }
+            self.active_bot = None;
+            self.bot_settings_open = false;
+            if self
+                .active_subagent_session
+                .as_ref()
+                .and_then(|s| s.parent_session_id.as_deref())
+                != Some(meta.id.as_str())
+            {
+                self.active_subagent_session = None;
+                self.subagent_messages.clear();
             }
             self.active_session = Some(meta);
             self.active_view = ActiveView::Chat;
             self.expanded_groups.clear();
             self.expanded_items.clear();
             self.selected_message = None;
+            self.prune_idle_session_runs();
             self.sync_model_select(window, cx);
             self.scroll_chat_to_bottom();
             cx.notify();
@@ -1816,6 +2364,532 @@ impl JarvisApp {
         } else {
             cx.notify();
         }
+    }
+
+    fn fork_session_from_message(
+        &mut self,
+        message_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_session_id) = self.active_session.as_ref().map(|s| s.id.clone()) else {
+            return;
+        };
+        match self
+            .store
+            .fork_session_from_message(&source_session_id, &message_id)
+        {
+            Ok(forked_meta) => {
+                self.refresh_sessions();
+                self.select_session(forked_meta.id, window, cx);
+                self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+            }
+            Err(err) => {
+                let run = self
+                    .session_runs
+                    .entry(source_session_id)
+                    .or_default();
+                run.notices
+                    .push((format!("Failed to fork session: {err}"), true));
+                cx.notify();
+            }
+        }
+    }
+
+    // ---- Bots & Issues Methods ----
+
+    fn refresh_bots(&mut self) {
+        self.bots = self
+            .store
+            .list_bots_in_space(&self.active_space_id)
+            .unwrap_or_default();
+        if let Some(ref active) = self.active_bot {
+            self.active_bot = self.bots.iter().find(|b| b.id == active.id).cloned();
+        }
+    }
+
+    fn refresh_issues(&mut self) {
+        self.issues = self
+            .store
+            .list_issues_in_space(&self.active_space_id)
+            .unwrap_or_default();
+        if let Some(ref sel) = self.selected_issue_id {
+            if !self.issues.iter().any(|i| &i.id == sel) {
+                self.selected_issue_id = None;
+            }
+        }
+    }
+
+    fn open_new_bot_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_project_selects(window, cx);
+        self.sync_model_select(window, cx);
+
+        let space = self.active_space().cloned();
+        let candidates = Self::build_candidate_model_options(
+            &self.vertex_provider,
+            &self.openai_provider,
+            &self.anthropic_provider,
+        );
+
+        let proj_ix = space
+            .as_ref()
+            .and_then(|sp| sp.default_project_id.as_ref())
+            .and_then(|pid| self.projects.iter().position(|p| &p.id == pid))
+            .or(if self.projects.is_empty() { None } else { Some(0) })
+            .map(IndexPath::new);
+        self.new_session_project_select.update(cx, |state, cx| {
+            state.set_selected_index(proj_ix, window, cx);
+        });
+
+        let model_ix = space
+            .as_ref()
+            .and_then(|sp| match (&sp.default_provider_id, &sp.default_model_id) {
+                (Some(p), Some(m)) => candidates
+                    .iter()
+                    .position(|o| &o.value.0 == p && &o.value.1 == m),
+                _ => None,
+            })
+            .or(if candidates.is_empty() { None } else { Some(0) })
+            .map(IndexPath::new);
+        self.new_session_model_select.update(cx, |state, cx| {
+            state.set_selected_index(model_ix, window, cx);
+        });
+
+        let default_thinking = space
+            .as_ref()
+            .and_then(|sp| sp.default_thinking_level)
+            .unwrap_or(self.thinking_level);
+        let thinking_ix = ThinkingLevel::all()
+            .iter()
+            .position(|t| *t == default_thinking)
+            .map(IndexPath::new)
+            .or(Some(IndexPath::new(2)));
+        self.new_session_thinking_select.update(cx, |state, cx| {
+            state.set_selected_index(thinking_ix, window, cx);
+        });
+
+        self.new_bot_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_bot_prompt_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_bot_icon = "🤖".to_string();
+        self.new_bot_error = None;
+        self.active_view = ActiveView::NewBot;
+        self.new_bot_name_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn create_bot_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_bot_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.new_bot_error = Some("Please enter a bot name.".to_string());
+            cx.notify();
+            return;
+        }
+        let Some((provider_id, model_id)) = self
+            .new_session_model_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+        else {
+            self.new_bot_error = Some(
+                "No candidate model selected. Add a candidate model in Settings first."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let working_dir = self
+            .new_session_project_select
+            .read(cx)
+            .selected_value()
+            .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
+            .map(|p| p.path.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        let thinking = self
+            .new_session_thinking_select
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or(self.thinking_level);
+
+        let prompt = self.new_bot_prompt_input.read(cx).value().to_string();
+
+        match self.store.create_bot(
+            self.active_space_id.clone(),
+            name,
+            self.new_bot_icon.clone(),
+            &prompt,
+            provider_id,
+            model_id,
+            thinking,
+            working_dir,
+        ) {
+            Ok(bot) => {
+                self.new_bot_error = None;
+                self.refresh_bots();
+                self.select_bot(bot.id, window, cx);
+            }
+            Err(err) => {
+                self.new_bot_error = Some(format!("Failed to create bot: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn select_bot(&mut self, bot_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+            return;
+        };
+        let Ok(Some(sess)) = self.store.get_session(&bot.session_id) else {
+            return;
+        };
+        self.messages = self.store.load_messages(&sess.id).unwrap_or_default();
+        let pending = self
+            .store
+            .list_pending_messages(&sess.id)
+            .unwrap_or_default();
+        let trailing_notices = self
+            .store
+            .load_trailing_notices(&sess.id)
+            .unwrap_or_default();
+        if !pending.is_empty()
+            || !trailing_notices.is_empty()
+            || self.session_runs.contains_key(&sess.id)
+        {
+            let run = self.session_runs.entry(sess.id.clone()).or_default();
+            run.pending_messages = pending;
+            if !run.is_running && run.notices.is_empty() && !trailing_notices.is_empty() {
+                run.notices = trailing_notices;
+            }
+        }
+        self.active_bot = Some(bot);
+        self.active_session = Some(sess);
+        self.bot_settings_open = false;
+        self.bot_settings_feedback = None;
+        self.active_view = ActiveView::Bot;
+        self.expanded_groups.clear();
+        self.expanded_items.clear();
+        self.selected_message = None;
+        self.sync_model_select(window, cx);
+        self.scroll_chat_to_bottom();
+        self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn toggle_bot_pause(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let Ok(Some(mut bot)) = self.store.get_bot(&bot_id) else {
+            return;
+        };
+        bot.paused = !bot.paused;
+        if self.store.update_bot(&bot).is_ok() {
+            if bot.paused {
+                if let Some(run) = self.session_runs.get(&bot.session_id) {
+                    if let Some(token) = &run.cancel_token {
+                        token.cancel();
+                    }
+                }
+            } else {
+                self.dispatch_pending_messages(&bot.session_id, cx);
+            }
+            self.refresh_bots();
+            cx.notify();
+        }
+    }
+
+    fn compact_bot_now(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+            return;
+        };
+        match self.store.compact_session_history(&bot.session_id, 8, None) {
+            Ok(0) => {
+                let run = self.session_runs.entry(bot.session_id.clone()).or_default();
+                run.notices.push((
+                    "History is already compact (nothing to compact yet).".to_string(),
+                    false,
+                ));
+            }
+            Ok(compacted) => {
+                if self
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.id == bot.session_id)
+                    .unwrap_or(false)
+                {
+                    self.messages = self
+                        .store
+                        .load_messages(&bot.session_id)
+                        .unwrap_or_default();
+                }
+                let run = self.session_runs.entry(bot.session_id.clone()).or_default();
+                run.notices.push((
+                    format!("Compacted {compacted} older messages and saved summary to memory.md."),
+                    false,
+                ));
+            }
+            Err(err) => {
+                let run = self.session_runs.entry(bot.session_id.clone()).or_default();
+                run.notices
+                    .push((format!("Compaction failed: {err}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn maybe_autocompact_bot(&mut self, session_id: &str) {
+        let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
+            return;
+        };
+        let Ok(Some(sess)) = self.store.get_session(session_id) else {
+            return;
+        };
+        if sess.message_count >= bot.auto_compact_threshold {
+            let keep_recent = (bot.auto_compact_threshold / 3).max(8);
+            if let Ok(compacted) =
+                self.store
+                    .compact_session_history(session_id, keep_recent, None)
+            {
+                if compacted > 0 {
+                    if self
+                        .active_session
+                        .as_ref()
+                        .map(|s| s.id == session_id)
+                        .unwrap_or(false)
+                    {
+                        self.messages = self.store.load_messages(session_id).unwrap_or_default();
+                    }
+                    if session_id == self.jarvis_bot.session_id {
+                        self.jarvis_messages =
+                            self.store.load_messages(session_id).unwrap_or_default();
+                    }
+                    let run = self
+                        .session_runs
+                        .entry(session_id.to_string())
+                        .or_default();
+                    run.notices.push((
+                        format!(
+                            "Auto-compacted {compacted} earlier messages into memory.md."
+                        ),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn toggle_bot_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bot_settings_open {
+            self.bot_settings_open = false;
+            self.bot_settings_feedback = None;
+            cx.notify();
+            return;
+        }
+        let Some(bot) = self.active_bot.clone() else {
+            return;
+        };
+        let agent_md = self.store.read_bot_agent_md(&bot);
+        let memory_md = self.store.read_bot_memory_md(&bot);
+        self.bot_edit_name_input
+            .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
+        self.bot_edit_icon = bot.icon.clone();
+        self.bot_edit_agent_md_input
+            .update(cx, |s, cx| s.set_value(agent_md, window, cx));
+        self.bot_edit_memory_md_input
+            .update(cx, |s, cx| s.set_value(memory_md, window, cx));
+        self.bot_settings_feedback = None;
+        self.bot_settings_open = true;
+        cx.notify();
+    }
+
+    fn save_bot_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(mut bot) = self.active_bot.clone() else {
+            return;
+        };
+        let new_name = self.bot_edit_name_input.read(cx).value().trim().to_string();
+        if !new_name.is_empty() {
+            bot.name = new_name;
+        }
+        bot.icon = self.bot_edit_icon.clone();
+        let agent_md = self.bot_edit_agent_md_input.read(cx).value().to_string();
+        let memory_md = self.bot_edit_memory_md_input.read(cx).value().to_string();
+
+        if let Err(err) = self.store.update_bot(&bot) {
+            self.bot_settings_feedback = Some(format!("Failed to save bot: {err}"));
+            cx.notify();
+            return;
+        }
+        let _ = self.store.write_bot_agent_md(&bot, &agent_md);
+        let _ = self.store.write_bot_memory_md(&bot, &memory_md);
+        self.refresh_bots();
+        if let Ok(Some(sess)) = self.store.get_session(&bot.session_id) {
+            self.active_session = Some(sess);
+        }
+        self.bot_settings_feedback = Some("Saved bot settings, agent.md & memory.md.".to_string());
+        cx.notify();
+    }
+
+    fn delete_bot(&mut self, bot_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(Some(bot)) = self.store.get_bot(&bot_id) {
+            if let Some(run) = self.session_runs.remove(&bot.session_id) {
+                if let Some(token) = run.cancel_token {
+                    token.cancel();
+                }
+            }
+        }
+        let _ = self.store.delete_bot(&bot_id);
+        self.refresh_bots();
+        self.refresh_issues();
+        if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot_id.as_str()) {
+            self.active_bot = None;
+            self.bot_settings_open = false;
+            self.active_session = self.sessions.first().cloned();
+            self.messages = self
+                .active_session
+                .as_ref()
+                .and_then(|s| self.store.load_messages(&s.id).ok())
+                .unwrap_or_default();
+            self.active_view = ActiveView::Chat;
+            self.sync_model_select(window, cx);
+        }
+        cx.notify();
+    }
+
+    // ---- Issues (Kanban) Methods ----
+
+    fn open_issues_view(&mut self, cx: &mut Context<Self>) {
+        self.refresh_issues();
+        self.active_view = ActiveView::Issues;
+        cx.notify();
+    }
+
+    fn create_issue_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .new_issue_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return;
+        }
+        if let Ok(issue) = self.store.create_issue(
+            self.active_space_id.clone(),
+            title,
+            "",
+            IssueStatus::Todo,
+            None,
+        ) {
+            self.new_issue_title_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.refresh_issues();
+            self.select_issue(issue.id, window, cx);
+        }
+    }
+
+    fn select_issue(&mut self, issue_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
+            return;
+        };
+        self.selected_issue_id = Some(issue.id.clone());
+        self.issue_edit_title_input
+            .update(cx, |s, cx| s.set_value(issue.title.clone(), window, cx));
+        self.issue_edit_desc_input
+            .update(cx, |s, cx| s.set_value(issue.description.clone(), window, cx));
+        cx.notify();
+    }
+
+    fn move_issue(&mut self, issue_id: String, status: IssueStatus, cx: &mut Context<Self>) {
+        let _ = self.store.move_issue(&issue_id, status);
+        self.refresh_issues();
+        cx.notify();
+    }
+
+    fn assign_issue_bot(
+        &mut self,
+        issue_id: String,
+        bot_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
+            return;
+        };
+        issue.assigned_bot_id = bot_id;
+        let _ = self.store.update_issue(&issue);
+        self.refresh_issues();
+        cx.notify();
+    }
+
+    fn save_selected_issue(&mut self, cx: &mut Context<Self>) {
+        let Some(sel_id) = self.selected_issue_id.clone() else {
+            return;
+        };
+        let Some(mut issue) = self.issues.iter().find(|i| i.id == sel_id).cloned() else {
+            return;
+        };
+        let title = self
+            .issue_edit_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !title.is_empty() {
+            issue.title = title;
+        }
+        issue.description = self.issue_edit_desc_input.read(cx).value().to_string();
+        let _ = self.store.update_issue(&issue);
+        self.refresh_issues();
+        cx.notify();
+    }
+
+    fn delete_issue(&mut self, issue_id: String, cx: &mut Context<Self>) {
+        let _ = self.store.delete_issue(&issue_id);
+        if self.selected_issue_id.as_deref() == Some(issue_id.as_str()) {
+            self.selected_issue_id = None;
+        }
+        self.refresh_issues();
+        cx.notify();
+    }
+
+    fn send_issue_to_bot(&mut self, issue_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
+            return;
+        };
+        let Some(bot_id) = issue.assigned_bot_id.clone() else {
+            return;
+        };
+        let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+            return;
+        };
+        if issue.status == IssueStatus::Todo {
+            let _ = self.store.move_issue(&issue.id, IssueStatus::InProgress);
+            self.refresh_issues();
+        }
+        let prompt = if issue.description.trim().is_empty() {
+            format!("Please work on this issue:\n\n**{}**", issue.title)
+        } else {
+            format!(
+                "Please work on this issue:\n\n**{}**\n\n{}",
+                issue.title,
+                issue.description.trim()
+            )
+        };
+        self.select_bot(bot.id.clone(), window, cx);
+        let content = vec![ContentBlock::Text { text: prompt }];
+        if self.is_session_running(&bot.session_id) {
+            let msg = Message::new(Role::User, content);
+            if self.store.enqueue_pending_message(&bot.session_id, &msg).is_ok() {
+                self.session_runs
+                    .entry(bot.session_id.clone())
+                    .or_default()
+                    .pending_messages
+                    .push(msg);
+            }
+        } else {
+            self.start_turn_for_session(&bot.session_id, content, cx);
+        }
+        cx.notify();
     }
 
     fn switch_provider_and_model(
@@ -1891,11 +2965,22 @@ impl JarvisApp {
             self.archive_retention_days = days;
         }
 
+        let max_subagents_raw = self
+            .max_subagents_per_session_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if let Ok(limit) = max_subagents_raw.parse::<usize>() {
+            self.max_subagents_per_session = limit;
+        }
+
         let settings = AppSettings {
             theme: self.theme_mode.clone(),
             thinking_level: self.thinking_level,
             last_space_id: Some(self.active_space_id.clone()),
             archive_retention_days: self.archive_retention_days,
+            max_subagents_per_session: self.max_subagents_per_session,
             vertex: v_cfg,
             openai: oa_cfg,
             anthropic: an_cfg,
@@ -2050,20 +3135,196 @@ impl JarvisApp {
             .unwrap_or(false)
     }
 
-    fn is_chat_at_bottom(&self) -> bool {
-        let max_offset = self.chat_scroll_handle.max_offset();
-        let offset = self.chat_scroll_handle.offset();
-        // In GPUI, offset.y is <= 0 as you scroll down; bottom is offset.y == -max_offset.height.
-        (max_offset.height + offset.y) <= px(32.0)
+    fn scroll_chat_to_bottom(&mut self) {
+        self.pending_scroll_to_bottom = true;
     }
 
-    fn scroll_chat_to_bottom(&self) {
-        self.chat_scroll_handle.scroll_to_bottom();
+    fn scroll_chat_to_bottom_if_sticky(&mut self) {
+        let max_y = self.chat_list_state.max_offset_for_scrollbar().height;
+        let cur_y = -self.chat_list_state.scroll_px_offset_for_scrollbar().y;
+        if max_y <= px(0.0) || (max_y - cur_y) <= px(48.0) {
+            self.pending_scroll_to_bottom = true;
+        }
     }
 
-    fn scroll_chat_to_bottom_if_sticky(&self) {
-        if self.is_chat_at_bottom() {
-            self.chat_scroll_handle.scroll_to_bottom();
+    fn prune_idle_session_runs(&mut self) {
+        let active_id = self.active_session.as_ref().map(|s| s.id.as_str());
+        let active_sub_id = self.active_subagent_session.as_ref().map(|s| s.id.as_str());
+        self.session_runs.retain(|id, run| {
+            Some(id.as_str()) == active_id
+                || Some(id.as_str()) == active_sub_id
+                || !run.is_idle()
+        });
+    }
+
+    fn compute_timeline_fingerprint(&self) -> TimelineFingerprint {
+        let active_run = self.active_run();
+        TimelineFingerprint {
+            session_id: self.active_session.as_ref().map(|s| s.id.clone()),
+            messages_len: self.messages.len(),
+            first_message_id: self.messages.first().map(|m| m.id.clone()),
+            last_message_id: self.messages.last().map(|m| m.id.clone()),
+            live_thinking_len: active_run.map(|r| r.live_thinking.len()).unwrap_or(0),
+            live_text_len: active_run.map(|r| r.live_text.len()).unwrap_or(0),
+            live_tool_id: active_run
+                .and_then(|r| r.live_running_tool.as_ref())
+                .map(|t| t.id.clone()),
+            pending_question_id: active_run
+                .and_then(|r| r.pending_question.as_ref())
+                .map(|q| q.id.clone()),
+            notices_len: active_run.map(|r| r.notices.len()).unwrap_or(0),
+            pending_messages_len: active_run.map(|r| r.pending_messages.len()).unwrap_or(0),
+            last_pending_id: active_run
+                .and_then(|r| r.pending_messages.last())
+                .map(|m| m.id.clone()),
+        }
+    }
+
+    fn cached_markdown_blocks(&mut self, id: &str, text: &str) -> Arc<Vec<CachedMarkdownBlock>> {
+        if let Some((cached_len, cached_blocks)) = self.parsed_markdown_blocks.get(id)
+            && *cached_len == text.len()
+        {
+            Arc::clone(cached_blocks)
+        } else {
+            let arc = Arc::new(parse_markdown_blocks(text));
+            self.parsed_markdown_blocks
+                .insert(id.to_string(), (text.len(), Arc::clone(&arc)));
+            arc
+        }
+    }
+
+    fn ensure_timeline_fresh(&mut self) {
+        let fingerprint = self.compute_timeline_fingerprint();
+        if fingerprint != self.cached_timeline_fingerprint {
+            let session_changed =
+                fingerprint.session_id != self.cached_timeline_fingerprint.session_id;
+            if session_changed {
+                self.parsed_markdown_blocks.clear();
+            }
+
+            let active_run = self.active_run();
+            let live_thinking = active_run.map(|r| r.live_thinking.as_str()).unwrap_or("");
+            let live_text = active_run.map(|r| r.live_text.as_str()).unwrap_or("");
+            let live_running_tool = active_run.and_then(|r| r.live_running_tool.as_ref());
+            let empty_notices: &[(String, bool)] = &[];
+            let notices = active_run
+                .map(|r| r.notices.as_slice())
+                .unwrap_or(empty_notices);
+            let empty_pending: &[Message] = &[];
+            let pending_messages = active_run
+                .map(|r| r.pending_messages.as_slice())
+                .unwrap_or(empty_pending);
+            let pending_question = active_run.and_then(|r| r.pending_question.as_ref());
+
+            let raw_timeline = build_timeline(
+                &self.messages,
+                live_thinking,
+                live_text,
+                live_running_tool,
+                pending_question,
+                notices,
+                pending_messages,
+            );
+
+            let mut new_items = Vec::with_capacity(raw_timeline.len());
+            for item in raw_timeline {
+                match item {
+                    TimelineItem::UserMessage {
+                        id,
+                        message_id,
+                        text,
+                        images,
+                        files,
+                        pending,
+                    } => {
+                        let blocks = self.cached_markdown_blocks(&id, &text);
+                        new_items.push(CachedTimelineItem::UserMessage {
+                            id,
+                            message_id,
+                            text,
+                            blocks,
+                            images,
+                            files,
+                            pending,
+                        });
+                    }
+                    TimelineItem::ActivityGroup {
+                        id,
+                        entries,
+                        in_progress,
+                        live_status,
+                    } => {
+                        new_items.push(CachedTimelineItem::ActivityGroup {
+                            id,
+                            entries,
+                            in_progress,
+                            live_status,
+                        });
+                    }
+                    TimelineItem::AskUser {
+                        id,
+                        prompt,
+                        options,
+                        allow_multiple,
+                        allow_freeform,
+                        status,
+                    } => {
+                        new_items.push(CachedTimelineItem::AskUser {
+                            id,
+                            prompt,
+                            options,
+                            allow_multiple,
+                            allow_freeform,
+                            status,
+                        });
+                    }
+                    TimelineItem::AssistantText {
+                        id,
+                        message_id,
+                        text,
+                    } => {
+                        let blocks = self.cached_markdown_blocks(&id, &text);
+                        new_items.push(CachedTimelineItem::AssistantText {
+                            id,
+                            message_id,
+                            text,
+                            blocks,
+                        });
+                    }
+                    TimelineItem::Notice { id, text, is_error } => {
+                        new_items.push(CachedTimelineItem::Notice { id, text, is_error });
+                    }
+                }
+            }
+
+            if session_changed {
+                self.chat_list_state.reset(new_items.len());
+            } else {
+                let old_len = self.cached_timeline.len();
+                let new_len = new_items.len();
+                let common_prefix = self
+                    .cached_timeline
+                    .iter()
+                    .zip(new_items.iter())
+                    .take_while(|(a, b)| a.unchanged_key() == b.unchanged_key())
+                    .count();
+                if common_prefix < old_len || common_prefix < new_len {
+                    self.chat_list_state
+                        .splice(common_prefix..old_len, new_len - common_prefix);
+                }
+            }
+
+            self.cached_timeline = new_items;
+            self.cached_timeline_fingerprint = fingerprint;
+        }
+
+        if self.pending_scroll_to_bottom {
+            self.pending_scroll_to_bottom = false;
+            let count = self.chat_list_state.item_count();
+            self.chat_list_state.scroll_to(ListOffset {
+                item_ix: count,
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -2088,6 +3349,19 @@ impl JarvisApp {
             return;
         };
 
+        let bot_meta = self.store.get_bot_by_session_id(&session.id).ok().flatten();
+        if let Some(ref bot) = bot_meta {
+            if bot.paused {
+                let run = self.session_runs.entry(session.id.clone()).or_default();
+                run.notices.push((
+                    format!("Bot \"{}\" is paused. Resume it to run turns.", bot.name),
+                    false,
+                ));
+                cx.notify();
+                return;
+            }
+        }
+
         let cancel = CancellationToken::new();
         let run = self.session_runs.entry(session.id.clone()).or_default();
         run.notices.clear();
@@ -2099,8 +3373,12 @@ impl JarvisApp {
         run.is_running = true;
         run.cancel_token = Some(cancel.clone());
 
+        let effective_thinking = bot_meta
+            .as_ref()
+            .map(|b| b.thinking_level)
+            .unwrap_or(self.thinking_level);
         let thinking_level = if model_supports_thinking(&session.provider_id, &session.model_id) {
-            Some(self.thinking_level)
+            Some(effective_thinking)
         } else {
             None
         };
@@ -2111,9 +3389,10 @@ impl JarvisApp {
             model_id: session.model_id.clone(),
             working_dir: session.working_dir.clone(),
             system_prompt: None,
-            max_tokens: Some(4096),
+            max_tokens: None,
             temperature: None,
             thinking_level,
+            max_subagents: self.max_subagents_per_session,
         };
 
         let agent = self.agent.clone();
@@ -2163,6 +3442,45 @@ impl JarvisApp {
         let combined = combine_pending_messages(pending);
         if !combined.is_empty() {
             self.start_turn_for_session(session_id, combined, cx);
+        }
+    }
+
+    fn handle_scheduled_wakeup(&mut self, task: ScheduledTask, cx: &mut Context<Self>) {
+        let Ok(Some(session)) = self.store.get_session(&task.session_id) else {
+            return;
+        };
+        if session.archived_at.is_some() {
+            return;
+        }
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session.id) {
+            if bot.paused {
+                return;
+            }
+        }
+
+        let header = match task.label.as_deref() {
+            Some(label) => format!("[Scheduled wake-up: {label} ({})]", task.id),
+            None => format!("[Scheduled wake-up: {}]", task.id),
+        };
+        let text = format!("{header}\n{}", task.prompt);
+        let blocks = vec![ContentBlock::Text { text }];
+
+        if self.is_session_running(&session.id) {
+            let queued_msg = Message::new(Role::User, blocks);
+            if self
+                .store
+                .enqueue_pending_message(&session.id, &queued_msg)
+                .is_ok()
+            {
+                self.session_runs
+                    .entry(session.id)
+                    .or_default()
+                    .pending_messages
+                    .push(queued_msg);
+                cx.notify();
+            }
+        } else {
+            self.start_turn_for_session(&session.id, blocks, cx);
         }
     }
 
@@ -2448,10 +3766,12 @@ impl JarvisApp {
     fn render_message_copy_bar(
         &self,
         msg_id: &str,
+        fork_message_id: Option<String>,
         group_name: SharedString,
         raw_text: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let has_text = !raw_text.trim().is_empty();
         let copied_text = self
             .copied_message
             .as_ref()
@@ -2468,6 +3788,7 @@ impl JarvisApp {
         let raw_for_text = raw_text.to_string();
         let id_for_md = msg_id.to_string();
         let raw_for_md = raw_text.to_string();
+        let fork_btn_id = SharedString::from(format!("fork-msg-{msg_id}"));
 
         div()
             .flex()
@@ -2476,35 +3797,54 @@ impl JarvisApp {
             .gap_1()
             .opacity(if any_copied { 1.0 } else { 0.0 })
             .group_hover(group_name, |s| s.opacity(1.0))
-            .child(
-                Button::new(SharedString::from(format!("copy-text-{msg_id}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(if copied_text {
-                        Icon::new(IconName::Check).text_color(rgb(0x3fb950))
-                    } else {
-                        Icon::new(IconName::Copy)
-                    })
-                    .label(if copied_text { "Copied" } else { "Text" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let plain = markdown_to_plain_text(&raw_for_text);
-                        this.copy_message(id_for_text.clone(), "text", plain, cx);
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("copy-md-{msg_id}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(if copied_md {
-                        Icon::new(IconName::Check).text_color(rgb(0x3fb950))
-                    } else {
-                        Icon::new(IconName::Copy)
-                    })
-                    .label(if copied_md { "Copied" } else { "Markdown" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.copy_message(id_for_md.clone(), "markdown", raw_for_md.clone(), cx);
-                    })),
-            )
+            .when(has_text, |el| {
+                el.child(
+                    Button::new(SharedString::from(format!("copy-text-{msg_id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(if copied_text {
+                            Icon::new(IconName::Check).text_color(rgb(0x3fb950))
+                        } else {
+                            Icon::new(IconName::Copy)
+                        })
+                        .label(if copied_text { "Copied" } else { "Text" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let plain = markdown_to_plain_text(&raw_for_text);
+                            this.copy_message(id_for_text.clone(), "text", plain, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("copy-md-{msg_id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(if copied_md {
+                            Icon::new(IconName::Check).text_color(rgb(0x3fb950))
+                        } else {
+                            Icon::new(IconName::Copy)
+                        })
+                        .label(if copied_md { "Copied" } else { "Markdown" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_message(
+                                id_for_md.clone(),
+                                "markdown",
+                                raw_for_md.clone(),
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .when_some(fork_message_id, |el, target_msg_id| {
+                el.child(
+                    Button::new(fork_btn_id)
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Redo2))
+                        .label("Fork")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.fork_session_from_message(target_msg_id.clone(), window, cx);
+                        })),
+                )
+            })
     }
 
     fn toggle_group(&mut self, group_id: String, cx: &mut Context<Self>) {
@@ -2521,9 +3861,44 @@ impl JarvisApp {
         cx.notify();
     }
 
+    fn open_subagent_panel_for_tool_call(&mut self, tool_call_id: &str, cx: &mut Context<Self>) {
+        if let Ok(Some(sub_meta)) = self.store.get_subagent_session_by_tool_call(tool_call_id) {
+            let messages = self.store.load_messages(&sub_meta.id).unwrap_or_default();
+            let trailing_notices = self
+                .store
+                .load_trailing_notices(&sub_meta.id)
+                .unwrap_or_default();
+            if !trailing_notices.is_empty() {
+                let run = self.session_runs.entry(sub_meta.id.clone()).or_default();
+                if !run.is_running && run.notices.is_empty() {
+                    run.notices = trailing_notices;
+                }
+            }
+            self.active_subagent_session = Some(sub_meta);
+            self.subagent_messages = messages;
+            self.subagent_scroll_handle.scroll_to_bottom();
+            cx.notify();
+        }
+    }
+
+    fn close_subagent_panel(&mut self, cx: &mut Context<Self>) {
+        self.active_subagent_session = None;
+        self.subagent_messages.clear();
+        self.resizing_subagent_panel = false;
+        self.prune_idle_session_runs();
+        cx.notify();
+    }
+
     fn handle_agent_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
         let active_id = self.active_session.as_ref().map(|s| s.id.clone());
+        let active_sub_id = self
+            .active_subagent_session
+            .as_ref()
+            .map(|s| s.id.clone());
+        let jarvis_session_id = self.jarvis_bot.session_id.clone();
         let mut should_auto_scroll = false;
+        let mut should_auto_scroll_subagent = false;
+        let mut should_auto_scroll_jarvis = false;
 
         match event {
             AgentEvent::TurnStart { session_id } => {
@@ -2540,15 +3915,33 @@ impl JarvisApp {
                 }
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     if !self.messages.iter().any(|m| m.id == message.id) {
-                        self.messages.push(message);
+                        self.messages.push(message.clone());
                     }
                     should_auto_scroll = true;
+                }
+                if jarvis_session_id == session_id {
+                    if !self.jarvis_messages.iter().any(|m| m.id == message.id) {
+                        self.jarvis_messages.push(message.clone());
+                    }
+                    should_auto_scroll_jarvis = true;
+                }
+                if active_sub_id.as_deref() == Some(session_id.as_str()) {
+                    if !self.subagent_messages.iter().any(|m| m.id == message.id) {
+                        self.subagent_messages.push(message);
+                    }
+                    should_auto_scroll_subagent = true;
                 }
                 self.refresh_sessions();
             }
             AgentEvent::ThinkingDelta { session_id, delta } => {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
+                }
+                if jarvis_session_id == session_id {
+                    should_auto_scroll_jarvis = true;
+                }
+                if active_sub_id.as_deref() == Some(session_id.as_str()) {
+                    should_auto_scroll_subagent = true;
                 }
                 let run = self.session_runs.entry(session_id).or_default();
                 run.live_thinking.push_str(&delta);
@@ -2557,12 +3950,24 @@ impl JarvisApp {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
                 }
+                if jarvis_session_id == session_id {
+                    should_auto_scroll_jarvis = true;
+                }
+                if active_sub_id.as_deref() == Some(session_id.as_str()) {
+                    should_auto_scroll_subagent = true;
+                }
                 let run = self.session_runs.entry(session_id).or_default();
                 run.live_text.push_str(&delta);
             }
             AgentEvent::ToolCallStarted { session_id, call } => {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
+                }
+                if jarvis_session_id == session_id {
+                    should_auto_scroll_jarvis = true;
+                }
+                if active_sub_id.as_deref() == Some(session_id.as_str()) {
+                    should_auto_scroll_subagent = true;
                 }
                 let run = self.session_runs.entry(session_id).or_default();
                 run.live_running_tool = Some(call);
@@ -2571,8 +3976,17 @@ impl JarvisApp {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
                 }
+                if active_sub_id.as_deref() == Some(session_id.as_str()) {
+                    should_auto_scroll_subagent = true;
+                }
                 if let Some(run) = self.session_runs.get_mut(&session_id) {
                     run.live_running_tool = None;
+                }
+            }
+            AgentEvent::SubagentStarted { session_id, .. }
+            | AgentEvent::SubagentFinished { session_id, .. } => {
+                if active_id.as_deref() == Some(session_id.as_str()) {
+                    should_auto_scroll = true;
                 }
             }
             AgentEvent::QuestionAsked { request } => {
@@ -2622,15 +4036,43 @@ impl JarvisApp {
                         }
                     }
                 }
-                if let Some(run) = self.session_runs.get_mut(&session_id) {
+                let stop_notice = match &stop_reason {
+                    StopReason::MaxTokens => Some((
+                        "Stopped: model reached maximum output token limit (MAX_TOKENS)."
+                            .to_string(),
+                        true,
+                    )),
+                    StopReason::Other(reason) => {
+                        Some((format!("Stopped unexpectedly: {reason}"), true))
+                    }
+                    _ => None,
+                };
+                if let Some(notice) = stop_notice {
+                    if active_id.as_deref() == Some(session_id.as_str()) {
+                        should_auto_scroll = true;
+                    }
+                    let run = self.session_runs.entry(session_id.clone()).or_default();
+                    run.notices.push(notice);
+                    run.is_running = false;
+                    run.cancel_token = None;
+                    run.live_running_tool = None;
+                } else if let Some(run) = self.session_runs.get_mut(&session_id) {
                     run.is_running = false;
                     run.cancel_token = None;
                     run.live_running_tool = None;
                 }
                 self.refresh_sessions();
-                if !matches!(stop_reason, StopReason::Interrupted | StopReason::Error) {
+                if !matches!(
+                    stop_reason,
+                    StopReason::Interrupted
+                        | StopReason::Error
+                        | StopReason::MaxTokens
+                        | StopReason::Other(_)
+                ) {
+                    self.maybe_autocompact_bot(&session_id);
                     self.dispatch_pending_messages(&session_id, cx);
                 }
+                self.prune_idle_session_runs();
             }
             AgentEvent::Error {
                 session_id,
@@ -2638,6 +4080,9 @@ impl JarvisApp {
             } => {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
+                }
+                if jarvis_session_id == session_id {
+                    should_auto_scroll_jarvis = true;
                 }
                 let run = self.session_runs.entry(session_id).or_default();
                 run.notices.push((message, true));
@@ -2649,12 +4094,26 @@ impl JarvisApp {
         if should_auto_scroll {
             self.scroll_chat_to_bottom_if_sticky();
         }
+        if should_auto_scroll_subagent {
+            self.subagent_scroll_handle.scroll_to_bottom();
+        }
+        if should_auto_scroll_jarvis {
+            self.jarvis_scroll_handle.scroll_to_bottom();
+        }
         cx.notify();
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_id = self.active_session.as_ref().map(|s| s.id.clone());
+        let active_bot_id = self.active_bot.as_ref().map(|b| b.id.clone());
         let in_settings = self.active_view == ActiveView::Settings;
+        let in_issues = self.active_view == ActiveView::Issues;
+        let in_bot = self.active_view == ActiveView::Bot;
+        let open_issues_count = self
+            .issues
+            .iter()
+            .filter(|i| i.status != IssueStatus::Done)
+            .count();
         let theme = cx.theme();
 
         div()
@@ -2707,99 +4166,367 @@ impl JarvisApp {
                             ),
                     ),
             )
+            // Pinned Issues / Kanban entry
+            .child(
+                div().px_2().pt_2().pb_1().child(
+                    div()
+                        .id("sidebar-issues-entry")
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(if in_issues {
+                            theme.secondary
+                        } else {
+                            theme.sidebar
+                        })
+                        .border_1()
+                        .border_color(if in_issues {
+                            theme.primary
+                        } else {
+                            theme.sidebar
+                        })
+                        .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_issues_view(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("📋")
+                                .child("Issues"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{open_issues_count}")),
+                        ),
+                ),
+            )
+            // Collapsible BOTS section
             .child(
                 div()
-                    .id("session-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
+                    .px_2()
+                    .pt_2()
+                    .pb_1()
+                    .border_t_1()
+                    .border_color(theme.border)
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(self.sessions.iter().map(|sess| {
-                        let is_active =
-                            !in_settings && active_id.as_deref() == Some(sess.id.as_str());
-                        let sid = sess.id.clone();
-                        let sid_del = sess.id.clone();
-                        let title = sess.title.clone();
-                        let run_state = self.session_runs.get(&sess.id);
-                        let is_sess_running =
-                            run_state.map(|r| r.is_running).unwrap_or(false);
-                        let has_pending_question = run_state
-                            .map(|r| r.pending_question.is_some())
-                            .unwrap_or(false);
-                        let sub = if has_pending_question {
-                            format!("{} · Waiting for input", sess.provider_id)
-                        } else if is_sess_running {
-                            format!("{} · Running…", sess.provider_id)
-                        } else {
-                            format!("{} · {} msgs", sess.provider_id, sess.message_count)
-                        };
-
+                    .child(
                         div()
-                            .id(SharedString::from(format!("sess-{}", sess.id)))
-                            .px_2()
-                            .py_2()
-                            .rounded_md()
-                            .bg(if is_active {
-                                theme.secondary
-                            } else {
-                                theme.sidebar
-                            })
-                            .border_1()
-                            .border_color(if is_active {
-                                theme.primary
-                            } else {
-                                theme.sidebar
-                            })
-                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
-                            .cursor_pointer()
+                            .px_1()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_1()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_session(sid.clone(), window, cx);
-                            }))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .overflow_hidden()
+                                    .id("toggle-bots-section")
+                                    .cursor_pointer()
                                     .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if is_sess_running || has_pending_question {
-                                                gpui::Hsla::from(rgb(0xd29922))
-                                            } else {
-                                                theme.muted_foreground
-                                            })
-                                            .child(sub),
-                                    ),
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bots_section_collapsed = !this.bots_section_collapsed;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.bots_section_collapsed {
+                                        "▸"
+                                    } else {
+                                        "▾"
+                                    })
+                                    .child(format!("BOTS ({})", self.bots.len())),
                             )
                             .child(
+                                Button::new("new-bot-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_bot_view(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!self.bots_section_collapsed, |el| {
+                        el.child(
+                            div()
+                                .id("bot-list")
+                                .max_h(px(210.0))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .when(self.bots.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No bots yet — click + to create"),
+                                    )
+                                })
+                                .children(self.bots.iter().map(|bot| {
+                                    let is_active =
+                                        in_bot && active_bot_id.as_deref() == Some(bot.id.as_str());
+                                    let bid = bot.id.clone();
+                                    let run_state = self.session_runs.get(&bot.session_id);
+                                    let is_running =
+                                        run_state.map(|r| r.is_running).unwrap_or(false);
+                                    let has_q = run_state
+                                        .map(|r| r.pending_question.is_some())
+                                        .unwrap_or(false);
+                                    let (dot_color, status_label) = if has_q {
+                                        (gpui::Hsla::from(rgb(0xd29922)), "Input")
+                                    } else if is_running {
+                                        (gpui::Hsla::from(rgb(0x3fb950)), "Running")
+                                    } else if bot.paused {
+                                        (theme.muted_foreground, "Paused")
+                                    } else {
+                                        (theme.muted_foreground, "Idle")
+                                    };
+
+                                    div()
+                                        .id(SharedString::from(format!("bot-{}", bot.id)))
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(if is_active {
+                                            theme.secondary
+                                        } else {
+                                            theme.sidebar
+                                        })
+                                        .border_1()
+                                        .border_color(if is_active {
+                                            theme.primary
+                                        } else {
+                                            theme.sidebar
+                                        })
+                                        .hover(|s| {
+                                            s.bg(theme.secondary).border_color(theme.border)
+                                        })
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_bot(bid.clone(), window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .overflow_hidden()
+                                                .child(div().text_xs().child(bot.icon.clone()))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .overflow_hidden()
+                                                        .child(bot.name.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .text_color(dot_color)
+                                                .child(if is_running || has_q {
+                                                    "●"
+                                                } else if bot.paused {
+                                                    "⏸"
+                                                } else {
+                                                    "○"
+                                                })
+                                                .child(status_label),
+                                        )
+                                })),
+                        )
+                    }),
+            )
+            // Collapsible SESSIONS section (flex-1 scrollable)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .pb_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("del-{}", sess.id)))
-                                    .px_1()
-                                    .rounded_sm()
+                                    .id("toggle-sessions-section")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
-                                    .hover(|s| s.text_color(rgb(0xf85149)))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.delete_session(sid_del.clone(), window, cx);
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sessions_section_collapsed =
+                                            !this.sessions_section_collapsed;
+                                        cx.notify();
                                     }))
-                                    .child(Icon::new(IconName::Close).xsmall()),
+                                    .child(if self.sessions_section_collapsed {
+                                        "▸"
+                                    } else {
+                                        "▾"
+                                    })
+                                    .child(format!("SESSIONS ({})", self.sessions.len())),
                             )
-                    })),
+                            .child(
+                                Button::new("new-session-section-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_session_view(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(!self.sessions_section_collapsed, |el| {
+                        el.child(
+                            div()
+                                .id("session-list")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .px_2()
+                                .pb_2()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(self.sessions.iter().map(|sess| {
+                                    let is_active = !in_settings
+                                        && !in_issues
+                                        && !in_bot
+                                        && active_id.as_deref() == Some(sess.id.as_str());
+                                    let sid = sess.id.clone();
+                                    let sid_del = sess.id.clone();
+                                    let title = sess.title.clone();
+                                    let run_state = self.session_runs.get(&sess.id);
+                                    let is_sess_running =
+                                        run_state.map(|r| r.is_running).unwrap_or(false);
+                                    let has_pending_question = run_state
+                                        .map(|r| r.pending_question.is_some())
+                                        .unwrap_or(false);
+                                    let sub = if has_pending_question {
+                                        format!("{} · Waiting for input", sess.provider_id)
+                                    } else if is_sess_running {
+                                        format!("{} · Running…", sess.provider_id)
+                                    } else {
+                                        format!("{} · {} msgs", sess.provider_id, sess.message_count)
+                                    };
+
+                                    div()
+                                        .id(SharedString::from(format!("sess-{}", sess.id)))
+                                        .px_2()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(if is_active {
+                                            theme.secondary
+                                        } else {
+                                            theme.sidebar
+                                        })
+                                        .border_1()
+                                        .border_color(if is_active {
+                                            theme.primary
+                                        } else {
+                                            theme.sidebar
+                                        })
+                                        .hover(|s| {
+                                            s.bg(theme.secondary).border_color(theme.border)
+                                        })
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_session(sid.clone(), window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(
+                                                            if is_sess_running
+                                                                || has_pending_question
+                                                            {
+                                                                gpui::Hsla::from(rgb(0xd29922))
+                                                            } else {
+                                                                theme.muted_foreground
+                                                            },
+                                                        )
+                                                        .child(sub),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("del-{}", sess.id)))
+                                                .px_1()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .hover(|s| s.text_color(rgb(0xf85149)))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.delete_session(
+                                                            sid_del.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(Icon::new(IconName::Close).xsmall()),
+                                        )
+                                })),
+                        )
+                    }),
             )
             .child(
                 // Sidebar bottom: Space dropdown + Settings icon button
@@ -3364,7 +5091,55 @@ impl JarvisApp {
                     )
                     .children(self.spaces.iter().map(|sp| {
                         let is_active = sp.id == self.active_space_id;
+                        let is_renaming =
+                            self.renaming_space_id.as_deref() == Some(sp.id.as_str());
+                        if is_renaming {
+                            return div()
+                                .id(SharedString::from(format!("rename-sp-row-{}", sp.id)))
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.primary)
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.rename_space_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "save-rename-sp-{}",
+                                        sp.id
+                                    )))
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Check)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.commit_rename_space(window, cx);
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "cancel-rename-sp-{}",
+                                        sp.id
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_rename_space(cx);
+                                    })),
+                                )
+                                .into_any_element();
+                        }
+
                         let sp_id_select = sp.id.clone();
+                        let sp_id_rename = sp.id.clone();
+                        let sp_name_rename = sp.name.clone();
                         let sp_id_del = sp.id.clone();
                         let label = if is_active {
                             format!("{} (active)", sp.name)
@@ -3392,18 +5167,46 @@ impl JarvisApp {
                                 this.switch_space(sp_id_select.clone(), window, cx);
                             }))
                             .child(div().text_xs().text_color(theme.foreground).child(label))
-                            .when(can_delete_space, |el| {
-                                el.child(
-                                    Button::new(SharedString::from(format!("del-sp-{}", sp.id)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "rename-sp-{}",
+                                            sp.id
+                                        )))
                                         .ghost()
                                         .xsmall()
-                                        .icon(IconName::Delete)
+                                        .label("Rename")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.delete_space(sp_id_del.clone(), window, cx);
+                                            this.start_rename_space(
+                                                sp_id_rename.clone(),
+                                                sp_name_rename.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         })),
-                                )
-                            })
+                                    )
+                                    .when(can_delete_space, |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!(
+                                                "del-sp-{}",
+                                                sp.id
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Delete)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.delete_space(sp_id_del.clone(), window, cx);
+                                            })),
+                                        )
+                                    }),
+                            )
+                            .into_any_element()
                     }))
                     .child(
                         div()
@@ -3642,6 +5445,54 @@ impl JarvisApp {
                     .border_color(theme.border)
                     .flex()
                     .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Subagents"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child("Max subagents per session"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Maximum number of subagents the assistant can spawn in a single session (0 disables subagents)."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .child(Input::new(&self.max_subagents_per_session_input).small()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
                     .gap_1()
                     .child(
                         div()
@@ -3833,9 +5684,11 @@ impl JarvisApp {
                         };
 
                         let tool_icon_name = match tc.name.as_str() {
-                            "bash" => IconName::SquareTerminal,
+                            "bash" | "bash_output" | "bash_stop" => IconName::SquareTerminal,
                             "read" | "write" | "edit" => IconName::File,
                             "ask_user" => IconName::Info,
+                            "subagent" => IconName::Bot,
+                            "schedule" => IconName::Calendar,
                             _ => IconName::Settings2,
                         };
 
@@ -3843,6 +5696,8 @@ impl JarvisApp {
                         let tc_open = self.expanded_items.contains(&tc_key);
                         let tc_toggle = tc_key.clone();
                         let brief = tool_call_brief(&tc.name, &tc.arguments);
+                        let is_subagent_call = tc.name == SUBAGENT_TOOL_NAME;
+                        let subagent_tc_id = tc.id.clone();
 
                         let mut tc_box = div()
                             .flex()
@@ -3886,7 +5741,37 @@ impl JarvisApp {
                                             .overflow_hidden()
                                             .text_color(theme.muted_foreground)
                                             .child(brief),
-                                    ),
+                                    )
+                                    .when(is_subagent_call, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "open-subagent-{subagent_tc_id}"
+                                                )))
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.accent))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_subagent_panel_for_tool_call(
+                                                            &subagent_tc_id,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("View session"),
+                                        )
+                                    }),
                             );
 
                         if tc_open {
@@ -4256,6 +6141,1065 @@ impl JarvisApp {
         card
     }
 
+    fn render_new_bot_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let space_name = self
+            .active_space()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Default".to_string());
+        let icon_choices = ["🤖", "🔍", "🛠️", "📝", "⚡", "🧠", "🚀", "🛡️"];
+
+        div()
+            .id("new-bot-view")
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .p_6()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(600.0))
+                    .p_5()
+                    .rounded_lg()
+                    .bg(theme.sidebar)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Create Persistent Bot"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "Space: {space_name} · Stored locally with agent.md & memory.md"
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new("cancel-new-bot-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_view = ActiveView::Chat;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Name + Icon picker
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Name & Icon"),
+                            )
+                            .child(Input::new(&self.new_bot_name_input).small())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .children(icon_choices.iter().map(|ic| {
+                                        let ic_str = (*ic).to_string();
+                                        let is_selected = self.new_bot_icon == ic_str;
+                                        let ic_click = ic_str.clone();
+                                        div()
+                                            .id(SharedString::from(format!("new-bot-icon-{ic_str}")))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(if is_selected {
+                                                theme.secondary
+                                            } else {
+                                                theme.background
+                                            })
+                                            .border_1()
+                                            .border_color(if is_selected {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .text_sm()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.new_bot_icon = ic_click.clone();
+                                                cx.notify();
+                                            }))
+                                            .child(ic_str)
+                                    })),
+                            ),
+                    )
+                    // Initial Prompt (saved to agent.md)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Bot Prompt (saved to agent.md)"),
+                            )
+                            .child(Input::new(&self.new_bot_prompt_input).small()),
+                    )
+                    // Project / Working Dir
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Working Directory / Project"),
+                                    )
+                                    .child(
+                                        Button::new("new-bot-add-proj")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Add Folder")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.pick_new_project(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(Select::new(&self.new_session_project_select).small()),
+                    )
+                    // Model + Thinking
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Model"),
+                                    )
+                                    .child(Select::new(&self.new_session_model_select).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(160.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Thinking"),
+                                    )
+                                    .child(Select::new(&self.new_session_thinking_select).small()),
+                            ),
+                    )
+                    .when_some(self.new_bot_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xf85149))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("new-bot-cancel-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_view = ActiveView::Chat;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("create-bot-submit-btn")
+                                    .primary()
+                                    .small()
+                                    .label("Create Bot")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_bot_from_form(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_bot_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let Some(bot) = self.active_bot.clone() else {
+            return div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Select a bot from the sidebar or create a new one.")
+                .into_any_element();
+        };
+
+        let run_state = self.session_runs.get(&bot.session_id);
+        let is_running = run_state.map(|r| r.is_running).unwrap_or(false);
+        let has_q = run_state
+            .map(|r| r.pending_question.is_some())
+            .unwrap_or(false);
+        let (status_color, status_text) = if has_q {
+            (gpui::Hsla::from(rgb(0xd29922)), "Waiting for input")
+        } else if is_running {
+            (gpui::Hsla::from(rgb(0x3fb950)), "Running in background")
+        } else if bot.paused {
+            (theme.muted_foreground, "Paused")
+        } else {
+            (theme.muted_foreground, "Idle · Auto-compact enabled")
+        };
+
+        let bid_pause = bot.id.clone();
+        let bid_compact = bot.id.clone();
+        let bid_delete = bot.id.clone();
+        let icon_choices = ["🤖", "🔍", "🛠️", "📝", "⚡", "🧠", "🚀", "🛡️"];
+
+        div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // Dedicated Bot Header Bar
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.sidebar)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child(div().text_base().child(bot.icon.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme.foreground)
+                                            .child(bot.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(status_color)
+                                            .child(format!(
+                                                "{status_text} · {}",
+                                                bot.bot_dir.display()
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new("bot-pause-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if bot.paused { "Resume" } else { "Pause" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_bot_pause(bid_pause.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("bot-compact-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Compact")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.compact_bot_now(bid_compact.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("bot-settings-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Settings2)
+                                    .label(if self.bot_settings_open {
+                                        "Back to Chat"
+                                    } else {
+                                        "agent.md / Memory"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_bot_settings(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Either Bot Settings/Memory editor OR the reused Chat View
+            .child(if self.bot_settings_open {
+                div()
+                    .id("bot-settings-panel")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .max_w(px(760.0))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Bot Name & Icon"),
+                                    )
+                                    .child(Input::new(&self.bot_edit_name_input).small())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(icon_choices.iter().map(|ic| {
+                                                let ic_str = (*ic).to_string();
+                                                let is_sel = self.bot_edit_icon == ic_str;
+                                                let ic_click = ic_str.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "edit-bot-icon-{ic_str}"
+                                                    )))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .bg(if is_sel {
+                                                        theme.secondary
+                                                    } else {
+                                                        theme.background
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.border
+                                                    })
+                                                    .text_sm()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.bot_edit_icon = ic_click.clone();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(ic_str)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(format!(
+                                                "agent.md ({})",
+                                                bot.bot_dir.join("agent.md").display()
+                                            )),
+                                    )
+                                    .child(Input::new(&self.bot_edit_agent_md_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(format!(
+                                                "memory.md ({})",
+                                                bot.bot_dir.join("memory.md").display()
+                                            )),
+                                    )
+                                    .child(Input::new(&self.bot_edit_memory_md_input).small()),
+                            )
+                            .when_some(self.bot_settings_feedback.clone(), |el, fb| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(gpui::Hsla::from(rgb(0x3fb950)))
+                                        .child(fb),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        Button::new("delete-bot-btn")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Delete)
+                                            .label("Delete Bot")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.delete_bot(bid_delete.clone(), window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("save-bot-settings-btn")
+                                            .primary()
+                                            .small()
+                                            .label("Save Changes")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_bot_settings(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                self.render_chat_view(window, cx).into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_issues_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let space_name = self
+            .active_space()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Default".to_string());
+        let selected_issue = self
+            .selected_issue_id
+            .as_ref()
+            .and_then(|id| self.issues.iter().find(|i| &i.id == id))
+            .cloned();
+
+        div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // Top Kanban Toolbar
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .bg(theme.sidebar)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.foreground)
+                                    .child(format!("📋 Issues · {space_name}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{} total", self.issues.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w(px(360.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.new_issue_title_input).small()),
+                            )
+                            .child(
+                                Button::new("add-issue-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("Add")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_issue_from_input(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Board + Optional Right Detail Drawer
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    // 4 Kanban Columns
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .p_3()
+                            .flex()
+                            .gap_3()
+                            .children(IssueStatus::all().into_iter().map(|col_status| {
+                                let col_issues: Vec<IssueMeta> = self
+                                    .issues
+                                    .iter()
+                                    .filter(|i| i.status == col_status)
+                                    .cloned()
+                                    .collect();
+                                let col_count = col_issues.len();
+
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .h_full()
+                                    .min_h_0()
+                                    .rounded_lg()
+                                    .bg(theme.sidebar)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .border_b_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child(col_status.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded_sm()
+                                                    .bg(theme.secondary)
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("{col_count}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "kanban-col-{}",
+                                                col_status.as_str()
+                                            )))
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .p_2()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .children(col_issues.into_iter().map(|issue| {
+                                                let is_sel = self.selected_issue_id.as_deref()
+                                                    == Some(issue.id.as_str());
+                                                let iid = issue.id.clone();
+                                                let iid_prev = issue.id.clone();
+                                                let iid_next = issue.id.clone();
+                                                let prev_st = issue.status.prev();
+                                                let next_st = issue.status.next();
+                                                let bot_badge =
+                                                    issue.assigned_bot_id.as_ref().and_then(|bid| {
+                                                        self.bots
+                                                            .iter()
+                                                            .find(|b| &b.id == bid)
+                                                            .map(|b| format!("{} {}", b.icon, b.name))
+                                                    });
+
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "issue-card-{}",
+                                                        issue.id
+                                                    )))
+                                                    .p_2p5()
+                                                    .rounded_md()
+                                                    .bg(theme.background)
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.border
+                                                    })
+                                                    .hover(|s| s.border_color(theme.primary))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.select_issue(
+                                                                iid.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.foreground)
+                                                            .child(issue.title.clone()),
+                                                    )
+                                                    .when(!issue.description.trim().is_empty(), |el| {
+                                                        let preview: String = issue
+                                                            .description
+                                                            .trim()
+                                                            .chars()
+                                                            .take(80)
+                                                            .collect();
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(preview),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_1()
+                                                            .child(if let Some(badge) = bot_badge {
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py(px(1.0))
+                                                                    .rounded_sm()
+                                                                    .bg(theme.secondary)
+                                                                    .text_xs()
+                                                                    .text_color(theme.foreground)
+                                                                    .child(badge)
+                                                            } else {
+                                                                div()
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .when_some(
+                                                                        prev_st,
+                                                                        |el, st| {
+                                                                            el.child(
+                                                                                div()
+                                                                                    .id(SharedString::from(format!(
+                                                                                        "mv-prev-{}",
+                                                                                        iid_prev
+                                                                                    )))
+                                                                                    .px_1()
+                                                                                    .rounded_sm()
+                                                                                    .bg(theme.secondary)
+                                                                                    .text_xs()
+                                                                                    .text_color(theme.muted_foreground)
+                                                                                    .hover(|s| s.text_color(theme.foreground))
+                                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        this.move_issue(iid_prev.clone(), st, cx);
+                                                                                    }))
+                                                                                    .child("←"),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when_some(
+                                                                        next_st,
+                                                                        |el, st| {
+                                                                            el.child(
+                                                                                div()
+                                                                                    .id(SharedString::from(format!(
+                                                                                        "mv-next-{}",
+                                                                                        iid_next
+                                                                                    )))
+                                                                                    .px_1()
+                                                                                    .rounded_sm()
+                                                                                    .bg(theme.secondary)
+                                                                                    .text_xs()
+                                                                                    .text_color(theme.muted_foreground)
+                                                                                    .hover(|s| s.text_color(theme.foreground))
+                                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        this.move_issue(iid_next.clone(), st, cx);
+                                                                                    }))
+                                                                                    .child("→"),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            ),
+                                                    )
+                                            })),
+                                    )
+                            })),
+                    )
+                    // Right-side Issue Detail Drawer
+                    .when_some(selected_issue, |el, issue| {
+                        let iid_del = issue.id.clone();
+                        let iid_send = issue.id.clone();
+                        let has_bot = issue.assigned_bot_id.is_some();
+
+                        el.child(
+                            div()
+                                .id("issue-detail-drawer")
+                                .w(px(340.0))
+                                .h_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .bg(theme.sidebar)
+                                .border_l_1()
+                                .border_color(theme.border)
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(theme.foreground)
+                                                .child("Issue Details"),
+                                        )
+                                        .child(
+                                            Button::new("close-issue-drawer")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.selected_issue_id = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Title"),
+                                        )
+                                        .child(Input::new(&self.issue_edit_title_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Description"),
+                                        )
+                                        .child(Input::new(&self.issue_edit_desc_input).small()),
+                                )
+                                // Status pills
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Status"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .children(IssueStatus::all().into_iter().map(
+                                                    |st| {
+                                                        let active = issue.status == st;
+                                                        let iid = issue.id.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "issue-st-{}",
+                                                                st.as_str()
+                                                            )))
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .cursor_pointer()
+                                                            .bg(if active {
+                                                                theme.primary
+                                                            } else {
+                                                                theme.background
+                                                            })
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .text_xs()
+                                                            .text_color(if active {
+                                                                theme.primary_foreground
+                                                            } else {
+                                                                theme.foreground
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.move_issue(
+                                                                        iid.clone(),
+                                                                        st,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(st.label())
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                // Assign to Bot pills
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Assign Bot"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .child({
+                                                    let none_active =
+                                                        issue.assigned_bot_id.is_none();
+                                                    let iid = issue.id.clone();
+                                                    div()
+                                                        .id("assign-bot-none")
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .bg(if none_active {
+                                                            theme.secondary
+                                                        } else {
+                                                            theme.background
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if none_active {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.border
+                                                        })
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.assign_issue_bot(
+                                                                    iid.clone(),
+                                                                    None,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Unassigned")
+                                                })
+                                                .children(self.bots.iter().map(|b| {
+                                                    let active = issue
+                                                        .assigned_bot_id
+                                                        .as_deref()
+                                                        == Some(b.id.as_str());
+                                                    let iid = issue.id.clone();
+                                                    let bid = b.id.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "assign-bot-{}",
+                                                            b.id
+                                                        )))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .bg(if active {
+                                                            theme.secondary
+                                                        } else {
+                                                            theme.background
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.border
+                                                        })
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.assign_issue_bot(
+                                                                    iid.clone(),
+                                                                    Some(bid.clone()),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(format!("{} {}", b.icon, b.name))
+                                                })),
+                                        ),
+                                )
+                                // Actions: Send to Bot, Save, Delete
+                                .when(has_bot, |el| {
+                                    el.child(
+                                        Button::new("send-issue-to-bot-btn")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Bot)
+                                            .label("Send to Assigned Bot")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.save_selected_issue(cx);
+                                                this.send_issue_to_bot(
+                                                    iid_send.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .pt_2()
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            Button::new("delete-issue-btn")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Delete)
+                                                .label("Delete")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_issue(iid_del.clone(), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("save-issue-btn")
+                                                .primary()
+                                                .small()
+                                                .label("Save")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_selected_issue(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+    }
+
     fn render_new_session_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let space_name = self
@@ -4421,32 +7365,447 @@ impl JarvisApp {
             )
     }
 
-    fn render_chat_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_run = self.active_run();
-        let is_running = active_run.map(|r| r.is_running).unwrap_or(false);
-        let live_thinking = active_run.map(|r| r.live_thinking.as_str()).unwrap_or("");
-        let live_text = active_run.map(|r| r.live_text.as_str()).unwrap_or("");
-        let live_running_tool = active_run.and_then(|r| r.live_running_tool.as_ref());
-        let empty_notices: &[(String, bool)] = &[];
-        let notices = active_run
-            .map(|r| r.notices.as_slice())
-            .unwrap_or(empty_notices);
-        let empty_pending: &[Message] = &[];
-        let pending_messages = active_run
-            .map(|r| r.pending_messages.as_slice())
-            .unwrap_or(empty_pending);
-        let pending_question = active_run.and_then(|r| r.pending_question.clone());
-        let active_session_id = self.active_session.as_ref().map(|s| s.id.clone());
+    fn render_markdown_blocks(
+        &self,
+        item_id: &str,
+        blocks: &[CachedMarkdownBlock],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, block)| {
+                let block_id = format!("{item_id}-b-{idx}");
+                let is_sel = self
+                    .selected_message
+                    .as_ref()
+                    .map(|(sid, _)| sid == &block_id)
+                    .unwrap_or(false);
+                let sel_id = block_id.clone();
+                let sel_text = match block {
+                    CachedMarkdownBlock::Table { raw, .. } => raw.clone(),
+                    CachedMarkdownBlock::Markdown(s) => s.clone(),
+                };
+                div()
+                    .w_full()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .when(is_sel, |el| el.bg(theme.selection))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            if ev.click_count >= 3 {
+                                this.selected_message = Some((sel_id.clone(), sel_text.clone()));
+                                this.selection_focus_handle.focus(window);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .text_sm()
+                    .text_left()
+                    .text_color(theme.foreground)
+                    .child(match block {
+                        CachedMarkdownBlock::Table { raw, table } => {
+                            let col_count = table.headers.len();
+                            let row_count = table.rows.len();
+                            let table_for_expand = table.clone();
+                            let raw_for_expand = raw.clone();
+                            let expand_btn_id =
+                                SharedString::from(format!("expand-table-{block_id}"));
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "Table · {col_count} cols · {row_count} rows"
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(expand_btn_id)
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Maximize)
+                                                .label("Expand")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.expanded_table = Some((
+                                                        table_for_expand.clone(),
+                                                        raw_for_expand.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(render_markdown_table(&block_id, table, window, cx))
+                                .into_any_element()
+                        }
+                        CachedMarkdownBlock::Markdown(md) => TextView::markdown(
+                            SharedString::from(format!("tv-{block_id}")),
+                            md.clone(),
+                            window,
+                            cx,
+                        )
+                        .h_auto()
+                        .w_full()
+                        .text_left()
+                        .selectable(true)
+                        .into_any_element(),
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
 
-        let timeline = build_timeline(
-            &self.messages,
-            live_thinking,
-            live_text,
-            live_running_tool,
-            pending_question.as_ref(),
-            notices,
-            pending_messages,
-        );
+    fn render_timeline_item(
+        &self,
+        ix: usize,
+        timeline_side_padding: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(item) = self.cached_timeline.get(ix) else {
+            return div().into_any_element();
+        };
+        let is_first = ix == 0;
+        let is_last = ix + 1 == self.cached_timeline.len();
+        let is_running = self.active_run().map(|r| r.is_running).unwrap_or(false);
+        let active_session_id = self.active_session.as_ref().map(|s| s.id.clone());
+        let theme = cx.theme().clone();
+
+        let content: AnyElement = match item {
+            CachedTimelineItem::UserMessage {
+                id,
+                message_id,
+                text,
+                blocks,
+                images,
+                files,
+                pending,
+            } => {
+                let pending = *pending;
+                let has_text = !text.trim().is_empty();
+                let group_name = SharedString::from(format!("msg-group-{id}"));
+                let sid_for_pending = active_session_id.clone();
+                let mid_for_remove = message_id.clone();
+                let sid_for_send = active_session_id.clone();
+                div()
+                    .group(group_name.clone())
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .flex_shrink_0()
+                    .pl(px(140.0))
+                    .gap_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(theme.secondary)
+                                    .when(pending, |el| {
+                                        el.border_1()
+                                            .border_color(gpui::Hsla::from(rgb(0xd29922)))
+                                            .opacity(0.9)
+                                    })
+                                    .when(pending, |el| {
+                                        el.child(
+                                            div()
+                                                .mb_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(gpui::Hsla::from(rgb(
+                                                            0xd29922,
+                                                        )))
+                                                        .child("◌ Pending"),
+                                                )
+                                                .when(!is_running, |el| {
+                                                    let sid = sid_for_send.clone();
+                                                    el.child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "send-pending-{id}"
+                                                        )))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Send now")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(ref s) = sid {
+                                                                    this.dispatch_pending_messages(
+                                                                        s, cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "rm-pending-{id}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Close)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Some(ref s) = sid_for_pending {
+                                                                this.remove_pending_message(
+                                                                    s,
+                                                                    &mid_for_remove,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                    })
+                                    .when(!images.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .mb_2()
+                                                .flex()
+                                                .flex_wrap()
+                                                .justify_end()
+                                                .gap_2()
+                                                .children(images.iter().map(|im| {
+                                                    let label = im
+                                                        .filename
+                                                        .clone()
+                                                        .unwrap_or_else(|| "image".into());
+                                                    if let Some(ref path) = im.source_path {
+                                                        let preview_path = path.clone();
+                                                        let preview_label = label.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "msg-img-{}",
+                                                                im.id
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .rounded_md()
+                                                            .overflow_hidden()
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .hover(|s| {
+                                                                s.border_color(theme.primary)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.preview_image = Some((
+                                                                        preview_path.clone(),
+                                                                        preview_label.clone(),
+                                                                    ));
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                img(path.clone())
+                                                                    .w(px(140.0))
+                                                                    .h(px(100.0))
+                                                                    .object_fit(ObjectFit::Cover),
+                                                            )
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .bg(theme.background)
+                                                            .text_xs()
+                                                            .child(format!("🖼 {label}"))
+                                                            .into_any_element()
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .when(!files.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .mb_2()
+                                                .flex()
+                                                .flex_wrap()
+                                                .justify_end()
+                                                .gap_1()
+                                                .children(files.iter().map(|f| {
+                                                    div()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .bg(theme.background)
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(format!(
+                                                            "📄 {} ({} B)",
+                                                            f.filename, f.size_bytes
+                                                        ))
+                                                })),
+                                        )
+                                    })
+                                    .when(!blocks.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .children(
+                                                    self.render_markdown_blocks(
+                                                        id, blocks, window, cx,
+                                                    ),
+                                                ),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(has_text || !pending, |el| {
+                        el.child(self.render_message_copy_bar(
+                            id,
+                            (!pending).then(|| message_id.clone()),
+                            group_name.clone(),
+                            text,
+                            cx,
+                        ))
+                    })
+                    .into_any_element()
+            }
+
+            CachedTimelineItem::ActivityGroup {
+                id,
+                entries,
+                in_progress,
+                live_status,
+            } => self
+                .render_activity_group(
+                    id.clone(),
+                    entries,
+                    *in_progress,
+                    live_status.as_deref(),
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+
+            CachedTimelineItem::AskUser {
+                id,
+                prompt,
+                options,
+                allow_multiple,
+                allow_freeform,
+                status,
+            } => self
+                .render_ask_user_item(
+                    id.clone(),
+                    prompt,
+                    options,
+                    *allow_multiple,
+                    *allow_freeform,
+                    status,
+                    cx,
+                )
+                .into_any_element(),
+
+            CachedTimelineItem::AssistantText {
+                id,
+                message_id,
+                text,
+                blocks,
+            } => {
+                let has_text = !text.trim().is_empty();
+                let group_name = SharedString::from(format!("msg-group-{id}"));
+                div()
+                    .group(group_name.clone())
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_1()
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(self.render_markdown_blocks(id, blocks, window, cx))
+                    .when(has_text || message_id.is_some(), |el| {
+                        el.child(self.render_message_copy_bar(
+                            id,
+                            message_id.clone(),
+                            group_name.clone(),
+                            text,
+                            cx,
+                        ))
+                    })
+                    .into_any_element()
+            }
+
+            CachedTimelineItem::Notice { id, text, is_error } => div()
+                .w_full()
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(if *is_error {
+                    gpui::Hsla::from(rgb(0xf85149))
+                } else {
+                    theme.border
+                })
+                .text_xs()
+                .text_color(if *is_error {
+                    gpui::Hsla::from(rgb(0xf85149))
+                } else {
+                    theme.muted_foreground
+                })
+                .child(
+                    TextView::markdown(
+                        SharedString::from(format!("tv-{id}")),
+                        text.clone(),
+                        window,
+                        cx,
+                    )
+                    .h_auto()
+                    .w_full()
+                    .selectable(true),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .w_full()
+            .px(timeline_side_padding)
+            .when(is_first, |el| el.pt_4())
+            .when(is_last, |el| el.pb_4())
+            .when(!is_last, |el| el.pb_3())
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_chat_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_running = self.active_run().map(|r| r.is_running).unwrap_or(false);
+        let timeline_is_empty = self.cached_timeline.is_empty();
 
         let header_title = self
             .active_session
@@ -4466,8 +7825,13 @@ impl JarvisApp {
             .unwrap_or(false);
 
         let theme = cx.theme().clone();
-        let timeline_width = window.viewport_size().width - px(260.0);
-        let timeline_side_padding = ((timeline_width - px(760.0)) / 2.0).max(px(48.0));
+        let subagent_reserved = if self.active_subagent_session.is_some() {
+            px(self.subagent_panel_width + 4.0)
+        } else {
+            px(0.0)
+        };
+        let timeline_width = window.viewport_size().width - px(260.0) - subagent_reserved;
+        let timeline_side_padding = ((timeline_width - px(760.0)) / 2.0).max(px(24.0));
 
         div()
             .flex_1()
@@ -4554,462 +7918,97 @@ impl JarvisApp {
                     ),
             )
             .child(
-                // Scrollable Chat Timeline
-                div()
-                    .id("chat-timeline")
-                    .track_scroll(&self.chat_scroll_handle)
-                    .track_focus(&self.selection_focus_handle)
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        let key = event.keystroke.key.as_str();
-                        let mods = &event.keystroke.modifiers;
-                        if let Some((_, text)) = &this.selected_message {
-                            if (mods.platform || mods.control) && key == "c" {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                cx.stop_propagation();
-                            } else if key == "escape" {
-                                this.selected_message = None;
-                                cx.stop_propagation();
-                                cx.notify();
+                // Scrollable Chat Timeline (virtualized via gpui::list)
+                {
+                    let view = cx.entity().clone();
+                    let list_state = self.chat_list_state.clone();
+                    div()
+                        .id("chat-timeline")
+                        .track_focus(&self.selection_focus_handle)
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            let key = event.keystroke.key.as_str();
+                            let mods = &event.keystroke.modifiers;
+                            if let Some((_, text)) = &this.selected_message {
+                                if (mods.platform || mods.control) && key == "c" {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                    cx.stop_propagation();
+                                } else if key == "escape" {
+                                    this.selected_message = None;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
                             }
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            if ev.click_count == 1 && this.selected_message.is_some() {
-                                this.selected_message = None;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(timeline_side_padding)
-                    .py_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(self.active_session.is_none(), |el| {
-                        el.child(
-                            div()
-                                .p_4()
-                                .rounded_md()
-                                .bg(theme.secondary)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .child("No session in this space yet."),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Add a local project folder (folder icon) and click + to create a new session in this space."),
-                                ),
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                if ev.click_count == 1 && this.selected_message.is_some() {
+                                    this.selected_message = None;
+                                    cx.notify();
+                                }
+                            }),
                         )
-                    })
-                    .when(self.active_session.is_some() && timeline.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .p_4()
-                                .rounded_md()
-                                .bg(theme.secondary)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(
-                                    "Start a conversation below. Press Enter to send, Shift+Enter for newline, or ⌘V to paste an image. Pick your model and thinking level directly inside the composer.",
-                                ),
-                        )
-                    })
-                    .children(timeline.into_iter().map(|item| match item {
-                        TimelineItem::UserMessage {
-                            id,
-                            message_id,
-                            text,
-                            images,
-                            files,
-                            pending,
-                        } => {
-                            let paragraphs = split_user_paragraphs(&text);
-                            let has_text = !text.trim().is_empty();
-                            let group_name = SharedString::from(format!("msg-group-{id}"));
-                            let sid_for_pending = active_session_id.clone();
-                            let mid_for_remove = message_id.clone();
-                            let sid_for_send = active_session_id.clone();
-                            div()
-                                .group(group_name.clone())
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .flex_shrink_0()
-                                .pl(px(140.0))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .justify_end()
-                                        .child(
-                                            div()
-                                                .max_w_full()
-                                                .min_w_0()
-                                                .p_3()
-                                                .rounded_lg()
-                                                .bg(theme.secondary)
-                                        .when(pending, |el| {
-                                            el.border_1()
-                                                .border_color(gpui::Hsla::from(rgb(0xd29922)))
-                                                .opacity(0.9)
-                                        })
-                                        .when(pending, |el| {
-                                            el.child(
-                                                div()
-                                                    .mb_1()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_end()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(
-                                                                gpui::FontWeight::MEDIUM,
-                                                            )
-                                                            .text_color(gpui::Hsla::from(rgb(
-                                                                0xd29922,
-                                                            )))
-                                                            .child("◌ Pending"),
-                                                    )
-                                                    .when(!is_running, |el| {
-                                                        let sid = sid_for_send.clone();
-                                                        el.child(
-                                                            Button::new(SharedString::from(
-                                                                format!("send-pending-{id}"),
-                                                            ))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Send")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(ref s) = sid {
-                                                                        this.dispatch_pending_messages(
-                                                                            s, cx,
-                                                                        );
-                                                                    }
-                                                                },
-                                                            )),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "rm-pending-{id}"
-                                                        )))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::Close)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if let Some(ref s) =
-                                                                    sid_for_pending
-                                                                {
-                                                                    this.remove_pending_message(
-                                                                        s,
-                                                                        &mid_for_remove,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            },
-                                                        )),
-                                                    ),
-                                            )
-                                        })
-                                        .when(!images.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .mb_2()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .justify_end()
-                                                    .gap_2()
-                                                    .children(images.into_iter().map(|im| {
-                                                        let label = im
-                                                            .filename
-                                                            .clone()
-                                                            .unwrap_or_else(|| "image".into());
-                                                        if let Some(path) = im.source_path {
-                                                            let preview_path = path.clone();
-                                                            let preview_label = label.clone();
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "msg-img-{}",
-                                                                    im.id
-                                                                )))
-                                                                .cursor_pointer()
-                                                                .rounded_md()
-                                                                .overflow_hidden()
-                                                                .border_1()
-                                                                .border_color(theme.border)
-                                                                .hover(|s| {
-                                                                    s.border_color(theme.primary)
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.preview_image = Some((
-                                                                            preview_path.clone(),
-                                                                            preview_label.clone(),
-                                                                        ));
-                                                                        cx.notify();
-                                                                    },
-                                                                ))
-                                                                .child(
-                                                                    img(path)
-                                                                        .w(px(140.0))
-                                                                        .h(px(100.0))
-                                                                        .object_fit(
-                                                                            ObjectFit::Cover,
-                                                                        ),
-                                                                )
-                                                                .into_any_element()
-                                                        } else {
-                                                            div()
-                                                                .px_2()
-                                                                .py_1()
-                                                                .rounded_sm()
-                                                                .bg(theme.background)
-                                                                .text_xs()
-                                                                .child(format!("🖼 {label}"))
-                                                                .into_any_element()
-                                                        }
-                                                    })),
-                                            )
-                                        })
-                                        .when(!files.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .mb_2()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .justify_end()
-                                                    .gap_1()
-                                                    .children(files.into_iter().map(|f| {
-                                                        div()
-                                                            .px_2()
-                                                            .py_1()
-                                                            .rounded_sm()
-                                                            .bg(theme.background)
-                                                            .text_xs()
-                                                            .text_color(theme.foreground)
-                                                            .child(format!(
-                                                                "📄 {} ({} B)",
-                                                                f.filename, f.size_bytes
-                                                            ))
-                                                    })),
-                                            )
-                                        })
-                                        .children(paragraphs.into_iter().enumerate().map(
-                                            |(idx, para)| {
-                                                let para_id = format!("{id}-p-{idx}");
-                                                let is_sel = self
-                                                    .selected_message
-                                                    .as_ref()
-                                                    .map(|(sid, _)| sid == &para_id)
-                                                    .unwrap_or(false);
-                                                let sel_id = para_id.clone();
-                                                let sel_text = para.clone();
-                                                div()
-                                                    .w_full()
-                                                    .px_1()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .when(is_sel, |el| el.bg(theme.selection))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                                            if ev.click_count >= 3 {
-                                                                this.selected_message = Some((
-                                                                    sel_id.clone(),
-                                                                    sel_text.clone(),
-                                                                ));
-                                                                this.selection_focus_handle
-                                                                    .focus(window);
-                                                                cx.stop_propagation();
-                                                                cx.notify();
-                                                            }
-                                                        }),
-                                                    )
-                                                    .text_sm()
-                                                    .text_left()
-                                                    .text_color(theme.foreground)
-                                                    .child(
-                                                        TextView::markdown(
-                                                            SharedString::from(format!(
-                                                                "tv-{para_id}"
-                                                            )),
-                                                            para,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                        .h_auto()
-                                                        .w_full()
-                                                        .text_left()
-                                                        .selectable(true),
-                                                    )
-                                            },
-                                        )),
-                                        ),
-                                )
-                                .when(has_text, |el| {
-                                    el.child(self.render_message_copy_bar(
-                                        &id,
-                                        group_name.clone(),
-                                        &text,
-                                        cx,
-                                    ))
-                                })
-                                .into_any_element()
-                        }
-
-                        TimelineItem::ActivityGroup {
-                            id,
-                            entries,
-                            in_progress,
-                            live_status,
-                        } => self
-                            .render_activity_group(
-                                id,
-                                &entries,
-                                in_progress,
-                                live_status.as_deref(),
-                                window,
-                                cx,
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .when(self.active_session.is_none(), |el| {
+                            el.px(timeline_side_padding).py_4().child(
+                                div()
+                                    .p_4()
+                                    .rounded_md()
+                                    .bg(theme.secondary)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.foreground)
+                                            .child("No session in this space yet."),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Add a local project folder (folder icon) and click + to create a new session in this space."),
+                                    ),
                             )
-                            .into_any_element(),
-
-                        TimelineItem::AskUser {
-                            id,
-                            prompt,
-                            options,
-                            allow_multiple,
-                            allow_freeform,
-                            status,
-                            ..
-                        } => self
-                            .render_ask_user_item(
-                                id,
-                                &prompt,
-                                &options,
-                                allow_multiple,
-                                allow_freeform,
-                                &status,
-                                cx,
+                        })
+                        .when(self.active_session.is_some() && timeline_is_empty, |el| {
+                            el.px(timeline_side_padding).py_4().child(
+                                div()
+                                    .p_4()
+                                    .rounded_md()
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        "Start a conversation below. Press Enter to send, Shift+Enter for newline, or ⌘V to paste an image. Pick your model and thinking level directly inside the composer.",
+                                    ),
                             )
-                            .into_any_element(),
-
-                        TimelineItem::AssistantText { id, text } => {
-                            let blocks = split_markdown_blocks(&text);
-                            let has_text = !text.trim().is_empty();
-                            let group_name = SharedString::from(format!("msg-group-{id}"));
-                            div()
-                                .group(group_name.clone())
-                                .w_full()
-                                .flex_shrink_0()
-                                .px_1()
-                                .py_1()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .children(blocks.into_iter().enumerate().map(|(idx, block)| {
-                                    let block_id = format!("{id}-b-{idx}");
-                                    let is_sel = self
-                                        .selected_message
-                                        .as_ref()
-                                        .map(|(sid, _)| sid == &block_id)
-                                        .unwrap_or(false);
-                                    let sel_id = block_id.clone();
-                                    let sel_text = block.clone();
-                                    div()
-                                        .w_full()
-                                        .px_1()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .when(is_sel, |el| el.bg(theme.selection))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                                if ev.click_count >= 3 {
-                                                    this.selected_message =
-                                                        Some((sel_id.clone(), sel_text.clone()));
-                                                    this.selection_focus_handle.focus(window);
-                                                    cx.stop_propagation();
-                                                    cx.notify();
-                                                }
-                                            }),
+                        })
+                        .when(self.active_session.is_some() && !timeline_is_empty, |el| {
+                            el.child(
+                                list(list_state, move |ix, window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.render_timeline_item(
+                                            ix,
+                                            timeline_side_padding,
+                                            window,
+                                            cx,
                                         )
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .child(
-                                            TextView::markdown(
-                                                SharedString::from(format!("tv-{block_id}")),
-                                                block,
-                                                window,
-                                                cx,
-                                            )
-                                            .h_auto()
-                                            .w_full()
-                                            .selectable(true),
-                                        )
-                                }))
-                                .when(has_text, |el| {
-                                    el.child(self.render_message_copy_bar(
-                                        &id,
-                                        group_name.clone(),
-                                        &text,
-                                        cx,
-                                    ))
+                                    })
                                 })
-                                .into_any_element()
-                        }
-
-                        TimelineItem::Notice { id, text, is_error } => div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(if is_error {
-                                gpui::Hsla::from(rgb(0xf85149))
-                            } else {
-                                theme.border
-                            })
-                            .text_xs()
-                            .text_color(if is_error {
-                                gpui::Hsla::from(rgb(0xf85149))
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!("tv-{id}")),
-                                    text,
-                                    window,
-                                    cx,
-                                )
-                                .h_auto()
+                                .flex_1()
                                 .w_full()
-                                .selectable(true),
+                                .min_h_0(),
                             )
-                            .into_any_element(),
-                    })),
+                        })
+                },
             )
             .child(
                 // Unified 3-line Composer Box with integrated icon toolbar at the bottom
@@ -5310,10 +8309,1250 @@ impl JarvisApp {
                     ),
             )
     }
+
+    fn render_subagent_panel(
+        &self,
+        sub_meta: &SessionMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let sub_run = self.session_runs.get(&sub_meta.id);
+        let is_running = sub_run.map(|r| r.is_running).unwrap_or(false);
+        let live_thinking = sub_run.map(|r| r.live_thinking.as_str()).unwrap_or("");
+        let live_text = sub_run.map(|r| r.live_text.as_str()).unwrap_or("");
+        let live_running_tool = sub_run.and_then(|r| r.live_running_tool.as_ref());
+        let empty_notices: &[(String, bool)] = &[];
+        let notices = sub_run
+            .map(|r| r.notices.as_slice())
+            .unwrap_or(empty_notices);
+
+        let timeline = build_timeline(
+            &self.subagent_messages,
+            live_thinking,
+            live_text,
+            live_running_tool,
+            None,
+            notices,
+            &[],
+        );
+
+        let (status_label, status_color) = if is_running {
+            ("Running", rgb(0xd29922))
+        } else if notices.iter().any(|(_, is_err)| *is_err) {
+            ("Error", rgb(0xf85149))
+        } else {
+            ("Done", rgb(0x3fb950))
+        };
+
+        div()
+            .id("subagent-panel")
+            .w(px(self.subagent_panel_width))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(theme.background)
+            .border_l_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .child(
+                // Read-only Subagent Header
+                div()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(IconName::Bot)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(sub_meta.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .text_xs()
+                                            .text_color(status_color)
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .overflow_hidden()
+                                    .child(format!(
+                                        "Subagent (read-only) · {} · {}",
+                                        sub_meta.model_id,
+                                        sub_meta.working_dir.display()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("close-subagent-panel")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_subagent_panel(cx);
+                            })),
+                    ),
+            )
+            .child(
+                // Scrollable Read-Only Timeline
+                div()
+                    .id("subagent-timeline-scroll")
+                    .track_scroll(&self.subagent_scroll_handle)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .when(timeline.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("No messages in this subagent session yet."),
+                        )
+                    })
+                    .children(timeline.into_iter().map(|item| match item {
+                        TimelineItem::UserMessage { id, text, .. } => {
+                            let blocks = split_markdown_blocks(&text);
+                            div()
+                                .id(SharedString::from(format!("sub-user-{id}")))
+                                .w_full()
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_sm()
+                                        .text_left()
+                                        .text_color(theme.foreground)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .children(blocks.into_iter().enumerate().map(
+                                            |(bi, block)| {
+                                                if let Some(table) = parse_markdown_table(&block) {
+                                                    render_markdown_table(
+                                                        &format!("sub-user-tbl-{id}-{bi}"),
+                                                        &table,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    TextView::markdown(
+                                                        SharedString::from(format!(
+                                                            "sub-user-md-{id}-{bi}"
+                                                        )),
+                                                        block,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    .h_auto()
+                                                    .w_full()
+                                                    .text_left()
+                                                    .selectable(true)
+                                                    .into_any_element()
+                                                }
+                                            },
+                                        )),
+                                )
+                                .into_any_element()
+                        }
+
+                        TimelineItem::ActivityGroup {
+                            id,
+                            entries,
+                            in_progress,
+                            live_status,
+                        } => self
+                            .render_activity_group(
+                                format!("sub-{id}"),
+                                &entries,
+                                in_progress,
+                                live_status.as_deref(),
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+
+                        TimelineItem::AskUser { .. } => div().into_any_element(),
+
+                        TimelineItem::AssistantText { id, text, .. } => {
+                            let blocks = split_markdown_blocks(&text);
+                            div()
+                                .id(SharedString::from(format!("sub-asst-{id}")))
+                                .w_full()
+                                .px_1()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(blocks.into_iter().enumerate().map(|(bi, block)| {
+                                    if let Some(table) = parse_markdown_table(&block) {
+                                        render_markdown_table(
+                                            &format!("sub-tbl-{id}-{bi}"),
+                                            &table,
+                                            window,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        TextView::markdown(
+                                            SharedString::from(format!("sub-md-{id}-{bi}")),
+                                            block,
+                                            window,
+                                            cx,
+                                        )
+                                        .selectable(true)
+                                        .into_any_element()
+                                    }
+                                }))
+                                .into_any_element()
+                        }
+
+                        TimelineItem::Notice { id, text, is_error } => div()
+                            .id(SharedString::from(format!("sub-notice-{id}")))
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(if is_error {
+                                rgb(0xf85149).into()
+                            } else {
+                                theme.border
+                            })
+                            .text_xs()
+                            .text_color(if is_error {
+                                rgb(0xf85149).into()
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(text)
+                            .into_any_element(),
+                    })),
+            )
+    }
+    fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_fullscreen = window.is_fullscreen();
+        let is_maximized = window.is_maximized();
+        let title = self
+            .active_session
+            .as_ref()
+            .map(|s| format!("Jarvis — {}", s.title))
+            .unwrap_or_else(|| "Jarvis".to_string());
+
+        TitleBar::new()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pr_2()
+                    .gap_1()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(
+                        cfg!(target_os = "macos") && (is_fullscreen || is_maximized),
+                        |el| {
+                            el.when(!is_fullscreen, |el| {
+                                el.child(
+                                    Button::new("titlebar-minimize")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::WindowMinimize)
+                                        .tooltip("Minimize")
+                                        .on_click(|_, window, _| {
+                                            window.minimize_window();
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("titlebar-unmaximize")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::WindowRestore)
+                                    .tooltip(if is_fullscreen {
+                                        "Exit Full Screen"
+                                    } else {
+                                        "Restore Window"
+                                    })
+                                    .on_click(|_, window, _| {
+                                        if window.is_fullscreen() {
+                                            window.toggle_fullscreen();
+                                        } else {
+                                            window.zoom_window();
+                                        }
+                                    }),
+                            )
+                        },
+                    ),
+            )
+    }
+
+    // ========================================================================
+    // Built-in Floating Jarvis Root Bot (hidden root space)
+    // ========================================================================
+
+    fn handle_jarvis_state_change(
+        &mut self,
+        change: JarvisStateChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match change {
+            JarvisStateChange::SettingsUpdated => {
+                let s = AppSettings::load(&self.data_dir);
+                if s.theme != self.theme_mode {
+                    self.theme_mode = s.theme.clone();
+                    let mode = if s.theme == "light" {
+                        ThemeMode::Light
+                    } else {
+                        ThemeMode::Dark
+                    };
+                    Theme::change(mode, Some(window), cx);
+                    let theme_ix = if s.theme == "light" { 1 } else { 0 };
+                    self.theme_select.update(cx, |st, cx| {
+                        st.set_selected_index(Some(IndexPath::new(theme_ix)), window, cx);
+                    });
+                }
+                if s.thinking_level != self.thinking_level {
+                    self.thinking_level = s.thinking_level;
+                    let tl_ix = ThinkingLevel::all()
+                        .iter()
+                        .position(|t| *t == s.thinking_level)
+                        .unwrap_or(2);
+                    self.thinking_select.update(cx, |st, cx| {
+                        st.set_selected_index(Some(IndexPath::new(tl_ix)), window, cx);
+                    });
+                }
+                self.archive_retention_days = s.archive_retention_days;
+                self.max_subagents_per_session = s.max_subagents_per_session;
+                self.archive_retention_days_input.update(cx, |inp, cx| {
+                    inp.set_value(s.archive_retention_days.to_string(), window, cx);
+                });
+                self.max_subagents_per_session_input.update(cx, |inp, cx| {
+                    inp.set_value(s.max_subagents_per_session.to_string(), window, cx);
+                });
+
+                let vcfg = self.vertex_provider.current_config();
+                self.vertex_project_input.update(cx, |inp, cx| {
+                    inp.set_value(vcfg.project_id.clone(), window, cx);
+                });
+                self.vertex_location_input.update(cx, |inp, cx| {
+                    inp.set_value(vcfg.location.clone(), window, cx);
+                });
+                let oacfg = self.openai_provider.current_config();
+                self.openai_base_url_input.update(cx, |inp, cx| {
+                    inp.set_value(oacfg.base_url.clone(), window, cx);
+                });
+                self.openai_api_key_input.update(cx, |inp, cx| {
+                    inp.set_value(oacfg.api_key.clone().unwrap_or_default(), window, cx);
+                });
+                let ancfg = self.anthropic_provider.current_config();
+                self.anthropic_base_url_input.update(cx, |inp, cx| {
+                    inp.set_value(ancfg.base_url.clone(), window, cx);
+                });
+                self.anthropic_api_key_input.update(cx, |inp, cx| {
+                    inp.set_value(ancfg.api_key.clone().unwrap_or_default(), window, cx);
+                });
+
+                self.sync_model_select(window, cx);
+                cx.notify();
+            }
+            JarvisStateChange::SpacesUpdated => {
+                self.sync_space_select(window, cx);
+                if !self.spaces.iter().any(|s| s.id == self.active_space_id) {
+                    if let Some(first) = self.spaces.first().map(|s| s.id.clone()) {
+                        self.switch_space(first, window, cx);
+                        return;
+                    }
+                }
+                self.sync_space_defaults_ui(window, cx);
+                cx.notify();
+            }
+            JarvisStateChange::SwitchSpace(space_id) => {
+                self.sync_space_select(window, cx);
+                self.switch_space(space_id, window, cx);
+            }
+            JarvisStateChange::ProjectsUpdated => {
+                self.sync_project_selects(window, cx);
+                cx.notify();
+            }
+            JarvisStateChange::BotsUpdated => {
+                self.refresh_bots();
+                cx.notify();
+            }
+            JarvisStateChange::OpenBot { space_id, bot_id } => {
+                if self.active_space_id != space_id {
+                    self.switch_space(space_id, window, cx);
+                } else {
+                    self.refresh_bots();
+                }
+                self.select_bot(bot_id, window, cx);
+            }
+            JarvisStateChange::SessionsUpdated => {
+                self.refresh_sessions();
+                cx.notify();
+            }
+            JarvisStateChange::OpenSession {
+                space_id,
+                session_id,
+            } => {
+                if self.active_space_id != space_id {
+                    self.switch_space(space_id, window, cx);
+                } else {
+                    self.refresh_sessions();
+                }
+                self.select_session(session_id, window, cx);
+            }
+        }
+    }
+
+    fn toggle_jarvis_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.jarvis_panel_open = !self.jarvis_panel_open;
+        if self.jarvis_panel_open {
+            self.jarvis_messages = self
+                .store
+                .load_messages(&self.jarvis_bot.session_id)
+                .unwrap_or_default();
+            self.jarvis_scroll_handle.scroll_to_bottom();
+            self.jarvis_composer_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn send_jarvis_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .jarvis_composer_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.jarvis_composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.send_jarvis_prompt(text, cx);
+    }
+
+    fn send_jarvis_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .store
+            .get_session(&self.jarvis_bot.session_id)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let content = vec![ContentBlock::Text { text }];
+        let is_running = self
+            .session_runs
+            .get(&session.id)
+            .map(|r| r.is_running)
+            .unwrap_or(false);
+
+        if is_running {
+            let queued_msg = Message::new(Role::User, content);
+            let _ = self
+                .store
+                .enqueue_pending_message(&session.id, &queued_msg);
+            let run = self.session_runs.entry(session.id.clone()).or_default();
+            run.pending_messages.push(queued_msg);
+            self.jarvis_scroll_handle.scroll_to_bottom();
+            cx.notify();
+            return;
+        }
+
+        self.start_turn_for_session(&session.id, content, cx);
+        self.jarvis_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn interrupt_jarvis_turn(&mut self, cx: &mut Context<Self>) {
+        let sid = self.jarvis_bot.session_id.clone();
+        if let Some(run) = self.session_runs.get_mut(&sid) {
+            if let Some(tok) = run.cancel_token.take() {
+                tok.cancel();
+            }
+            run.pending_question = None;
+            run.selected_question_options.clear();
+        }
+        self.agent.question_broker.cancel_session(&sid);
+        cx.notify();
+    }
+
+    fn compact_jarvis_bot(&mut self, cx: &mut Context<Self>) {
+        let sid = self.jarvis_bot.session_id.clone();
+        if let Ok(compacted) = self.store.compact_session_history(&sid, 6, None) {
+            self.jarvis_messages = self.store.load_messages(&sid).unwrap_or_default();
+            let run = self.session_runs.entry(sid).or_default();
+            if compacted > 0 {
+                run.notices.push((
+                    format!("Compacted {compacted} earlier messages into memory.md."),
+                    false,
+                ));
+            } else {
+                run.notices
+                    .push(("History is already compact.".to_string(), false));
+            }
+            self.jarvis_scroll_handle.scroll_to_bottom();
+            cx.notify();
+        }
+    }
+
+    fn toggle_jarvis_question_option(
+        &mut self,
+        option_id: String,
+        allow_multiple: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = self.jarvis_bot.session_id.clone();
+        if !allow_multiple {
+            if let Some(run) = self.session_runs.get_mut(&sid) {
+                run.selected_question_options.clear();
+                run.selected_question_options.insert(option_id);
+            }
+            self.submit_jarvis_question_answer(window, cx);
+            return;
+        }
+        if let Some(run) = self.session_runs.get_mut(&sid) {
+            if !run.selected_question_options.remove(&option_id) {
+                run.selected_question_options.insert(option_id);
+            }
+        }
+        cx.notify();
+    }
+
+    fn decline_jarvis_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sid = self.jarvis_bot.session_id.clone();
+        let req = {
+            let Some(run) = self.session_runs.get_mut(&sid) else {
+                return;
+            };
+            run.selected_question_options.clear();
+            run.pending_question.take()
+        };
+        let Some(req) = req else {
+            return;
+        };
+        self.jarvis_question_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.agent
+            .question_broker
+            .submit_answer(QuestionAnswer::declined(req.id));
+        cx.notify();
+    }
+
+    fn submit_jarvis_question_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sid = self.jarvis_bot.session_id.clone();
+        let (req, selected) = {
+            let Some(run) = self.session_runs.get_mut(&sid) else {
+                return;
+            };
+            let Some(req) = run.pending_question.take() else {
+                return;
+            };
+            let selected: Vec<String> = run.selected_question_options.drain().collect();
+            (req, selected)
+        };
+        let freeform = self
+            .jarvis_question_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.jarvis_question_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        let answer = QuestionAnswer {
+            question_id: req.id,
+            selected_options: selected,
+            freeform_text: if freeform.is_empty() {
+                None
+            } else {
+                Some(freeform)
+            },
+            declined: false,
+        };
+        self.agent.question_broker.submit_answer(answer);
+        cx.notify();
+    }
+
+    fn render_floating_jarvis_bot(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let sid = &self.jarvis_bot.session_id;
+        let run = self.session_runs.get(sid);
+        let is_running = run.map(|r| r.is_running).unwrap_or(false);
+        let has_question = run.and_then(|r| r.pending_question.as_ref()).is_some();
+        let live_thinking = run.map(|r| r.live_thinking.as_str()).unwrap_or("");
+        let live_text = run.map(|r| r.live_text.as_str()).unwrap_or("");
+        let live_running_tool = run.and_then(|r| r.live_running_tool.as_ref());
+        let pending_question = run.and_then(|r| r.pending_question.clone());
+        let selected_q_opts = run
+            .map(|r| r.selected_question_options.clone())
+            .unwrap_or_default();
+        let empty_notices: &[(String, bool)] = &[];
+        let notices = run.map(|r| r.notices.as_slice()).unwrap_or(empty_notices);
+        let empty_pending: &[Message] = &[];
+        let pending_msgs = run
+            .map(|r| r.pending_messages.as_slice())
+            .unwrap_or(empty_pending);
+
+        let (status_label, status_color) = if has_question {
+            ("Needs Input", rgb(0xd29922))
+        } else if is_running {
+            ("Working", rgb(0xd29922))
+        } else {
+            ("Ready", rgb(0x3fb950))
+        };
+
+        let quick_prompts: &[(&str, &str)] = &[
+            ("List spaces & models", "List all my spaces, projects, and configured models."),
+            ("Create a new space", "Help me create a new space with sensible defaults."),
+            ("Create a bot", "Help me create a new bot in my current space."),
+            ("Inspect settings", "Show my current Jarvis settings and provider configuration."),
+        ];
+
+        div()
+            .id("floating-jarvis-container")
+            .absolute()
+            .bottom_5()
+            .right_5()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_3()
+            .when(self.jarvis_panel_open, |el| {
+                let timeline = build_timeline(
+                    &self.jarvis_messages,
+                    live_thinking,
+                    live_text,
+                    live_running_tool,
+                    pending_question.as_ref(),
+                    notices,
+                    pending_msgs,
+                );
+
+                el.child(
+                    div()
+                        .id("floating-jarvis-panel")
+                        .w(px(440.0))
+                        .h(px(580.0))
+                        .max_w(px(520.0))
+                        .rounded_xl()
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // ---- Header ----
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2p5()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded_full()
+                                                .bg(theme.primary)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    Icon::empty()
+                                                        .path("icons/brain.svg")
+                                                        .xsmall()
+                                                        .text_color(theme.primary_foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(theme.foreground)
+                                                                .child("Jarvis"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(theme.background)
+                                                                .text_xs()
+                                                                .text_color(status_color)
+                                                                .child(status_label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Built-in System Assistant"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div().w(px(145.0)).child(
+                                                Select::new(&self.jarvis_model_select)
+                                                    .xsmall()
+                                                    .appearance(false),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("jarvis-compact-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Compact")
+                                                .tooltip("Compact history into Jarvis memory.md")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.compact_jarvis_bot(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("jarvis-close-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_jarvis_panel(window, cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        // ---- Scrollable Timeline ----
+                        .child(
+                            div()
+                                .id("floating-jarvis-scroll")
+                                .track_scroll(&self.jarvis_scroll_handle)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .px_3()
+                                .py_3()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .when(timeline.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .py_4()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child("Hi! I'm Jarvis."),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("I can manage your spaces, model providers, models, projects, bots, sessions, and app settings directly."),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_1p5()
+                                                    .children(quick_prompts.iter().enumerate().map(
+                                                        |(idx, (label, prompt))| {
+                                                            let prompt = (*prompt).to_string();
+                                                            Button::new(SharedString::from(format!(
+                                                                "jarvis-quick-{idx}"
+                                                            )))
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label(*label)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.send_jarvis_prompt(
+                                                                        prompt.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                .children(timeline.into_iter().map(|item| match item {
+                                    TimelineItem::UserMessage {
+                                        id,
+                                        text,
+                                        pending,
+                                        ..
+                                    } => {
+                                        let blocks = split_markdown_blocks(&text);
+                                        div()
+                                            .id(SharedString::from(format!("jarvis-user-{id}")))
+                                            .w_full()
+                                            .flex()
+                                            .justify_end()
+                                            .child(
+                                                div()
+                                                    .max_w(px(350.0))
+                                                    .min_w_0()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded_lg()
+                                                    .bg(theme.secondary)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .text_sm()
+                                                    .text_color(if pending {
+                                                        theme.muted_foreground
+                                                    } else {
+                                                        theme.foreground
+                                                    })
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .when(pending, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child("Queued"),
+                                                        )
+                                                    })
+                                                    .children(blocks.into_iter().enumerate().map(
+                                                        |(bi, block)| {
+                                                            TextView::markdown(
+                                                                SharedString::from(format!(
+                                                                    "jarvis-user-md-{id}-{bi}"
+                                                                )),
+                                                                block,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                            .h_auto()
+                                                            .w_full()
+                                                            .text_left()
+                                                            .selectable(true)
+                                                            .into_any_element()
+                                                        },
+                                                    )),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    TimelineItem::ActivityGroup {
+                                        id,
+                                        entries,
+                                        in_progress,
+                                        live_status,
+                                    } => self
+                                        .render_activity_group(
+                                            format!("jarvis-{id}"),
+                                            &entries,
+                                            in_progress,
+                                            live_status.as_deref(),
+                                            window,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    TimelineItem::AssistantText { id, text, .. } => {
+                                        let blocks = split_markdown_blocks(&text);
+                                        div()
+                                            .id(SharedString::from(format!("jarvis-asst-{id}")))
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_color(theme.foreground)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .children(blocks.into_iter().enumerate().map(
+                                                |(bi, block)| {
+                                                    if let Some(table) =
+                                                        parse_markdown_table(&block)
+                                                    {
+                                                        render_markdown_table(
+                                                            &format!("jarvis-asst-tbl-{id}-{bi}"),
+                                                            &table,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                        .into_any_element()
+                                                    } else {
+                                                        TextView::markdown(
+                                                            SharedString::from(format!(
+                                                                "jarvis-asst-md-{id}-{bi}"
+                                                            )),
+                                                            block,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                        .h_auto()
+                                                        .w_full()
+                                                        .text_left()
+                                                        .selectable(true)
+                                                        .into_any_element()
+                                                    }
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    }
+                                    TimelineItem::Notice { id, text, is_error } => div()
+                                        .id(SharedString::from(format!("jarvis-notice-{id}")))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(if is_error {
+                                            rgb(0xf85149).into()
+                                        } else {
+                                            theme.border
+                                        })
+                                        .text_xs()
+                                        .text_color(if is_error {
+                                            rgb(0xf85149).into()
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(text)
+                                        .into_any_element(),
+                                    TimelineItem::AskUser {
+                                        id,
+                                        prompt,
+                                        options,
+                                        allow_multiple,
+                                        allow_freeform,
+                                        status,
+                                    } => {
+                                        let is_pending =
+                                            matches!(status, AskUserStatus::Pending);
+                                        let allow_multi = allow_multiple;
+                                        let allow_free = allow_freeform;
+                                        div()
+                                            .id(SharedString::from(format!("jarvis-q-{id}")))
+                                            .p_3()
+                                            .rounded_lg()
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.accent)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child(prompt),
+                                            )
+                                            .when(!options.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap_1p5()
+                                                        .children(options.into_iter().map(
+                                                            |opt| {
+                                                                let opt_id = opt.id.clone();
+                                                                let is_sel = selected_q_opts
+                                                                    .contains(&opt.id);
+                                                                let btn = Button::new(
+                                                                    SharedString::from(format!(
+                                                                        "jarvis-qopt-{id}-{}",
+                                                                        opt.id
+                                                                    )),
+                                                                )
+                                                                .xsmall()
+                                                                .label(opt.label);
+                                                                let btn = if is_sel {
+                                                                    btn.primary()
+                                                                } else {
+                                                                    btn.outline()
+                                                                };
+                                                                btn.disabled(!is_pending)
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.toggle_jarvis_question_option(
+                                                                                opt_id.clone(),
+                                                                                allow_multi,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .when(is_pending && allow_free, |el| {
+                                                el.child(
+                                                    Input::new(&self.jarvis_question_input)
+                                                        .xsmall(),
+                                                )
+                                            })
+                                            .when(is_pending, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            Button::new(SharedString::from(
+                                                                format!("jarvis-q-skip-{id}"),
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Skip")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.decline_jarvis_question(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(
+                                                                format!("jarvis-q-submit-{id}"),
+                                                            ))
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Submit")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.submit_jarvis_question_answer(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }
+                                })),
+                        )
+                        // ---- Composer Footer ----
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .flex()
+                                .items_end()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .rounded_md()
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .px_2()
+                                        .py_1()
+                                        .capture_action(cx.listener(
+                                            |this, _: &Enter, window, cx| {
+                                                this.send_jarvis_message(window, cx);
+                                                cx.stop_propagation();
+                                            },
+                                        ))
+                                        .capture_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, window, cx| {
+                                                if event.keystroke.key.as_str() == "enter"
+                                                    && event.keystroke.modifiers.shift
+                                                {
+                                                    this.jarvis_composer_input.update(
+                                                        cx,
+                                                        |s, cx| {
+                                                            s.insert("\n", window, cx);
+                                                        },
+                                                    );
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            Input::new(&self.jarvis_composer_input)
+                                                .appearance(false),
+                                        ),
+                                )
+                                .child(if is_running {
+                                    Button::new("jarvis-stop-btn")
+                                        .danger()
+                                        .small()
+                                        .label("Stop")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.interrupt_jarvis_turn(cx);
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    Button::new("jarvis-send-btn")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::ArrowUp)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send_jarvis_message(window, cx);
+                                        }))
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+            })
+            // ---- Floating Jarvis Icon Button ----
+            .child(
+                div()
+                    .id("floating-jarvis-fab")
+                    .relative()
+                    .w(px(48.0))
+                    .h(px(48.0))
+                    .rounded_full()
+                    .bg(theme.primary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.opacity(0.92))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_jarvis_panel(window, cx);
+                    }))
+                    .child(
+                        Icon::empty()
+                            .path("icons/brain.svg")
+                            .size(px(22.0))
+                            .text_color(theme.primary_foreground),
+                    )
+                    .when(is_running || has_question, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(rgb(0xd29922))
+                                .border_2()
+                                .border_color(theme.background),
+                        )
+                    }),
+            )
+    }
 }
 
 impl Render for JarvisApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.active_view, ActiveView::Chat | ActiveView::Bot) {
+            self.ensure_timeline_fresh();
+        }
         let theme = cx.theme().clone();
         div()
             .id("jarvis-app-root")
@@ -5355,14 +9594,91 @@ impl Render for JarvisApp {
             .size_full()
             .overflow_hidden()
             .flex()
+            .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_sidebar(cx))
-            .child(match self.active_view {
-                ActiveView::Chat => self.render_chat_view(window, cx).into_any_element(),
-                ActiveView::NewSession => self.render_new_session_view(cx).into_any_element(),
-                ActiveView::Settings => self.render_settings_page(cx).into_any_element(),
-            })
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.resizing_subagent_panel {
+                    let viewport_w: f32 = window.viewport_size().width.into();
+                    let pointer_x: f32 = event.position.x.into();
+                    let max_w = (viewport_w - 260.0 - 320.0).clamp(280.0, 900.0);
+                    let new_w = (viewport_w - pointer_x).clamp(280.0, max_w);
+                    if (this.subagent_panel_width - new_w).abs() > 0.5 {
+                        this.subagent_panel_width = new_w;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_subagent_panel {
+                        this.resizing_subagent_panel = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_subagent_panel {
+                        this.resizing_subagent_panel = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(self.render_title_bar(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .child(self.render_sidebar(cx))
+                    .child(match self.active_view {
+                        ActiveView::Chat => self.render_chat_view(window, cx).into_any_element(),
+                        ActiveView::NewSession => {
+                            self.render_new_session_view(cx).into_any_element()
+                        }
+                        ActiveView::Bot => self.render_bot_view(window, cx).into_any_element(),
+                        ActiveView::NewBot => self.render_new_bot_view(cx).into_any_element(),
+                        ActiveView::Issues => self.render_issues_view(cx).into_any_element(),
+                        ActiveView::Settings => self.render_settings_page(cx).into_any_element(),
+                    })
+                    .when_some(
+                        if matches!(self.active_view, ActiveView::Chat | ActiveView::Bot) {
+                            self.active_subagent_session.clone()
+                        } else {
+                            None
+                        },
+                        |el, sub_meta| {
+                            el.child(
+                                div()
+                                    .id("subagent-panel-resize-handle")
+                                    .w(px(4.0))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .cursor_col_resize()
+                                    .bg(if self.resizing_subagent_panel {
+                                        theme.accent
+                                    } else {
+                                        theme.background
+                                    })
+                                    .hover(|s| s.bg(theme.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.resizing_subagent_panel = true;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(self.render_subagent_panel(&sub_meta, window, cx))
+                        },
+                    ),
+            )
+            .child(self.render_floating_jarvis_bot(window, cx))
             .when_some(self.preview_image.clone(), |el, (path, filename)| {
                 el.child(
                     div()
@@ -5423,6 +9739,124 @@ impl Render for JarvisApp {
                                         .max_w(px(940.0))
                                         .max_h(px(620.0))
                                         .object_fit(ObjectFit::Contain),
+                                ),
+                        ),
+                )
+            })
+            .when_some(self.expanded_table.clone(), |el, (table, raw_md)| {
+                let col_count = table.headers.len();
+                let row_count = table.rows.len();
+                let raw_for_copy = raw_md.clone();
+                el.child(
+                    div()
+                        .id("expanded-table-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x000000b3))
+                        .flex()
+                        .flex_col()
+                        .p_6()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.expanded_table = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("expanded-table-panel")
+                                .w_full()
+                                .h_full()
+                                .rounded_lg()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px_4()
+                                        .py_3()
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.foreground)
+                                                        .child("Table View"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "{col_count} columns · {row_count} rows"
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("copy-expanded-table-md")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Copy)
+                                                        .label("Copy Markdown")
+                                                        .on_click(cx.listener(
+                                                            move |_, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        raw_for_copy.clone(),
+                                                                    ),
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("close-expanded-table")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Close)
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.expanded_table = None;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("expanded-table-body")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .overflow_y_scroll()
+                                        .p_4()
+                                        .text_sm()
+                                        .text_color(theme.foreground)
+                                        .child(render_markdown_table(
+                                            "expanded-table",
+                                            &table,
+                                            window,
+                                            cx,
+                                        )),
                                 ),
                         ),
                 )

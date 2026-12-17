@@ -1,6 +1,7 @@
 use jarvis_core::{
-    Agent, AgentEvent, AgentRunConfig, ContentBlock, ExtensionHost, ModelRequest, ProviderRegistry,
-    QuestionAnswer, StopReason, ToolRegistry, new_id,
+    Agent, AgentEvent, AgentRunConfig, ContentBlock, DEFAULT_MAX_SUBAGENTS_PER_SESSION,
+    ExtensionHost, ModelRequest, ProviderRegistry, QuestionAnswer, StopReason, ToolRegistry,
+    new_id,
 };
 use jarvis_extensions::{
     CoreToolsExtension, ProjectContextExtension, SessionStore, SessionStoreExtension,
@@ -46,6 +47,7 @@ async fn test_session_store_sqlite_index_and_jsonl_persistence() {
         max_tokens: None,
         temperature: None,
         thinking_level: None,
+        max_subagents: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
     };
 
     let mut history = Vec::new();
@@ -127,6 +129,7 @@ async fn test_interactive_question_flow() {
         max_tokens: None,
         temperature: None,
         thinking_level: None,
+        max_subagents: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
     };
 
     let mut history = Vec::new();
@@ -185,6 +188,7 @@ async fn test_interrupt_session() {
         max_tokens: None,
         temperature: None,
         thinking_level: None,
+        max_subagents: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
     };
 
     let mut history = Vec::new();
@@ -255,8 +259,16 @@ fn test_spaces_and_decoupled_projects() {
     assert_eq!(spaces.len(), 1);
     assert_eq!(spaces[0].name, "Default");
 
-    // Create a second space and a project
+    // Create a second space and rename it
     let work = store.create_space("Work").unwrap();
+    let renamed = store.rename_space(&work.id, "  Engineering  ").unwrap();
+    assert_eq!(renamed.id, work.id);
+    assert_eq!(renamed.name, "Engineering");
+    assert_eq!(store.get_space(&work.id).unwrap().unwrap().name, "Engineering");
+    assert!(store.rename_space(&work.id, "   ").is_err());
+    assert!(store.rename_space("nonexistent-space", "Nope").is_err());
+    assert!(store.rename_space(jarvis_extensions::ROOT_SPACE_ID, "Hacked").is_err());
+
     let proj_dir = dir.join("my-repo");
     std::fs::create_dir_all(&proj_dir).unwrap();
     let project = store.create_project(None, proj_dir.clone()).unwrap();
@@ -390,6 +402,883 @@ fn test_pending_messages_persist_across_reopen() {
     assert_eq!(drained[0].plain_text(), "batch one");
     assert_eq!(drained[1].plain_text(), "batch two");
     assert!(store.list_pending_messages(&session_id).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fork_session_from_message() {
+    use jarvis_core::{Message, Role, ToolCall, ToolResult};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let dir = temp_dir("fork");
+    let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("Work").unwrap();
+    let project = store.create_project(Some("Repo".into()), dir.clone()).unwrap();
+
+    let sess = store
+        .create_session_in_space(
+            space.id.clone(),
+            Some(project.id.clone()),
+            Some("Main Chat".into()),
+            "demo",
+            "jarvis-demo-v1",
+            dir.clone(),
+        )
+        .unwrap();
+
+    let u1 = Message::user_text("first question");
+    let a1 = Message::assistant(vec![
+        ContentBlock::Text {
+            text: "calling tool".to_string(),
+        },
+        ContentBlock::ToolCall(ToolCall {
+            id: "tc_1".to_string(),
+            name: "read".to_string(),
+            arguments: json!({ "path": "Cargo.toml" }),
+            provider_meta: BTreeMap::new(),
+        }),
+    ]);
+    let t1 = Message::tool_result(ToolResult::text("tc_1", "read", "file contents"));
+    let a2 = Message::assistant(vec![ContentBlock::Text {
+        text: "final answer 1".to_string(),
+    }]);
+    let u2 = Message::user_text("second question");
+    let a3 = Message::assistant(vec![ContentBlock::Text {
+        text: "final answer 2".to_string(),
+    }]);
+
+    for m in [&u1, &a1, &t1, &a2, &u2, &a3] {
+        store.append_message(&sess.id, m).unwrap();
+    }
+
+    // 1. Fork from first user message -> only [u1]
+    let fork_u1 = store.fork_session_from_message(&sess.id, &u1.id).unwrap();
+    assert_ne!(fork_u1.id, sess.id);
+    assert_eq!(fork_u1.space_id, space.id);
+    assert_eq!(fork_u1.project_id, Some(project.id.clone()));
+    assert_eq!(fork_u1.title, "Main Chat (Fork)");
+    assert_eq!(fork_u1.message_count, 1);
+    let msgs_u1 = store.load_messages(&fork_u1.id).unwrap();
+    assert_eq!(msgs_u1.len(), 1);
+    assert_eq!(msgs_u1[0].plain_text(), "first question");
+    assert_ne!(msgs_u1[0].id, u1.id);
+
+    // 2. Fork from assistant message with tool call -> includes its trailing Role::Tool result
+    let fork_a1 = store.fork_session_from_message(&sess.id, &a1.id).unwrap();
+    assert_eq!(fork_a1.message_count, 3);
+    let msgs_a1 = store.load_messages(&fork_a1.id).unwrap();
+    assert_eq!(msgs_a1.len(), 3);
+    assert_eq!(msgs_a1[0].role, Role::User);
+    assert_eq!(msgs_a1[1].role, Role::Assistant);
+    assert_eq!(msgs_a1[2].role, Role::Tool);
+
+    // 3. Fork from normal assistant message a2 -> [u1, a1, t1, a2]
+    let fork_a2 = store.fork_session_from_message(&sess.id, &a2.id).unwrap();
+    assert_eq!(fork_a2.message_count, 4);
+    let msgs_a2 = store.load_messages(&fork_a2.id).unwrap();
+    assert_eq!(msgs_a2.len(), 4);
+    assert_eq!(msgs_a2[3].plain_text(), "final answer 1");
+
+    // 4. Forking an already-forked session doesn't stack "(Fork) (Fork)"
+    let fork_again = store
+        .fork_session_from_message(&fork_a2.id, &msgs_a2[0].id)
+        .unwrap();
+    assert_eq!(fork_again.title, "Main Chat (Fork)");
+
+    // 5. Missing message ID returns an error
+    assert!(store.fork_session_from_message(&sess.id, "nonexistent").is_err());
+
+    // Original session remains untouched
+    assert_eq!(store.load_messages(&sess.id).unwrap().len(), 6);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bots_folder_compaction_and_issues_kanban() {
+    use jarvis_core::{IssueStatus, Message, ThinkingLevel};
+
+    let dir = temp_dir("bots_and_issues");
+    let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("Engineering").unwrap();
+
+    // 1. Create a bot with an initial prompt -> creates agent.md, memory.md, history.jsonl
+    let bot = store
+        .create_bot(
+            space.id.clone(),
+            "Reviewer",
+            "🔍",
+            "Review PRs carefully and check for edge cases.",
+            "demo",
+            "jarvis-demo-v1",
+            ThinkingLevel::High,
+            dir.clone(),
+        )
+        .unwrap();
+
+    assert!(bot.bot_dir.join("agent.md").is_file());
+    assert!(bot.bot_dir.join("memory.md").is_file());
+    assert!(bot.bot_dir.join("history.jsonl").is_file());
+    assert!(store.read_bot_agent_md(&bot).contains("Review PRs carefully"));
+
+    // Bot backing session must NOT show up in regular space sessions list
+    assert!(store.list_sessions_in_space(&space.id).unwrap().is_empty());
+    assert_eq!(store.list_bots_in_space(&space.id).unwrap().len(), 1);
+    assert_eq!(
+        store.get_bot_by_session_id(&bot.session_id).unwrap().unwrap().id,
+        bot.id
+    );
+
+    // 2. Append messages to bot session and compact history
+    for i in 0..10 {
+        store
+            .append_message(&bot.session_id, &Message::user_text(format!("message {i}")))
+            .unwrap();
+    }
+    let compacted = store.compact_session_history(&bot.session_id, 3, None).unwrap();
+    assert_eq!(compacted, 7);
+    let after = store.load_messages(&bot.session_id).unwrap();
+    assert_eq!(after.len(), 4); // 1 summary message + 3 recent messages
+    assert!(after[0].plain_text().contains("<compacted_history"));
+    assert!(store.read_bot_memory_md(&bot).contains("## Compaction"));
+
+    // 3. Create, move, assign bot to, and delete Issues
+    let mut issue = store
+        .create_issue(
+            space.id.clone(),
+            "Add bot support",
+            "Bots need agent.md and memory.md",
+            IssueStatus::Todo,
+            Some(bot.id.clone()),
+        )
+        .unwrap();
+    assert_eq!(store.list_issues_in_space(&space.id).unwrap().len(), 1);
+    store.move_issue(&issue.id, IssueStatus::InProgress).unwrap();
+    issue.status = IssueStatus::InProgress;
+    let listed = store.list_issues_in_space(&space.id).unwrap();
+    assert_eq!(listed[0].status, IssueStatus::InProgress);
+    assert_eq!(listed[0].assigned_bot_id.as_deref(), Some(bot.id.as_str()));
+
+    // Deleting bot unassigns it from issues and removes local bot_dir
+    store.delete_bot(&bot.id).unwrap();
+    assert!(!bot.bot_dir.exists());
+    let listed = store.list_issues_in_space(&space.id).unwrap();
+    assert!(listed[0].assigned_bot_id.is_none());
+
+    store.delete_issue(&issue.id).unwrap();
+    assert!(store.list_issues_in_space(&space.id).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_subagent_delegation_and_max_count_per_session() {
+    use async_trait::async_trait;
+    use jarvis_core::{
+        ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelStreamEvent,
+        SUBAGENT_TOOL_NAME,
+    };
+    use std::sync::Mutex;
+
+    /// Scripted provider that spawns subagents on demand and records tool lists seen by requests.
+    struct SubagentMockProvider {
+        seen_tool_names: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SubagentMockProvider {
+        fn id(&self) -> &str {
+            "mock-subagent"
+        }
+
+        fn name(&self) -> &str {
+            "Mock Subagent Provider"
+        }
+
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![ModelInfo {
+                id: "mock-v1".to_string(),
+                name: "Mock v1".to_string(),
+                provider_id: "mock-subagent".to_string(),
+                context_window: Some(32_000),
+                capabilities: ModelCapabilities {
+                    streaming: true,
+                    tool_use: true,
+                    vision: false,
+                    thinking: false,
+                },
+            }]
+        }
+
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> jarvis_core::Result<ModelEventStream> {
+            let tool_names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
+            self.seen_tool_names.lock().unwrap().push(tool_names);
+
+            let is_subagent = request
+                .system_prompt
+                .as_deref()
+                .map(|p| p.contains("focused Jarvis subagent"))
+                .unwrap_or(false);
+
+            let last_msg = request.messages.last().unwrap();
+            let events: Vec<jarvis_core::Result<ModelStreamEvent>> = if is_subagent {
+                // Subagent: on first user prompt, call `read` on notes.txt; after tool result, summarize.
+                let has_tool_result = request
+                    .messages
+                    .iter()
+                    .any(|m| m.content.iter().any(|b| matches!(b, ContentBlock::ToolResult(_))));
+                if !has_tool_result {
+                    vec![
+                        Ok(ModelStreamEvent::ToolCallStart {
+                            id: format!("sub-read-{}", new_id()),
+                            name: "read".to_string(),
+                        }),
+                        Ok(ModelStreamEvent::ToolCallArgsDelta {
+                            id: "ignored".to_string(),
+                            delta: r#"{"path":"notes.txt"}"#.to_string(),
+                        }),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::ToolUse,
+                        }),
+                    ]
+                } else {
+                    let read_output = last_msg
+                        .content
+                        .iter()
+                        .find_map(|b| match b {
+                            ContentBlock::ToolResult(r) => Some(r.text_summary()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    vec![
+                        Ok(ModelStreamEvent::TextDelta(format!(
+                            "Subagent read: {}",
+                            read_output.trim()
+                        ))),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::EndTurn,
+                        }),
+                    ]
+                }
+            } else {
+                // Parent agent: if last message is User with "spawn N", emit N subagent calls.
+                // If last message is ToolResult, return final summary with all tool results from this turn.
+                let last_text = last_msg.plain_text();
+                if let Some(rest) = last_text.strip_prefix("spawn ") {
+                    let n: usize = rest.trim().parse().unwrap_or(1);
+                    let mut evs = Vec::new();
+                    for i in 0..n {
+                        let cid = format!("parent-sub-{i}-{}", new_id());
+                        evs.push(Ok(ModelStreamEvent::ToolCallStart {
+                            id: cid.clone(),
+                            name: SUBAGENT_TOOL_NAME.to_string(),
+                        }));
+                        evs.push(Ok(ModelStreamEvent::ToolCallArgsDelta {
+                            id: cid,
+                            delta: format!(r#"{{"task":"Inspect notes #{i}"}}"#),
+                        }));
+                    }
+                    evs.push(Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    }));
+                    evs
+                } else {
+                    let results: Vec<String> = request
+                        .messages
+                        .iter()
+                        .rev()
+                        .take_while(|m| {
+                            m.content
+                                .iter()
+                                .any(|b| matches!(b, ContentBlock::ToolResult(_)))
+                        })
+                        .filter_map(|m| {
+                            m.content.iter().find_map(|b| match b {
+                                ContentBlock::ToolResult(r) => Some(format!(
+                                    "{}: {}",
+                                    if r.is_error { "ERR" } else { "OK" },
+                                    r.text_summary()
+                                )),
+                                _ => None,
+                            })
+                        })
+                        .collect();
+                    vec![
+                        Ok(ModelStreamEvent::TextDelta(results.join(" || "))),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::EndTurn,
+                        }),
+                    ]
+                }
+            };
+
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    let dir = temp_dir("subagent");
+    std::fs::write(dir.join("notes.txt"), "hello from subagent file").unwrap();
+
+    let store = SessionStore::open(&dir).unwrap();
+    let seen_tools = Arc::new(Mutex::new(Vec::new()));
+
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(SubagentMockProvider {
+        seen_tool_names: seen_tools.clone(),
+    }));
+
+    let host = ExtensionHost::new(tools, providers);
+    host.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+        .unwrap();
+    host.register_extension(Arc::new(CoreToolsExtension))
+        .unwrap();
+
+    let agent = Agent::new(host.clone());
+    let session = store
+        .create_session(None, "mock-subagent", "mock-v1", dir.clone())
+        .unwrap();
+
+    // Capture SubagentStarted / SubagentFinished events
+    let mut rx = agent.subscribe();
+    let subagent_events = Arc::new(Mutex::new(Vec::new()));
+    let subagent_events_clone = subagent_events.clone();
+    let event_task = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::SubagentStarted { used, limit, .. } => {
+                    subagent_events_clone
+                        .lock()
+                        .unwrap()
+                        .push(("start", used, limit));
+                }
+                AgentEvent::SubagentFinished { used, limit, .. } => {
+                    subagent_events_clone
+                        .lock()
+                        .unwrap()
+                        .push(("finish", used, limit));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let config = AgentRunConfig {
+        session_id: session.id.clone(),
+        provider_id: "mock-subagent".to_string(),
+        model_id: "mock-v1".to_string(),
+        working_dir: dir.clone(),
+        system_prompt: None,
+        max_tokens: None,
+        temperature: None,
+        thinking_level: None,
+        max_subagents: 2,
+    };
+
+    // Turn 1: spawn 2 subagents (hits limit of 2)
+    let mut history = Vec::new();
+    let stop = agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: "spawn 2".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+    let final_turn1 = history.last().unwrap().plain_text();
+    assert!(final_turn1.contains("hello from subagent file"));
+    assert!(final_turn1.contains("session subagents: 1/2"));
+    assert!(final_turn1.contains("session subagents: 2/2"));
+    assert_eq!(agent.subagents.count(&session.id), 2);
+
+    // Parent JSONL should NOT contain the subagent's internal `read` tool calls.
+    let persisted = store.load_messages(&session.id).unwrap();
+    let has_read_in_parent = persisted.iter().any(|m| {
+        m.content.iter().any(|b| match b {
+            ContentBlock::ToolCall(tc) => tc.name == "read",
+            ContentBlock::ToolResult(tr) => tr.tool_name == "read",
+            _ => false,
+        })
+    });
+    assert!(!has_read_in_parent);
+
+    // Subagent sessions ARE persisted as full sessions, hidden from sidebar lists, and inspectable
+    let sidebar_sessions = store.list_sessions().unwrap();
+    assert_eq!(sidebar_sessions.len(), 1);
+    assert_eq!(sidebar_sessions[0].id, session.id);
+
+    let sub_sessions = store.list_subagent_sessions(&session.id).unwrap();
+    assert_eq!(sub_sessions.len(), 2);
+    for sub in &sub_sessions {
+        assert_eq!(sub.parent_session_id.as_deref(), Some(session.id.as_str()));
+        let tc_id = sub.parent_tool_call_id.as_deref().unwrap();
+        let looked_up = store
+            .get_subagent_session_by_tool_call(tc_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(looked_up.id, sub.id);
+        assert!(sub.jsonl_path.exists());
+
+        // Subagent's own JSONL contains its full transcript including the `read` tool call
+        let sub_msgs = store.load_messages(&sub.id).unwrap();
+        assert!(sub_msgs.len() >= 4);
+        assert!(sub_msgs.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolCall(tc) if tc.name == "read"))
+        }));
+    }
+
+    // Verify subagent requests did not expose `subagent` or `ask_user` tools
+    {
+        let recorded = seen_tools.lock().unwrap();
+        // Request 0 is parent (has `subagent`), request 1 is subagent (no `subagent` or `ask_user`)
+        assert!(recorded[0].iter().any(|n| n == SUBAGENT_TOOL_NAME));
+        assert!(!recorded[1].iter().any(|n| n == SUBAGENT_TOOL_NAME));
+        assert!(!recorded[1].iter().any(|n| n == "ask_user"));
+    }
+
+    // Turn 2: attempting a 3rd subagent in the same session should fail with Subagent limit reached
+    let stop2 = agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: "spawn 1".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop2, StopReason::EndTurn);
+    let final_turn2 = history.last().unwrap().plain_text();
+    assert!(final_turn2.contains("ERR: Subagent limit reached"));
+    assert!(final_turn2.contains("2 of 2"));
+
+    // Simulate app restart with a fresh Agent: history sync should still enforce limit of 2!
+    let fresh_agent = Agent::new(host.clone());
+    let mut reloaded_history = store.load_messages(&session.id).unwrap();
+    let stop3 = fresh_agent
+        .run_turn(
+            &config,
+            &mut reloaded_history,
+            vec![ContentBlock::Text {
+                text: "spawn 1".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop3, StopReason::EndTurn);
+    assert!(
+        reloaded_history
+            .last()
+            .unwrap()
+            .plain_text()
+            .contains("ERR: Subagent limit reached")
+    );
+
+    // A different session gets its own independent subagent budget
+    let session2 = store
+        .create_session(None, "mock-subagent", "mock-v1", dir.clone())
+        .unwrap();
+    let mut config2 = config.clone();
+    config2.session_id = session2.id.clone();
+    let mut history2 = Vec::new();
+    let stop_s2 = fresh_agent
+        .run_turn(
+            &config2,
+            &mut history2,
+            vec![ContentBlock::Text {
+                text: "spawn 1".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_s2, StopReason::EndTurn);
+    assert!(
+        history2
+            .last()
+            .unwrap()
+            .plain_text()
+            .contains("session subagents: 1/2")
+    );
+
+    // When max_subagents == 0, the `subagent` tool is omitted from model requests
+    let session3 = store
+        .create_session(None, "mock-subagent", "mock-v1", dir.clone())
+        .unwrap();
+    let mut config3 = config.clone();
+    config3.session_id = session3.id.clone();
+    config3.max_subagents = 0;
+    let before_count = seen_tools.lock().unwrap().len();
+    let mut history3 = Vec::new();
+    let _ = fresh_agent
+        .run_turn(
+            &config3,
+            &mut history3,
+            vec![ContentBlock::Text {
+                text: "hello".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    {
+        let recorded = seen_tools.lock().unwrap();
+        assert!(!recorded[before_count].iter().any(|n| n == SUBAGENT_TOOL_NAME));
+    }
+
+    event_task.abort();
+    let evs = subagent_events.lock().unwrap();
+    assert_eq!(
+        *evs,
+        vec![
+            ("start", 1, 2),
+            ("finish", 1, 2),
+            ("start", 2, 2),
+            ("finish", 2, 2),
+        ]
+    );
+
+    // Deleting the parent session cascades to delete child subagent sessions + JSONL files
+    let sub_paths: Vec<_> = sub_sessions.iter().map(|s| (s.id.clone(), s.jsonl_path.clone())).collect();
+    store.delete_session(&session.id).unwrap();
+    for (sub_id, path) in sub_paths {
+        assert!(store.get_session(&sub_id).unwrap().is_none());
+        assert!(!path.exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_hidden_root_space_and_builtin_jarvis_bot() {
+    use jarvis_core::ThinkingLevel;
+    use jarvis_extensions::{BUILTIN_JARVIS_BOT_ID, BUILTIN_JARVIS_SESSION_ID, ROOT_SPACE_ID};
+
+    let dir = temp_dir("hidden-root-space");
+    let store = SessionStore::open(&dir).expect("open store");
+
+    // Hidden root space exists in DB, but is excluded from visible list_spaces()
+    let visible_spaces = store.list_spaces().unwrap();
+    assert_eq!(visible_spaces.len(), 1);
+    assert!(visible_spaces.iter().all(|s| s.id != ROOT_SPACE_ID));
+    assert!(store.get_space(ROOT_SPACE_ID).unwrap().is_some());
+
+    // Cannot delete hidden root space or last visible space
+    assert!(store.delete_space(ROOT_SPACE_ID).is_err());
+    assert!(store.delete_space(&visible_spaces[0].id).is_err());
+
+    // Ensure built-in Jarvis bot is created in the hidden root space and is idempotent
+    let bot1 = store
+        .ensure_builtin_jarvis_bot(
+            "vertex",
+            "gemini-2.5-pro",
+            ThinkingLevel::Medium,
+            dir.clone(),
+        )
+        .unwrap();
+    assert_eq!(bot1.id, BUILTIN_JARVIS_BOT_ID);
+    assert_eq!(bot1.session_id, BUILTIN_JARVIS_SESSION_ID);
+    assert_eq!(bot1.space_id, ROOT_SPACE_ID);
+    assert!(bot1.bot_dir.join("agent.md").exists());
+    assert!(bot1.bot_dir.join("memory.md").exists());
+
+    let bot2 = store
+        .ensure_builtin_jarvis_bot("openai", "gpt-4o", ThinkingLevel::High, dir.clone())
+        .unwrap();
+    assert_eq!(bot2.id, bot1.id);
+    assert_eq!(bot2.provider_id, "vertex");
+
+    // Built-in Jarvis bot does not appear in visible spaces and cannot be deleted
+    assert!(
+        store
+            .list_bots_in_space(&visible_spaces[0].id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.delete_bot(BUILTIN_JARVIS_BOT_ID).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_background_bash_tools() {
+    use jarvis_core::{QuestionBroker, ToolCall, ToolContext};
+    use serde_json::json;
+
+    let dir = temp_dir("bg-bash-tools");
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+    let host = ExtensionHost::new(tools.clone(), providers);
+    host.register_extension(Arc::new(CoreToolsExtension))
+        .unwrap();
+
+    let bash = tools.get("bash").unwrap();
+    let bash_output = tools.get("bash_output").unwrap();
+    let bash_stop = tools.get("bash_stop").unwrap();
+
+    let (events_tx, _) = tokio::sync::broadcast::channel(16);
+    let ctx = ToolContext {
+        session_id: "bg-session-1".to_string(),
+        working_dir: dir.clone(),
+        cancel: CancellationToken::new(),
+        question_broker: QuestionBroker::new(),
+        events: events_tx,
+        subagent_executor: None,
+    };
+
+    // Start a background job
+    let start_res = bash
+        .execute(
+            &ToolCall {
+                id: "tc-1".to_string(),
+                name: "bash".to_string(),
+                arguments: json!({
+                    "command": "echo 'hello bg'; sleep 30",
+                    "background": true
+                }),
+                provider_meta: Default::default(),
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let start_text = start_res.text_summary();
+    assert!(!start_res.is_error, "start failed: {start_text}");
+    let job_id = start_text
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("Started background job ")
+        .trim()
+        .to_string();
+    assert!(job_id.starts_with("bg_"));
+
+    // List jobs (omit job_id)
+    let list_res = bash_output
+        .execute(
+            &ToolCall {
+                id: "tc-2".to_string(),
+                name: "bash_output".to_string(),
+                arguments: json!({}),
+                provider_meta: Default::default(),
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!list_res.is_error);
+    assert!(list_res.text_summary().contains(&job_id));
+
+    // Read output with wait_secs
+    let out_res = bash_output
+        .execute(
+            &ToolCall {
+                id: "tc-3".to_string(),
+                name: "bash_output".to_string(),
+                arguments: json!({ "job_id": job_id, "wait_secs": 5 }),
+                provider_meta: Default::default(),
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!out_res.is_error);
+    let out_text = out_res.text_summary();
+    assert!(out_text.contains("hello bg"));
+    assert!(out_text.contains("status: running"));
+
+    // Stop the background job
+    let stop_res = bash_stop
+        .execute(
+            &ToolCall {
+                id: "tc-4".to_string(),
+                name: "bash_stop".to_string(),
+                arguments: json!({ "job_id": job_id }),
+                provider_meta: Default::default(),
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!stop_res.is_error);
+    assert!(stop_res.text_summary().contains("status: stopped"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_schedule_tool_and_persistence() {
+    use chrono::{Duration, Utc};
+    use jarvis_core::{QuestionBroker, ToolCall, ToolContext};
+    use jarvis_extensions::ScheduleExtension;
+    use serde_json::json;
+
+    let dir = temp_dir("schedule-tool");
+    let store = SessionStore::open(&dir).expect("open store");
+    let session = store
+        .create_session(None, "demo", "demo-v1", dir.clone())
+        .unwrap();
+
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+    let host = ExtensionHost::new(tools.clone(), providers);
+    host.register_extension(Arc::new(ScheduleExtension::new(store.clone())))
+        .unwrap();
+
+    let sched = tools.get("schedule").unwrap();
+    let (events_tx, _) = tokio::sync::broadcast::channel(16);
+    let ctx = ToolContext {
+        session_id: session.id.clone(),
+        working_dir: dir.clone(),
+        cancel: CancellationToken::new(),
+        question_broker: QuestionBroker::new(),
+        events: events_tx,
+        subagent_executor: None,
+    };
+
+    let call_sched = |id: &str, args: serde_json::Value| {
+        let sched = sched.clone();
+        let ctx = ctx.clone();
+        let id = id.to_string();
+        async move {
+            sched
+                .execute(
+                    &ToolCall {
+                        id,
+                        name: "schedule".to_string(),
+                        arguments: args,
+                        provider_meta: Default::default(),
+                    },
+                    &ctx,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Create one-shot timer (delay_secs)
+    let r_once = call_sched(
+        "s1",
+        json!({
+            "action": "create",
+            "label": "check-build",
+            "delay_secs": 10,
+            "prompt": "Check if build succeeded"
+        }),
+    )
+    .await;
+    assert!(!r_once.is_error, "{}", r_once.text_summary());
+    let once_id = r_once
+        .text_summary()
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("Created schedule ")
+        .trim()
+        .to_string();
+
+    // 2. Create repeating interval schedule with max_runs = 2
+    let r_int = call_sched(
+        "s2",
+        json!({
+            "action": "create",
+            "label": "poll-status",
+            "interval_secs": 15,
+            "max_runs": 2,
+            "prompt": "Poll deployment status"
+        }),
+    )
+    .await;
+    assert!(!r_int.is_error, "{}", r_int.text_summary());
+    let int_id = r_int
+        .text_summary()
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("Created schedule ")
+        .trim()
+        .to_string();
+
+    // 3. Create cron schedule (UTC)
+    let r_cron = call_sched(
+        "s3",
+        json!({
+            "action": "create",
+            "label": "daily-report",
+            "cron": "0 9 * * 1-5",
+            "timezone": "utc",
+            "prompt": "Generate weekday morning summary"
+        }),
+    )
+    .await;
+    assert!(!r_cron.is_error, "{}", r_cron.text_summary());
+    let cron_id = r_cron
+        .text_summary()
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("Created schedule ")
+        .trim()
+        .to_string();
+
+    // 4. List active schedules
+    let r_list = call_sched("s4", json!({ "action": "list" })).await;
+    assert!(!r_list.is_error);
+    let list_txt = r_list.text_summary();
+    assert!(list_txt.contains(&once_id));
+    assert!(list_txt.contains(&int_id));
+    assert!(list_txt.contains(&cron_id));
+
+    // 5. Claim due schedules 12s in the future -> only one-shot fires and auto-disables
+    let t1 = Utc::now() + Duration::seconds(12);
+    let due1 = store.claim_due_schedules(t1).unwrap();
+    assert_eq!(due1.len(), 1);
+    assert_eq!(due1[0].id, once_id);
+    assert!(!due1[0].enabled);
+    assert_eq!(due1[0].run_count, 1);
+
+    // 6. Claim due schedules at +20s -> interval fires (1/2) and stays enabled
+    let t2 = Utc::now() + Duration::seconds(20);
+    let due2 = store.claim_due_schedules(t2).unwrap();
+    assert_eq!(due2.len(), 1);
+    assert_eq!(due2[0].id, int_id);
+    assert!(due2[0].enabled);
+    assert_eq!(due2[0].run_count, 1);
+
+    // 7. Claim due schedules at +40s -> interval fires (2/2) and auto-disables (max_runs reached)
+    let t3 = Utc::now() + Duration::seconds(40);
+    let due3 = store.claim_due_schedules(t3).unwrap();
+    assert_eq!(due3.len(), 1);
+    assert_eq!(due3[0].id, int_id);
+    assert!(!due3[0].enabled);
+    assert_eq!(due3[0].run_count, 2);
+
+    // 8. Pause and resume cron schedule
+    let r_pause = call_sched("s5", json!({ "action": "pause", "schedule_id": cron_id })).await;
+    assert!(!r_pause.is_error);
+    assert!(store.list_schedules(&session.id, false).unwrap().is_empty());
+
+    let r_resume = call_sched("s6", json!({ "action": "resume", "schedule_id": cron_id })).await;
+    assert!(!r_resume.is_error);
+    assert_eq!(store.list_schedules(&session.id, false).unwrap().len(), 1);
+
+    // 9. Deleting session cascades to delete its schedules
+    store.delete_session(&session.id).unwrap();
+    assert!(store.list_schedules(&session.id, true).unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

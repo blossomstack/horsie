@@ -55,6 +55,7 @@ pub enum TimelineItem {
     },
     AssistantText {
         id: String,
+        message_id: Option<String>,
         text: String,
     },
     Notice {
@@ -80,10 +81,78 @@ fn compact_preview(s: &str, max_chars: usize) -> String {
 
 pub fn tool_call_brief(name: &str, arguments_json: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments_json) {
+        if name == "bash" {
+            if let Some(cmd) = val.get("command").and_then(|v| v.as_str()) {
+                let is_bg = val
+                    .get("background")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let text = if is_bg {
+                    format!("[bg] {cmd}")
+                } else {
+                    cmd.to_string()
+                };
+                return compact_preview(&text, 72);
+            }
+        }
+        if name == "bash_output" {
+            return match val
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => compact_preview(id, 72),
+                None => "list jobs".to_string(),
+            };
+        }
+        if name == "schedule" {
+            let action = val
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("schedule");
+            let detail = match action {
+                "create" => val
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        val.get("cron")
+                            .and_then(|v| v.as_str())
+                            .map(|c| format!("cron {c}"))
+                    })
+                    .or_else(|| {
+                        val.get("interval_secs")
+                            .and_then(|v| v.as_u64())
+                            .map(|s| format!("every {s}s"))
+                    })
+                    .or_else(|| {
+                        val.get("delay_secs")
+                            .and_then(|v| v.as_u64())
+                            .map(|s| format!("in {s}s"))
+                    })
+                    .or_else(|| {
+                        val.get("run_at")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    }),
+                "cancel" | "pause" | "resume" => val
+                    .get("schedule_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                _ => None,
+            };
+            let text = match detail {
+                Some(d) => format!("{action}: {d}"),
+                None => action.to_string(),
+            };
+            return compact_preview(&text, 72);
+        }
         let key = match name {
-            "bash" => Some("command"),
+            "bash_stop" => Some("job_id"),
             "read" | "write" | "edit" => Some("path"),
             "ask_user" => Some("prompt"),
+            "subagent" => Some("task"),
             _ => None,
         };
         if let Some(k) = key {
@@ -219,13 +288,20 @@ fn format_ask_user_result(raw: &str, options: &[QuestionOption]) -> AskUserStatu
 
 fn flush_activity_entries(
     items: &mut Vec<TimelineItem>,
-    group_id: String,
+    msg_id: &str,
+    group_idx: &mut usize,
     entries: &mut Vec<ActivityEntry>,
     running_status: &mut Option<String>,
 ) {
     if entries.is_empty() {
         return;
     }
+    let group_id = if *group_idx == 0 {
+        format!("group-{msg_id}")
+    } else {
+        format!("group-{msg_id}-{}", *group_idx)
+    };
+    *group_idx += 1;
     let moved = std::mem::take(entries);
     let status = running_status.take();
     let any_running = status.is_some();
@@ -249,6 +325,28 @@ fn flush_activity_entries(
             live_status: status,
         });
     }
+}
+
+fn flush_assistant_texts(
+    items: &mut Vec<TimelineItem>,
+    msg_id: &str,
+    text_idx: &mut usize,
+    msg_texts: &mut Vec<String>,
+) {
+    if msg_texts.is_empty() {
+        return;
+    }
+    let id = if *text_idx == 0 {
+        format!("text-{msg_id}")
+    } else {
+        format!("text-{msg_id}-{}", *text_idx)
+    };
+    *text_idx += 1;
+    items.push(TimelineItem::AssistantText {
+        id,
+        message_id: Some(msg_id.to_string()),
+        text: std::mem::take(msg_texts).join("\n"),
+    });
 }
 
 /// Converts raw provider-agnostic `Message` history + live streaming buffers + queued pending
@@ -312,11 +410,19 @@ pub fn build_timeline(
                 let mut text_idx = 0usize;
                 let mut running_status: Option<String> = None;
 
-                // Preserve exact block order as emitted by the model!
+                // Preserve exact block order as emitted by the model: any assistant text
+                // acts as a boundary so thoughts/tool calls after it form a new ActivityGroup
+                // below the message rather than being hoisted above it.
                 for block in &msg.content {
                     match block {
                         ContentBlock::Thinking { text, .. } => {
                             if !text.trim().is_empty() {
+                                flush_assistant_texts(
+                                    &mut items,
+                                    &msg.id,
+                                    &mut text_idx,
+                                    &mut msg_texts,
+                                );
                                 msg_entries.push(ActivityEntry::Thought {
                                     id: format!("{}-th-{}", msg.id, thought_idx),
                                     text: text.clone(),
@@ -329,19 +435,17 @@ pub fn build_timeline(
                             // entries/text first, then emit a standalone AskUser timeline item.
                             flush_activity_entries(
                                 &mut items,
-                                format!("group-{}-{group_idx}", msg.id),
+                                &msg.id,
+                                &mut group_idx,
                                 &mut msg_entries,
                                 &mut running_status,
                             );
-                            group_idx += 1;
-
-                            if !msg_texts.is_empty() {
-                                items.push(TimelineItem::AssistantText {
-                                    id: format!("text-{}-{text_idx}", msg.id),
-                                    text: std::mem::take(&mut msg_texts).join("\n"),
-                                });
-                                text_idx += 1;
-                            }
+                            flush_assistant_texts(
+                                &mut items,
+                                &msg.id,
+                                &mut text_idx,
+                                &mut msg_texts,
+                            );
 
                             let (mut prompt, mut options, mut allow_multiple, mut allow_freeform) =
                                 parse_ask_user_args(&tc.arguments);
@@ -379,6 +483,12 @@ pub fn build_timeline(
                             });
                         }
                         ContentBlock::ToolCall(tc) => {
+                            flush_assistant_texts(
+                                &mut items,
+                                &msg.id,
+                                &mut text_idx,
+                                &mut msg_texts,
+                            );
                             let (output, is_error, running) =
                                 match tool_results.get(tc.id.as_str()) {
                                     Some((out, err)) => (Some(out.clone()), *err, false),
@@ -406,6 +516,13 @@ pub fn build_timeline(
                         }
                         ContentBlock::Text { text } => {
                             if !text.trim().is_empty() {
+                                flush_activity_entries(
+                                    &mut items,
+                                    &msg.id,
+                                    &mut group_idx,
+                                    &mut msg_entries,
+                                    &mut running_status,
+                                );
                                 msg_texts.push(text.clone());
                             }
                         }
@@ -415,25 +532,12 @@ pub fn build_timeline(
 
                 flush_activity_entries(
                     &mut items,
-                    if group_idx == 0 {
-                        format!("group-{}", msg.id)
-                    } else {
-                        format!("group-{}-{group_idx}", msg.id)
-                    },
+                    &msg.id,
+                    &mut group_idx,
                     &mut msg_entries,
                     &mut running_status,
                 );
-
-                if !msg_texts.is_empty() {
-                    items.push(TimelineItem::AssistantText {
-                        id: if text_idx == 0 {
-                            format!("text-{}", msg.id)
-                        } else {
-                            format!("text-{}-{text_idx}", msg.id)
-                        },
-                        text: msg_texts.join("\n"),
-                    });
-                }
+                flush_assistant_texts(&mut items, &msg.id, &mut text_idx, &mut msg_texts);
             }
         }
     }
@@ -469,6 +573,7 @@ pub fn build_timeline(
     if !live_text.is_empty() {
         items.push(TimelineItem::AssistantText {
             id: "text-live".to_string(),
+            message_id: None,
             text: live_text.to_string(),
         });
     }
@@ -640,6 +745,95 @@ mod tests {
                 assert_eq!(*status, AskUserStatus::Declined);
             }
             other => panic!("expected declined AskUser, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_calls_and_thoughts_after_assistant_text_form_new_group_below_message() {
+        use jarvis_core::ToolResult;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let read_call = ToolCall {
+            id: "call_1".to_string(),
+            name: "read".to_string(),
+            arguments: json!({ "path": "Cargo.toml" }),
+            provider_meta: BTreeMap::new(),
+        };
+        let bash_call = ToolCall {
+            id: "call_2".to_string(),
+            name: "bash".to_string(),
+            arguments: json!({ "command": "cargo test" }),
+            provider_meta: BTreeMap::new(),
+        };
+
+        let history = vec![
+            Message::assistant(vec![
+                ContentBlock::Thinking {
+                    text: "Let me inspect Cargo.toml first.".to_string(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "I'll read Cargo.toml now.".to_string(),
+                },
+                ContentBlock::ToolCall(read_call.clone()),
+            ]),
+            Message::tool_result(ToolResult::text("call_1", "read", "[workspace]")),
+            Message::assistant(vec![
+                ContentBlock::Thinking {
+                    text: "Now I'll run tests.".to_string(),
+                    signature: None,
+                },
+                ContentBlock::ToolCall(bash_call.clone()),
+            ]),
+        ];
+
+        // While bash_call is running:
+        // 0: ActivityGroup [Thought("Let me inspect...")] (not in_progress)
+        // 1: AssistantText "I'll read Cargo.toml now."
+        // 2: ActivityGroup [ToolCall(read), Thought("Now I'll run tests."), ToolCall(bash)] (in_progress)
+        let items = build_timeline(&history, "", "", Some(&bash_call), None, &[], &[]);
+        assert_eq!(items.len(), 3);
+
+        match &items[0] {
+            TimelineItem::ActivityGroup {
+                entries,
+                in_progress,
+                live_status,
+                ..
+            } => {
+                assert_eq!(entries.len(), 1);
+                assert!(matches!(entries[0], ActivityEntry::Thought { .. }));
+                assert!(!in_progress);
+                assert!(live_status.is_none());
+            }
+            other => panic!("expected ActivityGroup at index 0, got {other:?}"),
+        }
+
+        match &items[1] {
+            TimelineItem::AssistantText { text, .. } => {
+                assert_eq!(text, "I'll read Cargo.toml now.");
+            }
+            other => panic!("expected AssistantText at index 1, got {other:?}"),
+        }
+
+        match &items[2] {
+            TimelineItem::ActivityGroup {
+                entries,
+                in_progress,
+                live_status,
+                ..
+            } => {
+                assert_eq!(entries.len(), 3);
+                assert!(matches!(&entries[0], ActivityEntry::ToolCall(tc) if tc.id == "call_1"));
+                assert!(matches!(&entries[1], ActivityEntry::Thought { .. }));
+                assert!(
+                    matches!(&entries[2], ActivityEntry::ToolCall(tc) if tc.id == "call_2" && tc.running)
+                );
+                assert!(*in_progress);
+                assert!(live_status.is_some());
+            }
+            other => panic!("expected ActivityGroup at index 2, got {other:?}"),
         }
     }
 }

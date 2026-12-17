@@ -1,14 +1,19 @@
+use crate::background_jobs::{
+    BackgroundJobManager, JobSnapshot, format_elapsed, truncate_output,
+};
 use async_trait::async_trait;
 use jarvis_core::{
-    AgentError, Extension, ExtensionContext, QuestionOption, QuestionRequest, Result, Tool,
-    ToolCall, ToolContext, ToolDefinition, ToolResult, new_id,
+    AgentError, Extension, ExtensionContext, QuestionOption, QuestionRequest, Result,
+    SUBAGENT_TOOL_NAME, SubagentRequest, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
+    new_id,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
 
-/// Registers core coding agent tools: `read`, `write`, `edit`, `bash`, and `ask_user`.
+/// Registers core coding agent tools: `read`, `write`, `edit`, `bash`, `bash_output`,
+/// `bash_stop`, `ask_user`, and `subagent`.
 pub struct CoreToolsExtension;
 
 impl Extension for CoreToolsExtension {
@@ -21,11 +26,15 @@ impl Extension for CoreToolsExtension {
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
+        let jobs = BackgroundJobManager::new();
         ctx.register_tool(Arc::new(ReadTool));
         ctx.register_tool(Arc::new(WriteTool));
         ctx.register_tool(Arc::new(EditTool));
-        ctx.register_tool(Arc::new(BashTool));
+        ctx.register_tool(Arc::new(BashTool { jobs: jobs.clone() }));
+        ctx.register_tool(Arc::new(BashOutputTool { jobs: jobs.clone() }));
+        ctx.register_tool(Arc::new(BashStopTool { jobs }));
         ctx.register_tool(Arc::new(AskUserTool));
+        ctx.register_tool(Arc::new(SubagentTool));
         Ok(())
     }
 }
@@ -227,18 +236,24 @@ impl Tool for EditTool {
     }
 }
 
-struct BashTool;
+struct BashTool {
+    jobs: Arc<BackgroundJobManager>,
+}
 
 #[async_trait]
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash".to_string(),
-            description: "Execute a shell command in the session working directory.".to_string(),
+            description: "Execute a shell command in the session working directory. Set `background: true` for long-running commands (servers, watchers, builds) and inspect them with `bash_output` or stop them with `bash_stop`.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to run" }
+                    "command": { "type": "string", "description": "Shell command to run" },
+                    "background": {
+                        "type": "boolean",
+                        "description": "Run the command in the background and immediately return a job_id (default: false)"
+                    }
                 },
                 "required": ["command"]
             }),
@@ -253,6 +268,39 @@ impl Tool for BashTool {
                 "Missing required argument: command",
             ));
         };
+
+        let background = call
+            .arguments
+            .get("background")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if background {
+            match self.jobs.spawn(&ctx.session_id, &ctx.working_dir, cmd_str) {
+                Ok(summary) => {
+                    let pid_str = summary
+                        .pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let text = format!(
+                        "Started background job {}\nstatus: {}\npid: {}\ncommand: {}\n\nUse `bash_output` with job_id \"{}\" to check status/output, or `bash_stop` to terminate it.",
+                        summary.id,
+                        summary.status.label(),
+                        pid_str,
+                        summary.command,
+                        summary.id
+                    );
+                    return Ok(ToolResult::text(&call.id, "bash", text));
+                }
+                Err(e) => {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        "bash",
+                        format!("Failed to spawn background command: {e}"),
+                    ));
+                }
+            }
+        }
 
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-lc")
@@ -294,17 +342,194 @@ impl Tool for BashTool {
             combined = format!("(exit code: {})", output.status.code().unwrap_or(-1));
         }
 
-        // Truncate overly long outputs to keep context tidy.
-        const MAX_CHARS: usize = 24_000;
-        if combined.chars().count() > MAX_CHARS {
-            let truncated: String = combined.chars().take(MAX_CHARS).collect();
-            combined = format!("{truncated}\n... [truncated]");
-        }
+        combined = truncate_output(combined);
 
         if output.status.success() {
             Ok(ToolResult::text(&call.id, "bash", combined))
         } else {
             Ok(ToolResult::error(&call.id, "bash", combined))
+        }
+    }
+}
+
+fn format_job_snapshot(snap: &JobSnapshot) -> String {
+    let pid_str = snap
+        .pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let elapsed = format_elapsed(snap.started_at, snap.finished_at);
+    let mut header = format!(
+        "job_id: {}\nstatus: {}\npid: {}\nelapsed: {}\ncommand: {}",
+        snap.id,
+        snap.status.label(),
+        pid_str,
+        elapsed,
+        snap.command
+    );
+    if snap.output_truncated_head {
+        header.push_str("\nnote: earlier output was evicted from the rolling buffer");
+    }
+    if snap.output.is_empty() {
+        format!("{header}\n\n(no new output)")
+    } else {
+        let body = truncate_output(snap.output.clone());
+        format!("{header}\n\n--- output ---\n{body}")
+    }
+}
+
+struct BashOutputTool {
+    jobs: Arc<BackgroundJobManager>,
+}
+
+#[async_trait]
+impl Tool for BashOutputTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "bash_output".to_string(),
+            description: "Inspect status and output of a background command started with `bash(background: true)`. Omit `job_id` to list all background jobs in the current session.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Background job ID returned by `bash`. Omit to list all jobs in this session."
+                    },
+                    "wait_secs": {
+                        "type": "integer",
+                        "description": "Optional seconds (0-60) to wait for new output or job completion before returning (default: 0)."
+                    },
+                    "from_start": {
+                        "type": "boolean",
+                        "description": "Return all buffered output from the start instead of only new output since the last read (default: false)."
+                    }
+                }
+            }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let job_id = call
+            .arguments
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(job_id) = job_id else {
+            let summaries = self.jobs.list(&ctx.session_id);
+            if summaries.is_empty() {
+                return Ok(ToolResult::text(
+                    &call.id,
+                    "bash_output",
+                    "No background jobs in this session.",
+                ));
+            }
+            let lines: Vec<String> = summaries
+                .into_iter()
+                .map(|s| {
+                    let pid = s
+                        .pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let elapsed = format_elapsed(s.started_at, s.finished_at);
+                    format!(
+                        "- {} | {} | pid {} | elapsed {} | unread {}B | {}",
+                        s.id,
+                        s.status.label(),
+                        pid,
+                        elapsed,
+                        s.unread_bytes,
+                        s.command
+                    )
+                })
+                .collect();
+            return Ok(ToolResult::text(&call.id, "bash_output", lines.join("\n")));
+        };
+
+        let wait_secs = call
+            .arguments
+            .get("wait_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(60);
+        let from_start = call
+            .arguments
+            .get("from_start")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        match self
+            .jobs
+            .read_output(&ctx.session_id, job_id, from_start, wait_secs, &ctx.cancel)
+            .await?
+        {
+            Some(snap) => Ok(ToolResult::text(
+                &call.id,
+                "bash_output",
+                format_job_snapshot(&snap),
+            )),
+            None => Ok(ToolResult::error(
+                &call.id,
+                "bash_output",
+                format!("Background job not found in this session: {job_id}"),
+            )),
+        }
+    }
+}
+
+struct BashStopTool {
+    jobs: Arc<BackgroundJobManager>,
+}
+
+#[async_trait]
+impl Tool for BashStopTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "bash_stop".to_string(),
+            description: "Terminate a running background command started with `bash(background: true)` and return its final status and any remaining output.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Background job ID to stop"
+                    }
+                },
+                "required": ["job_id"]
+            }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let Some(job_id) = call
+            .arguments
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(ToolResult::error(
+                &call.id,
+                "bash_stop",
+                "Missing required argument: job_id",
+            ));
+        };
+
+        match self
+            .jobs
+            .stop(&ctx.session_id, job_id, &ctx.cancel)
+            .await?
+        {
+            Some(snap) => Ok(ToolResult::text(
+                &call.id,
+                "bash_stop",
+                format_job_snapshot(&snap),
+            )),
+            None => Ok(ToolResult::error(
+                &call.id,
+                "bash_stop",
+                format!("Background job not found in this session: {job_id}"),
+            )),
         }
     }
 }
@@ -412,5 +637,135 @@ impl Tool for AskUserTool {
             "ask_user",
             format!("User answered: {}", answer.display_text()),
         ))
+    }
+}
+
+struct SubagentTool;
+
+#[async_trait]
+impl Tool for SubagentTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: SUBAGENT_TOOL_NAME.to_string(),
+            description: "Spawn an isolated subagent to handle a focused subtask (e.g., inspecting files, running checks, or making targeted edits) and return its summary. Subject to the session's max subagent limit."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "Clear description of the subtask for the subagent to complete."
+                    },
+                    "system_prompt": {
+                        "type": "string",
+                        "description": "Optional custom instructions or role for the subagent."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Optional working directory (relative to session working directory or absolute)."
+                    },
+                    "provider_id": {
+                        "type": "string",
+                        "description": "Optional provider ID override (defaults to the parent session's provider)."
+                    },
+                    "model_id": {
+                        "type": "string",
+                        "description": "Optional model ID override (defaults to the parent session's model)."
+                    },
+                    "max_steps": {
+                        "type": "integer",
+                        "description": "Optional maximum number of tool/model steps for the subagent (default 30)."
+                    }
+                },
+                "required": ["task"]
+            }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let Some(task) = call
+            .arguments
+            .get("task")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(ToolResult::error(
+                &call.id,
+                SUBAGENT_TOOL_NAME,
+                "Missing required argument: task",
+            ));
+        };
+
+        let Some(executor) = ctx.subagent_executor.as_ref() else {
+            return Ok(ToolResult::error(
+                &call.id,
+                SUBAGENT_TOOL_NAME,
+                "Subagents cannot spawn nested subagents.",
+            ));
+        };
+
+        let system_prompt = call
+            .arguments
+            .get("system_prompt")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let provider_id = call
+            .arguments
+            .get("provider_id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let model_id = call
+            .arguments
+            .get("model_id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let working_dir = call
+            .arguments
+            .get("working_dir")
+            .and_then(|v| v.as_str())
+            .map(|p| resolve_path(&ctx.working_dir, p));
+        let max_steps = call
+            .arguments
+            .get("max_steps")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+
+        let req = SubagentRequest {
+            task: task.to_string(),
+            system_prompt,
+            provider_id,
+            model_id,
+            working_dir,
+            max_steps,
+        };
+
+        match executor.run_subagent(&call.id, req).await {
+            Ok(outcome) => {
+                let body = if outcome.summary.trim().is_empty() {
+                    "(subagent finished without text output)".to_string()
+                } else {
+                    outcome.summary.trim().to_string()
+                };
+                let footer = format!(
+                    "[subagent {} | steps: {} | session subagents: {}/{}]",
+                    outcome.subagent_id,
+                    outcome.steps,
+                    outcome.session_subagents_used,
+                    outcome.session_subagents_limit,
+                );
+                Ok(ToolResult::text(
+                    &call.id,
+                    SUBAGENT_TOOL_NAME,
+                    format!("{body}\n\n{footer}"),
+                ))
+            }
+            Err(AgentError::Interrupted) => Err(AgentError::Interrupted),
+            Err(err) => Ok(ToolResult::error(
+                &call.id,
+                SUBAGENT_TOOL_NAME,
+                err.to_string(),
+            )),
+        }
     }
 }

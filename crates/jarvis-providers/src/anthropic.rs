@@ -131,7 +131,7 @@ impl ModelProvider for AnthropicProvider {
         let url = format!("{}/v1/messages", cfg.base_url.trim_end_matches('/'));
         let messages = encode_anthropic_messages(&request.messages);
 
-        let max_tokens = request.max_tokens.unwrap_or(4096);
+        let max_tokens = request.max_tokens.unwrap_or(16384);
         let mut body = json!({
             "model": request.model,
             "max_tokens": max_tokens,
@@ -153,7 +153,7 @@ impl ModelProvider for AnthropicProvider {
             None => cfg.thinking_budget,
         };
         if let Some(budget) = effective_budget {
-            let max_tok = max_tokens.max(budget + 1024);
+            let max_tok = max_tokens.max(budget + 4096);
             body["max_tokens"] = json!(max_tok);
             body["thinking"] = json!({
                 "type": "enabled",

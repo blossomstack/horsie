@@ -3109,6 +3109,7 @@ name = "jarvis-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "futures",
@@ -3151,6 +3152,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dirs 6.0.0",
+ "futures",
  "jarvis-core",
  "jarvis-providers",
  "rusqlite",
