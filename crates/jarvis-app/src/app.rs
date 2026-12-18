@@ -52,13 +52,13 @@ use gpui_kit::component::{
 use jarvis_core::{
     Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotMeta,
     ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, IssueMeta, IssueStatus,
-    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, QuestionAnswer,
-    QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
-    ThinkingLevel, ToolCall, ToolResult, is_image_path,
+    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry,
+    QuestionAnswer, QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta,
+    SpaceMeta, StopReason, ThinkingLevel, ToolCall, ToolResult, is_image_path,
 };
 use jarvis_extensions::{ScheduledTask, SessionStore};
 use jarvis_providers::{
-    AnthropicProvider, OpenAiCompatibleProvider, VertexProvider, detect_adc_status,
+    AnthropicProvider, OpenAiCompatibleProvider, OpenAiConfig, VertexProvider, detect_adc_status,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -131,7 +131,7 @@ fn model_supports_thinking(provider_id: &str, model_id: &str) -> bool {
                 || m.contains("opus-4")
                 || m.contains("4-")
         }
-        "openai" => {
+        id if id == "openai" || id.starts_with("openai-") => {
             m.starts_with("o1")
                 || m.starts_with("o3")
                 || m.starts_with("o4")
@@ -399,6 +399,25 @@ impl ModelOption {
             label,
         }
     }
+
+    fn new_with_label(
+        provider_id: impl Into<String>,
+        provider_label: &str,
+        model_id: impl Into<String>,
+    ) -> Self {
+        let p = provider_id.into();
+        let m = model_id.into();
+        let shown = if provider_label.trim().is_empty() {
+            p.as_str()
+        } else {
+            provider_label.trim()
+        };
+        let label = SharedString::from(format!("{m}  ({shown})"));
+        Self {
+            value: (p, m),
+            label,
+        }
+    }
 }
 
 impl SelectItem for ModelOption {
@@ -413,7 +432,10 @@ impl SelectItem for ModelOption {
     }
 
     fn matches(&self, query: &str) -> bool {
-        matches_filter(&format!("{} {}", self.value.0, self.value.1), query)
+        matches_filter(
+            &format!("{} {} {}", self.value.0, self.value.1, self.label),
+            query,
+        )
     }
 }
 
@@ -711,8 +733,12 @@ struct TimelineFingerprint {
 #[derive(Clone, Debug)]
 enum PendingDelete {
     Model {
-        provider_id: &'static str,
+        provider_id: String,
         model_id: String,
+    },
+    CustomProvider {
+        provider_id: String,
+        provider_name: String,
     },
     Space {
         space_id: String,
@@ -740,6 +766,7 @@ impl PendingDelete {
     fn title(&self) -> &'static str {
         match self {
             Self::Model { .. } => "Remove Model",
+            Self::CustomProvider { .. } => "Remove Provider",
             Self::Space { .. } => "Delete Space",
             Self::Project { .. } => "Remove Project",
             Self::Session { .. } => "Delete Session",
@@ -754,7 +781,7 @@ impl PendingDelete {
                 provider_id,
                 model_id,
             } => {
-                let provider_label = match *provider_id {
+                let provider_label = match provider_id.as_str() {
                     "vertex" => "Vertex AI",
                     "openai" => "OpenAI",
                     "anthropic" => "Anthropic",
@@ -764,6 +791,9 @@ impl PendingDelete {
                     "Remove \"{model_id}\" from {provider_label} candidate models? You can add it back anytime."
                 )
             }
+            Self::CustomProvider { provider_name, .. } => format!(
+                "Remove provider \"{provider_name}\"? Its endpoint configuration and API key will be deleted from settings."
+            ),
             Self::Space { space_name, .. } => format!(
                 "Delete space \"{space_name}\"? All sessions, bots, and issues in this space will be permanently deleted. This action cannot be undone."
             ),
@@ -784,7 +814,7 @@ impl PendingDelete {
 
     fn confirm_label(&self) -> &'static str {
         match self {
-            Self::Model { .. } | Self::Project { .. } => "Remove",
+            Self::Model { .. } | Self::Project { .. } | Self::CustomProvider { .. } => "Remove",
             Self::Space { .. } | Self::Session { .. } | Self::Bot { .. } | Self::Issue { .. } => {
                 "Delete"
             }
@@ -792,13 +822,28 @@ impl PendingDelete {
     }
 }
 
+struct CustomOpenAiEntry {
+    id: String,
+    provider: Arc<OpenAiCompatibleProvider>,
+    name_input: Entity<InputState>,
+    base_url_input: Entity<InputState>,
+    api_key_input: Entity<InputState>,
+    model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    discovered_models: Vec<String>,
+    discovery_started: bool,
+    test_status: Option<(String, bool)>,
+    _model_sub: Subscription,
+}
+
 pub struct JarvisApp {
     agent: Arc<Agent>,
     store: Arc<SessionStore>,
     data_dir: PathBuf,
     runtime: Arc<tokio::runtime::Runtime>,
+    providers: Arc<ProviderRegistry>,
     vertex_provider: Arc<VertexProvider>,
     openai_provider: Arc<OpenAiCompatibleProvider>,
+    custom_openai: Vec<CustomOpenAiEntry>,
     anthropic_provider: Arc<AnthropicProvider>,
 
     // Navigation & Appearance
@@ -897,6 +942,8 @@ pub struct JarvisApp {
     classifier_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     vertex_discovered_models: Vec<String>,
     vertex_discovery_started: bool,
+    openai_discovered_models: Vec<String>,
+    openai_discovery_started: bool,
 
     // Settings page controls (narrow Select dropdowns instead of redundant Add Model inputs)
     theme_select: Entity<SelectState<Vec<ThemeOption>>>,
@@ -910,6 +957,7 @@ pub struct JarvisApp {
 
     openai_base_url_input: Entity<InputState>,
     openai_api_key_input: Entity<InputState>,
+    openai_test_status: Option<(String, bool)>,
 
     anthropic_base_url_input: Entity<InputState>,
     anthropic_api_key_input: Entity<InputState>,
@@ -1001,8 +1049,10 @@ impl JarvisApp {
         store: Arc<SessionStore>,
         data_dir: PathBuf,
         runtime: Arc<tokio::runtime::Runtime>,
+        providers: Arc<ProviderRegistry>,
         vertex_provider: Arc<VertexProvider>,
         openai_provider: Arc<OpenAiCompatibleProvider>,
+        custom_openai_providers: Vec<Arc<OpenAiCompatibleProvider>>,
         anthropic_provider: Arc<AnthropicProvider>,
         state_changes_tx: tokio::sync::broadcast::Sender<JarvisStateChange>,
         initial_theme: String,
@@ -1094,13 +1144,19 @@ impl JarvisApp {
                 .placeholder("Issue description, acceptance criteria, or notes…")
         });
 
+        let custom_openai: Vec<CustomOpenAiEntry> = custom_openai_providers
+            .into_iter()
+            .map(|p| Self::build_custom_openai_entry(p, window, cx))
+            .collect();
+
         // Build provider catalog options (for Settings) vs curated Candidate Models (for Sessions)
         let v_catalog = Self::build_vertex_options(&vertex_provider, &[]);
-        let oa_catalog = Self::build_openai_options(&openai_provider);
+        let oa_catalog = Self::build_openai_options(&openai_provider, &[]);
         let an_catalog = Self::build_anthropic_options(&anthropic_provider);
         let candidate_models = Self::build_candidate_model_options(
             &vertex_provider,
             &openai_provider,
+            &custom_openai,
             &anthropic_provider,
         );
 
@@ -1548,6 +1604,7 @@ impl JarvisApp {
         let jarvis_candidate_models = Self::build_candidate_model_options(
             &vertex_provider,
             &openai_provider,
+            &custom_openai,
             &anthropic_provider,
         );
         let (jarvis_def_provider, jarvis_def_model) = jarvis_candidate_models
@@ -1684,8 +1741,10 @@ impl JarvisApp {
             store,
             data_dir,
             runtime,
+            providers,
             vertex_provider,
             openai_provider,
+            custom_openai,
             anthropic_provider,
             active_view: ActiveView::Chat,
             settings_tab: SettingsTab::Models,
@@ -1761,6 +1820,8 @@ impl JarvisApp {
             classifier_model_select,
             vertex_discovered_models: Vec::new(),
             vertex_discovery_started: false,
+            openai_discovered_models: Vec::new(),
+            openai_discovery_started: false,
             theme_select,
             vertex_model_select,
             openai_model_select,
@@ -1770,6 +1831,7 @@ impl JarvisApp {
             vertex_adc_test_status: None,
             openai_base_url_input,
             openai_api_key_input,
+            openai_test_status: None,
             anthropic_base_url_input,
             anthropic_api_key_input,
             new_space_input,
@@ -1806,6 +1868,8 @@ impl JarvisApp {
 
         app.sync_space_defaults_ui(window, cx);
         app.maybe_start_vertex_discovery(window, cx);
+        app.maybe_start_openai_discovery(window, cx);
+        app.maybe_start_custom_openai_discovery(window, cx);
         app
     }
 
@@ -1831,12 +1895,23 @@ impl JarvisApp {
             .collect()
     }
 
-    fn build_openai_options(openai_provider: &OpenAiCompatibleProvider) -> Vec<ModelOption> {
+    fn build_openai_options(
+        openai_provider: &OpenAiCompatibleProvider,
+        discovered: &[String],
+    ) -> Vec<ModelOption> {
         let mut names = openai_provider.current_config().models;
-        for preset in OPENAI_CATALOG {
-            let s = (*preset).to_string();
-            if !names.contains(&s) {
-                names.push(s);
+        if discovered.is_empty() {
+            for preset in OPENAI_CATALOG {
+                let s = (*preset).to_string();
+                if !names.contains(&s) {
+                    names.push(s);
+                }
+            }
+        } else {
+            for m in discovered {
+                if !names.contains(m) {
+                    names.push(m.clone());
+                }
             }
         }
         names
@@ -1859,10 +1934,96 @@ impl JarvisApp {
             .collect()
     }
 
+    fn build_custom_openai_options(
+        provider: &OpenAiCompatibleProvider,
+        discovered: &[String],
+    ) -> Vec<ModelOption> {
+        let cfg = provider.current_config();
+        let mut names = cfg.models;
+        for m in discovered {
+            if !names.contains(m) {
+                names.push(m.clone());
+            }
+        }
+        names
+            .into_iter()
+            .map(|m| ModelOption::new_with_label(cfg.id.clone(), &cfg.name, m))
+            .collect()
+    }
+
+    fn build_custom_openai_entry(
+        provider: Arc<OpenAiCompatibleProvider>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CustomOpenAiEntry {
+        let cfg = provider.current_config();
+        let id = cfg.id.clone();
+
+        let name_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Provider Name (e.g. Ollama, OpenRouter, oMLX)");
+            st.set_value(cfg.name.clone(), window, cx);
+            st
+        });
+        let base_url_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Base URL (e.g. http://localhost:11434/v1)");
+            st.set_value(cfg.base_url.clone(), window, cx);
+            st
+        });
+        let api_key_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("API Key (optional for local servers)")
+                .masked(true);
+            if let Some(k) = &cfg.api_key {
+                st.set_value(k.clone(), window, cx);
+            }
+            st
+        });
+
+        let catalog = Self::build_custom_openai_options(&provider, &[]);
+        let model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(catalog), None, window, cx).searchable(true)
+        });
+
+        let pid_for_sub = id.clone();
+        let model_sub = cx.subscribe_in(
+            &model_select,
+            window,
+            move |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
+                if let SelectEvent::Confirm(Some((_, mid))) = event {
+                    if let Some(entry) = this.custom_openai.iter().find(|e| e.id == pid_for_sub) {
+                        entry.provider.add_model(mid.clone());
+                    }
+                    this.persist_all_settings(cx);
+                    this.sync_model_select(window, cx);
+                }
+            },
+        );
+
+        CustomOpenAiEntry {
+            id,
+            provider,
+            name_input,
+            base_url_input,
+            api_key_input,
+            model_select,
+            discovered_models: Vec::new(),
+            discovery_started: false,
+            test_status: None,
+            _model_sub: model_sub,
+        }
+    }
+
+    fn is_custom_openai_config_ready(cfg: &OpenAiConfig) -> bool {
+        !cfg.base_url.trim().is_empty()
+    }
+
     /// Returns ONLY the specific candidate models added by the user across providers.
     fn build_candidate_model_options(
         vertex_provider: &VertexProvider,
         openai_provider: &OpenAiCompatibleProvider,
+        custom_openai: &[CustomOpenAiEntry],
         anthropic_provider: &AnthropicProvider,
     ) -> Vec<ModelOption> {
         let v_cfg = vertex_provider.current_config();
@@ -1882,7 +2043,12 @@ impl JarvisApp {
             .is_some_and(|k| !k.trim().is_empty())
             || (!an_cfg.base_url.trim().is_empty()
                 && an_cfg.base_url.trim().trim_end_matches('/') != "https://api.anthropic.com");
-        let any_ready = v_ready || oa_ready || an_ready;
+        let custom_cfgs: Vec<OpenAiConfig> = custom_openai
+            .iter()
+            .map(|e| e.provider.current_config())
+            .collect();
+        let any_custom_ready = custom_cfgs.iter().any(Self::is_custom_openai_config_ready);
+        let any_ready = v_ready || oa_ready || an_ready || any_custom_ready;
 
         let mut all = Vec::new();
         if !any_ready || v_ready {
@@ -1893,6 +2059,13 @@ impl JarvisApp {
         if !any_ready || oa_ready {
             for m in oa_cfg.models {
                 all.push(ModelOption::new("openai", m));
+            }
+        }
+        for cfg in custom_cfgs {
+            if !any_ready || Self::is_custom_openai_config_ready(&cfg) {
+                for m in cfg.models {
+                    all.push(ModelOption::new_with_label(cfg.id.clone(), &cfg.name, m));
+                }
             }
         }
         if !any_ready || an_ready {
@@ -1906,11 +2079,13 @@ impl JarvisApp {
     fn sync_model_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let v_catalog =
             Self::build_vertex_options(&self.vertex_provider, &self.vertex_discovered_models);
-        let oa_catalog = Self::build_openai_options(&self.openai_provider);
+        let oa_catalog =
+            Self::build_openai_options(&self.openai_provider, &self.openai_discovered_models);
         let an_catalog = Self::build_anthropic_options(&self.anthropic_provider);
         let candidate_models = Self::build_candidate_model_options(
             &self.vertex_provider,
             &self.openai_provider,
+            &self.custom_openai,
             &self.anthropic_provider,
         );
 
@@ -1951,6 +2126,13 @@ impl JarvisApp {
         self.openai_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(oa_catalog), window, cx);
         });
+        for entry in &self.custom_openai {
+            let custom_catalog =
+                Self::build_custom_openai_options(&entry.provider, &entry.discovered_models);
+            entry.model_select.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(custom_catalog), window, cx);
+            });
+        }
         self.anthropic_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(an_catalog), window, cx);
         });
@@ -1980,6 +2162,7 @@ impl JarvisApp {
         let candidates = Self::build_candidate_model_options(
             &self.vertex_provider,
             &self.openai_provider,
+            &self.custom_openai,
             &self.anthropic_provider,
         );
 
@@ -2056,6 +2239,7 @@ impl JarvisApp {
         let candidates = Self::build_candidate_model_options(
             &self.vertex_provider,
             &self.openai_provider,
+            &self.custom_openai,
             &self.anthropic_provider,
         );
 
@@ -2237,7 +2421,10 @@ impl JarvisApp {
             PendingDelete::Model {
                 provider_id,
                 model_id,
-            } => self.remove_candidate_model(provider_id, &model_id, window, cx),
+            } => self.remove_candidate_model(&provider_id, &model_id, window, cx),
+            PendingDelete::CustomProvider { provider_id, .. } => {
+                self.delete_custom_openai_provider(&provider_id, window, cx)
+            }
             PendingDelete::Space { space_id, .. } => self.delete_space(space_id, window, cx),
             PendingDelete::Project { project_id, .. } => {
                 self.delete_project(&project_id, window, cx)
@@ -2259,10 +2446,50 @@ impl JarvisApp {
             "vertex" => self.vertex_provider.remove_model(model_id),
             "openai" => self.openai_provider.remove_model(model_id),
             "anthropic" => self.anthropic_provider.remove_model(model_id),
-            _ => {}
+            other => {
+                if let Some(entry) = self.custom_openai.iter().find(|e| e.id == other) {
+                    entry.provider.remove_model(model_id);
+                }
+            }
         }
         self.persist_all_settings(cx);
         self.sync_model_select(window, cx);
+    }
+
+    fn add_custom_openai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut n = self.custom_openai.len() + 2;
+        let mut id = format!("openai-custom-{n}");
+        while self.custom_openai.iter().any(|e| e.id == id) {
+            n += 1;
+            id = format!("openai-custom-{n}");
+        }
+        let cfg = OpenAiConfig {
+            id: id.clone(),
+            name: format!("OpenAI Compatible {n}"),
+            base_url: String::new(),
+            api_key: None,
+            models: Vec::new(),
+        };
+        let provider = Arc::new(OpenAiCompatibleProvider::new(cfg));
+        self.providers.register(provider.clone());
+        let entry = Self::build_custom_openai_entry(provider, window, cx);
+        self.custom_openai.push(entry);
+        self.persist_all_settings(cx);
+        self.sync_model_select(window, cx);
+        cx.notify();
+    }
+
+    fn delete_custom_openai_provider(
+        &mut self,
+        provider_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.providers.unregister(provider_id);
+        self.custom_openai.retain(|e| e.id != provider_id);
+        self.persist_all_settings(cx);
+        self.sync_model_select(window, cx);
+        cx.notify();
     }
 
     fn maybe_start_vertex_discovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2293,6 +2520,77 @@ impl JarvisApp {
             }
         })
         .detach();
+    }
+
+    fn maybe_start_openai_discovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.openai_discovery_started || !self.is_openai_configured() {
+            return;
+        }
+        self.openai_discovery_started = true;
+
+        let (tx, mut rx) = futures_mpsc::unbounded::<Vec<String>>();
+        let provider = self.openai_provider.clone();
+        self.runtime.spawn(async move {
+            if let Ok(models) = provider.fetch_available_models().await {
+                if !models.is_empty() {
+                    let _ = tx.unbounded_send(models);
+                }
+            }
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(models) = rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.openai_discovered_models = models;
+                    app.sync_model_select(window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn maybe_start_custom_openai_discovery(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut to_fetch: Vec<(String, Arc<OpenAiCompatibleProvider>)> = Vec::new();
+        for entry in &mut self.custom_openai {
+            if entry.discovery_started {
+                continue;
+            }
+            let cfg = entry.provider.current_config();
+            if !Self::is_custom_openai_config_ready(&cfg) {
+                continue;
+            }
+            entry.discovery_started = true;
+            to_fetch.push((entry.id.clone(), entry.provider.clone()));
+        }
+
+        for (pid, provider) in to_fetch {
+            let (tx, mut rx) = futures_mpsc::unbounded::<Vec<String>>();
+            self.runtime.spawn(async move {
+                if let Ok(models) = provider.fetch_available_models().await {
+                    if !models.is_empty() {
+                        let _ = tx.unbounded_send(models);
+                    }
+                }
+            });
+
+            cx.spawn_in(window, async move |this, cx| {
+                if let Some(models) = rx.next().await {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        if let Some(entry) = app.custom_openai.iter_mut().find(|e| e.id == pid) {
+                            entry.discovered_models = models;
+                        }
+                        app.sync_model_select(window, cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn refresh_sessions(&mut self) {
@@ -2685,6 +2983,7 @@ impl JarvisApp {
         let candidates = Self::build_candidate_model_options(
             &self.vertex_provider,
             &self.openai_provider,
+            &self.custom_openai,
             &self.anthropic_provider,
         );
 
@@ -3192,6 +3491,20 @@ impl JarvisApp {
         oa_cfg.api_key = if oa_key.is_empty() { None } else { Some(oa_key) };
         self.openai_provider.set_config(oa_cfg.clone());
 
+        let mut custom_openai_cfgs = Vec::with_capacity(self.custom_openai.len());
+        for entry in &self.custom_openai {
+            let mut cfg = entry.provider.current_config();
+            let name = entry.name_input.read(cx).value().trim().to_string();
+            if !name.is_empty() {
+                cfg.name = name;
+            }
+            cfg.base_url = entry.base_url_input.read(cx).value().trim().to_string();
+            let key = entry.api_key_input.read(cx).value().trim().to_string();
+            cfg.api_key = if key.is_empty() { None } else { Some(key) };
+            entry.provider.set_config(cfg.clone());
+            custom_openai_cfgs.push(cfg);
+        }
+
         let mut an_cfg = self.anthropic_provider.current_config();
         let an_url = self
             .anthropic_base_url_input
@@ -3241,6 +3554,7 @@ impl JarvisApp {
             max_subagents_per_session: self.max_subagents_per_session,
             vertex: v_cfg,
             openai: oa_cfg,
+            custom_openai: custom_openai_cfgs,
             anthropic: an_cfg,
         };
         let _ = self
@@ -3285,6 +3599,170 @@ impl JarvisApp {
             if let Some(status) = rx.next().await {
                 let _ = this.update(cx, |app, cx| {
                     app.vertex_adc_test_status = Some(status);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn test_and_fetch_openai_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let base_url = self.openai_base_url_input.read(cx).value().trim().to_string();
+        let api_key_raw = self.openai_api_key_input.read(cx).value().trim().to_string();
+        let api_key = if api_key_raw.is_empty() {
+            None
+        } else {
+            Some(api_key_raw)
+        };
+
+        if base_url.is_empty() {
+            self.openai_test_status = Some(("Please enter a Base URL first.".to_string(), true));
+            cx.notify();
+            return;
+        }
+
+        self.openai_test_status = Some((
+            format!("Testing {}/models…", base_url.trim_end_matches('/')),
+            false,
+        ));
+        cx.notify();
+
+        let (tx, mut rx) = futures_mpsc::unbounded::<std::result::Result<Vec<String>, String>>();
+        let provider = self.openai_provider.clone();
+        self.runtime.spawn(async move {
+            let res = provider
+                .fetch_models_from(&base_url, api_key.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.unbounded_send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(res) = rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    match res {
+                        Ok(models) => {
+                            let count = models.len();
+                            app.openai_discovered_models = models.clone();
+                            app.openai_discovery_started = true;
+
+                            // If the configured session models are empty or still the untouched
+                            // hardcoded defaults that don't exist on this remote endpoint,
+                            // seed them from the fetched remote models.
+                            if !models.is_empty() {
+                                let current = app.openai_provider.current_config().models;
+                                let default_models =
+                                    jarvis_providers::OpenAiConfig::default().models;
+                                let is_stale_default = current.is_empty()
+                                    || (current == default_models
+                                        && !current.iter().any(|m| models.contains(m)));
+                                if is_stale_default {
+                                    let seeded: Vec<String> =
+                                        models.iter().take(3).cloned().collect();
+                                    app.openai_provider.replace_models(seeded);
+                                }
+                            }
+
+                            app.openai_test_status = Some((
+                                if count == 0 {
+                                    "Connected — endpoint returned 0 models".to_string()
+                                } else {
+                                    format!(
+                                        "Connected — fetched {count} model{} from remote",
+                                        if count == 1 { "" } else { "s" }
+                                    )
+                                },
+                                false,
+                            ));
+                            app.sync_model_select(window, cx);
+                        }
+                        Err(err) => {
+                            app.openai_test_status =
+                                Some((format!("Connection failed: {err}"), true));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn test_and_fetch_custom_openai_models(
+        &mut self,
+        provider_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.custom_openai.iter_mut().find(|e| e.id == provider_id) else {
+            return;
+        };
+        let base_url = entry.base_url_input.read(cx).value().trim().to_string();
+        let api_key_raw = entry.api_key_input.read(cx).value().trim().to_string();
+        let api_key = if api_key_raw.is_empty() {
+            None
+        } else {
+            Some(api_key_raw)
+        };
+
+        if base_url.is_empty() {
+            entry.test_status = Some(("Please enter a Base URL first.".to_string(), true));
+            cx.notify();
+            return;
+        }
+
+        entry.test_status = Some((
+            format!("Testing {}/models…", base_url.trim_end_matches('/')),
+            false,
+        ));
+        let provider = entry.provider.clone();
+        cx.notify();
+
+        let (tx, mut rx) = futures_mpsc::unbounded::<std::result::Result<Vec<String>, String>>();
+        self.runtime.spawn(async move {
+            let res = provider
+                .fetch_models_from(&base_url, api_key.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.unbounded_send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(res) = rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if let Some(entry) = app.custom_openai.iter_mut().find(|e| e.id == provider_id)
+                    {
+                        match res {
+                            Ok(models) => {
+                                let count = models.len();
+                                entry.discovered_models = models.clone();
+                                entry.discovery_started = true;
+                                if !models.is_empty()
+                                    && entry.provider.current_config().models.is_empty()
+                                {
+                                    let seeded: Vec<String> =
+                                        models.iter().take(3).cloned().collect();
+                                    entry.provider.replace_models(seeded);
+                                }
+                                entry.test_status = Some((
+                                    if count == 0 {
+                                        "Connected — endpoint returned 0 models".to_string()
+                                    } else {
+                                        format!(
+                                            "Connected — fetched {count} model{} from remote",
+                                            if count == 1 { "" } else { "s" }
+                                        )
+                                    },
+                                    false,
+                                ));
+                                app.sync_model_select(window, cx);
+                            }
+                            Err(err) => {
+                                entry.test_status =
+                                    Some((format!("Connection failed: {err}"), true));
+                            }
+                        }
+                    }
                     cx.notify();
                 });
             }
@@ -4870,6 +5348,8 @@ impl JarvisApp {
                                     ActiveView::Chat
                                 } else {
                                     this.maybe_start_vertex_discovery(window, cx);
+                                    this.maybe_start_openai_discovery(window, cx);
+                                    this.maybe_start_custom_openai_discovery(window, cx);
                                     this.refresh_projects();
                                     this.sync_space_select(window, cx);
                                     ActiveView::Settings
@@ -5150,7 +5630,8 @@ impl JarvisApp {
         let show_vertex = vertex_configured || self.revealed_providers.contains("vertex");
         let show_openai = openai_configured || self.revealed_providers.contains("openai");
         let show_anthropic = anthropic_configured || self.revealed_providers.contains("anthropic");
-        let any_shown = show_vertex || show_openai || show_anthropic;
+        let any_shown =
+            show_vertex || show_openai || show_anthropic || !self.custom_openai.is_empty();
 
         let hidden_providers: Vec<(&'static str, &'static str, &'static str)> = [
             (
@@ -5175,6 +5656,12 @@ impl JarvisApp {
         .into_iter()
         .filter_map(|(hidden, id, name, desc)| hidden.then_some((id, name, desc)))
         .collect();
+
+        let custom_openai_cards: Vec<_> = self
+            .custom_openai
+            .iter()
+            .map(|entry| self.render_custom_openai_settings(entry, cx).into_any_element())
+            .collect();
 
         div()
             .max_w(px(760.0))
@@ -5212,37 +5699,44 @@ impl JarvisApp {
             .when(show_openai, |el| {
                 el.child(self.render_openai_settings(openai_configured, cx))
             })
+            .children(custom_openai_cards)
             .when(show_anthropic, |el| {
                 el.child(self.render_anthropic_settings(anthropic_configured, cx))
             })
-            .when(!hidden_providers.is_empty(), |el| {
-                el.child(
-                    GroupBox::new()
-                        .outline()
-                        .title("Add Provider")
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .children(hidden_providers.into_iter().map(
-                                    |(id, name, desc)| {
-                                        Button::new(SharedString::from(format!(
-                                            "add-provider-{id}"
-                                        )))
+            .child(
+                GroupBox::new()
+                    .outline()
+                    .title("Add Provider")
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(hidden_providers.into_iter().map(|(id, name, desc)| {
+                                Button::new(SharedString::from(format!("add-provider-{id}")))
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(format!("{name} · {desc}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.revealed_providers.insert(id);
+                                        cx.notify();
+                                    }))
+                            }))
+                            .when(show_openai, |el| {
+                                el.child(
+                                    Button::new("add-custom-openai-provider-btn")
                                         .outline()
                                         .small()
                                         .icon(IconName::Plus)
-                                        .label(format!("{name} · {desc}"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.revealed_providers.insert(id);
-                                            cx.notify();
-                                        }))
-                                    },
-                                )),
-                        ),
-                )
-            })
+                                        .label("OpenAI Compatible · Add another endpoint")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_custom_openai_provider(window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
             .child(
                 GroupBox::new()
                     .outline()
@@ -5477,6 +5971,64 @@ impl JarvisApp {
                 )
                 .child(
                     div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(if self.openai_discovered_models.is_empty() {
+                                            "Verify endpoint & pull models from GET /models"
+                                                .to_string()
+                                        } else {
+                                            format!(
+                                                "{} remote model{} loaded from endpoint",
+                                                self.openai_discovered_models.len(),
+                                                if self.openai_discovered_models.len() == 1 {
+                                                    ""
+                                                } else {
+                                                    "s"
+                                                }
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new("test-openai-btn")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Test & Fetch Models")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.test_and_fetch_openai_models(window, cx);
+                                        })),
+                                ),
+                        )
+                        .when_some(self.openai_test_status.clone(), |el, (msg, is_err)| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_err {
+                                        gpui::Hsla::from(rgb(0xf85149))
+                                    } else {
+                                        gpui::Hsla::from(rgb(0x3fb950))
+                                    })
+                                    .child(msg),
+                            )
+                        }),
+                )
+                .child(
+                    div()
                         .pt_1()
                         .border_t_1()
                         .border_color(theme.border)
@@ -5507,6 +6059,270 @@ impl JarvisApp {
                         .child(self.render_candidate_model_chips(
                             "openai",
                             self.openai_provider.current_config().models,
+                            cx,
+                        )),
+                ),
+        )
+    }
+
+    fn render_custom_openai_settings(
+        &self,
+        entry: &CustomOpenAiEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let cfg = entry.provider.current_config();
+        let configured = Self::is_custom_openai_config_ready(&cfg);
+        let pid_test = entry.id.clone();
+        let pid_delete = entry.id.clone();
+        let display_name = {
+            let live = entry.name_input.read(cx).value().trim().to_string();
+            if live.is_empty() {
+                cfg.name.clone()
+            } else {
+                live
+            }
+        };
+        let name_for_delete = display_name.clone();
+
+        GroupBox::new().outline().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .bg(if configured {
+                                            gpui::Hsla::from(rgb(0x3fb950))
+                                        } else {
+                                            theme.muted_foreground.opacity(0.4)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(display_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Custom OpenAI-compatible endpoint"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(if configured {
+                                            gpui::Hsla::from(rgb(0x3fb950)).opacity(0.14)
+                                        } else {
+                                            theme.secondary
+                                        })
+                                        .text_xs()
+                                        .text_color(if configured {
+                                            gpui::Hsla::from(rgb(0x3fb950))
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(if configured {
+                                            "Configured"
+                                        } else {
+                                            "Not set up"
+                                        }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "remove-custom-provider-{}",
+                                        entry.id
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Remove")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_delete(
+                                            PendingDelete::CustomProvider {
+                                                provider_id: pid_delete.clone(),
+                                                provider_name: name_for_delete.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Provider Name"),
+                        )
+                        .child(Input::new(&entry.name_input).small()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Base URL"),
+                                )
+                                .child(Input::new(&entry.base_url_input).small()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("API Key"),
+                                )
+                                .child(Input::new(&entry.api_key_input).small().mask_toggle()),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(if entry.discovered_models.is_empty() {
+                                            "Verify endpoint & pull models from GET /models"
+                                                .to_string()
+                                        } else {
+                                            format!(
+                                                "{} remote model{} loaded from endpoint",
+                                                entry.discovered_models.len(),
+                                                if entry.discovered_models.len() == 1 {
+                                                    ""
+                                                } else {
+                                                    "s"
+                                                }
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "test-custom-openai-{}",
+                                        entry.id
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .label("Test & Fetch Models")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.test_and_fetch_custom_openai_models(
+                                            pid_test.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        )
+                        .when_some(entry.test_status.clone(), |el, (msg, is_err)| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_err {
+                                        gpui::Hsla::from(rgb(0xf85149))
+                                    } else {
+                                        gpui::Hsla::from(rgb(0x3fb950))
+                                    })
+                                    .child(msg),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("Session Models"),
+                                )
+                                .child(
+                                    div().w(px(280.0)).child(
+                                        Select::new(&entry.model_select)
+                                            .small()
+                                            .menu_width(px(280.0)),
+                                    ),
+                                ),
+                        )
+                        .child(self.render_candidate_model_chips(
+                            entry.id.clone(),
+                            cfg.models,
                             cx,
                         )),
                 ),
@@ -5609,10 +6425,11 @@ impl JarvisApp {
 
     fn render_candidate_model_chips(
         &self,
-        provider_id: &'static str,
+        provider_id: impl Into<String>,
         models: Vec<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let provider_id = provider_id.into();
         let theme = cx.theme();
         div()
             .flex()
@@ -5634,6 +6451,7 @@ impl JarvisApp {
                         .gap_1()
                         .children(models.into_iter().map(|m| {
                             let m_rm = m.clone();
+                            let pid_rm = provider_id.clone();
                             div()
                                 .px_2()
                                 .py_1()
@@ -5656,7 +6474,7 @@ impl JarvisApp {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.request_delete(
                                                 PendingDelete::Model {
-                                                    provider_id,
+                                                    provider_id: pid_rm.clone(),
                                                     model_id: m_rm.clone(),
                                                 },
                                                 window,

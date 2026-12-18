@@ -38,13 +38,25 @@ impl Default for OpenAiConfig {
 }
 
 pub struct OpenAiCompatibleProvider {
+    id: String,
+    name: String,
     config: RwLock<OpenAiConfig>,
     client: reqwest::Client,
 }
 
 impl OpenAiCompatibleProvider {
-    pub fn new(config: OpenAiConfig) -> Self {
+    pub fn new(mut config: OpenAiConfig) -> Self {
+        if config.id.trim().is_empty() {
+            config.id = "openai".to_string();
+        }
+        if config.name.trim().is_empty() {
+            config.name = "OpenAI Compatible".to_string();
+        }
+        let id = config.id.clone();
+        let name = config.name.clone();
         Self {
+            id,
+            name,
             config: RwLock::new(config),
             client: reqwest::Client::new(),
         }
@@ -85,17 +97,72 @@ impl OpenAiCompatibleProvider {
         let mut guard = self.config.write().expect("openai config lock poisoned");
         guard.models.retain(|m| m != model_id);
     }
+
+    pub fn replace_models(&self, models: Vec<String>) {
+        let mut guard = self.config.write().expect("openai config lock poisoned");
+        guard.models = models;
+    }
+
+    /// Queries the provider's configured `GET {base_url}/models` endpoint to discover available models.
+    pub async fn fetch_available_models(&self) -> Result<Vec<String>> {
+        let cfg = self.current_config();
+        self.fetch_models_from(&cfg.base_url, cfg.api_key.as_deref())
+            .await
+    }
+
+    /// Queries `GET {base_url}/models` with an optional bearer API key to verify connectivity
+    /// and fetch available remote model IDs.
+    pub async fn fetch_models_from(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(AgentError::Provider("Base URL is empty.".to_string()));
+        }
+
+        let url = format!("{base}/models");
+        let mut req = self
+            .client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(15));
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AgentError::Provider(format!("Request to {url} failed: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let detail = extract_error_detail(&text);
+            return Err(AgentError::Provider(if detail.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {detail}")
+            }));
+        }
+
+        let body: Value = resp.json().await.map_err(|e| {
+            AgentError::Provider(format!("Invalid JSON from {url}: {e}"))
+        })?;
+
+        Ok(parse_openai_models_response(&body))
+    }
 }
 
 #[async_trait]
 impl ModelProvider for OpenAiCompatibleProvider {
     fn id(&self) -> &str {
-        // Static or known ID; for dynamic custom providers, see `CustomOpenAiProvider`.
-        "openai"
+        &self.id
     }
 
     fn name(&self) -> &str {
-        "OpenAI Compatible"
+        &self.name
     }
 
     fn models(&self) -> Vec<ModelInfo> {
@@ -396,5 +463,116 @@ fn encode_message(msg: &Message) -> Vec<Value> {
             }
             out
         }
+    }
+}
+
+fn extract_error_detail(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(|v| v.as_str())
+        {
+            return truncate_detail(msg, 240);
+        }
+        if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
+            return truncate_detail(msg, 240);
+        }
+    }
+    truncate_detail(trimmed, 240)
+}
+
+fn truncate_detail(s: &str, max_chars: usize) -> String {
+    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Parses model IDs from OpenAI-compatible `/models` JSON payloads.
+/// Supports standard `{ "data": [{ "id": "..." }] }`, `{ "models": [...] }`, and bare arrays.
+pub fn parse_openai_models_response(body: &Value) -> Vec<String> {
+    let items = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| body.get("models").and_then(|v| v.as_array()))
+        .or_else(|| body.as_array());
+
+    let Some(items) = items else {
+        return Vec::new();
+    };
+
+    let mut models = Vec::new();
+    for item in items {
+        let id = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(|v| v.as_str()))
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(id) = id {
+            let owned = id.to_string();
+            if !models.contains(&owned) {
+                models.push(owned);
+            }
+        }
+    }
+    models.sort();
+    models
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_openai_data_models() {
+        let body = json!({
+            "object": "list",
+            "data": [
+                { "id": "qwen2.5-coder:32b", "object": "model" },
+                { "id": "llama3.3", "object": "model" },
+                { "id": "qwen2.5-coder:32b", "object": "model" }
+            ]
+        });
+        assert_eq!(
+            parse_openai_models_response(&body),
+            vec!["llama3.3".to_string(), "qwen2.5-coder:32b".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_fallback_models_field_and_bare_array() {
+        let models_obj = json!({
+            "models": [
+                { "name": "deepseek-r1" },
+                { "id": "mistral-small" }
+            ]
+        });
+        assert_eq!(
+            parse_openai_models_response(&models_obj),
+            vec!["deepseek-r1".to_string(), "mistral-small".to_string()]
+        );
+
+        let bare = json!(["model-b", "model-a"]);
+        assert_eq!(
+            parse_openai_models_response(&bare),
+            vec!["model-a".to_string(), "model-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn extracts_json_error_message() {
+        let err = r#"{"error":{"message":"Invalid API key provided","type":"invalid_request_error"}}"#;
+        assert_eq!(extract_error_detail(err), "Invalid API key provided");
     }
 }

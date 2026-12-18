@@ -40,6 +40,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub openai: OpenAiConfig,
     #[serde(default)]
+    pub custom_openai: Vec<OpenAiConfig>,
+    #[serde(default)]
     pub anthropic: AnthropicConfig,
 }
 
@@ -55,6 +57,7 @@ impl Default for AppSettings {
             max_subagents_per_session: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
             vertex: VertexConfig::default(),
             openai: OpenAiConfig::default(),
+            custom_openai: Vec::new(),
             anthropic: AnthropicConfig::default(),
         }
     }
@@ -135,6 +138,33 @@ mod tests {
         let loaded = AppSettings::load(&dir);
         assert_eq!(loaded.archive_retention_days, 14);
         assert_eq!(loaded.max_subagents_per_session, 6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trips_custom_openai_providers() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-settings-custom-openai-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut settings = AppSettings::default();
+        settings.custom_openai.push(OpenAiConfig {
+            id: "openai-ollama".to_string(),
+            name: "Ollama".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            api_key: None,
+            models: vec!["qwen2.5-coder:32b".to_string()],
+        });
+        settings.save(&dir).expect("save settings");
+
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(loaded.custom_openai.len(), 1);
+        assert_eq!(loaded.custom_openai[0].id, "openai-ollama");
+        assert_eq!(loaded.custom_openai[0].name, "Ollama");
+        assert_eq!(loaded.custom_openai[0].models, vec!["qwen2.5-coder:32b"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

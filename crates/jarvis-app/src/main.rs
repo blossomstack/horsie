@@ -95,10 +95,18 @@ fn main() {
     let vertex_provider = Arc::new(VertexProvider::new(app_settings.vertex));
     let openai_provider = Arc::new(OpenAiCompatibleProvider::new(app_settings.openai));
     let anthropic_provider = Arc::new(AnthropicProvider::new(app_settings.anthropic));
+    let custom_openai_providers: Vec<Arc<OpenAiCompatibleProvider>> = app_settings
+        .custom_openai
+        .into_iter()
+        .map(|cfg| Arc::new(OpenAiCompatibleProvider::new(cfg)))
+        .collect();
 
     providers.register(vertex_provider.clone());
     providers.register(openai_provider.clone());
     providers.register(anthropic_provider.clone());
+    for custom in &custom_openai_providers {
+        providers.register(custom.clone());
+    }
 
     let (state_changes_tx, _) = tokio::sync::broadcast::channel::<JarvisStateChange>(64);
     let admin_ctx = JarvisAdminContext::new(
@@ -110,7 +118,7 @@ fn main() {
         state_changes_tx.clone(),
     );
 
-    let extensions = ExtensionHost::new(tools, providers);
+    let extensions = ExtensionHost::new(tools, providers.clone());
     extensions
         .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
         .expect("failed to register SessionStoreExtension");
@@ -152,6 +160,8 @@ fn main() {
         let vertex_provider = vertex_provider.clone();
         let openai_provider = openai_provider.clone();
         let anthropic_provider = anthropic_provider.clone();
+        let providers = providers.clone();
+        let custom_openai_providers = custom_openai_providers.clone();
         let initial_theme = initial_theme.clone();
         let initial_classifier = initial_classifier.clone();
         let initial_space_id = initial_space_id.clone();
@@ -174,8 +184,10 @@ fn main() {
                         store,
                         data_dir,
                         runtime,
+                        providers,
                         vertex_provider,
                         openai_provider,
+                        custom_openai_providers,
                         anthropic_provider,
                         state_changes_tx,
                         initial_theme,
