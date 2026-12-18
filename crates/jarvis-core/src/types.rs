@@ -124,6 +124,19 @@ impl Default for ClassifierConfig {
     }
 }
 
+impl ClassifierConfig {
+    /// Returns `true` when an explicit classifier provider and model are configured.
+    pub fn is_configured(&self) -> bool {
+        self.provider_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .model_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyDecisionSource {
@@ -673,6 +686,8 @@ pub struct IssueMeta {
     pub status: IssueStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_paths: Vec<PathBuf>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

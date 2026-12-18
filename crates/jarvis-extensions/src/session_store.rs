@@ -16,6 +16,7 @@ pub const DEFAULT_SPACE_ID: &str = "default";
 pub const ROOT_SPACE_ID: &str = "__jarvis_root__";
 pub const BUILTIN_JARVIS_BOT_ID: &str = "jarvis-root-bot";
 pub const BUILTIN_JARVIS_SESSION_ID: &str = "bot-jarvis-root-bot";
+pub const SPACE_MEMORY_INDEX_FILENAME: &str = "index.md";
 
 /// Stores spaces, projects, and session index/metadata in SQLite,
 /// and session history in per-session `.jsonl` files.
@@ -23,6 +24,7 @@ pub struct SessionStore {
     db: Mutex<Connection>,
     sessions_dir: PathBuf,
     bots_dir: PathBuf,
+    spaces_dir: PathBuf,
 }
 
 impl SessionStore {
@@ -30,8 +32,10 @@ impl SessionStore {
         let data_dir = data_dir.as_ref();
         let sessions_dir = data_dir.join("sessions");
         let bots_dir = data_dir.join("bots");
+        let spaces_dir = data_dir.join("spaces");
         std::fs::create_dir_all(&sessions_dir)?;
         std::fs::create_dir_all(&bots_dir)?;
+        std::fs::create_dir_all(&spaces_dir)?;
 
         let db_path = data_dir.join("jarvis.db");
         let conn = Connection::open(&db_path)
@@ -105,6 +109,7 @@ impl SessionStore {
                 description TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'todo',
                 assigned_bot_id TEXT,
+                image_paths TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -149,6 +154,10 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN parent_tool_call_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE issues ADD COLUMN image_paths TEXT NOT NULL DEFAULT '[]'",
             [],
         );
         let _ = conn.execute(
@@ -199,11 +208,21 @@ impl SessionStore {
             .map_err(|e| AgentError::Storage(format!("failed to create default space: {e}")))?;
         }
 
-        Ok(Arc::new(Self {
+        let store = Arc::new(Self {
             db: Mutex::new(conn),
             sessions_dir,
             bots_dir,
-        }))
+            spaces_dir,
+        });
+
+        // Ensure every visible space has its local memory directory and root index.md initialized
+        if let Ok(spaces) = store.list_spaces() {
+            for space in spaces {
+                let _ = store.ensure_space_memory(&space.id, &space.name);
+            }
+        }
+
+        Ok(store)
     }
 
     pub fn default_data_dir() -> PathBuf {
@@ -262,12 +281,15 @@ impl SessionStore {
         }
         let id = new_id();
         let now = Utc::now();
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "INSERT INTO spaces (id, name, created_at) VALUES (?1, ?2, ?3)",
-            params![id, name, now.to_rfc3339()],
-        )
-        .map_err(|e| AgentError::Storage(format!("failed to create space: {e}")))?;
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "INSERT INTO spaces (id, name, created_at) VALUES (?1, ?2, ?3)",
+                params![id, name, now.to_rfc3339()],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create space: {e}")))?;
+        }
+        self.ensure_space_memory(&id, &name)?;
         Ok(SpaceMeta {
             id,
             name,
@@ -433,7 +455,70 @@ impl SessionStore {
                 let _ = std::fs::remove_dir_all(&b.bot_dir);
             }
         }
+        let space_dir = self.space_dir(space_id);
+        if space_dir.exists() {
+            let _ = std::fs::remove_dir_all(&space_dir);
+        }
         Ok(())
+    }
+
+    // ---- Space Memory ----
+
+    /// Returns `<jarvis_dir>/spaces/<space_id>`.
+    pub fn space_dir(&self, space_id: &str) -> PathBuf {
+        self.spaces_dir.join(space_id)
+    }
+
+    /// Returns `<jarvis_dir>/spaces/<space_id>/memory`.
+    pub fn space_memory_dir(&self, space_id: &str) -> PathBuf {
+        self.space_dir(space_id).join("memory")
+    }
+
+    /// Returns `<jarvis_dir>/spaces/<space_id>/memory/index.md`.
+    pub fn space_memory_index_path(&self, space_id: &str) -> PathBuf {
+        self.space_memory_dir(space_id)
+            .join(SPACE_MEMORY_INDEX_FILENAME)
+    }
+
+    /// Ensures `<jarvis_dir>/spaces/<space_id>/memory/` and its root `index.md` exist,
+    /// returning the path to the root `index.md`.
+    pub fn ensure_space_memory(&self, space_id: &str, space_name: &str) -> Result<PathBuf> {
+        let memory_dir = self.space_memory_dir(space_id);
+        std::fs::create_dir_all(&memory_dir)?;
+        let index_path = memory_dir.join(SPACE_MEMORY_INDEX_FILENAME);
+        if !index_path.exists() {
+            let initial = format!(
+                "# Space Memory Index — {space_name}\n\n\
+                 Root memory index for space `{space_name}`.\n\
+                 List each memory markdown file (or sub-folder `index.md` for hierarchical topics) with its relative path and a concise summary.\n\n\
+                 ## Entries\n\n\
+                 <!--\n\
+                 Example entries:\n\
+                 - [preferences.md](preferences.md) — User preferences, conventions, and recurring workflow rules.\n\
+                 - [projects/index.md](projects/index.md) — Sub-index for project-specific notes and architecture decisions.\n\
+                 -->\n"
+            );
+            std::fs::write(&index_path, initial)?;
+        }
+        Ok(index_path)
+    }
+
+    /// Reads the root memory index (`index.md`) for `space_id`, returning an empty string if missing.
+    pub fn read_space_memory_index(&self, space_id: &str) -> String {
+        std::fs::read_to_string(self.space_memory_index_path(space_id)).unwrap_or_default()
+    }
+
+    /// Recursively lists all `.md` files under `<jarvis_dir>/spaces/<space_id>/memory/`
+    /// as relative paths from the memory directory, sorted lexicographically.
+    pub fn list_space_memory_files(&self, space_id: &str) -> Result<Vec<PathBuf>> {
+        let root = self.space_memory_dir(space_id);
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut files = Vec::new();
+        collect_markdown_files(&root, &root, &mut files)?;
+        files.sort();
+        Ok(files)
     }
 
     // ---- Projects (decoupled from sessions) ----
@@ -889,17 +974,7 @@ impl SessionStore {
         let new_count = meta.message_count + 1;
 
         let new_title = if meta.title == "New Session" && message.role == Role::User {
-            let text = message.plain_text();
-            let first_line = text.lines().next().unwrap_or("").trim();
-            if first_line.is_empty() {
-                meta.title.clone()
-            } else {
-                let mut t: String = first_line.chars().take(42).collect();
-                if first_line.chars().count() > 42 {
-                    t.push('…');
-                }
-                t
-            }
+            Self::default_title_from_text(&message.plain_text()).unwrap_or_else(|| meta.title.clone())
         } else {
             meta.title.clone()
         };
@@ -1072,6 +1147,46 @@ impl SessionStore {
         Ok(notices)
     }
 
+    pub fn default_title_from_text(text: &str) -> Option<String> {
+        let first_line = text.lines().next().unwrap_or("").trim();
+        if first_line.is_empty() {
+            return None;
+        }
+        let mut t: String = first_line.chars().take(42).collect();
+        if first_line.chars().count() > 42 {
+            t.push('…');
+        }
+        Some(t)
+    }
+
+    pub fn update_session_title(&self, session_id: &str, title: &str) -> Result<()> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let Some(meta) = self.get_session(session_id)? else {
+            return Ok(());
+        };
+        let now = Utc::now();
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![trimmed, now.to_rfc3339(), session_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        drop(conn);
+        self.append_entry(
+            &meta.jsonl_path,
+            &SessionEntry::MetaUpdated {
+                title: Some(trimmed.to_string()),
+                provider_id: None,
+                model_id: None,
+                updated_at: now,
+            },
+        )
+    }
+
     pub fn update_session_model(
         &self,
         session_id: &str,
@@ -1099,6 +1214,27 @@ impl SessionStore {
                 updated_at: now,
             },
         )
+    }
+
+    pub fn update_session_project(
+        &self,
+        session_id: &str,
+        project_id: Option<&str>,
+        working_dir: &Path,
+    ) -> Result<()> {
+        let now = Utc::now();
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE sessions SET project_id = ?1, working_dir = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                project_id,
+                working_dir.to_string_lossy().as_ref(),
+                now.to_rfc3339(),
+                session_id,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     /// Soft-delete a session by marking it as archived. The SQLite row and JSONL file remain
@@ -2095,8 +2231,11 @@ impl SessionStore {
 
     fn row_to_issue_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueMeta> {
         let status_str: String = row.get(4)?;
-        let created_str: String = row.get(6)?;
-        let updated_str: String = row.get(7)?;
+        let image_paths_json: String = row.get(6)?;
+        let image_paths: Vec<PathBuf> =
+            serde_json::from_str(&image_paths_json).unwrap_or_default();
+        let created_str: String = row.get(7)?;
+        let updated_str: String = row.get(8)?;
         Ok(IssueMeta {
             id: row.get(0)?,
             space_id: row.get(1)?,
@@ -2104,6 +2243,7 @@ impl SessionStore {
             description: row.get(3)?,
             status: IssueStatus::from_str_lossy(&status_str),
             assigned_bot_id: row.get(5)?,
+            image_paths,
             created_at: DateTime::parse_from_rfc3339(&created_str)
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
@@ -2117,7 +2257,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, title, description, status, assigned_bot_id, created_at, updated_at
+                "SELECT id, space_id, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
                  FROM issues
                  WHERE space_id = ?1
                  ORDER BY updated_at DESC",
@@ -2141,6 +2281,18 @@ impl SessionStore {
         status: IssueStatus,
         assigned_bot_id: Option<String>,
     ) -> Result<IssueMeta> {
+        self.create_issue_with_images(space_id, title, description, status, assigned_bot_id, vec![])
+    }
+
+    pub fn create_issue_with_images(
+        &self,
+        space_id: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        status: IssueStatus,
+        assigned_bot_id: Option<String>,
+        image_paths: Vec<PathBuf>,
+    ) -> Result<IssueMeta> {
         let id = new_id();
         let space_id = space_id.into();
         let title = {
@@ -2153,6 +2305,8 @@ impl SessionStore {
         };
         let description = description.into();
         let now = Utc::now();
+        let image_paths_json =
+            serde_json::to_string(&image_paths).unwrap_or_else(|_| "[]".to_string());
         let meta = IssueMeta {
             id: id.clone(),
             space_id: space_id.clone(),
@@ -2160,13 +2314,14 @@ impl SessionStore {
             description: description.clone(),
             status,
             assigned_bot_id: assigned_bot_id.clone(),
+            image_paths,
             created_at: now,
             updated_at: now,
         };
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT INTO issues (id, space_id, title, description, status, assigned_bot_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO issues (id, space_id, title, description, status, assigned_bot_id, image_paths, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 meta.id,
                 meta.space_id,
@@ -2174,6 +2329,7 @@ impl SessionStore {
                 meta.description,
                 meta.status.as_str(),
                 meta.assigned_bot_id,
+                image_paths_json,
                 meta.created_at.to_rfc3339(),
                 meta.updated_at.to_rfc3339(),
             ],
@@ -2184,16 +2340,19 @@ impl SessionStore {
 
     pub fn update_issue(&self, issue: &IssueMeta) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let image_paths_json =
+            serde_json::to_string(&issue.image_paths).unwrap_or_else(|_| "[]".to_string());
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
             "UPDATE issues
-             SET title = ?1, description = ?2, status = ?3, assigned_bot_id = ?4, updated_at = ?5
-             WHERE id = ?6",
+             SET title = ?1, description = ?2, status = ?3, assigned_bot_id = ?4, image_paths = ?5, updated_at = ?6
+             WHERE id = ?7",
             params![
                 issue.title,
                 issue.description,
                 issue.status.as_str(),
                 issue.assigned_bot_id,
+                image_paths_json,
                 now,
                 issue.id,
             ],
@@ -2232,6 +2391,29 @@ impl SessionStore {
         writeln!(file, "{line}")?;
         Ok(())
     }
+}
+
+fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_markdown_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            let is_md = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false);
+            if is_md {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 struct SessionPersistenceHook {
@@ -2301,5 +2483,84 @@ impl Extension for SessionStoreExtension {
             store: self.store.clone(),
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn update_session_project_persists_project_and_working_dir() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jarvis-store-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = SessionStore::open(&dir).unwrap();
+        let proj_a = store
+            .create_project(Some("Alpha".into()), dir.join("alpha"))
+            .unwrap();
+        let proj_b = store
+            .create_project(Some("Beta".into()), dir.join("beta"))
+            .unwrap();
+
+        let session = store
+            .create_session_in_space(
+                DEFAULT_SPACE_ID,
+                Some(proj_a.id.clone()),
+                None,
+                "vertex",
+                "gemini-2.5-pro",
+                proj_a.path.clone(),
+            )
+            .unwrap();
+        assert_eq!(session.project_id.as_deref(), Some(proj_a.id.as_str()));
+        assert_eq!(session.working_dir, proj_a.path);
+
+        store
+            .update_session_project(&session.id, Some(&proj_b.id), &proj_b.path)
+            .unwrap();
+
+        let updated = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(updated.project_id.as_deref(), Some(proj_b.id.as_str()));
+        assert_eq!(updated.working_dir, proj_b.path);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_session_title_persists_new_title() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jarvis-store-title-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = SessionStore::open(&dir).unwrap();
+        let session = store
+            .create_session_in_space(
+                DEFAULT_SPACE_ID,
+                None,
+                None,
+                "vertex",
+                "gemini-2.5-pro",
+                dir.clone(),
+            )
+            .unwrap();
+        assert_eq!(session.title, "New Session");
+
+        store
+            .update_session_title(&session.id, "Fix classifier title timeout")
+            .unwrap();
+
+        let updated = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(updated.title, "Fix classifier title timeout");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

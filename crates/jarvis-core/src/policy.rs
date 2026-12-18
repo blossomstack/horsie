@@ -109,6 +109,11 @@ fn evaluate_file_mutation(call: &ToolCall, working_dir: &Path) -> RuleOutcome {
             "File {} inside workspace auto-approved",
             call.name
         ))
+    } else if is_within_jarvis_space_memory(&resolved) {
+        RuleOutcome::Allow(format!(
+            "File {} inside Jarvis space memory auto-approved",
+            call.name
+        ))
     } else {
         RuleOutcome::AskUser(format!(
             "File {} targets path outside workspace: {}",
@@ -345,6 +350,32 @@ pub fn is_within_workspace(resolved_path: &Path, working_dir: &Path) -> bool {
     resolved_path.starts_with(&ws)
 }
 
+/// Returns `true` if `resolved_path` points to a `.md` file inside
+/// `~/.jarvis/spaces/<space_id>/memory/...`.
+pub fn is_within_jarvis_space_memory(resolved_path: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return false;
+    };
+    let spaces_root = canonicalize_best_effort(&PathBuf::from(home).join(".jarvis").join("spaces"));
+    let Ok(rel) = resolved_path.strip_prefix(&spaces_root) else {
+        return false;
+    };
+    let comps: Vec<_> = rel.components().collect();
+    // Expect: [<space_id>, "memory", <file_or_subdir>, ...]
+    if comps.len() < 3 {
+        return false;
+    }
+    let valid_space_id = matches!(comps[0], Component::Normal(s) if !s.is_empty());
+    let is_memory_dir = matches!(comps[1], Component::Normal(s) if s == "memory");
+    let all_normal = comps[2..].iter().all(|c| matches!(c, Component::Normal(_)));
+    let is_md = resolved_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("md"))
+        .unwrap_or(false);
+    valid_space_id && is_memory_dir && all_normal && is_md
+}
+
 /// Identifies sensitive credential, system, shell-startup, and git-hook paths.
 pub fn is_sensitive_secret_path(resolved_path: &Path) -> bool {
     let s = resolved_path.to_string_lossy().to_ascii_lowercase();
@@ -508,6 +539,59 @@ mod tests {
         assert!(matches!(
             evaluate_deterministic(PermissionMode::Auto, &force_push, ToolRisk::HighRisk, &ws),
             RuleOutcome::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn auto_mode_allows_space_memory_markdown_writes_and_blocks_escapes() {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return;
+        };
+        let ws = std::env::temp_dir().join("jarvis-policy-space-mem-test");
+        let _ = std::fs::create_dir_all(&ws);
+        let mem_base = PathBuf::from(&home)
+            .join(".jarvis")
+            .join("spaces")
+            .join("space-123")
+            .join("memory");
+
+        let index_write = make_call(
+            "write",
+            json!({"path": mem_base.join("index.md").to_string_lossy(), "content": "# Index"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &index_write, ToolRisk::Mutating, &ws),
+            RuleOutcome::Allow(_)
+        ));
+
+        let nested_edit = make_call(
+            "edit",
+            json!({"path": mem_base.join("architecture/storage.md").to_string_lossy(), "old_text": "a", "new_text": "b"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &nested_edit, ToolRisk::Mutating, &ws),
+            RuleOutcome::Allow(_)
+        ));
+
+        // Non-markdown file inside memory dir still requires approval
+        let non_md = make_call(
+            "write",
+            json!({"path": mem_base.join("script.sh").to_string_lossy(), "content": "echo hi"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &non_md, ToolRisk::Mutating, &ws),
+            RuleOutcome::AskUser(_)
+        ));
+
+        // Traversal out of memory dir into ~/.jarvis/jarvis.db requires approval
+        let escape = make_call(
+            "write",
+            json!({"path": mem_base.join("../../../jarvis.db").to_string_lossy(), "content": "bad"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &escape, ToolRisk::Mutating, &ws),
+            RuleOutcome::AskUser(_)
         ));
     }
 }

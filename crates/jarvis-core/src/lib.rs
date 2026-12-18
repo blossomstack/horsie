@@ -8,6 +8,7 @@ pub mod policy;
 pub mod provider;
 pub mod question;
 pub mod subagent;
+pub mod title;
 pub mod tool;
 pub mod types;
 
@@ -27,6 +28,7 @@ pub use subagent::{
     DEFAULT_MAX_SUBAGENTS_PER_SESSION, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT,
     SUBAGENT_TOOL_NAME, SubagentExecutor, SubagentOutcome, SubagentRequest, SubagentTracker,
 };
+pub use title::{TitleKind, generate_title, sanitize_generated_title};
 pub use tool::{Tool, ToolContext, ToolDefinition, ToolRegistry, ToolRisk};
 pub use types::{
     ApprovalDecision, ApprovalRequest, BotMeta, ClassifierConfig, ContentBlock, FileAttachment,

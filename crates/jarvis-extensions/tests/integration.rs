@@ -1332,3 +1332,127 @@ fn test_session_list_sorted_by_created_at_desc() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
+    let dir = temp_dir("space_memory");
+    let store = SessionStore::open(&dir).unwrap();
+
+    // Default space should automatically get <data_dir>/spaces/default/memory/index.md
+    let default_index = store.space_memory_index_path("default");
+    assert_eq!(
+        default_index,
+        dir.join("spaces").join("default").join("memory").join("index.md")
+    );
+    assert!(default_index.is_file());
+
+    // Creating a new space initializes <data_dir>/spaces/<uuid>/memory/index.md
+    let work = store.create_space("Work").unwrap();
+    let work_mem_dir = store.space_memory_dir(&work.id);
+    let work_index = store.space_memory_index_path(&work.id);
+    assert_eq!(
+        work_index,
+        dir.join("spaces").join(&work.id).join("memory").join("index.md")
+    );
+    assert!(work_index.is_file());
+
+    // Write hierarchical memory files in Work space
+    std::fs::write(
+        &work_index,
+        "# Space Memory Index — Work\n\n\
+         - [preferences.md](preferences.md) — Engineering workflow preferences.\n\
+         - [architecture/index.md](architecture/index.md) — Architecture sub-index.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work_mem_dir.join("preferences.md"),
+        "Prefer small focused commits.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(work_mem_dir.join("architecture")).unwrap();
+    std::fs::write(
+        work_mem_dir.join("architecture").join("index.md"),
+        "# Architecture Index\n\n- [storage.md](storage.md) — SQLite + JSONL layout.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work_mem_dir.join("architecture").join("storage.md"),
+        "Sessions are indexed in SQLite and persisted in JSONL.\n",
+    )
+    .unwrap();
+
+    // Verify recursive markdown file listing
+    let listed = store.list_space_memory_files(&work.id).unwrap();
+    assert_eq!(
+        listed,
+        vec![
+            std::path::PathBuf::from("architecture/index.md"),
+            std::path::PathBuf::from("architecture/storage.md"),
+            std::path::PathBuf::from("index.md"),
+            std::path::PathBuf::from("preferences.md"),
+        ]
+    );
+
+    // Register ProjectContextExtension and verify system prompt injection for Work vs Default sessions
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+    let host = ExtensionHost::new(tools, providers);
+    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+        .unwrap();
+
+    let work_session = store
+        .create_session_in_space(&work.id, None, None, "demo", "jarvis-demo-v1", dir.clone())
+        .unwrap();
+    let default_session = store
+        .create_session_in_space("default", None, None, "demo", "jarvis-demo-v1", dir.clone())
+        .unwrap();
+
+    let mut work_req = ModelRequest {
+        model: "jarvis-demo-v1".to_string(),
+        system_prompt: Some("Base prompt.".to_string()),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_tokens: None,
+        temperature: None,
+        thinking_level: None,
+        provider_options: Default::default(),
+    };
+    for hook in host.hooks() {
+        hook.before_model_request(&work_session.id, &mut work_req)
+            .await
+            .unwrap();
+    }
+    let work_prompt = work_req.system_prompt.unwrap();
+    assert!(work_prompt.contains("<space_memory"));
+    assert!(work_prompt.contains(&work_index.display().to_string()));
+    assert!(work_prompt.contains(&work_mem_dir.display().to_string()));
+    assert!(work_prompt.contains("architecture/index.md"));
+    assert!(work_prompt.contains("Engineering workflow preferences."));
+    assert!(work_prompt.contains("How to use and maintain space memory:"));
+
+    // Default space session should receive Default's memory, not Work's memory
+    let mut default_req = ModelRequest {
+        model: "jarvis-demo-v1".to_string(),
+        system_prompt: Some("Base prompt.".to_string()),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_tokens: None,
+        temperature: None,
+        thinking_level: None,
+        provider_options: Default::default(),
+    };
+    for hook in host.hooks() {
+        hook.before_model_request(&default_session.id, &mut default_req)
+            .await
+            .unwrap();
+    }
+    let default_prompt = default_req.system_prompt.unwrap();
+    assert!(default_prompt.contains(&default_index.display().to_string()));
+    assert!(!default_prompt.contains("Engineering workflow preferences."));
+
+    // Deleting the Work space removes <data_dir>/spaces/<work.id>
+    store.delete_space(&work.id).unwrap();
+    assert!(!store.space_dir(&work.id).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

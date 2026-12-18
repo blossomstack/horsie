@@ -1,10 +1,11 @@
-use crate::SessionStore;
+use crate::{ROOT_SPACE_ID, SessionStore};
 use async_trait::async_trait;
 use jarvis_core::{Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const CANDIDATE_FILENAMES: &[&str] = &["AGENT.md", "AGENTS.md", "agent.md", "agents.md"];
+const MAX_INLINE_SPACE_INDEX_BYTES: usize = 16 * 1024;
 
 /// Discovers and reads project instruction files (`AGENT.md` / `AGENTS.md` / `agent.md`)
 /// in `working_dir` (and optional global `~/.jarvis/AGENT.md`).
@@ -50,6 +51,70 @@ fn find_first_in_dir(dir: &Path) -> Option<(PathBuf, String)> {
         }
     }
     None
+}
+
+fn build_space_memory_prompt(
+    space_id: &str,
+    space_name: &str,
+    memory_dir: &Path,
+    index_path: &Path,
+    index_content: &str,
+) -> String {
+    let trimmed = index_content.trim();
+    let (rendered_index, truncated_note) = if trimmed.len() > MAX_INLINE_SPACE_INDEX_BYTES {
+        (
+            truncate_utf8(trimmed, MAX_INLINE_SPACE_INDEX_BYTES),
+            format!(
+                "\n... [truncated; use `read` on `{}` to view the full root index]",
+                index_path.display()
+            ),
+        )
+    } else {
+        (trimmed, String::new())
+    };
+
+    format!(
+        "<space_memory space_id=\"{space_id}\" space_name=\"{space_name}\" memory_dir=\"{}\" index_path=\"{}\">\n\
+         This session belongs to space \"{space_name}\", which has persistent hierarchical markdown memory shared across sessions in this space.\n\
+         - Memory directory: `{}`\n\
+         - Root index file: `{}`\n\n\
+         How space memory is organized:\n\
+         - Memory files are Markdown (`.md`) files stored under the memory directory.\n\
+         - The root `index.md` lists relative paths to memory files (or sub-folder `index.md` files for hierarchical topics) along with concise summaries, e.g.:\n\
+           `- [preferences.md](preferences.md) — User preferences and recurring conventions.`\n\
+           `- [projects/index.md](projects/index.md) — Sub-index for project architecture notes.`\n\
+         - Sub-folder `index.md` files follow the same format, indexing files or deeper sub-folders relative to their own folder.\n\n\
+         How to use and maintain space memory:\n\
+         1. Consult the root index below first; use `read` to load relevant memory files or sub-indexes on demand when prior space context may help.\n\
+         2. When you learn durable, reusable space-level knowledge (user preferences, recurring conventions, key architectural decisions, or long-lived project/domain facts), write or update a focused `.md` file under `{}`.\n\
+         3. Do not store ephemeral task logs, transient debugging output, or easily re-derivable code details.\n\
+         4. Whenever you create, rename, reorganize, or delete a memory file or sub-folder, update its parent `index.md` (and the root `index.md` if needed) so every entry has an accurate relative path and concise summary.\n\
+         5. When a topic grows beyond a few notes, group it into a sub-folder with its own `index.md` and link that sub-index from the parent `index.md`.\n\
+         6. Keep entries concise and up to date—update or prune stale notes rather than duplicating information.\n\n\
+         <root_index path=\"{}\">\n\
+         {}{}\n\
+         </root_index>\n\
+         </space_memory>",
+        memory_dir.display(),
+        index_path.display(),
+        memory_dir.display(),
+        index_path.display(),
+        memory_dir.display(),
+        index_path.display(),
+        rendered_index,
+        truncated_note,
+    )
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 struct ProjectContextHook {
@@ -108,11 +173,34 @@ impl Hook for ProjectContextHook {
             }
         }
 
-        let working_dir = self
-            .store
-            .get_session(session_id)
-            .ok()
-            .flatten()
+        let session_meta = self.store.get_session(session_id).ok().flatten();
+
+        // Inject space-level hierarchical markdown memory instructions and root index
+        if let Some(ref session) = session_meta {
+            if session.space_id != ROOT_SPACE_ID {
+                if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
+                    if let Ok(index_path) =
+                        self.store.ensure_space_memory(&space.id, &space.name)
+                    {
+                        let memory_dir = self.store.space_memory_dir(&space.id);
+                        let index_content = self.store.read_space_memory_index(&space.id);
+                        let section = build_space_memory_prompt(
+                            &space.id,
+                            &space.name,
+                            &memory_dir,
+                            &index_path,
+                            &index_content,
+                        );
+                        if !prompt.is_empty() {
+                            prompt.push_str("\n\n");
+                        }
+                        prompt.push_str(&section);
+                    }
+                }
+            }
+        }
+
+        let working_dir = session_meta
             .map(|m| m.working_dir)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 

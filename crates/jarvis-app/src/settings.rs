@@ -53,7 +53,7 @@ impl Default for AppSettings {
         Self {
             theme: default_theme(),
             thinking_level: ThinkingLevel::Medium,
-            permission_mode: PermissionMode::Auto,
+            permission_mode: PermissionMode::Ask,
             classifier: ClassifierConfig::default(),
             last_space_id: None,
             archive_retention_days: DEFAULT_ARCHIVE_RETENTION_DAYS,

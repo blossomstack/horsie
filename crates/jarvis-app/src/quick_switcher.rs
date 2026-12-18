@@ -1,11 +1,14 @@
+use base64::Engine as _;
 use futures::channel::mpsc as futures_mpsc;
 use gpui::{
-    App, Context, Entity, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions,
-    div, img, prelude::*, px, rgb, rgba,
+    App, ClipboardEntry, Context, Entity, ImageFormat, KeyBinding, ScrollHandle, SharedString,
+    Subscription, Window, actions, div, img, prelude::*, px, rgb, rgba,
 };
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Paste};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
+use jarvis_core::ImageAttachment;
 use std::cmp::Reverse;
+use std::path::PathBuf;
 
 actions!(
     quick_switcher,
@@ -38,6 +41,7 @@ pub fn register_keybindings(cx: &mut App) {
 pub enum QuickSwitchKind {
     Space,
     Session,
+    Issue,
     Bot,
     Issues,
     Settings,
@@ -49,6 +53,7 @@ impl QuickSwitchKind {
         match self {
             Self::Space => "Space",
             Self::Session => "Session",
+            Self::Issue => "Issue",
             Self::Bot => "Bot",
             Self::Issues => "Issues",
             Self::Settings => "Settings",
@@ -60,10 +65,11 @@ impl QuickSwitchKind {
         match self {
             Self::Session => 0,
             Self::Space => 1,
-            Self::Bot => 2,
-            Self::Issues => 3,
-            Self::Settings => 4,
-            Self::Action => 5,
+            Self::Issue => 2,
+            Self::Bot => 3,
+            Self::Issues => 4,
+            Self::Settings => 5,
+            Self::Action => 6,
         }
     }
 }
@@ -79,12 +85,22 @@ pub enum QuickSettingsTab {
 pub enum QuickSwitchTarget {
     Space { space_id: String },
     Session { space_id: String, session_id: String },
+    Issue { space_id: String, issue_id: String },
     Bot { space_id: String, bot_id: String },
     Issues { space_id: String },
     Settings { tab: QuickSettingsTab },
     NewSession,
     NewBot,
-    CreateSessionInSpace { space_id: String, prompt: String },
+    CreateSessionInSpace {
+        space_id: String,
+        prompt: String,
+        images: Vec<ImageAttachment>,
+    },
+    CreateIssueInSpace {
+        space_id: String,
+        title: String,
+        images: Vec<ImageAttachment>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -116,11 +132,21 @@ impl QuickSwitchItem {
         let title = title.into();
         let subtitle = subtitle.into();
         let title_lower = title.to_lowercase();
+        let mut status_terms = Vec::new();
+        if is_running {
+            status_terms.push("running");
+        } else if matches!(kind, QuickSwitchKind::Session | QuickSwitchKind::Bot) {
+            status_terms.push("idle");
+        }
+        if is_active {
+            status_terms.push("active");
+        }
         let combined_lower = format!(
-            "{} {} {}",
+            "{} {} {} {}",
             title_lower,
             subtitle.to_lowercase(),
-            kind.label().to_lowercase()
+            kind.label().to_lowercase(),
+            status_terms.join(" ")
         );
         Self {
             id,
@@ -134,6 +160,15 @@ impl QuickSwitchItem {
             title_lower,
             combined_lower,
         }
+    }
+
+    pub fn with_keywords(mut self, keywords: impl AsRef<str>) -> Self {
+        let extra = keywords.as_ref().trim().to_lowercase();
+        if !extra.is_empty() {
+            self.combined_lower.push(' ');
+            self.combined_lower.push_str(&extra);
+        }
+        self
     }
 }
 
@@ -264,6 +299,7 @@ pub fn render_kind_icon_badge(kind: QuickSwitchKind, is_running: bool) -> impl I
     let (bg, fg, icon_name) = match kind {
         QuickSwitchKind::Space => (rgba(0xf59e0bf2), rgb(0xffffff), IconName::Folder),
         QuickSwitchKind::Session => (rgba(0x94a3b82b), rgb(0x94a3b8), IconName::SquareTerminal),
+        QuickSwitchKind::Issue => (rgba(0x10b9812b), rgb(0x10b981), IconName::Calendar),
         QuickSwitchKind::Bot => (rgba(0x8b5cf6f2), rgb(0xffffff), IconName::Bot),
         QuickSwitchKind::Issues => (rgba(0x10b981f2), rgb(0xffffff), IconName::Calendar),
         QuickSwitchKind::Settings => (rgba(0x3b82f6f2), rgb(0xffffff), IconName::Settings),
@@ -311,6 +347,12 @@ pub fn render_keycap(label: &'static str, bg: gpui::Hsla, border: gpui::Hsla, fg
         .child(label)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposeMode {
+    Space { space_id: String, space_name: String },
+    Issue { space_id: String, space_name: String },
+}
+
 /// Standalone floating Quick Switcher window (shown by global hotkey or menu bar
 /// without unhiding the main Jarvis window).
 pub struct QuickSwitcherWindow {
@@ -320,8 +362,10 @@ pub struct QuickSwitcherWindow {
     selected: usize,
     scroll_handle: ScrollHandle,
     hotkey_hint: String,
+    data_dir: PathBuf,
     select_tx: futures_mpsc::UnboundedSender<QuickSwitchTarget>,
-    compose_space: Option<(String, String)>,
+    compose_mode: Option<ComposeMode>,
+    pasted_images: Vec<ImageAttachment>,
     was_activated: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -330,13 +374,14 @@ impl QuickSwitcherWindow {
     pub fn new(
         items: Vec<QuickSwitchItem>,
         hotkey_hint: String,
+        data_dir: PathBuf,
         select_tx: futures_mpsc::UnboundedSender<QuickSwitchTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Type to search spaces, sessions, bots, settings…")
+                .placeholder("Type to search spaces, sessions, issues, bots, settings…")
         });
         input.update(cx, |state, cx| state.focus(window, cx));
 
@@ -347,7 +392,7 @@ impl QuickSwitcherWindow {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    if this.compose_space.is_none() {
+                    if this.compose_mode.is_none() {
                         let query = this.input.read(cx).value().to_string();
                         this.filtered = filter_and_rank_items(&this.items, &query);
                         this.selected = 0;
@@ -355,12 +400,35 @@ impl QuickSwitcherWindow {
                     }
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => {
-                    if let Some((space_id, _)) = this.compose_space.clone() {
-                        let prompt = this.input.read(cx).value().trim().to_string();
-                        let _ = this.select_tx.unbounded_send(
-                            QuickSwitchTarget::CreateSessionInSpace { space_id, prompt },
-                        );
+                InputEvent::PressEnter { shift, .. } => {
+                    if let Some(mode) = this.compose_mode.clone() {
+                        let text = this.input.read(cx).value().trim().to_string();
+                        let images = std::mem::take(&mut this.pasted_images);
+                        let target = match mode {
+                            ComposeMode::Space { space_id, .. } => {
+                                if *shift {
+                                    QuickSwitchTarget::CreateIssueInSpace {
+                                        space_id,
+                                        title: text,
+                                        images,
+                                    }
+                                } else {
+                                    QuickSwitchTarget::CreateSessionInSpace {
+                                        space_id,
+                                        prompt: text,
+                                        images,
+                                    }
+                                }
+                            }
+                            ComposeMode::Issue { space_id, .. } => {
+                                QuickSwitchTarget::CreateIssueInSpace {
+                                    space_id,
+                                    title: text,
+                                    images,
+                                }
+                            }
+                        };
+                        let _ = this.select_tx.unbounded_send(target);
                         window.remove_window();
                     } else if !this.filtered.is_empty() {
                         let sel = this.selected.min(this.filtered.len() - 1);
@@ -386,49 +454,123 @@ impl QuickSwitcherWindow {
             selected: 0,
             scroll_handle: ScrollHandle::new(),
             hotkey_hint,
+            data_dir,
             select_tx,
-            compose_space: None,
+            compose_mode: None,
+            pasted_images: Vec::new(),
             was_activated: window.is_window_active(),
             _subscriptions: vec![sub_input, sub_activation],
         }
     }
 
-    fn selected_space(&self) -> Option<(String, String)> {
+    fn try_paste_image_from_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut attached = false;
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(clip_img) = entry {
+                let bytes = clip_img.bytes();
+                if bytes.is_empty() {
+                    continue;
+                }
+                let (ext, media_type) = match clip_img.format() {
+                    ImageFormat::Png => ("png", "image/png"),
+                    ImageFormat::Jpeg => ("jpg", "image/jpeg"),
+                    ImageFormat::Webp => ("webp", "image/webp"),
+                    ImageFormat::Gif => ("gif", "image/gif"),
+                    ImageFormat::Bmp => ("bmp", "image/bmp"),
+                    ImageFormat::Tiff => ("tiff", "image/tiff"),
+                    ImageFormat::Svg => ("svg", "image/svg+xml"),
+                    ImageFormat::Ico => ("ico", "image/x-icon"),
+                    ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
+                };
+                let id = jarvis_core::new_id();
+                let filename = format!("pasted-{}.{ext}", &id[..8]);
+                let attachments_dir = self.data_dir.join("attachments");
+                let source_path = if std::fs::create_dir_all(&attachments_dir).is_ok() {
+                    let p = attachments_dir.join(&filename);
+                    if std::fs::write(&p, bytes).is_ok() {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let img_att = ImageAttachment {
+                    id,
+                    media_type: media_type.to_string(),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    filename: Some(filename),
+                    source_path,
+                };
+                self.pasted_images.push(img_att);
+                attached = true;
+            }
+        }
+        if attached {
+            cx.notify();
+        }
+        attached
+    }
+
+    fn selected_compose_target(&self) -> Option<ComposeMode> {
         if self.filtered.is_empty() {
             return None;
         }
         let sel = self.selected.min(self.filtered.len() - 1);
         let item = self.items.get(*self.filtered.get(sel)?)?;
         match &item.target {
-            QuickSwitchTarget::Space { space_id } => Some((space_id.clone(), item.title.clone())),
+            QuickSwitchTarget::Space { space_id } => Some(ComposeMode::Space {
+                space_id: space_id.clone(),
+                space_name: item.title.clone(),
+            }),
+            QuickSwitchTarget::Issues { space_id } => {
+                let space_name = item
+                    .title
+                    .strip_prefix("Issues — ")
+                    .unwrap_or(&item.title)
+                    .to_string();
+                Some(ComposeMode::Issue {
+                    space_id: space_id.clone(),
+                    space_name,
+                })
+            }
             _ => None,
         }
     }
 
-    fn enter_space_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((space_id, space_name)) = self.selected_space() else {
+    fn enter_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(mode) = self.selected_compose_target() else {
             return false;
         };
-        self.compose_space = Some((space_id, space_name.clone()));
+        let placeholder = match &mode {
+            ComposeMode::Space { space_name, .. } => {
+                format!("New in {space_name}… Enter for session, Shift+Enter for issue")
+            }
+            ComposeMode::Issue { space_name, .. } => {
+                format!("New issue in {space_name}… type issue contents and press Enter")
+            }
+        };
+        self.compose_mode = Some(mode);
+        self.pasted_images.clear();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
-            input.set_placeholder(
-                format!("New session in {space_name}… type prompt and press Enter"),
-                window,
-                cx,
-            );
+            input.set_placeholder(placeholder, window, cx);
             input.focus(window, cx);
         });
         cx.notify();
         true
     }
 
-    fn exit_space_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.compose_space = None;
+    fn exit_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compose_mode = None;
+        self.pasted_images.clear();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.set_placeholder(
-                "Type to search spaces, sessions, bots, settings…",
+                "Type to search spaces, sessions, issues, bots, settings…",
                 window,
                 cx,
             );
@@ -468,7 +610,7 @@ impl Render for QuickSwitcherWindow {
         let theme = cx.theme().clone();
         let filtered_count = self.filtered.len();
         let selected_ix = self.selected.min(filtered_count.saturating_sub(1));
-        let selected_is_space = self.selected_space().is_some();
+        let selected_compose = self.selected_compose_target();
 
         div()
             .id("floating-quick-switcher-root")
@@ -481,25 +623,30 @@ impl Render for QuickSwitcherWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .capture_action(cx.listener(|this, _: &Paste, _, cx| {
+                if this.compose_mode.is_some() && this.try_paste_image_from_clipboard(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &QuickSwitcherEscape, window, cx| {
-                if this.compose_space.is_some() {
-                    this.exit_space_compose_mode(window, cx);
+                if this.compose_mode.is_some() {
+                    this.exit_compose_mode(window, cx);
                 } else {
                     window.remove_window();
                 }
             }))
             .on_action(cx.listener(|this, _: &QuickSwitcherTab, window, cx| {
-                if this.compose_space.is_none() {
-                    this.enter_space_compose_mode(window, cx);
+                if this.compose_mode.is_none() {
+                    this.enter_compose_mode(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &QuickSwitcherDown, _, cx| {
-                if this.compose_space.is_none() {
+                if this.compose_mode.is_none() {
                     this.move_selection(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &QuickSwitcherUp, _, cx| {
-                if this.compose_space.is_none() {
+                if this.compose_mode.is_none() {
                     this.move_selection(-1, cx);
                 }
             }))
@@ -512,7 +659,7 @@ impl Render for QuickSwitcherWindow {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .when(self.compose_space.is_none(), |el| {
+                    .when(self.compose_mode.is_none(), |el| {
                         el.child(
                             img("icons/jarvis.svg")
                                 .w(px(20.0))
@@ -521,13 +668,25 @@ impl Render for QuickSwitcherWindow {
                                 .flex_shrink_0(),
                         )
                     })
-                    .when_some(self.compose_space.clone(), |el, (_, space_name)| {
+                    .when_some(self.compose_mode.clone(), |el, mode| {
+                        let (bg, icon, label) = match mode {
+                            ComposeMode::Space { space_name, .. } => (
+                                rgba(0xf59e0bf2),
+                                IconName::Folder,
+                                format!("New in {space_name}"),
+                            ),
+                            ComposeMode::Issue { space_name, .. } => (
+                                rgba(0x10b981f2),
+                                IconName::Calendar,
+                                format!("New issue in {space_name}"),
+                            ),
+                        };
                         el.child(
                             div()
                                 .px_2()
                                 .py(px(3.0))
                                 .rounded(px(6.0))
-                                .bg(rgba(0xf59e0bf2))
+                                .bg(bg)
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xffffff))
@@ -535,8 +694,8 @@ impl Render for QuickSwitcherWindow {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(Icon::new(IconName::Folder).xsmall())
-                                .child(format!("New in {space_name}")),
+                                .child(Icon::new(icon).xsmall())
+                                .child(label),
                         )
                     })
                     .child(
@@ -546,7 +705,21 @@ impl Render for QuickSwitcherWindow {
                             .child(Input::new(&self.input).appearance(false)),
                     ),
             )
-            .when_some(self.compose_space.clone(), |el, (_, space_name)| {
+            .when_some(self.compose_mode.clone(), |el, mode| {
+                let (kind, heading, detail_1, detail_2) = match mode {
+                    ComposeMode::Space { space_name, .. } => (
+                        QuickSwitchKind::Space,
+                        format!("Create a new session or issue in “{space_name}”"),
+                        "Enter starts a session with this space's default model, project, and thinking settings.",
+                        "Shift+Enter creates a new issue in this space. Press Esc to go back.",
+                    ),
+                    ComposeMode::Issue { space_name, .. } => (
+                        QuickSwitchKind::Issues,
+                        format!("Create a new issue in “{space_name}”"),
+                        "Adds the issue to this space's Todo column.",
+                        "Press Enter to create, or Esc to go back.",
+                    ),
+                };
                 el.child(
                     div()
                         .flex_1()
@@ -557,29 +730,103 @@ impl Render for QuickSwitcherWindow {
                         .items_center()
                         .gap_2()
                         .text_center()
-                        .child(render_kind_icon_badge(QuickSwitchKind::Space, false))
+                        .child(render_kind_icon_badge(kind, false))
                         .child(
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child(format!("Create a new session in “{space_name}”")),
+                                .child(heading),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Uses this space's default model, project folder, and thinking settings."),
+                                .child(detail_1),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Press Enter to create & send immediately, or Esc to go back."),
-                        ),
+                                .child(detail_2),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Paste screenshots or images with ⌘V to attach them."),
+                        )
+                        .when(!self.pasted_images.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .mt_2()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .gap_2()
+                                    .children(self.pasted_images.iter().enumerate().map(
+                                        |(idx, att)| {
+                                            let label = att
+                                                .filename
+                                                .clone()
+                                                .unwrap_or_else(|| "image".to_string());
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "fqs-img-chip-{}",
+                                                    att.id
+                                                )))
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .when_some(att.source_path.clone(), |el, path| {
+                                                    el.child(
+                                                        img(path)
+                                                            .w(px(28.0))
+                                                            .h(px(28.0))
+                                                            .rounded(px(4.0)),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .max_w(px(120.0))
+                                                        .truncate()
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "fqs-img-rm-{}",
+                                                            att.id
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .hover(|s| s.text_color(theme.foreground))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if idx < this.pasted_images.len() {
+                                                                    this.pasted_images.remove(idx);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("×"),
+                                                )
+                                        },
+                                    )),
+                            )
+                        }),
                 )
             })
-            .when(self.compose_space.is_none(), |el| {
+            .when(self.compose_mode.is_none(), |el| {
                 el.child(
                     div()
                         .px_4()
@@ -617,6 +864,7 @@ impl Render for QuickSwitcherWindow {
                             let item = &self.items[item_ix];
                             let is_selected = row_ix == selected_ix;
                             let is_space = item.kind == QuickSwitchKind::Space;
+                            let is_issues = item.kind == QuickSwitchKind::Issues;
                             div()
                                 .id(SharedString::from(format!("fqs-row-{}", item.id)))
                                 .px_2()
@@ -681,6 +929,18 @@ impl Render for QuickSwitcherWindow {
                                         .items_center()
                                         .gap_2()
                                         .flex_shrink_0()
+                                        .when(item.is_running, |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0x22c55e26))
+                                                    .text_xs()
+                                                    .text_color(rgb(0x4ade80))
+                                                    .child("Running"),
+                                            )
+                                        })
                                         .when(item.is_active, |el| {
                                             el.child(
                                                 div()
@@ -703,6 +963,18 @@ impl Render for QuickSwitcherWindow {
                                                     .text_xs()
                                                     .text_color(rgb(0xfbbf24))
                                                     .child("⇥ New"),
+                                            )
+                                        })
+                                        .when(is_issues && is_selected, |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0x10b98126))
+                                                    .text_xs()
+                                                    .text_color(rgb(0x34d399))
+                                                    .child("⇥ New Issue"),
                                             )
                                         })
                                         .child(
@@ -738,14 +1010,18 @@ impl Render for QuickSwitcherWindow {
                                     .h(px(14.0))
                                     .rounded(px(3.0)),
                             )
-                            .child(if let Some((_, space_name)) = &self.compose_space {
-                                format!("New session in {space_name}")
-                            } else {
-                                format!(
+                            .child(match &self.compose_mode {
+                                Some(ComposeMode::Space { space_name, .. }) => {
+                                    format!("New in {space_name}")
+                                }
+                                Some(ComposeMode::Issue { space_name, .. }) => {
+                                    format!("New issue in {space_name}")
+                                }
+                                None => format!(
                                     "{filtered_count} result{} · {}",
                                     if filtered_count == 1 { "" } else { "s" },
                                     self.hotkey_hint
-                                )
+                                ),
                             }),
                     )
                     .child(
@@ -753,36 +1029,79 @@ impl Render for QuickSwitcherWindow {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .when(self.compose_space.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_color(theme.foreground)
-                                        .child("Create & Send")
-                                        .child(render_keycap(
-                                            "↵",
-                                            theme.background,
-                                            theme.border,
-                                            theme.muted_foreground,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child("Back")
-                                        .child(render_keycap(
-                                            "Esc",
-                                            theme.background,
-                                            theme.border,
-                                            theme.muted_foreground,
-                                        )),
-                                )
+                            .when_some(self.compose_mode.clone(), |el, mode| match mode {
+                                ComposeMode::Space { .. } => el
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(theme.foreground)
+                                            .child("New Session")
+                                            .child(render_keycap(
+                                                "↵",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(theme.foreground)
+                                            .child("New Issue")
+                                            .child(render_keycap(
+                                                "⇧↵",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child("Back")
+                                            .child(render_keycap(
+                                                "Esc",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    ),
+                                ComposeMode::Issue { .. } => el
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(theme.foreground)
+                                            .child("Create Issue")
+                                            .child(render_keycap(
+                                                "↵",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child("Back")
+                                            .child(render_keycap(
+                                                "Esc",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    ),
                             })
-                            .when(self.compose_space.is_none(), |el| {
+                            .when(self.compose_mode.is_none(), |el| {
                                 el.child(
                                     div()
                                         .flex()
@@ -797,13 +1116,17 @@ impl Render for QuickSwitcherWindow {
                                             theme.muted_foreground,
                                         )),
                                 )
-                                .when(selected_is_space, |el| {
+                                .when_some(selected_compose.clone(), |el, mode| {
+                                    let label = match mode {
+                                        ComposeMode::Space { .. } => "New",
+                                        ComposeMode::Issue { .. } => "New Issue",
+                                    };
                                     el.child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .child("New Session")
+                                            .child(label)
                                             .child(render_keycap(
                                                 "⇥",
                                                 theme.background,
@@ -948,5 +1271,62 @@ mod tests {
         let items = sample_items();
         let res = filter_and_rank_items(&items, "zzzz_no_match");
         assert!(res.is_empty());
+    }
+
+    #[test]
+    fn filters_by_running_and_issue_status_keywords() {
+        let mut items = sample_items();
+        items.push(
+            QuickSwitchItem::new(
+                "issue-todo",
+                QuickSwitchKind::Issue,
+                "Add export button",
+                "Work · Todo",
+                false,
+                false,
+                5,
+                QuickSwitchTarget::Issue {
+                    space_id: "work".into(),
+                    issue_id: "i1".into(),
+                },
+            )
+            .with_keywords("todo open backlog"),
+        );
+        items.push(
+            QuickSwitchItem::new(
+                "issue-wip",
+                QuickSwitchKind::Issue,
+                "Refactor auth middleware",
+                "Work · In Progress",
+                false,
+                false,
+                6,
+                QuickSwitchTarget::Issue {
+                    space_id: "work".into(),
+                    issue_id: "i2".into(),
+                },
+            )
+            .with_keywords("in progress in_progress wip work in progress"),
+        );
+
+        let running = filter_and_rank_items(&items, "running");
+        assert_eq!(running.len(), 1);
+        assert_eq!(items[running[0]].id, "sess-1");
+
+        let running_sess = filter_and_rank_items(&items, "running session");
+        assert_eq!(running_sess.len(), 1);
+        assert_eq!(items[running_sess[0]].id, "sess-1");
+
+        let todo = filter_and_rank_items(&items, "todo issue");
+        assert_eq!(todo.len(), 1);
+        assert_eq!(items[todo[0]].id, "issue-todo");
+
+        let wip = filter_and_rank_items(&items, "work in progress");
+        assert_eq!(wip.len(), 1);
+        assert_eq!(items[wip[0]].id, "issue-wip");
+
+        let wip_short = filter_and_rank_items(&items, "wip");
+        assert_eq!(wip_short.len(), 1);
+        assert_eq!(items[wip_short[0]].id, "issue-wip");
     }
 }

@@ -1,9 +1,7 @@
 use crate::jarvis_tools::JarvisStateChange;
 use crate::quick_switcher::{
-    QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherDown,
-    QuickSwitcherEscape, QuickSwitcherTab, QuickSwitcherUp, QuickSwitcherWindow,
-    filter_and_rank_items, register_keybindings as register_quick_switcher_keybindings,
-    render_keycap, render_kind_icon_badge,
+    QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherWindow,
+    register_keybindings as register_quick_switcher_keybindings,
 };
 use crate::settings::AppSettings;
 use crate::system_tray::{
@@ -19,7 +17,7 @@ use futures::StreamExt;
 use futures::channel::mpsc as futures_mpsc;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
-    FocusHandle, ImageFormat, KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState, Menu,
+    FocusHandle, ImageFormat, KeyBinding, ListAlignment, ListOffset, ListState, Menu,
     MenuItem, MouseButton, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, ScrollHandle,
     SharedString, Subscription, Window, WindowBounds, WindowKind, WindowOptions, actions, div, img,
     list, prelude::*, px, rgb, rgba, size,
@@ -30,7 +28,6 @@ actions!(
     [
         QuitApp,
         OpenSettings,
-        OpenQuickSwitcher,
         NewSession,
         CloseWindow,
         MinimizeWindow,
@@ -67,7 +64,8 @@ use jarvis_core::{
     ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, IssueMeta, IssueStatus,
     Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry,
     QuestionAnswer, QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta,
-    SpaceMeta, StopReason, ThinkingLevel, ToolCall, ToolResult, is_image_path,
+    SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall, ToolResult, generate_title,
+    is_image_path,
 };
 use jarvis_extensions::{ScheduledTask, SessionStore};
 use jarvis_providers::{
@@ -621,7 +619,6 @@ impl SelectItem for ProjectOption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Chat,
-    NewSession,
     Bot,
     NewBot,
     Issues,
@@ -655,6 +652,31 @@ impl PendingAttachment {
             Self::File(f) => format!("📄 {}", f.filename),
         }
     }
+}
+
+#[derive(Default, Clone)]
+struct SessionDraft {
+    composer_text: String,
+    pending_attachments: Vec<PendingAttachment>,
+    question_text: String,
+}
+
+impl SessionDraft {
+    fn is_empty(&self) -> bool {
+        self.composer_text.is_empty()
+            && self.pending_attachments.is_empty()
+            && self.question_text.is_empty()
+    }
+}
+
+#[derive(Default, Clone)]
+struct SpaceDraft {
+    new_issue_title: String,
+    new_bot_name: String,
+    new_bot_icon: String,
+    new_bot_prompt: String,
+    last_active_session_id: Option<String>,
+    last_active_bot_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -945,11 +967,15 @@ pub struct JarvisApp {
     issue_edit_title_input: Entity<InputState>,
     issue_edit_desc_input: Entity<TextareaState>,
 
-    // New Session draft selectors (in main content area, defaulted from active space)
+    // Active session inline settings selectors (shown in empty chat view so users can adjust defaults)
+    session_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
+    session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    session_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
+
+    // New Bot draft selectors (defaulted from active space)
     new_session_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
     new_session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     new_session_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
-    new_session_error: Option<String>,
 
     // Per-space default selectors (in Settings -> Spaces & Projects)
     space_default_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
@@ -977,6 +1003,8 @@ pub struct JarvisApp {
     // Composer state (3-line default TextareaState + inline narrow Select dropdowns)
     composer_input: Entity<TextareaState>,
     pending_attachments: Vec<PendingAttachment>,
+    session_drafts: HashMap<String, SessionDraft>,
+    space_drafts: HashMap<String, SpaceDraft>,
     model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
     permission_mode_select: Entity<SelectState<Vec<PermissionModeOption>>>,
@@ -1012,14 +1040,7 @@ pub struct JarvisApp {
     max_subagents_per_session_input: Entity<InputState>,
     settings_feedback: Option<String>,
 
-    // Quick Switcher (Cmd+K / Global Hotkey)
-    quick_switcher_open: bool,
-    quick_switcher_input: Entity<InputState>,
-    quick_switcher_items: Vec<QuickSwitchItem>,
-    quick_switcher_filtered: Vec<usize>,
-    quick_switcher_selected: usize,
-    quick_switcher_scroll_handle: ScrollHandle,
-    quick_switcher_compose_space: Option<(String, String)>,
+    // Floating Quick Switcher (Global Hotkey / Menu Bar)
     floating_quick_switcher_window: Option<AnyWindowHandle>,
     quick_switcher_select_tx: futures_mpsc::UnboundedSender<QuickSwitchTarget>,
     last_tray_running_count: usize,
@@ -1042,8 +1063,6 @@ impl JarvisApp {
         let app_keys = [
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("cmd-k", OpenQuickSwitcher, None),
-            KeyBinding::new("cmd-p", OpenQuickSwitcher, None),
             KeyBinding::new("cmd-n", NewSession, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-m", MinimizeWindow, None),
@@ -1053,8 +1072,6 @@ impl JarvisApp {
         let app_keys = [
             KeyBinding::new("ctrl-q", QuitApp, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
-            KeyBinding::new("ctrl-k", OpenQuickSwitcher, None),
-            KeyBinding::new("ctrl-p", OpenQuickSwitcher, None),
             KeyBinding::new("ctrl-n", NewSession, None),
             KeyBinding::new("ctrl-w", CloseWindow, None),
             KeyBinding::new("alt-f9", MinimizeWindow, None),
@@ -1094,8 +1111,6 @@ impl JarvisApp {
                 MenuItem::action("Close Window", CloseWindow),
             ]),
             Menu::new("View").items([
-                MenuItem::action("Quick Switcher…", OpenQuickSwitcher),
-                MenuItem::separator(),
                 MenuItem::action("Toggle Full Screen", ToggleFullScreen),
                 MenuItem::separator(),
                 MenuItem::action("Next Space", NextSpace),
@@ -1255,6 +1270,25 @@ impl JarvisApp {
             .map(ThinkingOption::new)
             .collect();
 
+        let session_project_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(project_opts.clone()),
+                None,
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let session_model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(candidate_models.clone()),
+                active_model_ix.or(default_model_ix),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+
         let new_session_project_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(project_opts.clone()),
@@ -1286,7 +1320,7 @@ impl JarvisApp {
         });
         let mut classifier_model_opts = vec![ModelOption {
             value: (String::new(), String::new()),
-            label: SharedString::from("Same as active model"),
+            label: SharedString::from("None (disabled)"),
         }];
         classifier_model_opts.extend(candidate_models.iter().cloned());
         let classifier_model_ix = match (
@@ -1310,10 +1344,15 @@ impl JarvisApp {
             .searchable(true)
         });
 
-        let permission_mode_opts: Vec<PermissionModeOption> = PermissionMode::all()
-            .into_iter()
-            .map(PermissionModeOption::new)
-            .collect();
+        let classifier_configured = initial_classifier.is_configured();
+        let initial_permission_mode = if !classifier_configured
+            && initial_permission_mode == PermissionMode::Auto
+        {
+            PermissionMode::Ask
+        } else {
+            initial_permission_mode
+        };
+        let permission_mode_opts = Self::build_permission_mode_options(classifier_configured);
         let initial_perm_ix = permission_mode_opts
             .iter()
             .position(|o| o.mode == initial_permission_mode)
@@ -1340,6 +1379,8 @@ impl JarvisApp {
             .map(IndexPath::new)
             .or(Some(IndexPath::new(2)));
         let thinking_select =
+            cx.new(|cx| SelectState::new(thinking_opts.clone(), thinking_ix, window, cx));
+        let session_thinking_select =
             cx.new(|cx| SelectState::new(thinking_opts, thinking_ix, window, cx));
 
         let theme_opts = vec![
@@ -1360,11 +1401,6 @@ impl JarvisApp {
         let hotkey_ix = Some(IndexPath::new(initial_global_hotkey.to_index()));
         let global_hotkey_select =
             cx.new(|cx| SelectState::new(hotkey_opts, hotkey_ix, window, cx));
-
-        let quick_switcher_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Type to search spaces, sessions, bots, settings…")
-        });
 
         let vertex_model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(v_catalog), None, window, cx).searchable(true)
@@ -1468,13 +1504,14 @@ impl JarvisApp {
         let sub_model = cx.subscribe_in(
             &model_select,
             window,
-            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some((pid, mid))) = event {
                     if pid == "vertex" {
                         this.vertex_provider.add_model(mid.clone());
                         this.persist_all_settings(cx);
                     }
                     this.switch_provider_and_model(pid, Some(mid.clone()), cx);
+                    this.sync_model_select(window, cx);
                 }
             },
         );
@@ -1482,10 +1519,48 @@ impl JarvisApp {
         let sub_thinking = cx.subscribe_in(
             &thinking_select,
             window,
-            |this, _, event: &SelectEvent<Vec<ThinkingOption>>, _window, cx| {
+            |this, _, event: &SelectEvent<Vec<ThinkingOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some(level)) = event {
                     this.thinking_level = *level;
                     this.persist_all_settings(cx);
+                    this.sync_thinking_selects(window, cx);
+                }
+            },
+        );
+
+        let sub_session_project = cx.subscribe_in(
+            &session_project_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ProjectOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(project_id)) = event {
+                    this.update_active_session_project(project_id.clone(), cx);
+                }
+            },
+        );
+
+        let sub_session_model = cx.subscribe_in(
+            &session_model_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
+                if let SelectEvent::Confirm(Some((pid, mid))) = event {
+                    if pid == "vertex" {
+                        this.vertex_provider.add_model(mid.clone());
+                        this.persist_all_settings(cx);
+                    }
+                    this.switch_provider_and_model(pid, Some(mid.clone()), cx);
+                    this.sync_model_select(window, cx);
+                }
+            },
+        );
+
+        let sub_session_thinking = cx.subscribe_in(
+            &session_thinking_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<ThinkingOption>>, window, cx| {
+                if let SelectEvent::Confirm(Some(level)) = event {
+                    this.thinking_level = *level;
+                    this.persist_all_settings(cx);
+                    this.sync_thinking_selects(window, cx);
                 }
             },
         );
@@ -1493,9 +1568,19 @@ impl JarvisApp {
         let sub_permission_mode = cx.subscribe_in(
             &permission_mode_select,
             window,
-            |this, _, event: &SelectEvent<Vec<PermissionModeOption>>, _window, cx| {
+            |this, _, event: &SelectEvent<Vec<PermissionModeOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some(mode)) = event {
-                    this.permission_mode = *mode;
+                    let next_mode = if *mode == PermissionMode::Auto
+                        && !this.classifier.is_configured()
+                    {
+                        PermissionMode::Ask
+                    } else {
+                        *mode
+                    };
+                    this.permission_mode = next_mode;
+                    if next_mode != *mode {
+                        this.sync_permission_mode_select(window, cx);
+                    }
                     this.persist_all_settings(cx);
                 }
             },
@@ -1504,15 +1589,19 @@ impl JarvisApp {
         let sub_classifier_model = cx.subscribe_in(
             &classifier_model_select,
             window,
-            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some((pid, mid))) = event {
                     if pid.is_empty() || mid.is_empty() {
                         this.classifier.provider_id = None;
                         this.classifier.model_id = None;
+                        if this.permission_mode == PermissionMode::Auto {
+                            this.permission_mode = PermissionMode::Ask;
+                        }
                     } else {
                         this.classifier.provider_id = Some(pid.clone());
                         this.classifier.model_id = Some(mid.clone());
                     }
+                    this.sync_permission_mode_select(window, cx);
                     this.persist_all_settings(cx);
                 }
             },
@@ -1544,37 +1633,6 @@ impl JarvisApp {
                     update_global_hotkey(*preset);
                     this.persist_all_settings(cx);
                 }
-            },
-        );
-
-        let sub_quick_switcher = cx.subscribe_in(
-            &quick_switcher_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    if this.quick_switcher_compose_space.is_none() {
-                        this.refresh_quick_switcher_filter(cx);
-                    } else {
-                        cx.notify();
-                    }
-                }
-                InputEvent::PressEnter { .. } => {
-                    if let Some((space_id, _)) = this.quick_switcher_compose_space.take() {
-                        let prompt = this.quick_switcher_input.read(cx).value().trim().to_string();
-                        this.quick_switcher_open = false;
-                        this.navigate_to_quick_switch_target(
-                            QuickSwitchTarget::CreateSessionInSpace { space_id, prompt },
-                            window,
-                            cx,
-                        );
-                    } else if !this.quick_switcher_filtered.is_empty() {
-                        let sel = this
-                            .quick_switcher_selected
-                            .min(this.quick_switcher_filtered.len() - 1);
-                        this.activate_quick_switcher_item(sel, window, cx);
-                    }
-                }
-                _ => {}
             },
         );
 
@@ -1845,12 +1903,10 @@ impl JarvisApp {
                         app.open_floating_quick_switcher(cx);
                     }
                     TrayCommand::NewSession => {
-                        app.close_quick_switcher(window, cx);
                         app.open_new_session_view(window, cx);
                         show_main_windows();
                     }
                     TrayCommand::OpenSettings => {
-                        app.close_quick_switcher(window, cx);
                         app.active_view = ActiveView::Settings;
                         cx.notify();
                         show_main_windows();
@@ -1960,10 +2016,12 @@ impl JarvisApp {
             new_issue_title_input,
             issue_edit_title_input,
             issue_edit_desc_input,
+            session_project_select,
+            session_model_select,
+            session_thinking_select,
             new_session_project_select,
             new_session_model_select,
             new_session_thinking_select,
-            new_session_error: None,
             space_default_project_select,
             space_default_model_select,
             space_default_thinking_select,
@@ -1982,6 +2040,8 @@ impl JarvisApp {
             copied_message: None,
             composer_input,
             pending_attachments: Vec::new(),
+            session_drafts: HashMap::new(),
+            space_drafts: HashMap::new(),
             model_select,
             thinking_select,
             permission_mode_select,
@@ -2010,13 +2070,6 @@ impl JarvisApp {
             archive_retention_days_input,
             max_subagents_per_session_input,
             settings_feedback: None,
-            quick_switcher_open: false,
-            quick_switcher_input,
-            quick_switcher_items: Vec::new(),
-            quick_switcher_filtered: Vec::new(),
-            quick_switcher_selected: 0,
-            quick_switcher_scroll_handle: ScrollHandle::new(),
-            quick_switcher_compose_space: None,
             floating_quick_switcher_window: None,
             quick_switcher_select_tx,
             last_tray_running_count: 0,
@@ -2027,11 +2080,13 @@ impl JarvisApp {
                 sub_max_subagents,
                 sub_model,
                 sub_thinking,
+                sub_session_project,
+                sub_session_model,
+                sub_session_thinking,
                 sub_permission_mode,
                 sub_classifier_model,
                 sub_theme,
                 sub_global_hotkey,
-                sub_quick_switcher,
                 sub_v_model,
                 sub_oa_model,
                 sub_an_model,
@@ -2049,6 +2104,7 @@ impl JarvisApp {
         };
 
         app.sync_space_defaults_ui(window, cx);
+        app.sync_session_project_select(window, cx);
         app.maybe_start_vertex_discovery(window, cx);
         app.maybe_start_openai_discovery(window, cx);
         app.maybe_start_custom_openai_discovery(window, cx);
@@ -2284,6 +2340,12 @@ impl JarvisApp {
                 state.set_selected_index(Some(ix), window, cx);
             }
         });
+        self.session_model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
+            if let Some(ix) = selected_ix {
+                state.set_selected_index(Some(ix), window, cx);
+            }
+        });
         self.new_session_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
         });
@@ -2304,7 +2366,7 @@ impl JarvisApp {
         });
         let mut classifier_model_opts = vec![ModelOption {
             value: (String::new(), String::new()),
-            label: SharedString::from("Same as active model"),
+            label: SharedString::from("None (disabled)"),
         }];
         classifier_model_opts.extend(candidate_models.iter().cloned());
         let classifier_model_ix = match (
@@ -2322,6 +2384,7 @@ impl JarvisApp {
             state.set_items(SearchableVec::new(classifier_model_opts), window, cx);
             state.set_selected_index(classifier_model_ix, window, cx);
         });
+        self.sync_permission_mode_select(window, cx);
         self.vertex_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(v_catalog), window, cx);
         });
@@ -2344,6 +2407,9 @@ impl JarvisApp {
     fn sync_project_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_projects();
         let opts: Vec<ProjectOption> = self.projects.iter().map(ProjectOption::from_meta).collect();
+        self.session_project_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(opts.clone()), window, cx);
+        });
         self.new_session_project_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(opts.clone()), window, cx);
         });
@@ -2351,6 +2417,55 @@ impl JarvisApp {
             state.set_items(SearchableVec::new(opts), window, cx);
         });
         self.sync_space_defaults_ui(window, cx);
+        self.sync_session_project_select(window, cx);
+    }
+
+    fn sync_session_project_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_ix = self.active_session.as_ref().and_then(|session| {
+            session
+                .project_id
+                .as_ref()
+                .and_then(|pid| self.projects.iter().position(|p| &p.id == pid))
+                .or_else(|| {
+                    self.projects
+                        .iter()
+                        .position(|p| p.path == session.working_dir)
+                })
+                .map(IndexPath::new)
+        });
+        self.session_project_select.update(cx, |state, cx| {
+            state.set_selected_index(selected_ix, window, cx);
+        });
+    }
+
+    fn sync_thinking_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let thinking_ix = ThinkingLevel::all()
+            .iter()
+            .position(|t| *t == self.thinking_level)
+            .map(IndexPath::new);
+        self.thinking_select.update(cx, |state, cx| {
+            state.set_selected_index(thinking_ix, window, cx);
+        });
+        self.session_thinking_select.update(cx, |state, cx| {
+            state.set_selected_index(thinking_ix, window, cx);
+        });
+    }
+
+    fn update_active_session_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned() else {
+            return;
+        };
+        if let Some(session) = &mut self.active_session {
+            session.project_id = Some(project.id.clone());
+            session.working_dir = project.path.clone();
+            let _ = self.store.update_session_project(
+                &session.id,
+                Some(&project.id),
+                &project.path,
+            );
+            self.refresh_sessions();
+        }
+        cx.notify();
     }
 
     fn active_space(&self) -> Option<&SpaceMeta> {
@@ -2434,131 +2549,13 @@ impl JarvisApp {
     }
 
     fn open_new_session_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_project_selects(window, cx);
-        self.sync_model_select(window, cx);
-
-        let space = self.active_space().cloned();
-        let candidates = Self::build_candidate_model_options(
-            &self.vertex_provider,
-            &self.openai_provider,
-            &self.custom_openai,
-            &self.anthropic_provider,
-        );
-
-        // Pre-fill New Session selectors from active space defaults
-        let proj_ix = space
-            .as_ref()
-            .and_then(|sp| sp.default_project_id.as_ref())
-            .and_then(|pid| self.projects.iter().position(|p| &p.id == pid))
-            .or(if self.projects.is_empty() {
-                None
-            } else {
-                Some(0)
-            })
-            .map(IndexPath::new);
-        self.new_session_project_select.update(cx, |state, cx| {
-            state.set_selected_index(proj_ix, window, cx);
-        });
-
-        let model_ix = space
-            .as_ref()
-            .and_then(|sp| match (&sp.default_provider_id, &sp.default_model_id) {
-                (Some(p), Some(m)) => candidates
-                    .iter()
-                    .position(|o| &o.value.0 == p && &o.value.1 == m),
-                _ => None,
-            })
-            .or(if candidates.is_empty() { None } else { Some(0) })
-            .map(IndexPath::new);
-        self.new_session_model_select.update(cx, |state, cx| {
-            state.set_selected_index(model_ix, window, cx);
-        });
-
-        let default_thinking = space
-            .as_ref()
-            .and_then(|sp| sp.default_thinking_level)
-            .unwrap_or(self.thinking_level);
-        let thinking_ix = ThinkingLevel::all()
-            .iter()
-            .position(|t| *t == default_thinking)
-            .map(IndexPath::new)
-            .or(Some(IndexPath::new(2)));
-        self.new_session_thinking_select.update(cx, |state, cx| {
-            state.set_selected_index(thinking_ix, window, cx);
-        });
-
-        self.new_session_error = None;
-        self.active_view = ActiveView::NewSession;
-        cx.notify();
-    }
-
-    fn confirm_create_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project_id) = self
-            .new_session_project_select
-            .read(cx)
-            .selected_value()
-            .cloned()
-        else {
-            self.new_session_error =
-                Some("Please select a project folder before creating a session.".to_string());
-            cx.notify();
-            return;
-        };
-
-        let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned() else {
-            self.new_session_error = Some("Selected project no longer exists.".to_string());
-            cx.notify();
-            return;
-        };
-
-        let Some((provider_id, model_id)) = self
-            .new_session_model_select
-            .read(cx)
-            .selected_value()
-            .cloned()
-        else {
-            self.new_session_error =
-                Some("Please add a candidate model in Settings before creating a session.".to_string());
-            cx.notify();
-            return;
-        };
-
-        if let Some(level) = self
-            .new_session_thinking_select
-            .read(cx)
-            .selected_value()
-            .copied()
-        {
-            self.thinking_level = level;
-            let thinking_ix = ThinkingLevel::all()
-                .iter()
-                .position(|t| *t == level)
-                .map(IndexPath::new);
-            self.thinking_select.update(cx, |state, cx| {
-                state.set_selected_index(thinking_ix, window, cx);
-            });
-        }
-
-        if let Ok(meta) = self.store.create_session_in_space(
+        self.create_session_with_space_defaults(
             self.active_space_id.clone(),
-            Some(project.id),
-            None,
-            provider_id,
-            model_id,
-            project.path,
-        ) {
-            self.active_session = Some(meta);
-            self.active_view = ActiveView::Chat;
-            self.new_session_error = None;
-            self.messages.clear();
-            self.expanded_groups.clear();
-            self.expanded_items.clear();
-            self.refresh_sessions();
-            self.sync_model_select(window, cx);
-            self.scroll_chat_to_bottom();
-            self.composer_input.update(cx, |s, cx| s.focus(window, cx));
-            cx.notify();
-        }
+            String::new(),
+            Vec::new(),
+            window,
+            cx,
+        );
     }
 
     fn open_image_preview(
@@ -2834,10 +2831,79 @@ impl JarvisApp {
         let _ = settings.save(&self.data_dir);
     }
 
+    fn save_active_session_draft(&mut self, cx: &Context<Self>) {
+        let Some(session_id) = self.active_session.as_ref().map(|s| s.id.clone()) else {
+            return;
+        };
+        let draft = SessionDraft {
+            composer_text: self.composer_input.read(cx).value().to_string(),
+            pending_attachments: self.pending_attachments.clone(),
+            question_text: self.question_input.read(cx).value().to_string(),
+        };
+        if draft.is_empty() {
+            self.session_drafts.remove(&session_id);
+        } else {
+            self.session_drafts.insert(session_id, draft);
+        }
+    }
+
+    fn load_active_session_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self
+            .active_session
+            .as_ref()
+            .and_then(|s| self.session_drafts.get(&s.id))
+            .cloned()
+            .unwrap_or_default();
+        self.composer_input
+            .update(cx, |s, cx| s.set_value(draft.composer_text, window, cx));
+        self.pending_attachments = draft.pending_attachments;
+        self.question_input
+            .update(cx, |s, cx| s.set_value(draft.question_text, window, cx));
+    }
+
+    fn save_active_space_draft(&mut self, cx: &Context<Self>) {
+        let draft = SpaceDraft {
+            new_issue_title: self.new_issue_title_input.read(cx).value().to_string(),
+            new_bot_name: self.new_bot_name_input.read(cx).value().to_string(),
+            new_bot_icon: self.new_bot_icon.clone(),
+            new_bot_prompt: self.new_bot_prompt_input.read(cx).value().to_string(),
+            last_active_bot_id: self.active_bot.as_ref().map(|b| b.id.clone()),
+            last_active_session_id: if self.active_bot.is_none() {
+                self.active_session.as_ref().map(|s| s.id.clone())
+            } else {
+                None
+            },
+        };
+        self.space_drafts.insert(self.active_space_id.clone(), draft);
+    }
+
+    fn load_active_space_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self
+            .space_drafts
+            .get(&self.active_space_id)
+            .cloned()
+            .unwrap_or_default();
+        self.new_issue_title_input
+            .update(cx, |s, cx| s.set_value(draft.new_issue_title, window, cx));
+        self.new_bot_name_input
+            .update(cx, |s, cx| s.set_value(draft.new_bot_name, window, cx));
+        self.new_bot_icon = if draft.new_bot_icon.is_empty() {
+            "🤖".to_string()
+        } else {
+            draft.new_bot_icon
+        };
+        self.new_bot_prompt_input
+            .update(cx, |s, cx| s.set_value(draft.new_bot_prompt, window, cx));
+        self.new_bot_error = None;
+    }
+
     fn switch_space(&mut self, space_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_space_id == space_id {
             return;
         }
+        self.save_active_session_draft(cx);
+        self.save_active_space_draft(cx);
+
         self.active_space_id = space_id;
         self.persist_last_space();
         self.sessions = self
@@ -2852,13 +2918,41 @@ impl JarvisApp {
             .store
             .list_issues_in_space(&self.active_space_id)
             .unwrap_or_default();
-        self.active_bot = None;
         self.bot_settings_open = false;
         self.selected_issue_id = None;
-        self.active_session = self.sessions.first().cloned();
-        if matches!(self.active_view, ActiveView::Bot | ActiveView::NewBot) {
-            self.active_view = ActiveView::Chat;
+
+        // Restore the last active bot or session in this space if it still exists
+        let saved_space_draft = self.space_drafts.get(&self.active_space_id).cloned();
+        let restored_bot = saved_space_draft
+            .as_ref()
+            .and_then(|d| d.last_active_bot_id.as_deref())
+            .and_then(|bid| self.bots.iter().find(|b| b.id == bid).cloned())
+            .and_then(|bot| {
+                self.store
+                    .get_session(&bot.session_id)
+                    .ok()
+                    .flatten()
+                    .map(|sess| (bot, sess))
+            });
+
+        if let Some((bot, sess)) = restored_bot {
+            self.active_bot = Some(bot);
+            self.active_session = Some(sess);
+            if matches!(self.active_view, ActiveView::Chat | ActiveView::NewBot) {
+                self.active_view = ActiveView::Bot;
+            }
+        } else {
+            self.active_bot = None;
+            self.active_session = saved_space_draft
+                .as_ref()
+                .and_then(|d| d.last_active_session_id.as_deref())
+                .and_then(|sid| self.sessions.iter().find(|s| s.id == sid).cloned())
+                .or_else(|| self.sessions.first().cloned());
+            if matches!(self.active_view, ActiveView::Bot | ActiveView::NewBot) {
+                self.active_view = ActiveView::Chat;
+            }
         }
+
         self.messages = self
             .active_session
             .as_ref()
@@ -2866,9 +2960,12 @@ impl JarvisApp {
             .unwrap_or_default();
         self.expanded_groups.clear();
         self.expanded_items.clear();
+        self.load_active_space_draft(window, cx);
+        self.load_active_session_draft(window, cx);
         self.sync_model_select(window, cx);
         self.sync_space_select(window, cx);
         self.sync_space_defaults_ui(window, cx);
+        self.sync_session_project_select(window, cx);
         self.scroll_chat_to_bottom();
         cx.notify();
     }
@@ -2903,6 +3000,8 @@ impl JarvisApp {
         if let Ok(space) = self.store.create_space(name) {
             self.new_space_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.save_active_session_draft(cx);
+            self.save_active_space_draft(cx);
             self.active_space_id = space.id.clone();
             self.persist_last_space();
             self.sync_space_select(window, cx);
@@ -2923,6 +3022,8 @@ impl JarvisApp {
             self.selected_issue_id = None;
             self.active_session = self.sessions.first().cloned();
             self.messages.clear();
+            self.load_active_space_draft(window, cx);
+            self.load_active_session_draft(window, cx);
             self.settings_feedback = Some(format!("Created space \"{}\"", space.name));
             cx.notify();
         }
@@ -2981,6 +3082,7 @@ impl JarvisApp {
         if self.renaming_space_id.as_deref() == Some(space_id.as_str()) {
             self.renaming_space_id = None;
         }
+        self.space_drafts.remove(&space_id);
         self.spaces = self.store.list_spaces().unwrap_or_default();
         if self.active_space_id == space_id {
             if let Some(first) = self.spaces.first() {
@@ -3007,6 +3109,8 @@ impl JarvisApp {
                 .as_ref()
                 .and_then(|s| self.store.load_messages(&s.id).ok())
                 .unwrap_or_default();
+            self.load_active_space_draft(window, cx);
+            self.load_active_session_draft(window, cx);
             self.scroll_chat_to_bottom();
         }
         self.sync_space_select(window, cx);
@@ -3032,8 +3136,15 @@ impl JarvisApp {
                                 app.new_session_project_select.update(cx, |s, cx| {
                                     s.set_selected_index(Some(IndexPath::new(ix)), window, cx);
                                 });
+                                if app.active_view == ActiveView::Chat
+                                    && app.active_session.is_some()
+                                {
+                                    app.session_project_select.update(cx, |s, cx| {
+                                        s.set_selected_index(Some(IndexPath::new(ix)), window, cx);
+                                    });
+                                    app.update_active_session_project(proj.id.clone(), cx);
+                                }
                             }
-                            app.new_session_error = None;
                             app.settings_feedback = Some(format!(
                                 "Added project \"{}\" ({})",
                                 proj.name,
@@ -3057,6 +3168,14 @@ impl JarvisApp {
 
     fn select_session(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(Some(meta)) = self.store.get_session(&session_id) {
+            let switching_session = self
+                .active_session
+                .as_ref()
+                .map(|s| s.id.as_str())
+                != Some(meta.id.as_str());
+            if switching_session {
+                self.save_active_session_draft(cx);
+            }
             self.messages = self.store.load_messages(&session_id).unwrap_or_default();
             let pending = self
                 .store
@@ -3092,7 +3211,11 @@ impl JarvisApp {
             self.expanded_groups.clear();
             self.expanded_items.clear();
             self.prune_idle_session_runs();
+            if switching_session {
+                self.load_active_session_draft(window, cx);
+            }
             self.sync_model_select(window, cx);
+            self.sync_session_project_select(window, cx);
             self.scroll_chat_to_bottom();
             cx.notify();
         }
@@ -3108,14 +3231,16 @@ impl JarvisApp {
             self.interrupt_session_by_id(&session_id, cx);
         }
         self.session_runs.remove(&session_id);
+        self.session_drafts.remove(&session_id);
         let _ = self.store.archive_session(&session_id);
         self.refresh_sessions();
         if deleting_active {
+            self.active_session = None;
             if let Some(first) = self.sessions.first().cloned() {
                 self.select_session(first.id, window, cx);
             } else {
-                self.active_session = None;
                 self.messages.clear();
+                self.load_active_session_draft(window, cx);
                 cx.notify();
             }
         } else {
@@ -3304,6 +3429,14 @@ impl JarvisApp {
         let Ok(Some(sess)) = self.store.get_session(&bot.session_id) else {
             return;
         };
+        let switching_session = self
+            .active_session
+            .as_ref()
+            .map(|s| s.id.as_str())
+            != Some(sess.id.as_str());
+        if switching_session {
+            self.save_active_session_draft(cx);
+        }
         self.messages = self.store.load_messages(&sess.id).unwrap_or_default();
         let pending = self
             .store
@@ -3330,6 +3463,9 @@ impl JarvisApp {
         self.active_view = ActiveView::Bot;
         self.expanded_groups.clear();
         self.expanded_items.clear();
+        if switching_session {
+            self.load_active_session_draft(window, cx);
+        }
         self.sync_model_select(window, cx);
         self.scroll_chat_to_bottom();
         self.composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -3489,6 +3625,7 @@ impl JarvisApp {
 
     fn delete_bot(&mut self, bot_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(Some(bot)) = self.store.get_bot(&bot_id) {
+            self.session_drafts.remove(&bot.session_id);
             if let Some(run) = self.session_runs.remove(&bot.session_id) {
                 if let Some(token) = run.cancel_token {
                     token.cancel();
@@ -3508,6 +3645,7 @@ impl JarvisApp {
                 .and_then(|s| self.store.load_messages(&s.id).ok())
                 .unwrap_or_default();
             self.active_view = ActiveView::Chat;
+            self.load_active_session_draft(window, cx);
             self.sync_model_select(window, cx);
         }
         cx.notify();
@@ -3633,7 +3771,12 @@ impl JarvisApp {
             )
         };
         self.select_bot(bot.id.clone(), window, cx);
-        let content = vec![ContentBlock::Text { text: prompt }];
+        let mut content = vec![ContentBlock::Text { text: prompt }];
+        for path in &issue.image_paths {
+            if let Ok(img_att) = ImageAttachment::from_file(path) {
+                content.push(ContentBlock::Image(img_att));
+            }
+        }
         if self.is_session_running(&bot.session_id) {
             let msg = Message::new(Role::User, content);
             if self.store.enqueue_pending_message(&bot.session_id, &msg).is_ok() {
@@ -4325,7 +4468,7 @@ impl JarvisApp {
             temperature: None,
             thinking_level,
             max_subagents: self.max_subagents_per_session,
-            permission_mode: self.permission_mode,
+            permission_mode: self.effective_permission_mode(),
             unattended,
             classifier: self.classifier.clone(),
         };
@@ -4444,6 +4587,9 @@ impl JarvisApp {
             return;
         }
 
+        let title_prompt = (session.title == "New Session" && !text.is_empty())
+            .then(|| text.clone());
+
         let mut content = Vec::new();
         if !text.is_empty() {
             content.push(ContentBlock::Text { text });
@@ -4457,6 +4603,13 @@ impl JarvisApp {
 
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(draft) = self.session_drafts.get_mut(&session.id) {
+            draft.composer_text.clear();
+            draft.pending_attachments.clear();
+            if draft.is_empty() {
+                self.session_drafts.remove(&session.id);
+            }
+        }
 
         // If the agent is currently paused waiting on an `ask_user` prompt, sending a new
         // message dismisses/declines that question, collapses it, records a matching ToolResult
@@ -4537,6 +4690,10 @@ impl JarvisApp {
             }
         } else {
             self.start_turn_for_session(&session.id, content, cx);
+        }
+
+        if let Some(prompt) = title_prompt {
+            self.spawn_session_title_generation(session.id.clone(), prompt, cx);
         }
     }
 
@@ -5606,6 +5763,7 @@ impl JarvisApp {
 
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .min_h_0()
             .overflow_hidden()
@@ -5619,8 +5777,11 @@ impl JarvisApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -5650,6 +5811,7 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -5750,11 +5912,14 @@ impl JarvisApp {
             .gap_3()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w(px(8.0))
                             .h(px(8.0))
                             .rounded_full()
@@ -5766,6 +5931,8 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
@@ -5785,6 +5952,7 @@ impl JarvisApp {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -5947,12 +6115,15 @@ impl JarvisApp {
                     .title("Auto Mode Safety Classifier")
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_4()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -5967,11 +6138,11 @@ impl JarvisApp {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Optional fast model used to evaluate ambiguous shell/tool calls in Auto mode (defaults to active model)."),
+                                            .child("Optional fast model used for Auto mode safety classification and generating session/issue titles. Auto mode is disabled when unset."),
                                     ),
                             )
                             .child(
-                                div().w(px(260.0)).child(
+                                div().w(px(260.0)).flex_shrink_0().child(
                                     Select::new(&self.classifier_model_select)
                                         .small()
                                         .menu_width(px(260.0)),
@@ -6003,11 +6174,13 @@ impl JarvisApp {
                 ))
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .gap_3()
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -6022,6 +6195,7 @@ impl JarvisApp {
                         .child(
                             div()
                                 .w(px(200.0))
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -6045,25 +6219,30 @@ impl JarvisApp {
                         .gap_1p5()
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .truncate()
                                         .child(adc_status),
                                 )
                                 .child(
-                                    Button::new("test-adc-btn")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Test ADC")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.test_vertex_adc(cx);
-                                        })),
+                                    div().flex_shrink_0().child(
+                                        Button::new("test-adc-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Test ADC")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.test_vertex_adc(cx);
+                                            })),
+                                    ),
                                 ),
                         )
                         .when_some(self.vertex_adc_test_status.clone(), |el, (msg, is_err)| {
@@ -6089,19 +6268,22 @@ impl JarvisApp {
                         .gap_2()
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child("Session Models"),
                                 )
                                 .child(
-                                    div().w(px(280.0)).child(
+                                    div().w(px(280.0)).flex_shrink_0().child(
                                         Select::new(&self.vertex_model_select)
                                             .small()
                                             .menu_width(px(280.0)),
@@ -6138,11 +6320,13 @@ impl JarvisApp {
                 ))
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .gap_3()
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -6157,6 +6341,7 @@ impl JarvisApp {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -6184,12 +6369,15 @@ impl JarvisApp {
                         .gap_1p5()
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .truncate()
@@ -6209,13 +6397,15 @@ impl JarvisApp {
                                         }),
                                 )
                                 .child(
-                                    Button::new("test-openai-btn")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Test & Fetch Models")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.test_and_fetch_openai_models(window, cx);
-                                        })),
+                                    div().flex_shrink_0().child(
+                                        Button::new("test-openai-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Test & Fetch Models")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.test_and_fetch_openai_models(window, cx);
+                                            })),
+                                    ),
                                 ),
                         )
                         .when_some(self.openai_test_status.clone(), |el, (msg, is_err)| {
@@ -6241,19 +6431,22 @@ impl JarvisApp {
                         .gap_2()
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child("Session Models"),
                                 )
                                 .child(
-                                    div().w(px(280.0)).child(
+                                    div().w(px(280.0)).flex_shrink_0().child(
                                         Select::new(&self.openai_model_select)
                                             .small()
                                             .menu_width(px(280.0)),
@@ -6303,11 +6496,14 @@ impl JarvisApp {
                         .gap_3()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .w(px(8.0))
                                         .h(px(8.0))
                                         .rounded_full()
@@ -6319,6 +6515,8 @@ impl JarvisApp {
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .child(
@@ -6326,6 +6524,7 @@ impl JarvisApp {
                                                 .text_sm()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme.foreground)
+                                                .truncate()
                                                 .child(display_name),
                                         )
                                         .child(
@@ -6338,6 +6537,7 @@ impl JarvisApp {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -6399,11 +6599,13 @@ impl JarvisApp {
                 )
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .gap_3()
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -6418,6 +6620,7 @@ impl JarvisApp {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -6441,12 +6644,15 @@ impl JarvisApp {
                         .gap_1p5()
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .truncate()
@@ -6466,20 +6672,22 @@ impl JarvisApp {
                                         }),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(format!(
-                                        "test-custom-openai-{}",
-                                        entry.id
-                                    )))
-                                    .outline()
-                                    .xsmall()
-                                    .label("Test & Fetch Models")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.test_and_fetch_custom_openai_models(
-                                            pid_test.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                    div().flex_shrink_0().child(
+                                        Button::new(SharedString::from(format!(
+                                            "test-custom-openai-{}",
+                                            entry.id
+                                        )))
+                                        .outline()
+                                        .xsmall()
+                                        .label("Test & Fetch Models")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.test_and_fetch_custom_openai_models(
+                                                pid_test.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                    ),
                                 ),
                         )
                         .when_some(entry.test_status.clone(), |el, (msg, is_err)| {
@@ -6505,19 +6713,22 @@ impl JarvisApp {
                         .gap_2()
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child("Session Models"),
                                 )
                                 .child(
-                                    div().w(px(280.0)).child(
+                                    div().w(px(280.0)).flex_shrink_0().child(
                                         Select::new(&entry.model_select)
                                             .small()
                                             .menu_width(px(280.0)),
@@ -6554,11 +6765,13 @@ impl JarvisApp {
                 ))
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .gap_3()
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -6573,6 +6786,7 @@ impl JarvisApp {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -6599,19 +6813,22 @@ impl JarvisApp {
                         .gap_2()
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .child("Session Models"),
                                 )
                                 .child(
-                                    div().w(px(280.0)).child(
+                                    div().w(px(280.0)).flex_shrink_0().child(
                                         Select::new(&self.anthropic_model_select)
                                             .small()
                                             .menu_width(px(280.0)),
@@ -6699,9 +6916,16 @@ impl JarvisApp {
             .active_space()
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "Default".to_string());
+        let active_space_memory_dir = self.store.space_memory_dir(&self.active_space_id);
+        let active_space_memory_index = self.store.space_memory_index_path(&self.active_space_id);
+        let active_space_memory_index_display = active_space_memory_index.display().to_string();
+        let active_space_memory_dir_open = active_space_memory_dir.clone();
+        let active_space_id_for_mem = self.active_space_id.clone();
+        let active_space_name_for_mem = active_space_name.clone();
 
         div()
             .max_w(px(640.0))
+            .w_full()
             .flex()
             .flex_col()
             .gap_4()
@@ -6725,18 +6949,21 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child("Default Project"),
                             )
                             .child(
-                                div().w(px(300.0)).child(
+                                div().w(px(300.0)).flex_shrink_0().child(
                                     Select::new(&self.space_default_project_select)
                                         .small()
                                         .menu_width(px(300.0)),
@@ -6745,18 +6972,21 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child("Default Model"),
                             )
                             .child(
-                                div().w(px(300.0)).child(
+                                div().w(px(300.0)).flex_shrink_0().child(
                                     Select::new(&self.space_default_model_select)
                                         .small()
                                         .menu_width(px(300.0)),
@@ -6765,21 +6995,83 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child("Default Thinking Level"),
                             )
                             .child(
-                                div().w(px(300.0)).child(
+                                div().w(px(300.0)).flex_shrink_0().child(
                                     Select::new(&self.space_default_thinking_select)
                                         .small()
                                         .menu_width(px(300.0)),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Space Memory Index"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(active_space_memory_index_display),
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Button::new("open-space-memory-dir")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::FolderOpen)
+                                        .label("Open Folder")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.store.ensure_space_memory(
+                                                &active_space_id_for_mem,
+                                                &active_space_name_for_mem,
+                                            );
+                                            #[cfg(target_os = "macos")]
+                                            let _ = std::process::Command::new("open")
+                                                .arg(&active_space_memory_dir_open)
+                                                .spawn();
+                                            #[cfg(target_os = "windows")]
+                                            let _ = std::process::Command::new("explorer")
+                                                .arg(&active_space_memory_dir_open)
+                                                .spawn();
+                                            #[cfg(all(
+                                                not(target_os = "macos"),
+                                                not(target_os = "windows")
+                                            ))]
+                                            let _ = std::process::Command::new("xdg-open")
+                                                .arg(&active_space_memory_dir_open)
+                                                .spawn();
+                                        })),
                                 ),
                             ),
                     ),
@@ -6838,6 +7130,7 @@ impl JarvisApp {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .child(Input::new(&self.rename_space_input).xsmall()),
                                 )
                                 .child(
@@ -6894,12 +7187,22 @@ impl JarvisApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.switch_space(sp_id_select.clone(), window, cx);
                             }))
-                            .child(div().text_xs().text_color(theme.foreground).child(label))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1()
@@ -6955,17 +7258,20 @@ impl JarvisApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .child(Input::new(&self.new_space_input).small()),
                             )
                             .child(
-                                Button::new("add-space-btn")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("Add Space")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_space_from_input(window, cx);
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new("add-space-btn")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label("Add Space")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.create_space_from_input(window, cx);
+                                        })),
+                                ),
                             ),
                     ),
             )
@@ -6982,25 +7288,31 @@ impl JarvisApp {
                     .gap_2()
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .child("Projects (Local Folders)"),
                             )
                             .child(
-                                Button::new("settings-add-project-btn")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::FolderOpen)
-                                    .label("Add Project")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_new_project(window, cx);
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new("settings-add-project-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .icon(IconName::FolderOpen)
+                                        .label("Add Project")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_new_project(window, cx);
+                                        })),
+                                ),
                             ),
                     )
                     .when(self.projects.is_empty(), |el| {
@@ -7030,6 +7342,7 @@ impl JarvisApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
@@ -7041,30 +7354,33 @@ impl JarvisApp {
                                             .text_xs()
                                             .text_color(theme.foreground)
                                             .child(Icon::new(IconName::Folder).xsmall())
-                                            .child(name),
+                                            .child(div().flex_1().min_w_0().truncate().child(name)),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
+                                            .truncate()
                                             .child(path_str),
                                     ),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("del-proj-{}", proj.id)))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Delete)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.request_delete(
-                                            PendingDelete::Project {
-                                                project_id: proj_id.clone(),
-                                                project_name: proj_name_del.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new(SharedString::from(format!("del-proj-{}", proj.id)))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Delete)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.request_delete(
+                                                PendingDelete::Project {
+                                                    project_id: proj_id.clone(),
+                                                    project_name: proj_name_del.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                             )
                     })),
             )
@@ -7084,6 +7400,7 @@ impl JarvisApp {
 
         div()
             .max_w(px(640.0))
+            .w_full()
             .flex()
             .flex_col()
             .gap_4()
@@ -7106,11 +7423,15 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -7124,7 +7445,7 @@ impl JarvisApp {
                                     .child("Theme Mode"),
                             )
                             .child(
-                                div().w(px(160.0)).child(
+                                div().w(px(160.0)).flex_shrink_0().child(
                                     Select::new(&self.theme_select)
                                         .small()
                                         .menu_width(px(160.0)),
@@ -7151,12 +7472,15 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
@@ -7171,7 +7495,7 @@ impl JarvisApp {
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(
-                                                "Wake Jarvis from anywhere and search spaces, sessions, bots, and settings (also ⌘K in-app).",
+                                                "Open the floating Quick Switcher from anywhere to search spaces, sessions, bots, and settings.",
                                             ),
                                     ),
                             )
@@ -7213,12 +7537,15 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -7240,6 +7567,7 @@ impl JarvisApp {
                             .child(
                                 div()
                                     .w(px(96.0))
+                                    .flex_shrink_0()
                                     .child(Input::new(&self.archive_retention_days_input).small()),
                             ),
                     ),
@@ -7263,12 +7591,15 @@ impl JarvisApp {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -7288,6 +7619,7 @@ impl JarvisApp {
                             .child(
                                 div()
                                     .w(px(96.0))
+                                    .flex_shrink_0()
                                     .child(Input::new(&self.max_subagents_per_session_input).small()),
                             ),
                     ),
@@ -8798,6 +9130,44 @@ impl JarvisApp {
                                         )
                                         .child(Textarea::new(&self.issue_edit_desc_input).small()),
                                 )
+                                .when(!issue.image_paths.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!(
+                                                        "Attachments ({})",
+                                                        issue.image_paths.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .children(issue.image_paths.iter().map(
+                                                        |path| {
+                                                            div()
+                                                                .rounded_md()
+                                                                .overflow_hidden()
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                                .bg(theme.background)
+                                                                .child(
+                                                                    img(path.clone())
+                                                                        .w(px(96.0))
+                                                                        .h(px(72.0)),
+                                                                )
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                })
                                 // Status pills
                                 .child(
                                     div()
@@ -9003,171 +9373,6 @@ impl JarvisApp {
                                 ),
                         )
                     }),
-            )
-    }
-
-    fn render_new_session_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let space_name = self
-            .active_space()
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "Default".to_string());
-
-        let selected_model_supports_thinking = self
-            .new_session_model_select
-            .read(cx)
-            .selected_value()
-            .map(|(p, m)| model_supports_thinking(p, m))
-            .unwrap_or(false);
-
-        div()
-            .flex_1()
-            .h_full()
-            .min_h_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(
-                div()
-                    .w(px(460.0))
-                    .p_5()
-                    .rounded_lg()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(theme.foreground)
-                                            .child("New Session"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("Space: {space_name}")),
-                                    ),
-                            )
-                            .child(
-                                Button::new("cancel-new-session")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_view = ActiveView::Chat;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Project (Required)"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div().flex_1().child(
-                                            Select::new(&self.new_session_project_select)
-                                                .small()
-                                                .menu_width(px(360.0)),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new("ns-add-project-btn")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::FolderOpen)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.pick_new_project(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Model"),
-                            )
-                            .child(
-                                Select::new(&self.new_session_model_select)
-                                    .small()
-                                    .menu_width(px(380.0)),
-                            ),
-                    )
-                    .when(selected_model_supports_thinking, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Thinking Level"),
-                                )
-                                .child(
-                                    Select::new(&self.new_session_thinking_select)
-                                        .small()
-                                        .menu_width(px(200.0)),
-                                ),
-                        )
-                    })
-                    .when_some(self.new_session_error.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xf85149))
-                                .child(err),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("confirm-new-session-btn")
-                                    .primary()
-                                    .small()
-                                    .label("Start Session")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_create_session(window, cx);
-                                    })),
-                            ),
-                    ),
             )
     }
 
@@ -10113,17 +10318,143 @@ impl JarvisApp {
                             )
                         })
                         .when(self.active_session.is_some() && timeline_is_empty, |el| {
-                            el.px(timeline_side_padding).py_4().child(
+                            let space_name = self
+                                .active_space()
+                                .map(|s| s.name.clone())
+                                .unwrap_or_else(|| "Default".to_string());
+                            el.px(timeline_side_padding).py_6().child(
                                 div()
-                                    .p_4()
-                                    .rounded_md()
-                                    .bg(theme.secondary)
+                                    .p_5()
+                                    .rounded_lg()
+                                    .bg(theme.secondary.opacity(0.35))
                                     .border_1()
-                                    .border_color(theme.border)
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
+                                    .border_color(theme.border.opacity(0.5))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_4()
                                     .child(
-                                        "Start a conversation below. Press Enter to send, Shift+Enter for newline, or ⌘V to paste an image. Pick your model and thinking level directly inside the composer.",
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Session Settings"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground.opacity(0.75))
+                                                    .child(format!(
+                                                        "Space: {space_name} · Optional · Pre-filled from space defaults"
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground.opacity(0.8))
+                                                    .child("Project Folder"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div().flex_1().child(
+                                                            Select::new(
+                                                                &self.session_project_select,
+                                                            )
+                                                            .small()
+                                                            .menu_width(px(360.0)),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        Button::new("session-add-project-btn")
+                                                            .ghost()
+                                                            .small()
+                                                            .icon(IconName::FolderOpen)
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.pick_new_project(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_end()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(
+                                                                theme.muted_foreground.opacity(0.8),
+                                                            )
+                                                            .child("Model"),
+                                                    )
+                                                    .child(
+                                                        Select::new(&self.session_model_select)
+                                                            .small()
+                                                            .menu_width(px(380.0)),
+                                                    ),
+                                            )
+                                            .when(active_supports_thinking, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(180.0))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    theme
+                                                                        .muted_foreground
+                                                                        .opacity(0.8),
+                                                                )
+                                                                .child("Thinking Level"),
+                                                        )
+                                                        .child(
+                                                            Select::new(
+                                                                &self.session_thinking_select,
+                                                            )
+                                                            .small()
+                                                            .menu_width(px(200.0)),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt_2()
+                                            .border_t_1()
+                                            .border_color(theme.border.opacity(0.4))
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground.opacity(0.75))
+                                            .child(
+                                                "Start typing below to begin — press Enter to send, Shift+Enter for newline, or ⌘V to paste an image.",
+                                            ),
                                     ),
                             )
                         })
@@ -10480,22 +10811,12 @@ impl JarvisApp {
                                             cx.stop_propagation();
                                         }
                                     }))
-                                    // Intercept plain Enter action to send immediately.
+                                    // Intercept plain Enter (or Cmd/Ctrl+Enter) to send immediately;
+                                    // let Shift+Enter propagate to Textarea so it inserts a newline.
                                     .capture_action(cx.listener(
-                                        |this, _: &Enter, window, cx| {
-                                            this.send_message(window, cx);
-                                            cx.stop_propagation();
-                                        },
-                                    ))
-                                    // Shift+Enter inserts a newline.
-                                    .capture_key_down(cx.listener(
-                                        |this, event: &KeyDownEvent, window, cx| {
-                                            if event.keystroke.key.as_str() == "enter"
-                                                && event.keystroke.modifiers.shift
-                                            {
-                                                this.composer_input.update(cx, |s, cx| {
-                                                    s.insert("\n", window, cx);
-                                                });
+                                        |this, action: &Enter, window, cx| {
+                                            if !action.shift {
+                                                this.send_message(window, cx);
                                                 cx.stop_propagation();
                                             }
                                         },
@@ -10904,21 +11225,19 @@ impl JarvisApp {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.bg(theme.accent).text_color(theme.accent_foreground))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_quick_switcher(window, cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_floating_quick_switcher(cx);
                             }))
                             .child(Icon::new(IconName::Search).xsmall())
                             .child("Jump…")
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(if cfg!(target_os = "macos") {
-                                        "⌘K"
-                                    } else {
-                                        "Ctrl+K"
-                                    }),
-                            ),
+                            .when(self.global_hotkey != GlobalHotkeyPreset::Disabled, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(self.global_hotkey.short_badge()),
+                                )
+                            }),
                     )
                     .when(
                         cfg!(target_os = "macos") && (is_fullscreen || is_maximized),
@@ -10996,13 +11315,7 @@ impl JarvisApp {
                 }
                 if s.thinking_level != self.thinking_level {
                     self.thinking_level = s.thinking_level;
-                    let tl_ix = ThinkingLevel::all()
-                        .iter()
-                        .position(|t| *t == s.thinking_level)
-                        .unwrap_or(2);
-                    self.thinking_select.update(cx, |st, cx| {
-                        st.set_selected_index(Some(IndexPath::new(tl_ix)), window, cx);
-                    });
+                    self.sync_thinking_selects(window, cx);
                 }
                 self.archive_retention_days = s.archive_retention_days;
                 self.max_subagents_per_session = s.max_subagents_per_session;
@@ -11745,22 +12058,9 @@ impl JarvisApp {
                                         .px_2()
                                         .py_1()
                                         .capture_action(cx.listener(
-                                            |this, _: &Enter, window, cx| {
-                                                this.send_jarvis_message(window, cx);
-                                                cx.stop_propagation();
-                                            },
-                                        ))
-                                        .capture_key_down(cx.listener(
-                                            |this, event: &KeyDownEvent, window, cx| {
-                                                if event.keystroke.key.as_str() == "enter"
-                                                    && event.keystroke.modifiers.shift
-                                                {
-                                                    this.jarvis_composer_input.update(
-                                                        cx,
-                                                        |s, cx| {
-                                                            s.insert("\n", window, cx);
-                                                        },
-                                                    );
+                                            |this, action: &Enter, window, cx| {
+                                                if !action.shift {
+                                                    this.send_jarvis_message(window, cx);
                                                     cx.stop_propagation();
                                                 }
                                             },
@@ -11859,12 +12159,18 @@ impl JarvisApp {
                 .store
                 .list_bots_in_space(&space.id)
                 .unwrap_or_default();
+            let space_issues = self
+                .store
+                .list_issues_in_space(&space.id)
+                .unwrap_or_default();
             let is_active_space = space.id == self.active_space_id;
 
             let space_subtitle = format!(
-                "{} session{} · {} bot{}",
+                "{} session{} · {} issue{} · {} bot{}",
                 space_sessions.len(),
                 if space_sessions.len() == 1 { "" } else { "s" },
+                space_issues.len(),
+                if space_issues.len() == 1 { "" } else { "s" },
                 space_bots.len(),
                 if space_bots.len() == 1 { "" } else { "s" }
             );
@@ -11892,13 +12198,14 @@ impl JarvisApp {
                     Some(proj) => format!("{} · {}", space.name, proj),
                     None => space.name.clone(),
                 };
-                let is_running = self
-                    .session_runs
-                    .get(&sess.id)
-                    .is_some_and(|r| r.is_running);
+                let run_state = self.session_runs.get(&sess.id);
+                let is_running = run_state.is_some_and(|r| r.is_running);
+                let is_waiting = run_state.is_some_and(|r| {
+                    r.pending_approval.is_some() || r.pending_question.is_some()
+                });
                 let is_active =
                     active_bot_id.is_none() && active_session_id == Some(sess.id.as_str());
-                items.push(QuickSwitchItem::new(
+                let mut item = QuickSwitchItem::new(
                     format!("session:{}", sess.id),
                     QuickSwitchKind::Session,
                     sess.title.clone(),
@@ -11910,7 +12217,11 @@ impl JarvisApp {
                         space_id: space.id.clone(),
                         session_id: sess.id,
                     },
-                ));
+                );
+                if is_waiting {
+                    item = item.with_keywords("waiting approval question");
+                }
+                items.push(item);
                 recency += 1;
             }
 
@@ -11938,6 +12249,35 @@ impl JarvisApp {
                         bot_id: bot.id,
                     },
                 ));
+                recency += 1;
+            }
+
+            for issue in space_issues {
+                let is_active = is_active_space
+                    && self.active_view == ActiveView::Issues
+                    && self.selected_issue_id.as_deref() == Some(issue.id.as_str());
+                let status_keywords = match issue.status {
+                    IssueStatus::Todo => "todo open backlog",
+                    IssueStatus::InProgress => "in progress in_progress wip work in progress",
+                    IssueStatus::Review => "review in review",
+                    IssueStatus::Done => "done completed closed",
+                };
+                items.push(
+                    QuickSwitchItem::new(
+                        format!("issue:{}", issue.id),
+                        QuickSwitchKind::Issue,
+                        issue.title.clone(),
+                        format!("{} · {}", space.name, issue.status.label()),
+                        false,
+                        is_active,
+                        recency,
+                        QuickSwitchTarget::Issue {
+                            space_id: space.id.clone(),
+                            issue_id: issue.id,
+                        },
+                    )
+                    .with_keywords(status_keywords),
+                );
                 recency += 1;
             }
 
@@ -12022,97 +12362,130 @@ impl JarvisApp {
         items
     }
 
-    fn open_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quick_switcher_items = self.build_quick_switcher_items();
-        self.quick_switcher_open = true;
-        self.quick_switcher_compose_space = None;
-        self.quick_switcher_selected = 0;
-        self.quick_switcher_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.set_placeholder(
-                "Type to search spaces, sessions, bots, settings…",
-                window,
-                cx,
-            );
-            input.focus(window, cx);
-        });
-        self.quick_switcher_filtered = filter_and_rank_items(&self.quick_switcher_items, "");
-        self.quick_switcher_scroll_handle.scroll_to_item(0);
-        cx.notify();
+    fn build_permission_mode_options(classifier_configured: bool) -> Vec<PermissionModeOption> {
+        PermissionMode::all()
+            .into_iter()
+            .filter(|mode| classifier_configured || *mode != PermissionMode::Auto)
+            .map(PermissionModeOption::new)
+            .collect()
     }
 
-    fn close_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.quick_switcher_open {
+    fn effective_permission_mode(&self) -> PermissionMode {
+        if self.permission_mode == PermissionMode::Auto && !self.classifier.is_configured() {
+            PermissionMode::Ask
+        } else {
+            self.permission_mode
+        }
+    }
+
+    fn sync_permission_mode_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let classifier_configured = self.classifier.is_configured();
+        if !classifier_configured && self.permission_mode == PermissionMode::Auto {
+            self.permission_mode = PermissionMode::Ask;
+        }
+        let opts = Self::build_permission_mode_options(classifier_configured);
+        let selected_ix = opts
+            .iter()
+            .position(|o| o.mode == self.permission_mode)
+            .unwrap_or(0);
+        self.permission_mode_select.update(cx, |state, cx| {
+            state.set_items(opts, window, cx);
+            state.set_selected_index(Some(IndexPath::new(selected_ix)), window, cx);
+        });
+    }
+
+    fn resolve_space_default_model(&self, space_id: &str) -> (String, String) {
+        let space = self.spaces.iter().find(|s| s.id == space_id);
+        let candidates = Self::build_candidate_model_options(
+            &self.vertex_provider,
+            &self.openai_provider,
+            &self.custom_openai,
+            &self.anthropic_provider,
+        );
+        space
+            .and_then(|sp| match (&sp.default_provider_id, &sp.default_model_id) {
+                (Some(p), Some(m))
+                    if candidates
+                        .iter()
+                        .any(|c| &c.value.0 == p && &c.value.1 == m) =>
+                {
+                    Some((p.clone(), m.clone()))
+                }
+                _ => None,
+            })
+            .or_else(|| candidates.first().map(|c| c.value.clone()))
+            .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()))
+    }
+
+    fn spawn_session_title_generation(
+        &mut self,
+        session_id: String,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.trim().is_empty() || !self.classifier.is_configured() {
             return;
         }
-        self.quick_switcher_open = false;
-        self.quick_switcher_compose_space = None;
-        self.app_focus_handle.focus(window, cx);
-        cx.notify();
-    }
 
-    fn enter_quick_switcher_space_compose(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.quick_switcher_filtered.is_empty() {
-            return false;
-        }
-        let sel = self
-            .quick_switcher_selected
-            .min(self.quick_switcher_filtered.len() - 1);
-        let Some(&item_ix) = self.quick_switcher_filtered.get(sel) else {
-            return false;
-        };
-        let Some(item) = self.quick_switcher_items.get(item_ix) else {
-            return false;
-        };
-        let QuickSwitchTarget::Space { space_id } = &item.target else {
-            return false;
-        };
-        let space_name = item.title.clone();
-        self.quick_switcher_compose_space = Some((space_id.clone(), space_name.clone()));
-        self.quick_switcher_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.set_placeholder(
-                format!("New session in {space_name}… type prompt and press Enter"),
-                window,
-                cx,
-            );
-            input.focus(window, cx);
-        });
-        cx.notify();
-        true
-    }
+        let providers = self.providers.clone();
+        let classifier_cfg = self.classifier.clone();
+        let fallback_title = SessionStore::default_title_from_text(&prompt);
+        let (tx, mut rx) = futures_mpsc::unbounded::<Option<String>>();
 
-    fn exit_quick_switcher_space_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quick_switcher_compose_space = None;
-        self.quick_switcher_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.set_placeholder(
-                "Type to search spaces, sessions, bots, settings…",
-                window,
-                cx,
-            );
-            input.focus(window, cx);
+        self.runtime.spawn(async move {
+            let title = generate_title(
+                &providers,
+                &classifier_cfg,
+                TitleKind::Session,
+                &prompt,
+            )
+            .await;
+            let _ = tx.unbounded_send(title);
         });
-        self.quick_switcher_filtered = filter_and_rank_items(&self.quick_switcher_items, "");
-        self.quick_switcher_selected = 0;
-        self.quick_switcher_scroll_handle.scroll_to_item(0);
-        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let Some(generated_title) = rx.next().await.flatten() else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                let Ok(Some(current)) = app.store.get_session(&session_id) else {
+                    return;
+                };
+                let is_untouched = current.title == "New Session"
+                    || fallback_title.as_deref() == Some(current.title.as_str());
+                if !is_untouched {
+                    return;
+                }
+                if app
+                    .store
+                    .update_session_title(&session_id, &generated_title)
+                    .is_ok()
+                {
+                    if let Some(active) = app.active_session.as_mut() {
+                        if active.id == session_id {
+                            active.title = generated_title;
+                        }
+                    }
+                    app.refresh_sessions();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn create_session_with_space_defaults(
         &mut self,
         space_id: String,
         prompt: String,
+        images: Vec<ImageAttachment>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.active_space_id != space_id {
             self.switch_space(space_id.clone(), window, cx);
         }
+        self.refresh_projects();
 
         let space = self
             .spaces
@@ -12134,36 +12507,11 @@ impl JarvisApp {
             ),
         };
 
-        let candidates = Self::build_candidate_model_options(
-            &self.vertex_provider,
-            &self.openai_provider,
-            &self.custom_openai,
-            &self.anthropic_provider,
-        );
-        let (provider_id, model_id) = space
-            .as_ref()
-            .and_then(|sp| match (&sp.default_provider_id, &sp.default_model_id) {
-                (Some(p), Some(m))
-                    if candidates
-                        .iter()
-                        .any(|c| &c.value.0 == p && &c.value.1 == m) =>
-                {
-                    Some((p.clone(), m.clone()))
-                }
-                _ => None,
-            })
-            .or_else(|| candidates.first().map(|c| c.value.clone()))
-            .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()));
+        let (provider_id, model_id) = self.resolve_space_default_model(&space_id);
 
         if let Some(level) = space.as_ref().and_then(|sp| sp.default_thinking_level) {
             self.thinking_level = level;
-            let thinking_ix = ThinkingLevel::all()
-                .iter()
-                .position(|t| *t == level)
-                .map(IndexPath::new);
-            self.thinking_select.update(cx, |state, cx| {
-                state.set_selected_index(thinking_ix, window, cx);
-            });
+            self.sync_thinking_selects(window, cx);
         }
 
         if let Ok(meta) = self.store.create_session_in_space(
@@ -12174,23 +12522,30 @@ impl JarvisApp {
             model_id,
             working_dir,
         ) {
+            self.save_active_session_draft(cx);
             self.active_bot = None;
             self.bot_settings_open = false;
             self.active_session = Some(meta);
             self.active_view = ActiveView::Chat;
-            self.new_session_error = None;
             self.messages.clear();
             self.expanded_groups.clear();
             self.expanded_items.clear();
             self.refresh_sessions();
+            self.load_active_session_draft(window, cx);
             self.sync_model_select(window, cx);
+            self.sync_project_selects(window, cx);
             self.scroll_chat_to_bottom();
 
-            if !prompt.trim().is_empty() {
+            if !prompt.trim().is_empty() || !images.is_empty() {
+                for img in images {
+                    self.pending_attachments.push(PendingAttachment::Image(img));
+                }
                 self.composer_input.update(cx, |s, cx| {
                     s.set_value(prompt, window, cx);
                     s.focus(window, cx);
                 });
+                // `send_message` immediately starts the turn and spawns async title generation
+                // in parallel when the classifier model is configured.
                 self.send_message(window, cx);
             } else {
                 self.composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -12199,23 +12554,115 @@ impl JarvisApp {
         }
     }
 
-    fn refresh_quick_switcher_filter(&mut self, cx: &mut Context<Self>) {
-        let query = self.quick_switcher_input.read(cx).value().to_string();
-        self.quick_switcher_filtered = filter_and_rank_items(&self.quick_switcher_items, &query);
-        self.quick_switcher_selected = 0;
-        self.quick_switcher_scroll_handle.scroll_to_item(0);
-        cx.notify();
-    }
-
-    fn move_quick_switcher_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.quick_switcher_filtered.len();
-        if len == 0 {
+    fn create_issue_in_space(
+        &mut self,
+        space_id: String,
+        title: String,
+        images: Vec<ImageAttachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_space_id != space_id {
+            self.switch_space(space_id.clone(), window, cx);
+        }
+        let original_text = title.trim().to_string();
+        let image_paths: Vec<PathBuf> = images
+            .into_iter()
+            .filter_map(|img| img.source_path)
+            .collect();
+        if original_text.is_empty() && image_paths.is_empty() {
+            self.open_issues_view(cx);
+            self.new_issue_title_input
+                .update(cx, |s, cx| s.focus(window, cx));
             return;
         }
-        let next = (self.quick_switcher_selected as isize + delta).rem_euclid(len as isize) as usize;
-        self.quick_switcher_selected = next;
-        self.quick_switcher_scroll_handle.scroll_to_item(next);
-        cx.notify();
+
+        let initial_title = if !original_text.is_empty() {
+            original_text.clone()
+        } else {
+            "Image Issue".to_string()
+        };
+
+        let Ok(issue) = self.store.create_issue_with_images(
+            space_id.clone(),
+            initial_title,
+            String::new(),
+            IssueStatus::Todo,
+            None,
+            image_paths,
+        ) else {
+            return;
+        };
+
+        let issue_id = issue.id.clone();
+        self.open_issues_view(cx);
+        self.select_issue(issue_id.clone(), window, cx);
+
+        if original_text.is_empty() || !self.classifier.is_configured() {
+            return;
+        }
+
+        let providers = self.providers.clone();
+        let classifier_cfg = self.classifier.clone();
+        let text_for_title = original_text.clone();
+        let (tx, mut rx) = futures_mpsc::unbounded::<Option<String>>();
+
+        self.runtime.spawn(async move {
+            let generated = generate_title(
+                &providers,
+                &classifier_cfg,
+                TitleKind::Issue,
+                &text_for_title,
+            )
+            .await;
+            let _ = tx.unbounded_send(generated);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(gen_title) = rx.next().await.flatten() else {
+                return;
+            };
+            if gen_title.trim().is_empty() {
+                return;
+            }
+            let _ = this.update_in(cx, |app, window, cx| {
+                let Ok(issues) = app.store.list_issues_in_space(&space_id) else {
+                    return;
+                };
+                let Some(mut current) = issues.into_iter().find(|i| i.id == issue_id) else {
+                    return;
+                };
+                // Avoid overwriting if the user already edited the issue while the title was generating.
+                if current.title != original_text || !current.description.is_empty() {
+                    return;
+                }
+                let new_desc = if gen_title.eq_ignore_ascii_case(&original_text) {
+                    String::new()
+                } else {
+                    original_text.clone()
+                };
+                current.title = gen_title;
+                current.description = new_desc;
+                if app.store.update_issue(&current).is_ok() {
+                    app.refresh_issues();
+                    if app.selected_issue_id.as_deref() == Some(issue_id.as_str()) {
+                        let title_untouched =
+                            app.issue_edit_title_input.read(cx).value() == original_text;
+                        let desc_untouched =
+                            app.issue_edit_desc_input.read(cx).value().is_empty();
+                        if title_untouched && desc_untouched {
+                            app.issue_edit_title_input
+                                .update(cx, |s, cx| s.set_value(current.title.clone(), window, cx));
+                            app.issue_edit_desc_input.update(cx, |s, cx| {
+                                s.set_value(current.description.clone(), window, cx)
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_floating_quick_switcher(&mut self, cx: &mut Context<Self>) {
@@ -12238,6 +12685,7 @@ impl JarvisApp {
             self.global_hotkey.short_badge().to_string()
         };
         let select_tx = self.quick_switcher_select_tx.clone();
+        let data_dir = self.data_dir.clone();
         let bounds = Bounds::centered(None, size(px(680.0), px(450.0)), cx);
 
         let open_task = cx.open_window(
@@ -12254,7 +12702,7 @@ impl JarvisApp {
             },
             move |window, cx| {
                 let view = cx.new(|cx| {
-                    QuickSwitcherWindow::new(items, hotkey_hint, select_tx, window, cx)
+                    QuickSwitcherWindow::new(items, hotkey_hint, data_dir, select_tx, window, cx)
                 });
                 cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
             },
@@ -12272,22 +12720,6 @@ impl JarvisApp {
             }
         })
         .detach();
-    }
-
-    fn activate_quick_switcher_item(
-        &mut self,
-        filtered_ix: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(&item_ix) = self.quick_switcher_filtered.get(filtered_ix) else {
-            return;
-        };
-        let Some(target) = self.quick_switcher_items.get(item_ix).map(|i| i.target.clone()) else {
-            return;
-        };
-        self.quick_switcher_open = false;
-        self.navigate_to_quick_switch_target(target, window, cx);
     }
 
     fn navigate_to_quick_switch_target(
@@ -12313,6 +12745,13 @@ impl JarvisApp {
                 self.select_session(session_id, window, cx);
                 self.composer_input
                     .update(cx, |input, cx| input.focus(window, cx));
+            }
+            QuickSwitchTarget::Issue { space_id, issue_id } => {
+                if self.active_space_id != space_id {
+                    self.switch_space(space_id, window, cx);
+                }
+                self.open_issues_view(cx);
+                self.select_issue(issue_id, window, cx);
             }
             QuickSwitchTarget::Bot { space_id, bot_id } => {
                 if self.active_space_id != space_id {
@@ -12342,431 +12781,22 @@ impl JarvisApp {
             QuickSwitchTarget::NewBot => {
                 self.open_new_bot_view(window, cx);
             }
-            QuickSwitchTarget::CreateSessionInSpace { space_id, prompt } => {
-                self.create_session_with_space_defaults(space_id, prompt, window, cx);
+            QuickSwitchTarget::CreateSessionInSpace {
+                space_id,
+                prompt,
+                images,
+            } => {
+                self.create_session_with_space_defaults(space_id, prompt, images, window, cx);
+            }
+            QuickSwitchTarget::CreateIssueInSpace {
+                space_id,
+                title,
+                images,
+            } => {
+                self.create_issue_in_space(space_id, title, images, window, cx);
             }
         }
         cx.notify();
-    }
-
-    fn render_quick_switcher(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let filtered_count = self.quick_switcher_filtered.len();
-        let selected_ix = self.quick_switcher_selected.min(filtered_count.saturating_sub(1));
-        let selected_is_space = self
-            .quick_switcher_filtered
-            .get(selected_ix)
-            .and_then(|&ix| self.quick_switcher_items.get(ix))
-            .is_some_and(|item| item.kind == QuickSwitchKind::Space);
-        let hotkey_hint = if self.global_hotkey == GlobalHotkeyPreset::Disabled {
-            "⌘K".to_string()
-        } else {
-            format!("{} · ⌘K", self.global_hotkey.short_badge())
-        };
-
-        div()
-            .id("quick-switcher-backdrop")
-            .key_context("QuickSwitcher")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x00000077))
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(80.0))
-            .px_4()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_quick_switcher(window, cx);
-                }),
-            )
-            .on_action(cx.listener(|this, _: &QuickSwitcherEscape, window, cx| {
-                if this.quick_switcher_compose_space.is_some() {
-                    this.exit_quick_switcher_space_compose(window, cx);
-                } else {
-                    this.close_quick_switcher(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &QuickSwitcherTab, window, cx| {
-                if this.quick_switcher_compose_space.is_none() {
-                    this.enter_quick_switcher_space_compose(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &QuickSwitcherDown, _, cx| {
-                if this.quick_switcher_compose_space.is_none() {
-                    this.move_quick_switcher_selection(1, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &QuickSwitcherUp, _, cx| {
-                if this.quick_switcher_compose_space.is_none() {
-                    this.move_quick_switcher_selection(-1, cx);
-                }
-            }))
-            .child(
-                div()
-                    .id("quick-switcher-panel")
-                    .w(px(680.0))
-                    .max_w_full()
-                    .max_h(px(470.0))
-                    .rounded(px(12.0))
-                    .bg(theme.popover)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .when(self.quick_switcher_compose_space.is_none(), |el| {
-                                el.child(
-                                    img("icons/jarvis.svg")
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .rounded(px(5.0))
-                                        .flex_shrink_0(),
-                                )
-                            })
-                            .when_some(
-                                self.quick_switcher_compose_space.clone(),
-                                |el, (_, space_name)| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgba(0xf59e0bf2))
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xffffff))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(Icon::new(IconName::Folder).xsmall())
-                                            .child(format!("New in {space_name}")),
-                                    )
-                                },
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.quick_switcher_input).appearance(false)),
-                            ),
-                    )
-                    .when_some(
-                        self.quick_switcher_compose_space.clone(),
-                        |el, (_, space_name)| {
-                            el.child(
-                                div()
-                                    .py_10()
-                                    .px_6()
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_center()
-                                    .child(render_kind_icon_badge(QuickSwitchKind::Space, false))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(format!("Create a new session in “{space_name}”")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Uses this space's default model, project folder, and thinking settings."),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Press Enter to create & send immediately, or Esc to go back."),
-                                    ),
-                            )
-                        },
-                    )
-                    .when(self.quick_switcher_compose_space.is_none(), |el| {
-                        el.child(
-                            div()
-                                .px_4()
-                                .pt_2()
-                                .pb_1()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .child("Results"),
-                        )
-                        .child(
-                            div()
-                                .id("quick-switcher-results")
-                                .flex_1()
-                                .min_h(px(120.0))
-                                .max_h(px(340.0))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.quick_switcher_scroll_handle)
-                                .px_2()
-                                .pb_2()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .when(filtered_count == 0, |el| {
-                                    el.child(
-                                        div()
-                                            .py_8()
-                                            .px_4()
-                                            .text_center()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("No matching spaces, sessions, bots, or settings."),
-                                    )
-                                })
-                                .children(self.quick_switcher_filtered.iter().enumerate().map(
-                                    |(row_ix, &item_ix)| {
-                                        let item = &self.quick_switcher_items[item_ix];
-                                        let is_selected = row_ix == selected_ix;
-                                        let is_space = item.kind == QuickSwitchKind::Space;
-                                        div()
-                                            .id(SharedString::from(format!("qs-row-{}", item.id)))
-                                            .px_2()
-                                            .py(px(7.0))
-                                            .rounded(px(8.0))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .when(is_selected, |el| el.bg(theme.secondary))
-                                            .hover(|s| s.bg(theme.secondary))
-                                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                                if this.quick_switcher_selected != row_ix {
-                                                    this.quick_switcher_selected = row_ix;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.activate_quick_switcher_item(row_ix, window, cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .child(render_kind_icon_badge(
-                                                        item.kind,
-                                                        item.is_running,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_baseline()
-                                                            .gap_2()
-                                                            .min_w_0()
-                                                            .flex_1()
-                                                            .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .font_weight(
-                                                                        gpui::FontWeight::MEDIUM,
-                                                                    )
-                                                                    .text_color(theme.foreground)
-                                                                    .flex_shrink_0()
-                                                                    .max_w(px(300.0))
-                                                                    .truncate()
-                                                                    .child(item.title.clone()),
-                                                            )
-                                                            .when(!item.subtitle.is_empty(), |el| {
-                                                                el.child(
-                                                                    div()
-                                                                        .text_sm()
-                                                                        .text_color(
-                                                                            theme.muted_foreground,
-                                                                        )
-                                                                        .min_w_0()
-                                                                        .truncate()
-                                                                        .child(
-                                                                            item.subtitle.clone(),
-                                                                        ),
-                                                                )
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .flex_shrink_0()
-                                                    .when(item.is_active, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .px(px(6.0))
-                                                                .py(px(1.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(rgba(0x3b82f626))
-                                                                .text_xs()
-                                                                .text_color(rgb(0x60a5fa))
-                                                                .child("Active"),
-                                                        )
-                                                    })
-                                                    .when(is_space && is_selected, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .px(px(6.0))
-                                                                .py(px(1.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(rgba(0xf59e0b26))
-                                                                .text_xs()
-                                                                .text_color(rgb(0xfbbf24))
-                                                                .child("⇥ New"),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(item.kind.label()),
-                                                    ),
-                                            )
-                                    },
-                                )),
-                        )
-                    })
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .bg(theme.secondary)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        img("icons/jarvis.svg")
-                                            .w(px(14.0))
-                                            .h(px(14.0))
-                                            .rounded(px(3.0)),
-                                    )
-                                    .child(
-                                        if let Some((_, space_name)) =
-                                            &self.quick_switcher_compose_space
-                                        {
-                                            format!("New session in {space_name}")
-                                        } else {
-                                            format!(
-                                                "{filtered_count} result{} · {hotkey_hint}",
-                                                if filtered_count == 1 { "" } else { "s" }
-                                            )
-                                        },
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .when(self.quick_switcher_compose_space.is_some(), |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_color(theme.foreground)
-                                                .child("Create & Send")
-                                                .child(render_keycap(
-                                                    "↵",
-                                                    theme.background,
-                                                    theme.border,
-                                                    theme.muted_foreground,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child("Back")
-                                                .child(render_keycap(
-                                                    "Esc",
-                                                    theme.background,
-                                                    theme.border,
-                                                    theme.muted_foreground,
-                                                )),
-                                        )
-                                    })
-                                    .when(self.quick_switcher_compose_space.is_none(), |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_color(theme.foreground)
-                                                .child("Open")
-                                                .child(render_keycap(
-                                                    "↵",
-                                                    theme.background,
-                                                    theme.border,
-                                                    theme.muted_foreground,
-                                                )),
-                                        )
-                                        .when(selected_is_space, |el| {
-                                            el.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child("New Session")
-                                                    .child(render_keycap(
-                                                        "⇥",
-                                                        theme.background,
-                                                        theme.border,
-                                                        theme.muted_foreground,
-                                                    )),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child("Close")
-                                                .child(render_keycap(
-                                                    "Esc",
-                                                    theme.background,
-                                                    theme.border,
-                                                    theme.muted_foreground,
-                                                )),
-                                        )
-                                    }),
-                            ),
-                    ),
-            )
     }
 }
 
@@ -12791,13 +12821,6 @@ impl Render for JarvisApp {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.active_view = ActiveView::Settings;
                 cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &OpenQuickSwitcher, window, cx| {
-                if this.quick_switcher_open {
-                    this.close_quick_switcher(window, cx);
-                } else {
-                    this.open_quick_switcher(window, cx);
-                }
             }))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
                 this.open_new_session_view(window, cx);
@@ -12906,9 +12929,6 @@ impl Render for JarvisApp {
                     .child(self.render_sidebar(cx))
                     .child(match self.active_view {
                         ActiveView::Chat => self.render_chat_view(window, cx).into_any_element(),
-                        ActiveView::NewSession => {
-                            self.render_new_session_view(cx).into_any_element()
-                        }
                         ActiveView::Bot => self.render_bot_view(window, cx).into_any_element(),
                         ActiveView::NewBot => self.render_new_bot_view(cx).into_any_element(),
                         ActiveView::Issues => self.render_issues_view(cx).into_any_element(),
@@ -12947,9 +12967,6 @@ impl Render for JarvisApp {
                     ),
             )
             .child(self.render_floating_jarvis_bot(window, cx))
-            .when(self.quick_switcher_open, |el| {
-                el.child(self.render_quick_switcher(window, cx))
-            })
 
     }
 }

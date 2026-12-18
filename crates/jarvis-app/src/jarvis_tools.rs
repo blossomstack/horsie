@@ -479,6 +479,8 @@ impl Tool for JarvisSpacesTool {
                     .into_iter()
                     .map(|s| {
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
+                        let memory_dir = self.admin.store.space_memory_dir(&s.id);
+                        let memory_index_path = self.admin.store.space_memory_index_path(&s.id);
                         json!({
                             "id": s.id,
                             "name": s.name,
@@ -487,6 +489,8 @@ impl Tool for JarvisSpacesTool {
                             "default_model_id": s.default_model_id,
                             "default_thinking_level": s.default_thinking_level.map(thinking_level_str),
                             "default_project_id": s.default_project_id,
+                            "memory_dir": memory_dir.to_string_lossy(),
+                            "memory_index_path": memory_index_path.to_string_lossy(),
                             "created_at": s.created_at.to_rfc3339(),
                         })
                     })
@@ -514,6 +518,8 @@ impl Tool for JarvisSpacesTool {
                 match self.admin.store.create_space(name) {
                     Ok(space) => {
                         self.admin.emit(JarvisStateChange::SpacesUpdated);
+                        let memory_dir = self.admin.store.space_memory_dir(&space.id);
+                        let memory_index_path = self.admin.store.space_memory_index_path(&space.id);
                         Ok(ToolResult::text(
                             &call.id,
                             &call.name,
@@ -522,6 +528,8 @@ impl Tool for JarvisSpacesTool {
                                 "space": {
                                     "id": space.id,
                                     "name": space.name,
+                                    "memory_dir": memory_dir.to_string_lossy(),
+                                    "memory_index_path": memory_index_path.to_string_lossy(),
                                     "created_at": space.created_at.to_rfc3339(),
                                 }
                             }))
