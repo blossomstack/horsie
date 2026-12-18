@@ -72,6 +72,7 @@ impl SessionStore {
                 parent_tool_call_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at DESC);
             CREATE TABLE IF NOT EXISTS pending_messages (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 id TEXT NOT NULL UNIQUE,
@@ -160,6 +161,10 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_space ON sessions(space_id, updated_at DESC)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_space_created ON sessions(space_id, created_at DESC)",
             [],
         );
         let _ = conn.execute(
@@ -728,7 +733,7 @@ impl SessionStore {
                 "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
                  WHERE archived_at IS NULL AND is_bot = 0 AND parent_session_id IS NULL
-                 ORDER BY updated_at DESC",
+                 ORDER BY created_at DESC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
 
@@ -750,7 +755,7 @@ impl SessionStore {
                 "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
                  WHERE space_id = ?1 AND archived_at IS NULL AND is_bot = 0 AND parent_session_id IS NULL
-                 ORDER BY updated_at DESC",
+                 ORDER BY created_at DESC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
 

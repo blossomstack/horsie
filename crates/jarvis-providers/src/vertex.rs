@@ -614,8 +614,13 @@ impl ModelProvider for VertexProvider {
 
                         if let Some(usage) = parsed.get("usageMetadata") {
                             let input_tokens = usage.get("promptTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let output_tokens = usage.get("candidatesTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let cache_read = usage.get("cachedContentTokenCount").and_then(|v| v.as_u64());
+                            let candidates_tokens = usage.get("candidatesTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let thoughts_tokens = usage.get("thoughtsTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let output_tokens = candidates_tokens.saturating_add(thoughts_tokens);
+                            let cache_read = usage
+                                .get("cachedContentTokenCount")
+                                .and_then(|v| v.as_u64())
+                                .filter(|&v| v > 0);
                             let _ = tx.send(Ok(ModelStreamEvent::Usage(Usage {
                                 input_tokens,
                                 output_tokens,

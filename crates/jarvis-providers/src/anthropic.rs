@@ -129,7 +129,8 @@ impl ModelProvider for AnthropicProvider {
             .to_string();
 
         let url = format!("{}/v1/messages", cfg.base_url.trim_end_matches('/'));
-        let messages = encode_anthropic_messages(&request.messages);
+        let mut messages = encode_anthropic_messages(&request.messages);
+        apply_anthropic_message_cache_control(&mut messages);
 
         let max_tokens = request.max_tokens.unwrap_or(16384);
         let mut body = json!({
@@ -141,7 +142,11 @@ impl ModelProvider for AnthropicProvider {
 
         if let Some(sys) = &request.system_prompt {
             if !sys.trim().is_empty() {
-                body["system"] = json!(sys);
+                body["system"] = json!([{
+                    "type": "text",
+                    "text": sys,
+                    "cache_control": { "type": "ephemeral" },
+                }]);
             }
         }
 
@@ -162,7 +167,7 @@ impl ModelProvider for AnthropicProvider {
         }
 
         if !request.tools.is_empty() {
-            let tools: Vec<Value> = request
+            let mut tools: Vec<Value> = request
                 .tools
                 .iter()
                 .map(|t| {
@@ -173,6 +178,9 @@ impl ModelProvider for AnthropicProvider {
                     })
                 })
                 .collect();
+            if let Some(last_tool) = tools.last_mut().and_then(|v| v.as_object_mut()) {
+                last_tool.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+            }
             body["tools"] = Value::Array(tools);
         }
 
@@ -205,6 +213,8 @@ impl ModelProvider for AnthropicProvider {
             let mut final_stop = StopReason::EndTurn;
             let mut input_tokens = 0u64;
             let mut output_tokens = 0u64;
+            let mut cache_read_tokens: Option<u64> = None;
+            let mut cache_write_tokens: Option<u64> = None;
 
             loop {
                 tokio::select! {
@@ -231,6 +241,12 @@ impl ModelProvider for AnthropicProvider {
                             "message_start" => {
                                 if let Some(u) = parsed.pointer("/message/usage/input_tokens").and_then(|v| v.as_u64()) {
                                     input_tokens = u;
+                                }
+                                if let Some(cr) = parsed.pointer("/message/usage/cache_read_input_tokens").and_then(|v| v.as_u64()) {
+                                    cache_read_tokens = Some(cr);
+                                }
+                                if let Some(cw) = parsed.pointer("/message/usage/cache_creation_input_tokens").and_then(|v| v.as_u64()) {
+                                    cache_write_tokens = Some(cw);
                                 }
                             }
                             "content_block_start" => {
@@ -295,6 +311,12 @@ impl ModelProvider for AnthropicProvider {
                                 if let Some(u) = parsed.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
                                     output_tokens = u;
                                 }
+                                if let Some(cr) = parsed.pointer("/usage/cache_read_input_tokens").and_then(|v| v.as_u64()) {
+                                    cache_read_tokens = Some(cr);
+                                }
+                                if let Some(cw) = parsed.pointer("/usage/cache_creation_input_tokens").and_then(|v| v.as_u64()) {
+                                    cache_write_tokens = Some(cw);
+                                }
                             }
                             "error" => {
                                 let msg = parsed
@@ -311,13 +333,16 @@ impl ModelProvider for AnthropicProvider {
                 }
             }
 
-            if input_tokens > 0 || output_tokens > 0 {
+            let total_input_tokens = input_tokens
+                .saturating_add(cache_read_tokens.unwrap_or(0))
+                .saturating_add(cache_write_tokens.unwrap_or(0));
+            if total_input_tokens > 0 || output_tokens > 0 {
                 let _ = tx
                     .send(Ok(ModelStreamEvent::Usage(Usage {
-                        input_tokens,
+                        input_tokens: total_input_tokens,
                         output_tokens,
-                        cache_read_tokens: None,
-                        cache_write_tokens: None,
+                        cache_read_tokens: cache_read_tokens.filter(|&v| v > 0),
+                        cache_write_tokens: cache_write_tokens.filter(|&v| v > 0),
                     })))
                     .await;
             }
@@ -438,4 +463,72 @@ fn push_or_merge(out: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>) {
         "role": role,
         "content": blocks,
     }));
+}
+
+/// Attaches an ephemeral `cache_control` breakpoint to the last cacheable content block
+/// in the conversation so Anthropic caches the growing prompt prefix across turns.
+fn apply_anthropic_message_cache_control(messages: &mut [Value]) {
+    for msg in messages.iter_mut().rev() {
+        if let Some(blocks) = msg.get_mut("content").and_then(|v| v.as_array_mut()) {
+            for block in blocks.iter_mut().rev() {
+                let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if block_type == "thinking" || block_type == "redacted_thinking" {
+                    continue;
+                }
+                if let Some(obj) = block.as_object_mut() {
+                    obj.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attaches_cache_control_to_last_non_thinking_block() {
+        let mut msgs = vec![
+            json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": "hello" }]
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "hmm", "signature": "sig" },
+                    { "type": "text", "text": "hi there" }
+                ]
+            }),
+        ];
+        apply_anthropic_message_cache_control(&mut msgs);
+        assert!(msgs[0]["content"][0].get("cache_control").is_none());
+        assert!(msgs[1]["content"][0].get("cache_control").is_none());
+        assert_eq!(
+            msgs[1]["content"][1]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+    }
+
+    #[test]
+    fn skips_thinking_only_tail_message() {
+        let mut msgs = vec![
+            json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": "hello" }]
+            }),
+            json!({
+                "role": "assistant",
+                "content": [{ "type": "thinking", "thinking": "hmm", "signature": "sig" }]
+            }),
+        ];
+        apply_anthropic_message_cache_control(&mut msgs);
+        assert_eq!(
+            msgs[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert!(msgs[1]["content"][0].get("cache_control").is_none());
+    }
 }

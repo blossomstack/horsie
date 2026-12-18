@@ -1,3 +1,4 @@
+use crate::system_tray::GlobalHotkeyPreset;
 use jarvis_core::{
     ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, PermissionMode, ThinkingLevel,
 };
@@ -36,6 +37,8 @@ pub struct AppSettings {
     #[serde(default = "default_max_subagents_per_session")]
     pub max_subagents_per_session: usize,
     #[serde(default)]
+    pub global_hotkey: GlobalHotkeyPreset,
+    #[serde(default)]
     pub vertex: VertexConfig,
     #[serde(default)]
     pub openai: OpenAiConfig,
@@ -55,6 +58,7 @@ impl Default for AppSettings {
             last_space_id: None,
             archive_retention_days: DEFAULT_ARCHIVE_RETENTION_DAYS,
             max_subagents_per_session: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
+            global_hotkey: GlobalHotkeyPreset::default(),
             vertex: VertexConfig::default(),
             openai: OpenAiConfig::default(),
             custom_openai: Vec::new(),
@@ -120,6 +124,7 @@ mod tests {
             parsed.max_subagents_per_session,
             DEFAULT_MAX_SUBAGENTS_PER_SESSION
         );
+        assert_eq!(parsed.global_hotkey, GlobalHotkeyPreset::CmdShiftJ);
     }
 
     #[test]

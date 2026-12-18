@@ -180,6 +180,10 @@ pub enum StopReason {
     Other(String),
 }
 
+/// Token usage reported for a single model turn.
+///
+/// `input_tokens` represents total input tokens (including any cached read/write tokens)
+/// across all providers so context-window utilization and cache-hit ratios are uniform.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,

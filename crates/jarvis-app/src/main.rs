@@ -2,8 +2,11 @@ extern crate gpui_kit as gpui;
 
 mod app;
 mod jarvis_tools;
+mod quick_switcher;
 mod settings;
+mod system_tray;
 mod timeline;
+mod usage;
 
 use app::JarvisApp;
 use gpui::{
@@ -24,7 +27,6 @@ use std::sync::Arc;
 
 const BRAIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg>"#;
 const JARVIS_ICON_SVG: &[u8] = include_bytes!("../assets/jarvis-icon.svg");
-#[cfg(target_os = "macos")]
 const JARVIS_ICON_PNG: &[u8] = include_bytes!("../assets/jarvis-icon.png");
 
 #[cfg(target_os = "macos")]
@@ -88,6 +90,7 @@ fn main() {
     let initial_space_id = app_settings.last_space_id.clone();
     let initial_archive_retention_days = app_settings.archive_retention_days;
     let initial_max_subagents_per_session = app_settings.max_subagents_per_session;
+    let initial_global_hotkey = app_settings.global_hotkey;
 
     let tools = ToolRegistry::new();
     let providers = ProviderRegistry::new();
@@ -137,12 +140,15 @@ fn main() {
 
     let agent = Agent::new(extensions);
 
-    gpui_kit::application()
-        .with_assets(JarvisAssets)
-        .run(move |cx: &mut App| {
+    let app = gpui_kit::application().with_assets(JarvisAssets);
+    app.on_reopen(|_cx| {
+        system_tray::show_main_windows();
+    });
+    app.run(move |cx: &mut App| {
             gpui_kit::init(cx);
             #[cfg(target_os = "macos")]
             set_macos_dock_icon();
+            let tray_rx = system_tray::init_system_tray(JARVIS_ICON_PNG, initial_global_hotkey);
             JarvisApp::register_keybindings(cx);
             JarvisApp::register_menus(cx);
         let mode = if initial_theme == "light" {
@@ -170,6 +176,7 @@ fn main() {
         let mut titlebar = TitleBar::title_bar_options();
         titlebar.title = Some(SharedString::from("Jarvis"));
 
+        let mut tray_rx = Some(tray_rx);
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -178,6 +185,18 @@ fn main() {
             },
             cx,
             move |window, cx| {
+                #[cfg(target_os = "macos")]
+                window.on_window_should_close(cx, |_window, _cx| {
+                    if system_tray::allow_quit() {
+                        return true;
+                    }
+                    system_tray::hide_main_windows();
+                    false
+                });
+
+                let tray_rx = tray_rx
+                    .take()
+                    .expect("tray receiver should only be consumed once");
                 cx.new(|cx| {
                     JarvisApp::new(
                         agent,
@@ -197,6 +216,8 @@ fn main() {
                         initial_space_id,
                         initial_archive_retention_days,
                         initial_max_subagents_per_session,
+                        initial_global_hotkey,
+                        tray_rx,
                         window,
                         cx,
                     )

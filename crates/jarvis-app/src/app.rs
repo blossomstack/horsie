@@ -1,16 +1,28 @@
 use crate::jarvis_tools::JarvisStateChange;
+use crate::quick_switcher::{
+    QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherDown,
+    QuickSwitcherEscape, QuickSwitcherTab, QuickSwitcherUp, QuickSwitcherWindow,
+    filter_and_rank_items, register_keybindings as register_quick_switcher_keybindings,
+    render_keycap, render_kind_icon_badge,
+};
 use crate::settings::AppSettings;
+use crate::system_tray::{
+    GlobalHotkeyPreset, TrayCommand, activate_app_only, allow_quit, hide_main_windows,
+    mark_allow_quit, show_main_windows, update_global_hotkey, update_running_sessions,
+};
 use crate::timeline::{
     ActivityEntry, AskUserStatus, TimelineItem, build_timeline, tool_call_brief,
 };
+use crate::usage::{format_token_count, format_usd, summarize_session_usage};
 use base64::Engine as _;
 use futures::StreamExt;
 use futures::channel::mpsc as futures_mpsc;
 use gpui::{
-    AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, ImageFormat,
-    KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState, Menu, MenuItem, MouseButton,
-    MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, ScrollHandle, SharedString, Subscription,
-    Window, actions, div, img, list, prelude::*, px, rgb, rgba,
+    AnyElement, AnyWindowHandle, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
+    FocusHandle, ImageFormat, KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState, Menu,
+    MenuItem, MouseButton, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, ScrollHandle,
+    SharedString, Subscription, Window, WindowBounds, WindowKind, WindowOptions, actions, div, img,
+    list, prelude::*, px, rgb, rgba, size,
 };
 
 actions!(
@@ -18,6 +30,7 @@ actions!(
     [
         QuitApp,
         OpenSettings,
+        OpenQuickSwitcher,
         NewSession,
         CloseWindow,
         MinimizeWindow,
@@ -520,6 +533,33 @@ impl SelectItem for ThemeOption {
     }
 }
 
+#[derive(Debug, Clone)]
+struct HotkeyOption {
+    preset: GlobalHotkeyPreset,
+    label: SharedString,
+}
+
+impl HotkeyOption {
+    fn new(preset: GlobalHotkeyPreset) -> Self {
+        Self {
+            preset,
+            label: SharedString::from(preset.display_label()),
+        }
+    }
+}
+
+impl SelectItem for HotkeyOption {
+    type Value = GlobalHotkeyPreset;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.preset
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpaceOption {
     id: String,
@@ -931,6 +971,7 @@ pub struct JarvisApp {
     cached_timeline_fingerprint: TimelineFingerprint,
     pending_scroll_to_bottom: bool,
     copied_session_id: bool,
+    usage_dropdown_open: bool,
     copied_message: Option<(String, &'static str)>, // (timeline_item_id, "text" | "markdown")
 
     // Composer state (3-line default TextareaState + inline narrow Select dropdowns)
@@ -947,6 +988,8 @@ pub struct JarvisApp {
 
     // Settings page controls (narrow Select dropdowns instead of redundant Add Model inputs)
     theme_select: Entity<SelectState<Vec<ThemeOption>>>,
+    global_hotkey: GlobalHotkeyPreset,
+    global_hotkey_select: Entity<SelectState<Vec<HotkeyOption>>>,
     vertex_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     openai_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     anthropic_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
@@ -969,6 +1012,18 @@ pub struct JarvisApp {
     max_subagents_per_session_input: Entity<InputState>,
     settings_feedback: Option<String>,
 
+    // Quick Switcher (Cmd+K / Global Hotkey)
+    quick_switcher_open: bool,
+    quick_switcher_input: Entity<InputState>,
+    quick_switcher_items: Vec<QuickSwitchItem>,
+    quick_switcher_filtered: Vec<usize>,
+    quick_switcher_selected: usize,
+    quick_switcher_scroll_handle: ScrollHandle,
+    quick_switcher_compose_space: Option<(String, String)>,
+    floating_quick_switcher_window: Option<AnyWindowHandle>,
+    quick_switcher_select_tx: futures_mpsc::UnboundedSender<QuickSwitchTarget>,
+    last_tray_running_count: usize,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -987,6 +1042,8 @@ impl JarvisApp {
         let app_keys = [
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-k", OpenQuickSwitcher, None),
+            KeyBinding::new("cmd-p", OpenQuickSwitcher, None),
             KeyBinding::new("cmd-n", NewSession, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-m", MinimizeWindow, None),
@@ -996,6 +1053,8 @@ impl JarvisApp {
         let app_keys = [
             KeyBinding::new("ctrl-q", QuitApp, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("ctrl-k", OpenQuickSwitcher, None),
+            KeyBinding::new("ctrl-p", OpenQuickSwitcher, None),
             KeyBinding::new("ctrl-n", NewSession, None),
             KeyBinding::new("ctrl-w", CloseWindow, None),
             KeyBinding::new("alt-f9", MinimizeWindow, None),
@@ -1015,10 +1074,14 @@ impl JarvisApp {
             KeyBinding::new(SPACE_KEYS[7], SwitchSpace8, None),
             KeyBinding::new(SPACE_KEYS[8], SwitchSpace9, None),
         ]);
+        register_quick_switcher_keybindings(cx);
     }
 
     pub fn register_menus(cx: &mut App) {
-        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.on_action(|_: &QuitApp, cx| {
+            mark_allow_quit();
+            cx.quit();
+        });
         cx.set_menus(vec![
             Menu::new("Jarvis").items([
                 MenuItem::action("Settings…", OpenSettings),
@@ -1031,6 +1094,8 @@ impl JarvisApp {
                 MenuItem::action("Close Window", CloseWindow),
             ]),
             Menu::new("View").items([
+                MenuItem::action("Quick Switcher…", OpenQuickSwitcher),
+                MenuItem::separator(),
                 MenuItem::action("Toggle Full Screen", ToggleFullScreen),
                 MenuItem::separator(),
                 MenuItem::action("Next Space", NextSpace),
@@ -1062,6 +1127,8 @@ impl JarvisApp {
         initial_space_id: Option<String>,
         initial_archive_retention_days: u32,
         initial_max_subagents_per_session: usize,
+        initial_global_hotkey: GlobalHotkeyPreset,
+        mut tray_rx: futures_mpsc::UnboundedReceiver<TrayCommand>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1286,6 +1353,19 @@ impl JarvisApp {
         };
         let theme_select = cx.new(|cx| SelectState::new(theme_opts, theme_ix, window, cx));
 
+        let hotkey_opts: Vec<HotkeyOption> = GlobalHotkeyPreset::ALL
+            .into_iter()
+            .map(HotkeyOption::new)
+            .collect();
+        let hotkey_ix = Some(IndexPath::new(initial_global_hotkey.to_index()));
+        let global_hotkey_select =
+            cx.new(|cx| SelectState::new(hotkey_opts, hotkey_ix, window, cx));
+
+        let quick_switcher_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Type to search spaces, sessions, bots, settings…")
+        });
+
         let vertex_model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(v_catalog), None, window, cx).searchable(true)
         });
@@ -1452,6 +1532,49 @@ impl JarvisApp {
                     Theme::change(mode, Some(window), cx);
                     this.persist_all_settings(cx);
                 }
+            },
+        );
+
+        let sub_global_hotkey = cx.subscribe_in(
+            &global_hotkey_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<HotkeyOption>>, _, cx| {
+                if let SelectEvent::Confirm(Some(preset)) = event {
+                    this.global_hotkey = *preset;
+                    update_global_hotkey(*preset);
+                    this.persist_all_settings(cx);
+                }
+            },
+        );
+
+        let sub_quick_switcher = cx.subscribe_in(
+            &quick_switcher_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if this.quick_switcher_compose_space.is_none() {
+                        this.refresh_quick_switcher_filter(cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some((space_id, _)) = this.quick_switcher_compose_space.take() {
+                        let prompt = this.quick_switcher_input.read(cx).value().trim().to_string();
+                        this.quick_switcher_open = false;
+                        this.navigate_to_quick_switch_target(
+                            QuickSwitchTarget::CreateSessionInSpace { space_id, prompt },
+                            window,
+                            cx,
+                        );
+                    } else if !this.quick_switcher_filtered.is_empty() {
+                        let sel = this
+                            .quick_switcher_selected
+                            .min(this.quick_switcher_filtered.len() - 1);
+                        this.activate_quick_switcher_item(sel, window, cx);
+                    }
+                }
+                _ => {}
             },
         );
 
@@ -1697,6 +1820,50 @@ impl JarvisApp {
         })
         .detach();
 
+        // Floating quick switcher selection loop (reveals main window only after user picks an item)
+        let (quick_switcher_select_tx, mut quick_switcher_select_rx) =
+            futures_mpsc::unbounded::<QuickSwitchTarget>();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(target) = quick_switcher_select_rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.floating_quick_switcher_window = None;
+                    app.navigate_to_quick_switch_target(target, window, cx);
+                    show_main_windows();
+                });
+            }
+        })
+        .detach();
+
+        // System tray & global hotkey command loop
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(cmd) = tray_rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| match cmd {
+                    TrayCommand::ShowWindow => {
+                        show_main_windows();
+                    }
+                    TrayCommand::OpenQuickSwitcher => {
+                        app.open_floating_quick_switcher(cx);
+                    }
+                    TrayCommand::NewSession => {
+                        app.close_quick_switcher(window, cx);
+                        app.open_new_session_view(window, cx);
+                        show_main_windows();
+                    }
+                    TrayCommand::OpenSettings => {
+                        app.close_quick_switcher(window, cx);
+                        app.active_view = ActiveView::Settings;
+                        cx.notify();
+                        show_main_windows();
+                    }
+                    TrayCommand::Quit => {
+                        mark_allow_quit();
+                        cx.quit();
+                    }
+                });
+            }
+        })
+        .detach();
+
         // Background scheduler loop: polls due one-shot, interval, and cron wake-ups every second
         let sched_store = store.clone();
         let (sched_tx, mut sched_rx) = futures_mpsc::unbounded::<ScheduledTask>();
@@ -1811,6 +1978,7 @@ impl JarvisApp {
             cached_timeline_fingerprint: TimelineFingerprint::default(),
             pending_scroll_to_bottom: false,
             copied_session_id: false,
+            usage_dropdown_open: false,
             copied_message: None,
             composer_input,
             pending_attachments: Vec::new(),
@@ -1823,6 +1991,8 @@ impl JarvisApp {
             openai_discovered_models: Vec::new(),
             openai_discovery_started: false,
             theme_select,
+            global_hotkey: initial_global_hotkey,
+            global_hotkey_select,
             vertex_model_select,
             openai_model_select,
             anthropic_model_select,
@@ -1840,6 +2010,16 @@ impl JarvisApp {
             archive_retention_days_input,
             max_subagents_per_session_input,
             settings_feedback: None,
+            quick_switcher_open: false,
+            quick_switcher_input,
+            quick_switcher_items: Vec::new(),
+            quick_switcher_filtered: Vec::new(),
+            quick_switcher_selected: 0,
+            quick_switcher_scroll_handle: ScrollHandle::new(),
+            quick_switcher_compose_space: None,
+            floating_quick_switcher_window: None,
+            quick_switcher_select_tx,
+            last_tray_running_count: 0,
             _subscriptions: vec![
                 sub_bounds,
                 sub_q,
@@ -1850,6 +2030,8 @@ impl JarvisApp {
                 sub_permission_mode,
                 sub_classifier_model,
                 sub_theme,
+                sub_global_hotkey,
+                sub_quick_switcher,
                 sub_v_model,
                 sub_oa_model,
                 sub_an_model,
@@ -2118,7 +2300,27 @@ impl JarvisApp {
             }
         });
         self.space_default_model_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(candidate_models), window, cx);
+            state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
+        });
+        let mut classifier_model_opts = vec![ModelOption {
+            value: (String::new(), String::new()),
+            label: SharedString::from("Same as active model"),
+        }];
+        classifier_model_opts.extend(candidate_models.iter().cloned());
+        let classifier_model_ix = match (
+            self.classifier.provider_id.as_deref(),
+            self.classifier.model_id.as_deref(),
+        ) {
+            (Some(pid), Some(mid)) if !pid.is_empty() && !mid.is_empty() => classifier_model_opts
+                .iter()
+                .position(|o| o.value.0 == pid && o.value.1 == mid)
+                .map(IndexPath::new)
+                .or(Some(IndexPath::new(0))),
+            _ => Some(IndexPath::new(0)),
+        };
+        self.classifier_model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(classifier_model_opts), window, cx);
+            state.set_selected_index(classifier_model_ix, window, cx);
         });
         self.vertex_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(v_catalog), window, cx);
@@ -3552,6 +3754,7 @@ impl JarvisApp {
             last_space_id: Some(self.active_space_id.clone()),
             archive_retention_days: self.archive_retention_days,
             max_subagents_per_session: self.max_subagents_per_session,
+            global_hotkey: self.global_hotkey,
             vertex: v_cfg,
             openai: oa_cfg,
             custom_openai: custom_openai_cfgs,
@@ -5228,16 +5431,19 @@ impl JarvisApp {
                                     let has_pending_question = run_state
                                         .map(|r| r.pending_question.is_some())
                                         .unwrap_or(false);
-                                    let sub = if has_pending_question {
-                                        format!("{} · Waiting for input", sess.provider_id)
+                                    let status_label: Option<&'static str> = if has_pending_question {
+                                        Some("Waiting for input")
                                     } else if is_sess_running {
-                                        format!("{} · Running…", sess.provider_id)
+                                        Some("Running…")
                                     } else {
-                                        format!("{} · {} msgs", sess.provider_id, sess.message_count)
+                                        None
                                     };
+                                    let group_name =
+                                        SharedString::from(format!("sess-item-{}", sess.id));
 
                                     div()
                                         .id(SharedString::from(format!("sess-{}", sess.id)))
+                                        .group(group_name.clone())
                                         .px_2()
                                         .py_2()
                                         .rounded_md()
@@ -5275,20 +5481,16 @@ impl JarvisApp {
                                                         .text_color(theme.foreground)
                                                         .child(title),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(
-                                                            if is_sess_running
-                                                                || has_pending_question
-                                                            {
-                                                                gpui::Hsla::from(rgb(0xd29922))
-                                                            } else {
-                                                                theme.muted_foreground
-                                                            },
-                                                        )
-                                                        .child(sub),
-                                                ),
+                                                .when_some(status_label, |el, label| {
+                                                    el.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(gpui::Hsla::from(rgb(
+                                                                0xd29922,
+                                                            )))
+                                                            .child(label),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -5297,6 +5499,8 @@ impl JarvisApp {
                                                 .rounded_sm()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
+                                                .opacity(0.0)
+                                                .group_hover(group_name, |s| s.opacity(1.0))
                                                 .hover(|s| s.text_color(rgb(0xf85149)))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
@@ -6927,6 +7131,68 @@ impl JarvisApp {
                                 ),
                             ),
                     ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Quick Switcher & Menu Bar"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child("Global Quick Switcher Hotkey"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(
+                                                "Wake Jarvis from anywhere and search spaces, sessions, bots, and settings (also ⌘K in-app).",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div().w(px(210.0)).flex_shrink_0().child(
+                                    Select::new(&self.global_hotkey_select)
+                                        .small()
+                                        .menu_width(px(210.0)),
+                                ),
+                            ),
+                    )
+                    .when(cfg!(target_os = "macos"), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    "Closing the window hides Jarvis to the macOS menu bar while active sessions keep running. Use ⌘Q or “Quit Jarvis” in the menu bar to exit.",
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -9277,6 +9543,23 @@ impl JarvisApp {
             .map(|s| model_supports_thinking(&s.provider_id, &s.model_id))
             .unwrap_or(false);
 
+        let session_usage = self.active_session.as_ref().map(|s| {
+            let context_window = self.providers.get(&s.provider_id).ok().and_then(|p| {
+                let models = p.models();
+                models
+                    .iter()
+                    .find(|m| m.id == s.model_id)
+                    .or_else(|| models.first())
+                    .and_then(|m| m.context_window)
+            });
+            (
+                s.provider_id.clone(),
+                s.model_id.clone(),
+                summarize_session_usage(&self.messages, &s.provider_id, &s.model_id, context_window),
+            )
+        });
+        let usage_dropdown_open = self.usage_dropdown_open;
+
         let theme = cx.theme().clone();
         let subagent_reserved = if self.active_subagent_session.is_some() {
             px(self.subagent_panel_width + 4.0)
@@ -9303,9 +9586,11 @@ impl JarvisApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
                             .group("session-title-bar")
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(
@@ -9313,8 +9598,11 @@ impl JarvisApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .min_w_0()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
@@ -9357,17 +9645,436 @@ impl JarvisApp {
                     )
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .text_xs()
-                            .text_color(if is_running {
-                                gpui::Hsla::from(rgb(0xd29922))
-                            } else {
-                                gpui::Hsla::from(rgb(0x3fb950))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when_some(session_usage, |el, (provider_id, model_id, u)| {
+                                let ctx_pct = u.context_ratio().map(|r| (r * 100.0).round() as u64);
+                                let ctx_color = match u.context_ratio() {
+                                    Some(r) if r >= 0.90 => gpui::Hsla::from(rgb(0xf85149)),
+                                    Some(r) if r >= 0.70 => gpui::Hsla::from(rgb(0xd29922)),
+                                    _ => theme.muted_foreground,
+                                };
+                                let bar_color = match u.context_ratio() {
+                                    Some(r) if r >= 0.90 => gpui::Hsla::from(rgb(0xf85149)),
+                                    Some(r) if r >= 0.70 => gpui::Hsla::from(rgb(0xd29922)),
+                                    _ => gpui::Hsla::from(rgb(0x3fb950)),
+                                };
+                                let btn_label = match (ctx_pct, u.estimated_cost_usd) {
+                                    (Some(pct), Some(cost)) if u.has_usage() => {
+                                        format!("Ctx {pct}% · {}", format_usd(cost))
+                                    }
+                                    (Some(pct), _) => format!("Ctx {pct}%"),
+                                    (None, Some(cost)) => format_usd(cost),
+                                    (None, None) if u.has_usage() => {
+                                        format!("{} tok", format_token_count(u.total_input_tokens + u.total_output_tokens))
+                                    }
+                                    (None, None) => "Usage".to_string(),
+                                };
+                                let ctx_detail = match u.context_window {
+                                    Some(win) if u.has_usage() => {
+                                        let pct = ctx_pct.unwrap_or(0);
+                                        format!(
+                                            "{} / {} ({pct}%)",
+                                            format_token_count(u.context_used),
+                                            format_token_count(win)
+                                        )
+                                    }
+                                    Some(win) => format!("0 / {} (0%)", format_token_count(win)),
+                                    None => format_token_count(u.context_used),
+                                };
+                                let bar_width_pct = u
+                                    .context_ratio()
+                                    .map(|r| (r.clamp(0.0, 1.0) * 100.0) as f32)
+                                    .unwrap_or(0.0);
+                                let cache_read_str = match u.cache_hit_pct() {
+                                    Some(pct) => format!(
+                                        "{} ({pct}%)",
+                                        format_token_count(u.total_cache_read_tokens)
+                                    ),
+                                    None => format_token_count(u.total_cache_read_tokens),
+                                };
+                                let uncached_input = u.total_input_tokens.saturating_sub(
+                                    u.total_cache_read_tokens
+                                        .saturating_add(u.total_cache_write_tokens),
+                                );
+
+                                el.child(
+                                    div()
+                                        .relative()
+                                        .child(
+                                            div()
+                                                .id("session-usage-btn")
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .bg(theme.secondary)
+                                                .hover(|s| s.bg(theme.secondary_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .text_color(ctx_color)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.usage_dropdown_open =
+                                                        !this.usage_dropdown_open;
+                                                    cx.notify();
+                                                }))
+                                                .child(btn_label)
+                                                .child(
+                                                    Icon::new(if usage_dropdown_open {
+                                                        IconName::ChevronUp
+                                                    } else {
+                                                        IconName::ChevronDown
+                                                    })
+                                                    .xsmall(),
+                                                ),
+                                        )
+                                        .when(usage_dropdown_open, |el| {
+                                            el.child(
+                                                gpui::deferred(
+                                                    div()
+                                                        .id("session-usage-dropdown")
+                                                        .absolute()
+                                                        .top(px(30.0))
+                                                        .right_0()
+                                                        .w(px(280.0))
+                                                        .p_3()
+                                                        .rounded_md()
+                                                        .bg(theme.background)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .shadow_lg()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_2()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_mouse_down_out(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.usage_dropdown_open = false;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        // Header: model & provider
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme.foreground,
+                                                                        )
+                                                                        .truncate()
+                                                                        .child(model_id),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .child(provider_id),
+                                                                ),
+                                                        )
+                                                        // Context window section + progress bar
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .text_xs()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.muted_foreground,
+                                                                                )
+                                                                                .child("Context"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    ctx_color,
+                                                                                )
+                                                                                .child(ctx_detail),
+                                                                        ),
+                                                                )
+                                                                .when(
+                                                                    u.context_window.is_some(),
+                                                                    |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .h(px(4.0))
+                                                                                .rounded_full()
+                                                                                .bg(theme.secondary)
+                                                                                .overflow_hidden()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .h_full()
+                                                                                        .w(gpui::relative(
+                                                                                            bar_width_pct
+                                                                                                / 100.0,
+                                                                                        ))
+                                                                                        .bg(bar_color),
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        // Divider
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h(px(1.0))
+                                                                .bg(theme.border),
+                                                        )
+                                                        // Token rows
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_1()
+                                                                .text_xs()
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .justify_between()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.muted_foreground,
+                                                                                )
+                                                                                .child("Input tokens"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.foreground,
+                                                                                )
+                                                                                .child(
+                                                                                    format_token_count(
+                                                                                        u.total_input_tokens,
+                                                                                    ),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .when(
+                                                                    u.total_cache_read_tokens > 0,
+                                                                    |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .flex()
+                                                                                .justify_between()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_color(
+                                                                                            theme.muted_foreground,
+                                                                                        )
+                                                                                        .child(
+                                                                                            "  Cached read",
+                                                                                        ),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_color(
+                                                                                            gpui::Hsla::from(
+                                                                                                rgb(0x3fb950),
+                                                                                            ),
+                                                                                        )
+                                                                                        .child(
+                                                                                            cache_read_str,
+                                                                                        ),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex()
+                                                                                .justify_between()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_color(
+                                                                                            theme.muted_foreground,
+                                                                                        )
+                                                                                        .child(
+                                                                                            "  Uncached",
+                                                                                        ),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_color(
+                                                                                            theme.muted_foreground,
+                                                                                        )
+                                                                                        .child(
+                                                                                            format_token_count(
+                                                                                                uncached_input,
+                                                                                            ),
+                                                                                        ),
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .when(
+                                                                    u.total_cache_write_tokens > 0,
+                                                                    |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .flex()
+                                                                                .justify_between()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_color(
+                                                                                            theme.muted_foreground,
+                                                                                        )
+                                                                                        .child(
+                                                                                            "  Cached write",
+                                                                                        ),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_color(
+                                                                                            theme.muted_foreground,
+                                                                                        )
+                                                                                        .child(
+                                                                                            format_token_count(
+                                                                                                u.total_cache_write_tokens,
+                                                                                            ),
+                                                                                        ),
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .justify_between()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.muted_foreground,
+                                                                                )
+                                                                                .child("Output tokens"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.foreground,
+                                                                                )
+                                                                                .child(
+                                                                                    format_token_count(
+                                                                                        u.total_output_tokens,
+                                                                                    ),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .justify_between()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.muted_foreground,
+                                                                                )
+                                                                                .child("Turns"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.muted_foreground,
+                                                                                )
+                                                                                .child(
+                                                                                    u.turns_with_usage
+                                                                                        .to_string(),
+                                                                                ),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        // Estimated cost section
+                                                        .when_some(
+                                                            u.estimated_cost_usd,
+                                                            |el, cost| {
+                                                                el.child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .h(px(1.0))
+                                                                        .bg(theme.border),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .justify_between()
+                                                                        .text_xs()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(
+                                                                                    theme.muted_foreground,
+                                                                                )
+                                                                                .child(
+                                                                                    "Estimated cost",
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme.foreground,
+                                                                                )
+                                                                                .child(format_usd(
+                                                                                    cost,
+                                                                                )),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .child(
+                                                                            "Estimate from list rates",
+                                                                        ),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .with_priority(1),
+                                            )
+                                        }),
+                                )
                             })
-                            .child(if is_running { "Running…" } else { "Ready" }),
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(if is_running {
+                                        gpui::Hsla::from(rgb(0xd29922))
+                                    } else {
+                                        gpui::Hsla::from(rgb(0x3fb950))
+                                    })
+                                    .child(if is_running { "Running…" } else { "Ready" }),
+                            ),
                     ),
             )
             .child(
@@ -10181,6 +10888,38 @@ impl JarvisApp {
                     .pr_2()
                     .gap_1()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("titlebar-quick-switcher")
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.accent).text_color(theme.accent_foreground))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_quick_switcher(window, cx);
+                            }))
+                            .child(Icon::new(IconName::Search).xsmall())
+                            .child("Jump…")
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if cfg!(target_os = "macos") {
+                                        "⌘K"
+                                    } else {
+                                        "Ctrl+K"
+                                    }),
+                            ),
+                    )
                     .when(
                         cfg!(target_os = "macos") && (is_fullscreen || is_maximized),
                         |el| {
@@ -11096,10 +11835,952 @@ impl JarvisApp {
                     }),
             )
     }
+    fn build_quick_switcher_items(&self) -> Vec<QuickSwitchItem> {
+        let mut items = Vec::new();
+        let spaces = self.store.list_spaces().unwrap_or_else(|_| self.spaces.clone());
+        let projects_by_id: HashMap<String, String> = self
+            .store
+            .list_projects()
+            .unwrap_or_else(|_| self.projects.clone())
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect();
+
+        let active_session_id = self.active_session.as_ref().map(|s| s.id.as_str());
+        let active_bot_id = self.active_bot.as_ref().map(|b| b.id.as_str());
+
+        let mut recency = 0usize;
+        for space in &spaces {
+            let space_sessions = self
+                .store
+                .list_sessions_in_space(&space.id)
+                .unwrap_or_default();
+            let space_bots = self
+                .store
+                .list_bots_in_space(&space.id)
+                .unwrap_or_default();
+            let is_active_space = space.id == self.active_space_id;
+
+            let space_subtitle = format!(
+                "{} session{} · {} bot{}",
+                space_sessions.len(),
+                if space_sessions.len() == 1 { "" } else { "s" },
+                space_bots.len(),
+                if space_bots.len() == 1 { "" } else { "s" }
+            );
+            items.push(QuickSwitchItem::new(
+                format!("space:{}", space.id),
+                QuickSwitchKind::Space,
+                space.name.clone(),
+                space_subtitle,
+                false,
+                is_active_space,
+                recency,
+                QuickSwitchTarget::Space {
+                    space_id: space.id.clone(),
+                },
+            ));
+            recency += 1;
+
+            for sess in space_sessions {
+                let project_label = sess
+                    .project_id
+                    .as_ref()
+                    .and_then(|pid| projects_by_id.get(pid))
+                    .cloned();
+                let subtitle = match project_label {
+                    Some(proj) => format!("{} · {}", space.name, proj),
+                    None => space.name.clone(),
+                };
+                let is_running = self
+                    .session_runs
+                    .get(&sess.id)
+                    .is_some_and(|r| r.is_running);
+                let is_active =
+                    active_bot_id.is_none() && active_session_id == Some(sess.id.as_str());
+                items.push(QuickSwitchItem::new(
+                    format!("session:{}", sess.id),
+                    QuickSwitchKind::Session,
+                    sess.title.clone(),
+                    subtitle,
+                    is_running,
+                    is_active,
+                    recency,
+                    QuickSwitchTarget::Session {
+                        space_id: space.id.clone(),
+                        session_id: sess.id,
+                    },
+                ));
+                recency += 1;
+            }
+
+            for bot in space_bots {
+                let is_running = self
+                    .session_runs
+                    .get(&bot.session_id)
+                    .is_some_and(|r| r.is_running);
+                let is_active = active_bot_id == Some(bot.id.as_str());
+                let subtitle = if bot.paused {
+                    format!("{} · Paused", space.name)
+                } else {
+                    space.name.clone()
+                };
+                items.push(QuickSwitchItem::new(
+                    format!("bot:{}", bot.id),
+                    QuickSwitchKind::Bot,
+                    format!("{} {}", bot.icon, bot.name),
+                    subtitle,
+                    is_running,
+                    is_active,
+                    recency,
+                    QuickSwitchTarget::Bot {
+                        space_id: space.id.clone(),
+                        bot_id: bot.id,
+                    },
+                ));
+                recency += 1;
+            }
+
+            items.push(QuickSwitchItem::new(
+                format!("issues:{}", space.id),
+                QuickSwitchKind::Issues,
+                format!("Issues — {}", space.name),
+                format!("Kanban board in {}", space.name),
+                false,
+                is_active_space && self.active_view == ActiveView::Issues,
+                recency,
+                QuickSwitchTarget::Issues {
+                    space_id: space.id.clone(),
+                },
+            ));
+            recency += 1;
+        }
+
+        // Settings & quick actions
+        items.push(QuickSwitchItem::new(
+            "settings:models",
+            QuickSwitchKind::Settings,
+            "Settings — Models & Providers",
+            "Configure Vertex, OpenAI, Anthropic, and custom providers",
+            false,
+            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Models,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::Models,
+            },
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "settings:spaces",
+            QuickSwitchKind::Settings,
+            "Settings — Spaces & Projects",
+            "Manage spaces, default models, and local project folders",
+            false,
+            self.active_view == ActiveView::Settings
+                && self.settings_tab == SettingsTab::SpacesAndProjects,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::SpacesAndProjects,
+            },
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "settings:general",
+            QuickSwitchKind::Settings,
+            "Settings — General",
+            "Theme, global hotkey, archive retention, subagent limits",
+            false,
+            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::General,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::General,
+            },
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "action:new-session",
+            QuickSwitchKind::Action,
+            "New Session",
+            "Start a new chat session in the current space",
+            false,
+            false,
+            recency,
+            QuickSwitchTarget::NewSession,
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "action:new-bot",
+            QuickSwitchKind::Action,
+            "New Bot",
+            "Create a scheduled autonomous bot in the current space",
+            false,
+            false,
+            recency,
+            QuickSwitchTarget::NewBot,
+        ));
+
+        items
+    }
+
+    fn open_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_switcher_items = self.build_quick_switcher_items();
+        self.quick_switcher_open = true;
+        self.quick_switcher_compose_space = None;
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_placeholder(
+                "Type to search spaces, sessions, bots, settings…",
+                window,
+                cx,
+            );
+            input.focus(window, cx);
+        });
+        self.quick_switcher_filtered = filter_and_rank_items(&self.quick_switcher_items, "");
+        self.quick_switcher_scroll_handle.scroll_to_item(0);
+        cx.notify();
+    }
+
+    fn close_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quick_switcher_open {
+            return;
+        }
+        self.quick_switcher_open = false;
+        self.quick_switcher_compose_space = None;
+        self.app_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn enter_quick_switcher_space_compose(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.quick_switcher_filtered.is_empty() {
+            return false;
+        }
+        let sel = self
+            .quick_switcher_selected
+            .min(self.quick_switcher_filtered.len() - 1);
+        let Some(&item_ix) = self.quick_switcher_filtered.get(sel) else {
+            return false;
+        };
+        let Some(item) = self.quick_switcher_items.get(item_ix) else {
+            return false;
+        };
+        let QuickSwitchTarget::Space { space_id } = &item.target else {
+            return false;
+        };
+        let space_name = item.title.clone();
+        self.quick_switcher_compose_space = Some((space_id.clone(), space_name.clone()));
+        self.quick_switcher_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_placeholder(
+                format!("New session in {space_name}… type prompt and press Enter"),
+                window,
+                cx,
+            );
+            input.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    fn exit_quick_switcher_space_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_switcher_compose_space = None;
+        self.quick_switcher_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_placeholder(
+                "Type to search spaces, sessions, bots, settings…",
+                window,
+                cx,
+            );
+            input.focus(window, cx);
+        });
+        self.quick_switcher_filtered = filter_and_rank_items(&self.quick_switcher_items, "");
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_scroll_handle.scroll_to_item(0);
+        cx.notify();
+    }
+
+    fn create_session_with_space_defaults(
+        &mut self,
+        space_id: String,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_space_id != space_id {
+            self.switch_space(space_id.clone(), window, cx);
+        }
+
+        let space = self
+            .spaces
+            .iter()
+            .find(|s| s.id == space_id)
+            .cloned();
+
+        let project = space
+            .as_ref()
+            .and_then(|sp| sp.default_project_id.as_ref())
+            .and_then(|pid| self.projects.iter().find(|p| &p.id == pid).cloned())
+            .or_else(|| self.projects.first().cloned());
+
+        let (project_id, working_dir) = match project {
+            Some(p) => (Some(p.id), p.path),
+            None => (
+                None,
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            ),
+        };
+
+        let candidates = Self::build_candidate_model_options(
+            &self.vertex_provider,
+            &self.openai_provider,
+            &self.custom_openai,
+            &self.anthropic_provider,
+        );
+        let (provider_id, model_id) = space
+            .as_ref()
+            .and_then(|sp| match (&sp.default_provider_id, &sp.default_model_id) {
+                (Some(p), Some(m))
+                    if candidates
+                        .iter()
+                        .any(|c| &c.value.0 == p && &c.value.1 == m) =>
+                {
+                    Some((p.clone(), m.clone()))
+                }
+                _ => None,
+            })
+            .or_else(|| candidates.first().map(|c| c.value.clone()))
+            .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()));
+
+        if let Some(level) = space.as_ref().and_then(|sp| sp.default_thinking_level) {
+            self.thinking_level = level;
+            let thinking_ix = ThinkingLevel::all()
+                .iter()
+                .position(|t| *t == level)
+                .map(IndexPath::new);
+            self.thinking_select.update(cx, |state, cx| {
+                state.set_selected_index(thinking_ix, window, cx);
+            });
+        }
+
+        if let Ok(meta) = self.store.create_session_in_space(
+            space_id,
+            project_id,
+            None,
+            provider_id,
+            model_id,
+            working_dir,
+        ) {
+            self.active_bot = None;
+            self.bot_settings_open = false;
+            self.active_session = Some(meta);
+            self.active_view = ActiveView::Chat;
+            self.new_session_error = None;
+            self.messages.clear();
+            self.expanded_groups.clear();
+            self.expanded_items.clear();
+            self.refresh_sessions();
+            self.sync_model_select(window, cx);
+            self.scroll_chat_to_bottom();
+
+            if !prompt.trim().is_empty() {
+                self.composer_input.update(cx, |s, cx| {
+                    s.set_value(prompt, window, cx);
+                    s.focus(window, cx);
+                });
+                self.send_message(window, cx);
+            } else {
+                self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    fn refresh_quick_switcher_filter(&mut self, cx: &mut Context<Self>) {
+        let query = self.quick_switcher_input.read(cx).value().to_string();
+        self.quick_switcher_filtered = filter_and_rank_items(&self.quick_switcher_items, &query);
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_scroll_handle.scroll_to_item(0);
+        cx.notify();
+    }
+
+    fn move_quick_switcher_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.quick_switcher_filtered.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.quick_switcher_selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.quick_switcher_selected = next;
+        self.quick_switcher_scroll_handle.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn open_floating_quick_switcher(&mut self, cx: &mut Context<Self>) {
+        // Toggle off if the floating switcher is already open
+        if let Some(handle) = self.floating_quick_switcher_window.take() {
+            let was_open = handle
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_ok();
+            if was_open {
+                return;
+            }
+        }
+
+        let items = self.build_quick_switcher_items();
+        let hotkey_hint = if self.global_hotkey == GlobalHotkeyPreset::Disabled {
+            "⌘K".to_string()
+        } else {
+            self.global_hotkey.short_badge().to_string()
+        };
+        let select_tx = self.quick_switcher_select_tx.clone();
+        let bounds = Bounds::centered(None, size(px(680.0), px(450.0)), cx);
+
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::Floating,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| {
+                    QuickSwitcherWindow::new(items, hotkey_hint, select_tx, window, cx)
+                });
+                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+            },
+        );
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = open_task.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.floating_quick_switcher_window = Some(handle.into());
+                    activate_app_only();
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn activate_quick_switcher_item(
+        &mut self,
+        filtered_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(&item_ix) = self.quick_switcher_filtered.get(filtered_ix) else {
+            return;
+        };
+        let Some(target) = self.quick_switcher_items.get(item_ix).map(|i| i.target.clone()) else {
+            return;
+        };
+        self.quick_switcher_open = false;
+        self.navigate_to_quick_switch_target(target, window, cx);
+    }
+
+    fn navigate_to_quick_switch_target(
+        &mut self,
+        target: QuickSwitchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            QuickSwitchTarget::Space { space_id } => {
+                self.switch_space(space_id, window, cx);
+                if self.active_view == ActiveView::Settings {
+                    self.active_view = ActiveView::Chat;
+                }
+            }
+            QuickSwitchTarget::Session {
+                space_id,
+                session_id,
+            } => {
+                if self.active_space_id != space_id {
+                    self.switch_space(space_id, window, cx);
+                }
+                self.select_session(session_id, window, cx);
+                self.composer_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            QuickSwitchTarget::Bot { space_id, bot_id } => {
+                if self.active_space_id != space_id {
+                    self.switch_space(space_id, window, cx);
+                }
+                self.select_bot(bot_id, window, cx);
+                self.composer_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            QuickSwitchTarget::Issues { space_id } => {
+                if self.active_space_id != space_id {
+                    self.switch_space(space_id, window, cx);
+                }
+                self.open_issues_view(cx);
+            }
+            QuickSwitchTarget::Settings { tab } => {
+                self.active_view = ActiveView::Settings;
+                self.settings_tab = match tab {
+                    QuickSettingsTab::Models => SettingsTab::Models,
+                    QuickSettingsTab::SpacesAndProjects => SettingsTab::SpacesAndProjects,
+                    QuickSettingsTab::General => SettingsTab::General,
+                };
+            }
+            QuickSwitchTarget::NewSession => {
+                self.open_new_session_view(window, cx);
+            }
+            QuickSwitchTarget::NewBot => {
+                self.open_new_bot_view(window, cx);
+            }
+            QuickSwitchTarget::CreateSessionInSpace { space_id, prompt } => {
+                self.create_session_with_space_defaults(space_id, prompt, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_quick_switcher(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let filtered_count = self.quick_switcher_filtered.len();
+        let selected_ix = self.quick_switcher_selected.min(filtered_count.saturating_sub(1));
+        let selected_is_space = self
+            .quick_switcher_filtered
+            .get(selected_ix)
+            .and_then(|&ix| self.quick_switcher_items.get(ix))
+            .is_some_and(|item| item.kind == QuickSwitchKind::Space);
+        let hotkey_hint = if self.global_hotkey == GlobalHotkeyPreset::Disabled {
+            "⌘K".to_string()
+        } else {
+            format!("{} · ⌘K", self.global_hotkey.short_badge())
+        };
+
+        div()
+            .id("quick-switcher-backdrop")
+            .key_context("QuickSwitcher")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000077))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(80.0))
+            .px_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_quick_switcher(window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &QuickSwitcherEscape, window, cx| {
+                if this.quick_switcher_compose_space.is_some() {
+                    this.exit_quick_switcher_space_compose(window, cx);
+                } else {
+                    this.close_quick_switcher(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherTab, window, cx| {
+                if this.quick_switcher_compose_space.is_none() {
+                    this.enter_quick_switcher_space_compose(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherDown, _, cx| {
+                if this.quick_switcher_compose_space.is_none() {
+                    this.move_quick_switcher_selection(1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherUp, _, cx| {
+                if this.quick_switcher_compose_space.is_none() {
+                    this.move_quick_switcher_selection(-1, cx);
+                }
+            }))
+            .child(
+                div()
+                    .id("quick-switcher-panel")
+                    .w(px(680.0))
+                    .max_w_full()
+                    .max_h(px(470.0))
+                    .rounded(px(12.0))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .when(self.quick_switcher_compose_space.is_none(), |el| {
+                                el.child(
+                                    img("icons/jarvis.svg")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .flex_shrink_0(),
+                                )
+                            })
+                            .when_some(
+                                self.quick_switcher_compose_space.clone(),
+                                |el, (_, space_name)| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgba(0xf59e0bf2))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(Icon::new(IconName::Folder).xsmall())
+                                            .child(format!("New in {space_name}")),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.quick_switcher_input).appearance(false)),
+                            ),
+                    )
+                    .when_some(
+                        self.quick_switcher_compose_space.clone(),
+                        |el, (_, space_name)| {
+                            el.child(
+                                div()
+                                    .py_10()
+                                    .px_6()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_center()
+                                    .child(render_kind_icon_badge(QuickSwitchKind::Space, false))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(format!("Create a new session in “{space_name}”")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Uses this space's default model, project folder, and thinking settings."),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Press Enter to create & send immediately, or Esc to go back."),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(self.quick_switcher_compose_space.is_none(), |el| {
+                        el.child(
+                            div()
+                                .px_4()
+                                .pt_2()
+                                .pb_1()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child("Results"),
+                        )
+                        .child(
+                            div()
+                                .id("quick-switcher-results")
+                                .flex_1()
+                                .min_h(px(120.0))
+                                .max_h(px(340.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.quick_switcher_scroll_handle)
+                                .px_2()
+                                .pb_2()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .when(filtered_count == 0, |el| {
+                                    el.child(
+                                        div()
+                                            .py_8()
+                                            .px_4()
+                                            .text_center()
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No matching spaces, sessions, bots, or settings."),
+                                    )
+                                })
+                                .children(self.quick_switcher_filtered.iter().enumerate().map(
+                                    |(row_ix, &item_ix)| {
+                                        let item = &self.quick_switcher_items[item_ix];
+                                        let is_selected = row_ix == selected_ix;
+                                        let is_space = item.kind == QuickSwitchKind::Space;
+                                        div()
+                                            .id(SharedString::from(format!("qs-row-{}", item.id)))
+                                            .px_2()
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .when(is_selected, |el| el.bg(theme.secondary))
+                                            .hover(|s| s.bg(theme.secondary))
+                                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                                if this.quick_switcher_selected != row_ix {
+                                                    this.quick_switcher_selected = row_ix;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.activate_quick_switcher_item(row_ix, window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(render_kind_icon_badge(
+                                                        item.kind,
+                                                        item.is_running,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_baseline()
+                                                            .gap_2()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(theme.foreground)
+                                                                    .flex_shrink_0()
+                                                                    .max_w(px(300.0))
+                                                                    .truncate()
+                                                                    .child(item.title.clone()),
+                                                            )
+                                                            .when(!item.subtitle.is_empty(), |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .child(
+                                                                            item.subtitle.clone(),
+                                                                        ),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .flex_shrink_0()
+                                                    .when(item.is_active, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px(px(6.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba(0x3b82f626))
+                                                                .text_xs()
+                                                                .text_color(rgb(0x60a5fa))
+                                                                .child("Active"),
+                                                        )
+                                                    })
+                                                    .when(is_space && is_selected, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px(px(6.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba(0xf59e0b26))
+                                                                .text_xs()
+                                                                .text_color(rgb(0xfbbf24))
+                                                                .child("⇥ New"),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(item.kind.label()),
+                                                    ),
+                                            )
+                                    },
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        img("icons/jarvis.svg")
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .rounded(px(3.0)),
+                                    )
+                                    .child(
+                                        if let Some((_, space_name)) =
+                                            &self.quick_switcher_compose_space
+                                        {
+                                            format!("New session in {space_name}")
+                                        } else {
+                                            format!(
+                                                "{filtered_count} result{} · {hotkey_hint}",
+                                                if filtered_count == 1 { "" } else { "s" }
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(self.quick_switcher_compose_space.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_color(theme.foreground)
+                                                .child("Create & Send")
+                                                .child(render_keycap(
+                                                    "↵",
+                                                    theme.background,
+                                                    theme.border,
+                                                    theme.muted_foreground,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child("Back")
+                                                .child(render_keycap(
+                                                    "Esc",
+                                                    theme.background,
+                                                    theme.border,
+                                                    theme.muted_foreground,
+                                                )),
+                                        )
+                                    })
+                                    .when(self.quick_switcher_compose_space.is_none(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_color(theme.foreground)
+                                                .child("Open")
+                                                .child(render_keycap(
+                                                    "↵",
+                                                    theme.background,
+                                                    theme.border,
+                                                    theme.muted_foreground,
+                                                )),
+                                        )
+                                        .when(selected_is_space, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child("New Session")
+                                                    .child(render_keycap(
+                                                        "⇥",
+                                                        theme.background,
+                                                        theme.border,
+                                                        theme.muted_foreground,
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child("Close")
+                                                .child(render_keycap(
+                                                    "Esc",
+                                                    theme.background,
+                                                    theme.border,
+                                                    theme.muted_foreground,
+                                                )),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Render for JarvisApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running_count = self
+            .session_runs
+            .values()
+            .filter(|r| r.is_running)
+            .count();
+        if running_count != self.last_tray_running_count {
+            self.last_tray_running_count = running_count;
+            update_running_sessions(running_count);
+        }
         if matches!(self.active_view, ActiveView::Chat | ActiveView::Bot) {
             self.ensure_timeline_fresh();
         }
@@ -11111,11 +12792,29 @@ impl Render for JarvisApp {
                 this.active_view = ActiveView::Settings;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &OpenQuickSwitcher, window, cx| {
+                if this.quick_switcher_open {
+                    this.close_quick_switcher(window, cx);
+                } else {
+                    this.open_quick_switcher(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
                 this.open_new_session_view(window, cx);
             }))
             .on_action(|_: &CloseWindow, window, _| {
-                window.remove_window();
+                #[cfg(target_os = "macos")]
+                {
+                    if allow_quit() {
+                        window.remove_window();
+                    } else {
+                        hide_main_windows();
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    window.remove_window();
+                }
             })
             .on_action(|_: &MinimizeWindow, window, _| {
                 window.minimize_window();
@@ -11248,6 +12947,9 @@ impl Render for JarvisApp {
                     ),
             )
             .child(self.render_floating_jarvis_bot(window, cx))
+            .when(self.quick_switcher_open, |el| {
+                el.child(self.render_quick_switcher(window, cx))
+            })
 
     }
 }

@@ -1294,3 +1294,41 @@ async fn test_schedule_tool_and_persistence() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_session_list_sorted_by_created_at_desc() {
+    let dir = temp_dir("sort_created_at");
+    let store = SessionStore::open(&dir).unwrap();
+
+    let s1 = store
+        .create_session(Some("First".into()), "demo", "jarvis-demo-v1", dir.clone())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let s2 = store
+        .create_session(Some("Second".into()), "demo", "jarvis-demo-v1", dir.clone())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let s3 = store
+        .create_session(Some("Third".into()), "demo", "jarvis-demo-v1", dir.clone())
+        .unwrap();
+
+    // Update the oldest session so its updated_at is the newest; sorting must still follow created_at DESC.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store
+        .update_session_model(&s1.id, "demo", "jarvis-demo-v2")
+        .unwrap();
+
+    let all = store.list_sessions().unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].id, s3.id);
+    assert_eq!(all[1].id, s2.id);
+    assert_eq!(all[2].id, s1.id);
+
+    let in_space = store.list_sessions_in_space("default").unwrap();
+    assert_eq!(in_space.len(), 3);
+    assert_eq!(in_space[0].id, s3.id);
+    assert_eq!(in_space[1].id, s2.id);
+    assert_eq!(in_space[2].id, s1.id);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -173,7 +173,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 id: m.clone(),
                 name: m.clone(),
                 provider_id: cfg.id.clone(),
-                context_window: Some(128_000),
+                context_window: Some(openai_context_window(m)),
                 capabilities: ModelCapabilities::default(),
             })
             .collect()
@@ -291,10 +291,17 @@ impl ModelProvider for OpenAiCompatibleProvider {
                         if let Some(usage) = parsed.get("usage").and_then(|u| u.as_object()) {
                             let input_tokens = usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                             let output_tokens = usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let cache_read_tokens = usage
+                                .get("prompt_tokens_details")
+                                .and_then(|d| d.get("cached_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .or_else(|| usage.get("cached_tokens").and_then(|v| v.as_u64()))
+                                .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
+                                .filter(|&v| v > 0);
                             let _ = tx.send(Ok(ModelStreamEvent::Usage(Usage {
                                 input_tokens,
                                 output_tokens,
-                                cache_read_tokens: None,
+                                cache_read_tokens,
                                 cache_write_tokens: None,
                             }))).await;
                         }
@@ -463,6 +470,19 @@ fn encode_message(msg: &Message) -> Vec<Value> {
             }
             out
         }
+    }
+}
+
+fn openai_context_window(model: &str) -> usize {
+    let m = model.to_lowercase();
+    if m.starts_with("gpt-4.1") {
+        1_000_000
+    } else if m.starts_with("gpt-5") {
+        400_000
+    } else if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+        200_000
+    } else {
+        128_000
     }
 }
 
