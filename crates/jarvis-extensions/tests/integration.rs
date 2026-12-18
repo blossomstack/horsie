@@ -1,7 +1,7 @@
 use jarvis_core::{
-    Agent, AgentEvent, AgentRunConfig, ContentBlock, DEFAULT_MAX_SUBAGENTS_PER_SESSION,
-    ExtensionHost, ModelRequest, ProviderRegistry, QuestionAnswer, StopReason, ToolRegistry,
-    new_id,
+    Agent, AgentEvent, AgentRunConfig, ClassifierConfig, ContentBlock,
+    DEFAULT_MAX_SUBAGENTS_PER_SESSION, ExtensionHost, ModelRequest, PermissionMode,
+    ProviderRegistry, QuestionAnswer, StopReason, ToolRegistry, new_id,
 };
 use jarvis_extensions::{
     CoreToolsExtension, ProjectContextExtension, SessionStore, SessionStoreExtension,
@@ -48,6 +48,9 @@ async fn test_session_store_sqlite_index_and_jsonl_persistence() {
         temperature: None,
         thinking_level: None,
         max_subagents: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
+        permission_mode: PermissionMode::Auto,
+        unattended: false,
+        classifier: ClassifierConfig::default(),
     };
 
     let mut history = Vec::new();
@@ -130,6 +133,9 @@ async fn test_interactive_question_flow() {
         temperature: None,
         thinking_level: None,
         max_subagents: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
+        permission_mode: PermissionMode::Auto,
+        unattended: false,
+        classifier: ClassifierConfig::default(),
     };
 
     let mut history = Vec::new();
@@ -189,6 +195,9 @@ async fn test_interrupt_session() {
         temperature: None,
         thinking_level: None,
         max_subagents: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
+        permission_mode: PermissionMode::Auto,
+        unattended: false,
+        classifier: ClassifierConfig::default(),
     };
 
     let mut history = Vec::new();
@@ -779,6 +788,9 @@ async fn test_subagent_delegation_and_max_count_per_session() {
         temperature: None,
         thinking_level: None,
         max_subagents: 2,
+        permission_mode: PermissionMode::Auto,
+        unattended: false,
+        classifier: ClassifierConfig::default(),
     };
 
     // Turn 1: spawn 2 subagents (hits limit of 2)

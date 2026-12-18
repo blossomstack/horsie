@@ -1,6 +1,6 @@
 use crate::types::{
-    Message, QuestionAnswer, QuestionRequest, SessionId, StopReason, ToolCall, ToolCallId,
-    ToolResult,
+    ApprovalDecision, ApprovalRequest, Message, PolicyDecisionSource, PolicyVerdict,
+    QuestionAnswer, QuestionRequest, SessionId, StopReason, ToolCall, ToolCallId, ToolResult,
 };
 
 #[derive(Debug, Clone)]
@@ -50,6 +50,22 @@ pub enum AgentEvent {
     QuestionAnswered {
         session_id: SessionId,
         answer: QuestionAnswer,
+    },
+    ApprovalRequested {
+        request: ApprovalRequest,
+    },
+    ApprovalResolved {
+        session_id: SessionId,
+        approval_id: String,
+        decision: ApprovalDecision,
+    },
+    ToolPolicyEvaluated {
+        session_id: SessionId,
+        tool_call_id: ToolCallId,
+        tool_name: String,
+        source: PolicyDecisionSource,
+        verdict: PolicyVerdict,
+        reason: String,
     },
     Interrupted {
         session_id: SessionId,

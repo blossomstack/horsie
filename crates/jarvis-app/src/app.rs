@@ -41,10 +41,11 @@ use gpui_component::{
     TitleBar,
 };
 use jarvis_core::{
-    Agent, AgentEvent, AgentRunConfig, BotMeta, ContentBlock, FileAttachment, ImageAttachment,
-    IssueMeta, IssueStatus, Message, ProjectMeta, QuestionAnswer, QuestionOption, QuestionRequest,
-    Role, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, ToolCall,
-    ToolResult, is_image_path,
+    Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotMeta,
+    ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, IssueMeta, IssueStatus,
+    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, QuestionAnswer,
+    QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
+    ThinkingLevel, ToolCall, ToolResult, is_image_path,
 };
 use jarvis_extensions::{ScheduledTask, SessionStore};
 use jarvis_providers::{
@@ -145,9 +146,17 @@ fn matches_filter(candidate: &str, query: &str) -> bool {
 fn preview_one_line(s: &str, max_chars: usize) -> String {
     let first = s
         .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim();
+        .map(|l| {
+            let plain = markdown_to_plain_text(l.trim());
+            plain
+                .trim()
+                .trim_start_matches(|c| matches!(c, '*' | '#' | '>' | '`' | '~'))
+                .trim_end_matches(|c| matches!(c, '*' | '`' | '~'))
+                .trim()
+                .to_string()
+        })
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
     let mut out: String = first.chars().take(max_chars).collect();
     if first.chars().count() > max_chars {
         out.push('…');
@@ -519,6 +528,33 @@ impl SelectItem for ThinkingOption {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct PermissionModeOption {
+    mode: PermissionMode,
+    label: SharedString,
+}
+
+impl PermissionModeOption {
+    fn new(mode: PermissionMode) -> Self {
+        Self {
+            mode,
+            label: SharedString::from(format!("Mode: {}", mode.label())),
+        }
+    }
+}
+
+impl SelectItem for PermissionModeOption {
+    type Value = PermissionMode;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.mode
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ThemeOption {
     id: String,
     label: SharedString,
@@ -653,6 +689,7 @@ struct SessionRunState {
     live_running_tool: Option<ToolCall>,
     notices: Vec<(String, bool)>,
     pending_question: Option<QuestionRequest>,
+    pending_approval: Option<ApprovalRequest>,
     selected_question_options: HashSet<String>,
     pending_messages: Vec<Message>,
     /// Number of cancelled turns whose stale `Interrupted`/`TurnEnd` events should be ignored
@@ -669,6 +706,7 @@ impl SessionRunState {
             && self.live_running_tool.is_none()
             && self.notices.is_empty()
             && self.pending_question.is_none()
+            && self.pending_approval.is_none()
             && self.pending_messages.is_empty()
             && self.suppressed_interrupts == 0
     }
@@ -765,6 +803,90 @@ struct TimelineFingerprint {
     last_pending_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+enum PendingDelete {
+    Model {
+        provider_id: &'static str,
+        model_id: String,
+    },
+    Space {
+        space_id: String,
+        space_name: String,
+    },
+    Project {
+        project_id: String,
+        project_name: String,
+    },
+    Session {
+        session_id: String,
+        session_title: String,
+    },
+    Bot {
+        bot_id: String,
+        bot_name: String,
+    },
+    Issue {
+        issue_id: String,
+        issue_title: String,
+    },
+}
+
+impl PendingDelete {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Model { .. } => "Remove Model",
+            Self::Space { .. } => "Delete Space",
+            Self::Project { .. } => "Remove Project",
+            Self::Session { .. } => "Delete Session",
+            Self::Bot { .. } => "Delete Bot",
+            Self::Issue { .. } => "Delete Issue",
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Model {
+                provider_id,
+                model_id,
+            } => {
+                let provider_label = match *provider_id {
+                    "vertex" => "Vertex AI",
+                    "openai" => "OpenAI",
+                    "anthropic" => "Anthropic",
+                    other => other,
+                };
+                format!(
+                    "Remove \"{model_id}\" from {provider_label} candidate models? You can add it back anytime."
+                )
+            }
+            Self::Space { space_name, .. } => format!(
+                "Delete space \"{space_name}\"? All sessions, bots, and issues in this space will be permanently deleted. This action cannot be undone."
+            ),
+            Self::Project { project_name, .. } => format!(
+                "Remove project \"{project_name}\" from Jarvis? Your local folder and files on disk will not be deleted."
+            ),
+            Self::Session { session_title, .. } => format!(
+                "Delete session \"{session_title}\"? It will be archived and automatically purged after the retention period."
+            ),
+            Self::Bot { bot_name, .. } => format!(
+                "Delete bot \"{bot_name}\"? Its configuration and chat history will be permanently removed. This action cannot be undone."
+            ),
+            Self::Issue { issue_title, .. } => format!(
+                "Delete issue \"{issue_title}\"? This action cannot be undone."
+            ),
+        }
+    }
+
+    fn confirm_label(&self) -> &'static str {
+        match self {
+            Self::Model { .. } | Self::Project { .. } => "Remove",
+            Self::Space { .. } | Self::Session { .. } | Self::Bot { .. } | Self::Issue { .. } => {
+                "Delete"
+            }
+        }
+    }
+}
+
 pub struct JarvisApp {
     agent: Arc<Agent>,
     store: Arc<SessionStore>,
@@ -779,6 +901,8 @@ pub struct JarvisApp {
     settings_tab: SettingsTab,
     theme_mode: String, // "dark" | "light"
     thinking_level: ThinkingLevel,
+    permission_mode: PermissionMode,
+    classifier: ClassifierConfig,
     archive_retention_days: u32,
     max_subagents_per_session: usize,
 
@@ -865,8 +989,11 @@ pub struct JarvisApp {
     pending_attachments: Vec<PendingAttachment>,
     preview_image: Option<(PathBuf, String)>,
     expanded_table: Option<(MarkdownTable, String)>,
+    pending_delete: Option<PendingDelete>,
     model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
+    permission_mode_select: Entity<SelectState<Vec<PermissionModeOption>>>,
+    classifier_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     vertex_discovered_models: Vec<String>,
     vertex_discovery_started: bool,
 
@@ -925,6 +1052,8 @@ impl JarvisApp {
         state_changes_tx: tokio::sync::broadcast::Sender<JarvisStateChange>,
         initial_theme: String,
         initial_thinking: ThinkingLevel,
+        initial_permission_mode: PermissionMode,
+        initial_classifier: ClassifierConfig,
         initial_space_id: Option<String>,
         initial_archive_retention_days: u32,
         initial_max_subagents_per_session: usize,
@@ -1077,6 +1206,49 @@ impl JarvisApp {
         let space_default_project_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(project_opts), None, window, cx).searchable(true)
         });
+        let mut classifier_model_opts = vec![ModelOption {
+            value: (String::new(), String::new()),
+            label: SharedString::from("Same as active model"),
+        }];
+        classifier_model_opts.extend(candidate_models.iter().cloned());
+        let classifier_model_ix = match (
+            initial_classifier.provider_id.as_deref(),
+            initial_classifier.model_id.as_deref(),
+        ) {
+            (Some(pid), Some(mid)) if !pid.is_empty() && !mid.is_empty() => classifier_model_opts
+                .iter()
+                .position(|o| o.value.0 == pid && o.value.1 == mid)
+                .map(IndexPath::new)
+                .or(Some(IndexPath::new(0))),
+            _ => Some(IndexPath::new(0)),
+        };
+        let classifier_model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(classifier_model_opts),
+                classifier_model_ix,
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+
+        let permission_mode_opts: Vec<PermissionModeOption> = PermissionMode::all()
+            .into_iter()
+            .map(PermissionModeOption::new)
+            .collect();
+        let initial_perm_ix = permission_mode_opts
+            .iter()
+            .position(|o| o.mode == initial_permission_mode)
+            .unwrap_or(0);
+        let permission_mode_select = cx.new(|cx| {
+            SelectState::new(
+                permission_mode_opts,
+                Some(IndexPath::new(initial_perm_ix)),
+                window,
+                cx,
+            )
+        });
+
         let space_default_model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(candidate_models), None, window, cx)
                 .searchable(true)
@@ -1222,6 +1394,34 @@ impl JarvisApp {
             |this, _, event: &SelectEvent<Vec<ThinkingOption>>, _window, cx| {
                 if let SelectEvent::Confirm(Some(level)) = event {
                     this.thinking_level = *level;
+                    this.persist_all_settings(cx);
+                }
+            },
+        );
+
+        let sub_permission_mode = cx.subscribe_in(
+            &permission_mode_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<PermissionModeOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(mode)) = event {
+                    this.permission_mode = *mode;
+                    this.persist_all_settings(cx);
+                }
+            },
+        );
+
+        let sub_classifier_model = cx.subscribe_in(
+            &classifier_model_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some((pid, mid))) = event {
+                    if pid.is_empty() || mid.is_empty() {
+                        this.classifier.provider_id = None;
+                        this.classifier.model_id = None;
+                    } else {
+                        this.classifier.provider_id = Some(pid.clone());
+                        this.classifier.model_id = Some(mid.clone());
+                    }
                     this.persist_all_settings(cx);
                 }
             },
@@ -1533,6 +1733,8 @@ impl JarvisApp {
             settings_tab: SettingsTab::Vertex,
             theme_mode: initial_theme,
             thinking_level: initial_thinking,
+            permission_mode: initial_permission_mode,
+            classifier: initial_classifier,
             archive_retention_days: initial_archive_retention_days,
             max_subagents_per_session: initial_max_subagents_per_session,
             spaces,
@@ -1598,8 +1800,11 @@ impl JarvisApp {
             pending_attachments: Vec::new(),
             preview_image: None,
             expanded_table: None,
+            pending_delete: None,
             model_select,
             thinking_select,
+            permission_mode_select,
+            classifier_model_select,
             vertex_discovered_models: Vec::new(),
             vertex_discovery_started: false,
             theme_select,
@@ -1625,6 +1830,8 @@ impl JarvisApp {
                 sub_max_subagents,
                 sub_model,
                 sub_thinking,
+                sub_permission_mode,
+                sub_classifier_model,
                 sub_theme,
                 sub_v_model,
                 sub_oa_model,
@@ -1986,6 +2193,36 @@ impl JarvisApp {
             self.scroll_chat_to_bottom();
             self.composer_input.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
+        }
+    }
+
+    fn request_delete(&mut self, action: PendingDelete, cx: &mut Context<Self>) {
+        self.pending_delete = Some(action);
+        cx.notify();
+    }
+
+    fn cancel_pending_delete(&mut self, cx: &mut Context<Self>) {
+        if self.pending_delete.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn confirm_pending_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.pending_delete.take() else {
+            return;
+        };
+        match action {
+            PendingDelete::Model {
+                provider_id,
+                model_id,
+            } => self.remove_candidate_model(provider_id, &model_id, window, cx),
+            PendingDelete::Space { space_id, .. } => self.delete_space(space_id, window, cx),
+            PendingDelete::Project { project_id, .. } => {
+                self.delete_project(&project_id, window, cx)
+            }
+            PendingDelete::Session { session_id, .. } => self.delete_session(session_id, window, cx),
+            PendingDelete::Bot { bot_id, .. } => self.delete_bot(bot_id, window, cx),
+            PendingDelete::Issue { issue_id, .. } => self.delete_issue(issue_id, cx),
         }
     }
 
@@ -2978,6 +3215,8 @@ impl JarvisApp {
         let settings = AppSettings {
             theme: self.theme_mode.clone(),
             thinking_level: self.thinking_level,
+            permission_mode: self.permission_mode,
+            classifier: self.classifier.clone(),
             last_space_id: Some(self.active_space_id.clone()),
             archive_retention_days: self.archive_retention_days,
             max_subagents_per_session: self.max_subagents_per_session,
@@ -3334,6 +3573,16 @@ impl JarvisApp {
         content: Vec<ContentBlock>,
         cx: &mut Context<Self>,
     ) {
+        self.start_turn_for_session_inner(session_id, content, false, cx);
+    }
+
+    fn start_turn_for_session_inner(
+        &mut self,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        unattended: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self
             .store
             .get_session(session_id)
@@ -3369,6 +3618,7 @@ impl JarvisApp {
         run.live_text.clear();
         run.live_running_tool = None;
         run.pending_question = None;
+        run.pending_approval = None;
         run.selected_question_options.clear();
         run.is_running = true;
         run.cancel_token = Some(cancel.clone());
@@ -3393,6 +3643,9 @@ impl JarvisApp {
             temperature: None,
             thinking_level,
             max_subagents: self.max_subagents_per_session,
+            permission_mode: self.permission_mode,
+            unattended,
+            classifier: self.classifier.clone(),
         };
 
         let agent = self.agent.clone();
@@ -3480,7 +3733,7 @@ impl JarvisApp {
                 cx.notify();
             }
         } else {
-            self.start_turn_for_session(&session.id, blocks, cx);
+            self.start_turn_for_session_inner(&session.id, blocks, true, cx);
         }
     }
 
@@ -3678,6 +3931,23 @@ impl JarvisApp {
         self.agent
             .question_broker
             .submit_answer(QuestionAnswer::declined(req.id));
+        cx.notify();
+    }
+
+    fn submit_approval(
+        &mut self,
+        session_id: &str,
+        decision: ApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(req) = self
+            .session_runs
+            .get_mut(session_id)
+            .and_then(|run| run.pending_approval.take())
+        else {
+            return;
+        };
+        self.agent.approval_broker.submit(&req.id, decision);
         cx.notify();
     }
 
@@ -4006,6 +4276,41 @@ impl JarvisApp {
                     run.selected_question_options.clear();
                 }
             }
+            AgentEvent::ApprovalRequested { request } => {
+                if active_id.as_deref() == Some(request.session_id.as_str()) {
+                    should_auto_scroll = true;
+                }
+                let run = self
+                    .session_runs
+                    .entry(request.session_id.clone())
+                    .or_default();
+                run.pending_approval = Some(request);
+            }
+            AgentEvent::ApprovalResolved { session_id, .. } => {
+                if let Some(run) = self.session_runs.get_mut(&session_id) {
+                    run.pending_approval = None;
+                }
+            }
+            AgentEvent::ToolPolicyEvaluated {
+                session_id,
+                tool_name,
+                source,
+                verdict,
+                reason,
+                ..
+            } => {
+                if verdict == PolicyVerdict::Deny {
+                    let src_label = match source {
+                        PolicyDecisionSource::Rule => "Policy",
+                        PolicyDecisionSource::Classifier => "Safety classifier",
+                        PolicyDecisionSource::User => "User",
+                        PolicyDecisionSource::CircuitBreaker => "Circuit breaker",
+                    };
+                    let run = self.session_runs.entry(session_id).or_default();
+                    run.notices
+                        .push((format!("{src_label} blocked `{tool_name}`: {reason}"), true));
+                }
+            }
             AgentEvent::Interrupted { session_id } => {
                 if let Some(run) = self.session_runs.get(&session_id) {
                     if run.suppressed_interrupts > 0 {
@@ -4022,6 +4327,7 @@ impl JarvisApp {
                 run.cancel_token = None;
                 run.live_running_tool = None;
                 run.pending_question = None;
+                run.pending_approval = None;
                 run.selected_question_options.clear();
             }
             AgentEvent::TurnEnd {
@@ -4436,6 +4742,7 @@ impl JarvisApp {
                                     let sid = sess.id.clone();
                                     let sid_del = sess.id.clone();
                                     let title = sess.title.clone();
+                                    let title_del = sess.title.clone();
                                     let run_state = self.session_runs.get(&sess.id);
                                     let is_sess_running =
                                         run_state.map(|r| r.is_running).unwrap_or(false);
@@ -4513,11 +4820,13 @@ impl JarvisApp {
                                                 .text_color(theme.muted_foreground)
                                                 .hover(|s| s.text_color(rgb(0xf85149)))
                                                 .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
+                                                    move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.delete_session(
-                                                            sid_del.clone(),
-                                                            window,
+                                                        this.request_delete(
+                                                            PendingDelete::Session {
+                                                                session_id: sid_del.clone(),
+                                                                session_title: title_del.clone(),
+                                                            },
                                                             cx,
                                                         );
                                                     },
@@ -4947,11 +5256,12 @@ impl JarvisApp {
                                         .cursor_pointer()
                                         .text_color(theme.muted_foreground)
                                         .hover(|s| s.text_color(rgb(0xf85149)))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.remove_candidate_model(
-                                                provider_id,
-                                                &m_rm,
-                                                window,
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.request_delete(
+                                                PendingDelete::Model {
+                                                    provider_id,
+                                                    model_id: m_rm.clone(),
+                                                },
                                                 cx,
                                             );
                                         }))
@@ -5141,6 +5451,7 @@ impl JarvisApp {
                         let sp_id_rename = sp.id.clone();
                         let sp_name_rename = sp.name.clone();
                         let sp_id_del = sp.id.clone();
+                        let sp_name_del = sp.name.clone();
                         let label = if is_active {
                             format!("{} (active)", sp.name)
                         } else {
@@ -5199,9 +5510,15 @@ impl JarvisApp {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Delete)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.delete_space(sp_id_del.clone(), window, cx);
+                                                this.request_delete(
+                                                    PendingDelete::Space {
+                                                        space_id: sp_id_del.clone(),
+                                                        space_name: sp_name_del.clone(),
+                                                    },
+                                                    cx,
+                                                );
                                             })),
                                         )
                                     }),
@@ -5276,6 +5593,7 @@ impl JarvisApp {
                     .children(self.projects.iter().map(|proj| {
                         let proj_id = proj.id.clone();
                         let name = proj.name.clone();
+                        let proj_name_del = proj.name.clone();
                         let path_str = proj.path.display().to_string();
                         div()
                             .px_3()
@@ -5316,8 +5634,14 @@ impl JarvisApp {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Delete)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.delete_project(&proj_id, window, cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.request_delete(
+                                            PendingDelete::Project {
+                                                project_id: proj_id.clone(),
+                                                project_name: proj_name_del.clone(),
+                                            },
+                                            cx,
+                                        );
                                     })),
                             )
                     })),
@@ -5481,6 +5805,37 @@ impl JarvisApp {
                                 div()
                                     .w(px(96.0))
                                     .child(Input::new(&self.max_subagents_per_session_input).small()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child("Auto Mode safety classifier model"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Optional fast model used to evaluate ambiguous shell/tool calls in Auto mode (defaults to active model)."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(240.0))
+                                    .child(Select::new(&self.classifier_model_select).small()),
                             ),
                     ),
             )
@@ -5673,16 +6028,6 @@ impl JarvisApp {
                         body = body.child(t_box);
                     }
                     ActivityEntry::ToolCall(tc) => {
-                        let (status_icon_name, status_color) = if tc.running {
-                            (IconName::LoaderCircle, rgb(0xd29922))
-                        } else if tc.is_error {
-                            (IconName::CircleX, rgb(0xf85149))
-                        } else if tc.output.is_some() {
-                            (IconName::CircleCheck, rgb(0x3fb950))
-                        } else {
-                            (IconName::Dash, rgb(0x8b949e))
-                        };
-
                         let tool_icon_name = match tc.name.as_str() {
                             "bash" | "bash_output" | "bash_stop" => IconName::SquareTerminal,
                             "read" | "write" | "edit" => IconName::File,
@@ -5690,6 +6035,13 @@ impl JarvisApp {
                             "subagent" => IconName::Bot,
                             "schedule" => IconName::Calendar,
                             _ => IconName::Settings2,
+                        };
+                        let (icon_name, icon_color) = if tc.running {
+                            (IconName::LoaderCircle, gpui::Hsla::from(rgb(0xd29922)))
+                        } else if tc.is_error {
+                            (tool_icon_name, gpui::Hsla::from(rgb(0xf85149)))
+                        } else {
+                            (tool_icon_name, theme.muted_foreground)
                         };
 
                         let tc_key = format!("tc-{}", tc.id);
@@ -5718,16 +6070,7 @@ impl JarvisApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_item(tc_toggle.clone(), cx);
                                     }))
-                                    .child(
-                                        Icon::new(status_icon_name)
-                                            .xsmall()
-                                            .text_color(status_color),
-                                    )
-                                    .child(
-                                        Icon::new(tool_icon_name)
-                                            .xsmall()
-                                            .text_color(theme.muted_foreground),
-                                    )
+                                    .child(Icon::new(icon_name).xsmall().text_color(icon_color))
                                     .child(
                                         div()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -6410,6 +6753,7 @@ impl JarvisApp {
         let bid_pause = bot.id.clone();
         let bid_compact = bot.id.clone();
         let bid_delete = bot.id.clone();
+        let bname_delete = bot.name.clone();
         let icon_choices = ["🤖", "🔍", "🛠️", "📝", "⚡", "🧠", "🚀", "🛡️"];
 
         div()
@@ -6620,8 +6964,14 @@ impl JarvisApp {
                                             .small()
                                             .icon(IconName::Delete)
                                             .label("Delete Bot")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.delete_bot(bid_delete.clone(), window, cx);
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request_delete(
+                                                    PendingDelete::Bot {
+                                                        bot_id: bid_delete.clone(),
+                                                        bot_name: bname_delete.clone(),
+                                                    },
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
@@ -6933,6 +7283,7 @@ impl JarvisApp {
                     // Right-side Issue Detail Drawer
                     .when_some(selected_issue, |el, issue| {
                         let iid_del = issue.id.clone();
+                        let ititle_del = issue.title.clone();
                         let iid_send = issue.id.clone();
                         let has_bot = issue.assigned_bot_id.is_some();
 
@@ -7182,7 +7533,13 @@ impl JarvisApp {
                                                 .icon(IconName::Delete)
                                                 .label("Delete")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_issue(iid_del.clone(), cx);
+                                                    this.request_delete(
+                                                        PendingDelete::Issue {
+                                                            issue_id: iid_del.clone(),
+                                                            issue_title: ititle_del.clone(),
+                                                        },
+                                                        cx,
+                                                    );
                                                 })),
                                         )
                                         .child(
@@ -8010,6 +8367,153 @@ impl JarvisApp {
                         })
                 },
             )
+            .when_some(
+                self.active_session.as_ref().and_then(|s| {
+                    self.session_runs
+                        .get(&s.id)
+                        .and_then(|r| r.pending_approval.clone())
+                }),
+                |el, req| {
+                    let sid_allow = req.session_id.clone();
+                    let sid_session = req.session_id.clone();
+                    let sid_deny = req.session_id.clone();
+                    let args_preview = if req.tool_name == "bash" {
+                        req.arguments
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .map(|c| format!("$ {c}"))
+                            .unwrap_or_else(|| req.arguments.to_string())
+                    } else {
+                        serde_json::to_string_pretty(&req.arguments)
+                            .unwrap_or_else(|_| req.arguments.to_string())
+                    };
+                    let args_preview = if args_preview.chars().count() > 260 {
+                        let mut s: String = args_preview.chars().take(260).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        args_preview
+                    };
+                    let source_badge = match req.source {
+                        PolicyDecisionSource::Rule => "Policy check",
+                        PolicyDecisionSource::Classifier => "Safety classifier",
+                        PolicyDecisionSource::CircuitBreaker => "Circuit breaker",
+                        PolicyDecisionSource::User => "Approval",
+                    };
+
+                    el.child(
+                        div()
+                            .px(timeline_side_padding)
+                            .pt_2()
+                            .child(
+                                div()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(rgb(0xd29922))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child(format!(
+                                                        "Approval required for `{}`",
+                                                        req.tool_name
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0xd29922))
+                                                    .child(source_badge),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(req.reason.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(args_preview),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("approval-allow-once")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Allow")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.submit_approval(
+                                                                &sid_allow,
+                                                                ApprovalDecision::AllowOnce,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("approval-allow-session")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Allow for Session")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.submit_approval(
+                                                                &sid_session,
+                                                                ApprovalDecision::AllowForSession,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("approval-deny")
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("Deny")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.submit_approval(
+                                                                &sid_deny,
+                                                                ApprovalDecision::Deny(
+                                                                    "User denied tool execution"
+                                                                        .to_string(),
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                },
+            )
             .child(
                 // Unified 3-line Composer Box with integrated icon toolbar at the bottom
                 div()
@@ -8229,7 +8733,7 @@ impl JarvisApp {
                                     .justify_between()
                                     .gap_2()
                                     .child(
-                                        // Left controls: Attach icon
+                                        // Left controls: Attach icon + Permission Mode selector
                                         div()
                                             .flex()
                                             .items_center()
@@ -8242,6 +8746,14 @@ impl JarvisApp {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.pick_attachments(cx);
                                                     })),
+                                            )
+                                            .child(
+                                                div().w(px(130.0)).child(
+                                                    Select::new(&self.permission_mode_select)
+                                                        .appearance(false)
+                                                        .xsmall()
+                                                        .menu_width(px(155.0)),
+                                                ),
                                             ),
                                     )
                                     .child(
@@ -9590,6 +10102,12 @@ impl Render for JarvisApp {
             .on_action(cx.listener(|this, _: &SwitchSpace9, window, cx| {
                 this.switch_space_by_index(8, window, cx);
             }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.pending_delete.is_some() && event.keystroke.key.as_str() == "escape" {
+                    this.cancel_pending_delete(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -9861,12 +10379,103 @@ impl Render for JarvisApp {
                         ),
                 )
             })
+            .when_some(self.pending_delete.clone(), |el, pending| {
+                let title = pending.title();
+                let description = pending.description();
+                let confirm_label = pending.confirm_label();
+                el.child(
+                    div()
+                        .id("confirm-delete-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000099))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_pending_delete(cx);
+                        }))
+                        .child(
+                            div()
+                                .id("confirm-delete-dialog")
+                                .w(px(420.0))
+                                .max_w(px(460.0))
+                                .p_5()
+                                .rounded_lg()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            Button::new("close-confirm-delete-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_pending_delete(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(description),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("cancel-delete-btn")
+                                                .ghost()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_pending_delete(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("confirm-delete-btn")
+                                                .danger()
+                                                .small()
+                                                .icon(IconName::Delete)
+                                                .label(confirm_label)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.confirm_pending_delete(window, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{combine_pending_messages, markdown_to_plain_text};
+    use super::{combine_pending_messages, markdown_to_plain_text, preview_one_line};
     use jarvis_core::{ContentBlock, FileAttachment, Message, Role};
 
     #[test]
@@ -9938,5 +10547,16 @@ fn main() {
     let foo_bar = 1;
 }"
         );
+    }
+
+    #[test]
+    fn preview_one_line_strips_markdown_notations() {
+        assert_eq!(preview_one_line("**Listing Files**", 76), "Listing Files");
+        assert_eq!(
+            preview_one_line("**Searching for destructive `app.rs` calls**", 76),
+            "Searching for destructive app.rs calls"
+        );
+        assert_eq!(preview_one_line("## Analyzing Entity Deletions", 76), "Analyzing Entity Deletions");
+        assert_eq!(preview_one_line("**Streaming thought", 76), "Streaming thought");
     }
 }

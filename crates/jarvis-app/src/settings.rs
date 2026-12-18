@@ -1,4 +1,6 @@
-use jarvis_core::{DEFAULT_MAX_SUBAGENTS_PER_SESSION, ThinkingLevel};
+use jarvis_core::{
+    ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, PermissionMode, ThinkingLevel,
+};
 use jarvis_providers::{AnthropicConfig, OpenAiConfig, VertexConfig};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -24,6 +26,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub thinking_level: ThinkingLevel,
     #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub classifier: ClassifierConfig,
+    #[serde(default)]
     pub last_space_id: Option<String>,
     #[serde(default = "default_archive_retention_days")]
     pub archive_retention_days: u32,
@@ -42,6 +48,8 @@ impl Default for AppSettings {
         Self {
             theme: default_theme(),
             thinking_level: ThinkingLevel::Medium,
+            permission_mode: PermissionMode::Auto,
+            classifier: ClassifierConfig::default(),
             last_space_id: None,
             archive_retention_days: DEFAULT_ARCHIVE_RETENTION_DAYS,
             max_subagents_per_session: DEFAULT_MAX_SUBAGENTS_PER_SESSION,

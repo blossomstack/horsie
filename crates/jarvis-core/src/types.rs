@@ -38,6 +38,128 @@ impl ThinkingLevel {
     }
 }
 
+/// Controls how Jarvis gates tool execution before running a tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Prompt the user before running mutating or high-risk tools.
+    Ask,
+    /// Deterministic rules + isolated LLM safety classifier; escalates risky actions.
+    #[default]
+    Auto,
+    /// Read-only mode: blocks all mutating and high-risk tools.
+    Plan,
+    /// Bypass all permission checks (unattended full autonomy).
+    FullAuto,
+}
+
+impl PermissionMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Auto => "Auto",
+            Self::Plan => "Plan",
+            Self::FullAuto => "Full Auto",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Ask => "Confirm before edits and commands",
+            Self::Auto => "Auto-approve safe actions; check risky ones",
+            Self::Plan => "Read-only; no file edits or commands",
+            Self::FullAuto => "Run all tools without confirmation",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Plan => "plan",
+            Self::FullAuto => "full_auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "plan" => Some(Self::Plan),
+            "full_auto" | "fullauto" | "full-auto" => Some(Self::FullAuto),
+            _ => None,
+        }
+    }
+
+    pub fn all() -> [Self; 4] {
+        [Self::Auto, Self::Ask, Self::Plan, Self::FullAuto]
+    }
+}
+
+/// Configuration for the Tier-2 LLM safety classifier used in `PermissionMode::Auto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifierConfig {
+    /// Optional provider ID override for the classifier (defaults to the turn's provider).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    /// Optional model ID override for the classifier (defaults to the turn's model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Maximum seconds to wait for a classifier verdict before failing closed.
+    #[serde(default = "default_classifier_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_classifier_timeout_secs() -> u64 {
+    8
+}
+
+impl Default for ClassifierConfig {
+    fn default() -> Self {
+        Self {
+            provider_id: None,
+            model_id: None,
+            timeout_secs: default_classifier_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyDecisionSource {
+    Rule,
+    Classifier,
+    User,
+    CircuitBreaker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyVerdict {
+    Allow,
+    AskUser,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub session_id: SessionId,
+    pub tool_call_id: ToolCallId,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub reason: String,
+    pub source: PolicyDecisionSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowForSession,
+    Deny(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {

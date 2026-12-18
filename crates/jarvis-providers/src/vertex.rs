@@ -458,9 +458,15 @@ impl ModelProvider for VertexProvider {
         match request.thinking_level {
             Some(ThinkingLevel::Off) => {
                 if uses_thinking_level {
+                    // Only Gemini 3/4 Flash models accept `MINIMAL`; Pro/Neon models require `LOW` minimum.
+                    let level = if model_lower.contains("flash") {
+                        "MINIMAL"
+                    } else {
+                        "LOW"
+                    };
                     gen_cfg["thinkingConfig"] = json!({
                         "includeThoughts": false,
-                        "thinkingLevel": "MINIMAL"
+                        "thinkingLevel": level
                     });
                 } else {
                     gen_cfg["thinkingConfig"] = json!({
@@ -526,7 +532,7 @@ impl ModelProvider for VertexProvider {
                     json!({
                         "name": t.name,
                         "description": t.description,
-                        "parameters": t.input_schema,
+                        "parameters": sanitize_vertex_schema(&t.input_schema),
                     })
                 })
                 .collect();
@@ -899,6 +905,99 @@ fn push_or_merge_vertex(out: &mut Vec<Value>, role: &str, mut parts: Vec<Value>)
     }));
 }
 
+/// Normalize a JSON Schema value into Vertex AI's OpenAPI 3.0 Schema subset.
+///
+/// Vertex AI's `Schema` proto requires scalar `type` (not `["string", "null"]`)
+/// and string-only `enum` arrays (no `null` elements).
+fn sanitize_vertex_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            let mut nullable = map
+                .get("nullable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            for (k, v) in map {
+                match k.as_str() {
+                    "$schema" => continue,
+                    "type" => {
+                        if let Value::Array(arr) = v {
+                            let mut non_null_type: Option<String> = None;
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    if s.eq_ignore_ascii_case("null") {
+                                        nullable = true;
+                                    } else if non_null_type.is_none() {
+                                        non_null_type = Some(s.to_string());
+                                    }
+                                }
+                            }
+                            if let Some(t) = non_null_type {
+                                out.insert("type".to_string(), Value::String(t));
+                            }
+                        } else {
+                            out.insert("type".to_string(), v.clone());
+                        }
+                    }
+                    "enum" => {
+                        if let Value::Array(arr) = v {
+                            let mut filtered = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                if item.is_null() {
+                                    nullable = true;
+                                } else if let Some(s) = item.as_str() {
+                                    filtered.push(Value::String(s.to_string()));
+                                } else {
+                                    filtered.push(Value::String(item.to_string()));
+                                }
+                            }
+                            out.insert("enum".to_string(), Value::Array(filtered));
+                        } else {
+                            out.insert("enum".to_string(), v.clone());
+                        }
+                    }
+                    "properties" => {
+                        if let Value::Object(props) = v {
+                            let mut new_props = serde_json::Map::with_capacity(props.len());
+                            for (pk, pv) in props {
+                                new_props.insert(pk.clone(), sanitize_vertex_schema(pv));
+                            }
+                            out.insert("properties".to_string(), Value::Object(new_props));
+                        } else {
+                            out.insert("properties".to_string(), v.clone());
+                        }
+                    }
+                    "items" => {
+                        out.insert("items".to_string(), sanitize_vertex_schema(v));
+                    }
+                    "anyOf" | "oneOf" | "allOf" => {
+                        if let Value::Array(arr) = v {
+                            out.insert(
+                                k.clone(),
+                                Value::Array(arr.iter().map(sanitize_vertex_schema).collect()),
+                            );
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            if nullable {
+                out.insert("nullable".to_string(), Value::Bool(true));
+            }
+
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_vertex_schema).collect()),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -972,5 +1071,46 @@ mod tests {
         assert_eq!(roles, vec!["user", "model", "user", "model", "user"]);
         assert!(encoded[2]["parts"][0].get("functionResponse").is_some());
         assert_eq!(encoded[4]["parts"][0]["text"], "never mind");
+    }
+
+    #[test]
+    fn sanitize_vertex_schema_normalizes_nullable_array_types_and_enum_nulls() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "optional_str": {
+                    "type": ["string", "null"],
+                    "description": "nullable string"
+                },
+                "level": {
+                    "type": ["string", "null"],
+                    "enum": ["low", "high", null]
+                },
+                "items_list": {
+                    "type": "array",
+                    "items": {
+                        "type": ["integer", "null"]
+                    }
+                }
+            },
+            "required": ["name"]
+        });
+
+        let sanitized = sanitize_vertex_schema(&schema);
+        assert!(sanitized.get("$schema").is_none());
+        assert_eq!(sanitized["properties"]["name"]["type"], "string");
+        assert!(sanitized["properties"]["name"].get("nullable").is_none());
+
+        assert_eq!(sanitized["properties"]["optional_str"]["type"], "string");
+        assert_eq!(sanitized["properties"]["optional_str"]["nullable"], true);
+
+        assert_eq!(sanitized["properties"]["level"]["type"], "string");
+        assert_eq!(sanitized["properties"]["level"]["nullable"], true);
+        assert_eq!(sanitized["properties"]["level"]["enum"], json!(["low", "high"]));
+
+        assert_eq!(sanitized["properties"]["items_list"]["items"]["type"], "integer");
+        assert_eq!(sanitized["properties"]["items_list"]["items"]["nullable"], true);
     }
 }

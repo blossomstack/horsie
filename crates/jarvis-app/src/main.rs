@@ -60,6 +60,8 @@ fn main() {
     let _ = store.purge_expired_archived_sessions(app_settings.archive_retention_days);
     let initial_theme = app_settings.theme.clone();
     let initial_thinking = app_settings.thinking_level;
+    let initial_permission_mode = app_settings.permission_mode;
+    let initial_classifier = app_settings.classifier.clone();
     let initial_space_id = app_settings.last_space_id.clone();
     let initial_archive_retention_days = app_settings.archive_retention_days;
     let initial_max_subagents_per_session = app_settings.max_subagents_per_session;
@@ -123,6 +125,7 @@ fn main() {
         let openai_provider = openai_provider.clone();
         let anthropic_provider = anthropic_provider.clone();
         let initial_theme = initial_theme.clone();
+        let initial_classifier = initial_classifier.clone();
         let initial_space_id = initial_space_id.clone();
         let state_changes_tx = state_changes_tx.clone();
 
@@ -148,6 +151,8 @@ fn main() {
                         state_changes_tx,
                         initial_theme,
                         initial_thinking,
+                        initial_permission_mode,
+                        initial_classifier,
                         initial_space_id,
                         initial_archive_retention_days,
                         initial_max_subagents_per_session,

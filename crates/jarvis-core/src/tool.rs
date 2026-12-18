@@ -29,9 +29,23 @@ pub struct ToolContext {
     pub subagent_executor: Option<Arc<dyn SubagentExecutor>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRisk {
+    /// Pure inspection or meta-tool with no direct external side effects.
+    ReadOnly,
+    /// Modifies files or session/background state.
+    Mutating,
+    /// Arbitrary shell execution or privileged administrative operations.
+    HighRisk,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::Mutating
+    }
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult>;
 }
 

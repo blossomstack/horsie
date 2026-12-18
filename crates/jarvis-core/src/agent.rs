@@ -1,24 +1,28 @@
+use crate::approval::ApprovalBroker;
+use crate::classifier::evaluate_with_classifier;
 use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
 use crate::extension::{ExtensionHost, HookAction};
+use crate::policy::{RuleOutcome, evaluate_deterministic};
 use crate::provider::{ModelRequest, ModelStreamEvent};
 use crate::question::QuestionBroker;
 use crate::subagent::{
     DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT, SUBAGENT_TOOL_NAME,
     SubagentExecutor, SubagentOutcome, SubagentRequest, SubagentTracker,
 };
-use crate::tool::ToolContext;
+use crate::tool::{ToolContext, ToolRisk};
 use crate::types::{
-    ContentBlock, Message, Role, SessionId, SessionMeta, StopReason, ThinkingLevel, ToolCall,
-    ToolResult, Usage, new_id,
+    ApprovalDecision, ApprovalRequest, ClassifierConfig, ContentBlock, Message, PermissionMode,
+    PolicyDecisionSource, PolicyVerdict, Role, SessionId, SessionMeta, StopReason, ThinkingLevel,
+    ToolCall, ToolResult, Usage, new_id,
 };
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +31,9 @@ You are Jarvis, a concise and capable desktop coding assistant. \
 Use the available tools to inspect files, run commands, edit code, and ask clarifying questions when needed. \
 For multi-step tasks, briefly narrate what you're about to do and share concise progress updates between major steps so the user can follow along. \
 Be direct, accurate, and show file paths clearly when working with files.";
+
+pub const MAX_CONSECUTIVE_POLICY_DENIALS: usize = 3;
+pub const MAX_TOTAL_POLICY_DENIALS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct AgentRunConfig {
@@ -39,14 +46,20 @@ pub struct AgentRunConfig {
     pub temperature: Option<f32>,
     pub thinking_level: Option<ThinkingLevel>,
     pub max_subagents: usize,
+    pub permission_mode: PermissionMode,
+    /// True for unattended/scheduled runs where interactive approval prompts cannot be shown.
+    pub unattended: bool,
+    pub classifier: ClassifierConfig,
 }
 
 #[derive(Clone)]
 pub struct Agent {
     pub extensions: Arc<ExtensionHost>,
     pub question_broker: Arc<QuestionBroker>,
+    pub approval_broker: Arc<ApprovalBroker>,
     pub subagents: Arc<SubagentTracker>,
     events: broadcast::Sender<AgentEvent>,
+    policy_allow_cache: Arc<Mutex<HashMap<SessionId, HashSet<String>>>>,
     max_steps: usize,
 }
 
@@ -56,8 +69,10 @@ impl Agent {
         Arc::new(Self {
             extensions,
             question_broker: QuestionBroker::new(),
+            approval_broker: ApprovalBroker::new(),
             subagents: SubagentTracker::new(),
             events,
+            policy_allow_cache: Arc::new(Mutex::new(HashMap::new())),
             max_steps: 100,
         })
     }
@@ -141,11 +156,26 @@ impl Agent {
                 return Err(err);
             }
         };
-        let system_prompt = config
+        let mut system_prompt = config
             .system_prompt
             .clone()
             .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
+        match config.permission_mode {
+            PermissionMode::Plan => {
+                system_prompt.push_str(
+                    "\n\n[Mode: Plan (read-only)] You must not modify files or run mutating commands. Inspect the codebase and propose a clear plan.",
+                );
+            }
+            PermissionMode::Auto => {
+                system_prompt.push_str(
+                    "\n\n[Mode: Auto] Proceed autonomously to complete the user's request. Avoid unnecessary ask_user interruptions unless genuinely blocked or a risky action requires explicit confirmation.",
+                );
+            }
+            PermissionMode::Ask | PermissionMode::FullAuto => {}
+        }
         let max_steps = max_steps_override.unwrap_or(self.max_steps);
+        let mut consecutive_denials: usize = 0;
+        let mut total_denials: usize = 0;
 
         for _step in 0..max_steps {
             if cancel.is_cancelled() {
@@ -384,34 +414,58 @@ impl Agent {
                 } else {
                     match self.extensions.tools.get(&call.name) {
                         Ok(tool) => {
-                            let subagent_executor: Option<Arc<dyn SubagentExecutor>> =
-                                if is_subagent {
-                                    None
-                                } else {
-                                    Some(Arc::new(SessionSubagentExecutor {
-                                        agent: self.clone(),
-                                        parent_config: config.clone(),
-                                        cancel: cancel.clone(),
-                                    }))
-                                };
-                            let tool_ctx = ToolContext {
-                                session_id: config.session_id.clone(),
-                                working_dir: config.working_dir.clone(),
-                                cancel: cancel.clone(),
-                                question_broker: self.question_broker.clone(),
-                                events: self.events.clone(),
-                                subagent_executor,
-                            };
-                            match tool.execute(&call, &tool_ctx).await {
-                                Ok(res) => res,
+                            let policy_error = match self
+                                .evaluate_tool_policy(
+                                    config,
+                                    history,
+                                    &call,
+                                    tool.risk(),
+                                    is_subagent,
+                                    &mut consecutive_denials,
+                                    &mut total_denials,
+                                    cancel.clone(),
+                                )
+                                .await
+                            {
+                                Ok(opt_err) => opt_err,
                                 Err(AgentError::Interrupted) => {
                                     return self.handle_interrupt(&config.session_id).await;
                                 }
-                                Err(err) => ToolResult::error(
-                                    &call.id,
-                                    &call.name,
-                                    err.to_string(),
-                                ),
+                                Err(err) => Some(err.to_string()),
+                            };
+
+                            if let Some(deny_msg) = policy_error {
+                                ToolResult::error(&call.id, &call.name, deny_msg)
+                            } else {
+                                let subagent_executor: Option<Arc<dyn SubagentExecutor>> =
+                                    if is_subagent {
+                                        None
+                                    } else {
+                                        Some(Arc::new(SessionSubagentExecutor {
+                                            agent: self.clone(),
+                                            parent_config: config.clone(),
+                                            cancel: cancel.clone(),
+                                        }))
+                                    };
+                                let tool_ctx = ToolContext {
+                                    session_id: config.session_id.clone(),
+                                    working_dir: config.working_dir.clone(),
+                                    cancel: cancel.clone(),
+                                    question_broker: self.question_broker.clone(),
+                                    events: self.events.clone(),
+                                    subagent_executor,
+                                };
+                                match tool.execute(&call, &tool_ctx).await {
+                                    Ok(res) => res,
+                                    Err(AgentError::Interrupted) => {
+                                        return self.handle_interrupt(&config.session_id).await;
+                                    }
+                                    Err(err) => ToolResult::error(
+                                        &call.id,
+                                        &call.name,
+                                        err.to_string(),
+                                    ),
+                                }
                             }
                         }
                         Err(err) => ToolResult::error(&call.id, &call.name, err.to_string()),
@@ -448,8 +502,236 @@ impl Agent {
         Ok(max_steps_reason)
     }
 
+    fn policy_cache_key(call: &ToolCall) -> String {
+        let args_str = serde_json::to_string(&call.arguments).unwrap_or_default();
+        format!("{}:{}", call.name, args_str)
+    }
+
+    fn is_cached_allow(&self, session_id: &str, call: &ToolCall) -> bool {
+        let key = Self::policy_cache_key(call);
+        let guard = self
+            .policy_allow_cache
+            .lock()
+            .expect("policy allow cache mutex poisoned");
+        guard
+            .get(session_id)
+            .map(|set| set.contains(&key))
+            .unwrap_or(false)
+    }
+
+    fn cache_allow(&self, session_id: &str, call: &ToolCall) {
+        let key = Self::policy_cache_key(call);
+        let mut guard = self
+            .policy_allow_cache
+            .lock()
+            .expect("policy allow cache mutex poisoned");
+        guard
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(key);
+    }
+
+    /// Evaluates the permission policy for a pending tool call.
+    /// Returns `Ok(None)` if execution is allowed, `Ok(Some(err_msg))` if blocked,
+    /// or `Err(AgentError::Interrupted)` if cancelled while waiting for classifier/user.
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_tool_policy(
+        &self,
+        config: &AgentRunConfig,
+        history: &[Message],
+        call: &ToolCall,
+        risk: ToolRisk,
+        is_subagent: bool,
+        consecutive_denials: &mut usize,
+        total_denials: &mut usize,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>> {
+        // Meta-tools (`ask_user`, `subagent`) are not gated directly; subagents enforce
+        // the inherited policy on every inner tool call they make.
+        if call.name == "ask_user" || call.name == SUBAGENT_TOOL_NAME {
+            return Ok(None);
+        }
+
+        // Check if the user already clicked "Allow for Session" for this tool/command.
+        if self
+            .approval_broker
+            .is_allowed_for_session(&config.session_id, call)
+        {
+            *consecutive_denials = 0;
+            self.emit(AgentEvent::ToolPolicyEvaluated {
+                session_id: config.session_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                source: PolicyDecisionSource::User,
+                verdict: PolicyVerdict::Allow,
+                reason: "Allowed for session by user".to_string(),
+            })
+            .await;
+            return Ok(None);
+        }
+
+        let interactive = !config.unattended && !is_subagent;
+
+        // Tier 1: Fast deterministic rules
+        let (source, verdict, reason) = match evaluate_deterministic(
+            config.permission_mode,
+            call,
+            risk,
+            &config.working_dir,
+        ) {
+            RuleOutcome::Allow(r) => (PolicyDecisionSource::Rule, PolicyVerdict::Allow, r),
+            RuleOutcome::AskUser(r) => (PolicyDecisionSource::Rule, PolicyVerdict::AskUser, r),
+            RuleOutcome::Deny(r) => (PolicyDecisionSource::Rule, PolicyVerdict::Deny, r),
+            RuleOutcome::NeedsClassifier(_) => {
+                // Check session-scoped classifier allow cache before hitting the LLM.
+                if self.is_cached_allow(&config.session_id, call) {
+                    (
+                        PolicyDecisionSource::Classifier,
+                        PolicyVerdict::Allow,
+                        "Auto-approved (cached safety verdict)".to_string(),
+                    )
+                } else {
+                    // Tier 2: Isolated LLM safety classifier (fail-closed)
+                    let cls = evaluate_with_classifier(
+                        &self.extensions.providers,
+                        &config.classifier,
+                        &config.provider_id,
+                        &config.model_id,
+                        &config.working_dir,
+                        history,
+                        call,
+                        !interactive,
+                        cancel.clone(),
+                    )
+                    .await?;
+                    if cls.verdict == PolicyVerdict::Allow {
+                        self.cache_allow(&config.session_id, call);
+                    }
+                    (PolicyDecisionSource::Classifier, cls.verdict, cls.reason)
+                }
+            }
+        };
+
+        self.emit(AgentEvent::ToolPolicyEvaluated {
+            session_id: config.session_id.clone(),
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            source,
+            verdict,
+            reason: reason.clone(),
+        })
+        .await;
+
+        match verdict {
+            PolicyVerdict::Allow => {
+                *consecutive_denials = 0;
+                Ok(None)
+            }
+            PolicyVerdict::AskUser => {
+                if !interactive {
+                    *consecutive_denials += 1;
+                    *total_denials += 1;
+                    return Ok(Some(format!(
+                        "Blocked in unattended/subagent mode (requires user approval): {reason}"
+                    )));
+                }
+                self.prompt_user_approval(config, call, reason, source, consecutive_denials, total_denials, cancel)
+                    .await
+            }
+            PolicyVerdict::Deny => {
+                *consecutive_denials += 1;
+                *total_denials += 1;
+                let tripped = *consecutive_denials >= MAX_CONSECUTIVE_POLICY_DENIALS
+                    || *total_denials >= MAX_TOTAL_POLICY_DENIALS;
+                if tripped {
+                    let cb_reason = format!(
+                        "Safety circuit breaker triggered after {} consecutive / {} total denials. Last block: {}",
+                        *consecutive_denials, *total_denials, reason
+                    );
+                    self.emit(AgentEvent::ToolPolicyEvaluated {
+                        session_id: config.session_id.clone(),
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        source: PolicyDecisionSource::CircuitBreaker,
+                        verdict: if interactive {
+                            PolicyVerdict::AskUser
+                        } else {
+                            PolicyVerdict::Deny
+                        },
+                        reason: cb_reason.clone(),
+                    })
+                    .await;
+                    if interactive {
+                        return self
+                            .prompt_user_approval(
+                                config,
+                                call,
+                                cb_reason,
+                                PolicyDecisionSource::CircuitBreaker,
+                                consecutive_denials,
+                                total_denials,
+                                cancel,
+                            )
+                            .await;
+                    }
+                    return Ok(Some(cb_reason));
+                }
+                Ok(Some(format!("Blocked by {} policy: {reason}", config.permission_mode.label())))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prompt_user_approval(
+        &self,
+        config: &AgentRunConfig,
+        call: &ToolCall,
+        reason: String,
+        source: PolicyDecisionSource,
+        consecutive_denials: &mut usize,
+        total_denials: &mut usize,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>> {
+        let req = ApprovalRequest {
+            id: new_id(),
+            session_id: config.session_id.clone(),
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            reason,
+            source,
+        };
+        let decision = self
+            .approval_broker
+            .request(req, &self.events, cancel)
+            .await?;
+        match decision {
+            ApprovalDecision::AllowOnce => {
+                *consecutive_denials = 0;
+                Ok(None)
+            }
+            ApprovalDecision::AllowForSession => {
+                *consecutive_denials = 0;
+                self.approval_broker
+                    .record_session_allowance(&config.session_id, call);
+                Ok(None)
+            }
+            ApprovalDecision::Deny(user_reason) => {
+                *consecutive_denials += 1;
+                *total_denials += 1;
+                let msg = if user_reason.trim().is_empty() {
+                    "Denied by user".to_string()
+                } else {
+                    format!("Denied by user: {user_reason}")
+                };
+                Ok(Some(msg))
+            }
+        }
+    }
+
     async fn handle_interrupt(&self, session_id: &str) -> Result<StopReason> {
         self.question_broker.cancel_session(session_id);
+        self.approval_broker.cancel_session(session_id);
         for hook in self.extensions.hooks() {
             let _ = hook.on_interrupted(session_id).await;
         }
@@ -555,6 +837,9 @@ impl Agent {
             temperature: parent_config.temperature,
             thinking_level: parent_config.thinking_level,
             max_subagents: 0,
+            permission_mode: parent_config.permission_mode,
+            unattended: parent_config.unattended,
+            classifier: parent_config.classifier.clone(),
         };
 
         let mut history = Vec::new();
@@ -651,5 +936,269 @@ impl SubagentExecutor for SessionSubagentExecutor {
             self.agent.subagents.count(&self.parent_config.session_id),
             self.parent_config.max_subagents,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ModelEventStream, ModelInfo, ModelProvider, ProviderRegistry};
+    use crate::tool::{Tool, ToolDefinition, ToolRegistry};
+    use futures::stream;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DummyBashTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for DummyBashTool {
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::HighRisk
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "bash".to_string(),
+                description: "dummy bash".to_string(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text(&call.id, &call.name, "ok"))
+        }
+    }
+
+    struct ScriptedAgentProvider {
+        id: String,
+        step: AtomicUsize,
+        commands: Vec<String>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedAgentProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            "Scripted"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![]
+        }
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ModelEventStream> {
+            let idx = self.step.fetch_add(1, Ordering::SeqCst);
+            if let Some(cmd) = self.commands.get(idx) {
+                let id = format!("tc-{idx}");
+                let args = json!({"command": cmd}).to_string();
+                let s = stream::iter(vec![
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: id.clone(),
+                        name: "bash".to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta { id, delta: args }),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ]);
+                Ok(Box::pin(s))
+            } else {
+                let s = stream::iter(vec![
+                    Ok(ModelStreamEvent::TextDelta("done".to_string())),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]);
+                Ok(Box::pin(s))
+            }
+        }
+    }
+
+    struct FixedClassifierProvider {
+        id: String,
+        calls: Arc<AtomicUsize>,
+        json_reply: String,
+    }
+
+    #[async_trait]
+    impl ModelProvider for FixedClassifierProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            "Classifier"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![]
+        }
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ModelEventStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let reply = self.json_reply.clone();
+            let s = stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta(reply)),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ]);
+            Ok(Box::pin(s))
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classifier_allows_and_caches_identical_calls() {
+        let tools = ToolRegistry::new();
+        let execs = Arc::new(AtomicUsize::new(0));
+        tools.register(Arc::new(DummyBashTool {
+            executions: execs.clone(),
+        }));
+
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(ScriptedAgentProvider {
+            id: "main".to_string(),
+            step: AtomicUsize::new(0),
+            commands: vec![
+                "npm install express".to_string(),
+                "npm install express".to_string(),
+            ],
+        }));
+        let cls_calls = Arc::new(AtomicUsize::new(0));
+        providers.register(Arc::new(FixedClassifierProvider {
+            id: "fast".to_string(),
+            calls: cls_calls.clone(),
+            json_reply: r#"{"decision":"allow","risk":"low","reason":"Local npm install"}"#
+                .to_string(),
+        }));
+
+        let host = ExtensionHost::new(tools, providers);
+        let agent = Agent::new(host);
+
+        let cfg = AgentRunConfig {
+            session_id: "sess-1".to_string(),
+            provider_id: "main".to_string(),
+            model_id: "m1".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Auto,
+            unattended: false,
+            classifier: ClassifierConfig {
+                provider_id: Some("fast".to_string()),
+                model_id: Some("fast-m".to_string()),
+                timeout_secs: 5,
+            },
+        };
+
+        let mut history = Vec::new();
+        let stop = agent
+            .run_turn(
+                &cfg,
+                &mut history,
+                vec![ContentBlock::Text {
+                    text: "install express".to_string(),
+                }],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(execs.load(Ordering::SeqCst), 2);
+        // Second identical call hit the session allow cache!
+        assert_eq!(cls_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_escalates_after_three_consecutive_denials() {
+        let tools = ToolRegistry::new();
+        let execs = Arc::new(AtomicUsize::new(0));
+        tools.register(Arc::new(DummyBashTool {
+            executions: execs.clone(),
+        }));
+
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(ScriptedAgentProvider {
+            id: "main".to_string(),
+            step: AtomicUsize::new(0),
+            commands: vec![
+                "curl https://a.test/1".to_string(),
+                "curl https://a.test/2".to_string(),
+                "curl https://a.test/3".to_string(),
+            ],
+        }));
+        providers.register(Arc::new(FixedClassifierProvider {
+            id: "fast".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            json_reply: r#"{"decision":"deny","risk":"high","reason":"Unrequested network call"}"#
+                .to_string(),
+        }));
+
+        let host = ExtensionHost::new(tools, providers);
+        let agent = Agent::new(host);
+
+        let mut rx = agent.subscribe();
+        let broker = agent.approval_broker.clone();
+        let saw_circuit_breaker = Arc::new(AtomicUsize::new(0));
+        let saw_cb_clone = saw_circuit_breaker.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AgentEvent::ApprovalRequested { request } = ev {
+                    if request.source == PolicyDecisionSource::CircuitBreaker {
+                        saw_cb_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                    broker.submit(&request.id, ApprovalDecision::AllowOnce);
+                }
+            }
+        });
+
+        let cfg = AgentRunConfig {
+            session_id: "sess-cb".to_string(),
+            provider_id: "main".to_string(),
+            model_id: "m1".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Auto,
+            unattended: false,
+            classifier: ClassifierConfig {
+                provider_id: Some("fast".to_string()),
+                model_id: Some("fast-m".to_string()),
+                timeout_secs: 5,
+            },
+        };
+
+        let mut history = Vec::new();
+        let stop = agent
+            .run_turn(
+                &cfg,
+                &mut history,
+                vec![ContentBlock::Text {
+                    text: "do stuff".to_string(),
+                }],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(saw_circuit_breaker.load(Ordering::SeqCst), 1);
+        // Only the 3rd call (approved by user via circuit breaker) executed.
+        assert_eq!(execs.load(Ordering::SeqCst), 1);
     }
 }

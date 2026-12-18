@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use jarvis_core::{
     AgentError, Extension, ExtensionContext, QuestionOption, QuestionRequest, Result,
     SUBAGENT_TOOL_NAME, SubagentRequest, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
-    new_id,
+    ToolRisk, new_id,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,10 @@ struct ReadTool;
 
 #[async_trait]
 impl Tool for ReadTool {
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read".to_string(),
@@ -242,6 +246,10 @@ struct BashTool {
 
 #[async_trait]
 impl Tool for BashTool {
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::HighRisk
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash".to_string(),
@@ -383,6 +391,10 @@ struct BashOutputTool {
 
 #[async_trait]
 impl Tool for BashOutputTool {
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash_output".to_string(),
@@ -538,6 +550,10 @@ struct AskUserTool;
 
 #[async_trait]
 impl Tool for AskUserTool {
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ask_user".to_string(),
@@ -644,6 +660,10 @@ struct SubagentTool;
 
 #[async_trait]
 impl Tool for SubagentTool {
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: SUBAGENT_TOOL_NAME.to_string(),
