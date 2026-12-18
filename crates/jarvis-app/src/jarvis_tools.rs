@@ -433,21 +433,21 @@ impl Tool for JarvisSpacesTool {
                         "description": "Name for the space (required for create and rename)."
                     },
                     "default_provider_id": {
-                        "type": ["string", "null"],
-                        "description": "Default provider ID for the space (pass null or empty string to clear)."
+                        "type": "string",
+                        "description": "Default provider ID for the space (pass empty string to clear)."
                     },
                     "default_model_id": {
-                        "type": ["string", "null"],
-                        "description": "Default model ID for the space (pass null or empty string to clear)."
+                        "type": "string",
+                        "description": "Default model ID for the space (pass empty string to clear)."
                     },
                     "default_thinking_level": {
-                        "type": ["string", "null"],
-                        "enum": ["off", "low", "medium", "high", null],
+                        "type": "string",
+                        "enum": ["off", "low", "medium", "high"],
                         "description": "Default thinking level for the space."
                     },
                     "default_project_id": {
-                        "type": ["string", "null"],
-                        "description": "Default project ID for the space (pass null or empty string to clear)."
+                        "type": "string",
+                        "description": "Default project ID for the space (pass empty string to clear)."
                     }
                 },
                 "required": ["action"]
@@ -766,11 +766,11 @@ impl Tool for JarvisProvidersTool {
                         "description": "Base URL for openai or anthropic provider."
                     },
                     "api_key": {
-                        "type": ["string", "null"],
-                        "description": "API key for openai or anthropic provider (pass null or empty string to clear)."
+                        "type": "string",
+                        "description": "API key for openai or anthropic provider (pass empty string to clear)."
                     },
                     "thinking_budget": {
-                        "type": ["integer", "null"],
+                        "type": "integer",
                         "description": "Thinking token budget for anthropic provider."
                     }
                 },

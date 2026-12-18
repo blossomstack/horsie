@@ -1,17 +1,17 @@
+extern crate gpui_kit as gpui;
+
 mod app;
 mod jarvis_tools;
-mod markdown_table;
 mod settings;
 mod timeline;
 
 use app::JarvisApp;
-use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use gpui::{
-    App, Application, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions, prelude::*,
-    px, size,
+    App, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions, prelude::*, px, size,
 };
-use gpui_component::{Root, Theme, ThemeMode, TitleBar};
-use gpui_component_assets::Assets;
+use gpui_kit::assets::Assets;
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use jarvis_core::{Agent, ExtensionHost, ProviderRegistry, ToolRegistry};
 use jarvis_extensions::{
     CoreToolsExtension, ProjectContextExtension, ScheduleExtension, SessionStore,
@@ -23,6 +23,26 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 const BRAIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg>"#;
+const JARVIS_ICON_SVG: &[u8] = include_bytes!("../assets/jarvis-icon.svg");
+#[cfg(target_os = "macos")]
+const JARVIS_ICON_PNG: &[u8] = include_bytes!("../assets/jarvis-icon.png");
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon() {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let data = NSData::with_bytes(JARVIS_ICON_PNG);
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let app = NSApplication::sharedApplication(mtm);
+            unsafe {
+                app.setApplicationIconImage(Some(&image));
+            }
+        }
+    }
+}
 
 struct JarvisAssets;
 
@@ -30,6 +50,9 @@ impl AssetSource for JarvisAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         if path == "icons/brain.svg" {
             return Ok(Some(Cow::Borrowed(BRAIN_SVG)));
+        }
+        if path == "icons/jarvis.svg" {
+            return Ok(Some(Cow::Borrowed(JARVIS_ICON_SVG)));
         }
         Assets.load(path)
     }
@@ -106,9 +129,14 @@ fn main() {
 
     let agent = Agent::new(extensions);
 
-    Application::new().with_assets(JarvisAssets).run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        JarvisApp::register_keybindings(cx);
+    gpui_kit::application()
+        .with_assets(JarvisAssets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            #[cfg(target_os = "macos")]
+            set_macos_dock_icon();
+            JarvisApp::register_keybindings(cx);
+            JarvisApp::register_menus(cx);
         let mode = if initial_theme == "light" {
             ThemeMode::Light
         } else {
@@ -132,14 +160,15 @@ fn main() {
         let mut titlebar = TitleBar::title_bar_options();
         titlebar.title = Some(SharedString::from("Jarvis"));
 
-        cx.open_window(
+        gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(titlebar),
                 ..Default::default()
             },
+            cx,
             move |window, cx| {
-                let view = cx.new(|cx| {
+                cx.new(|cx| {
                     JarvisApp::new(
                         agent,
                         store,
@@ -159,11 +188,10 @@ fn main() {
                         window,
                         cx,
                     )
-                });
-                cx.new(|cx| Root::new(view, window, cx))
+                })
             },
         )
-        .expect("failed to open Jarvis window");
+        .detach_and_log_err(cx);
 
         cx.activate(true);
     });

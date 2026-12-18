@@ -1,7 +1,4 @@
 use crate::jarvis_tools::JarvisStateChange;
-use crate::markdown_table::{
-    MarkdownTable, is_table_separator_line, parse_markdown_table, render_markdown_table,
-};
 use crate::settings::AppSettings;
 use crate::timeline::{
     ActivityEntry, AskUserStatus, TimelineItem, build_timeline, tool_call_brief,
@@ -11,7 +8,7 @@ use futures::StreamExt;
 use futures::channel::mpsc as futures_mpsc;
 use gpui::{
     AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, ImageFormat,
-    KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    KeyBinding, KeyDownEvent, ListAlignment, ListOffset, ListState, Menu, MenuItem, MouseButton,
     MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, ScrollHandle, SharedString, Subscription,
     Window, actions, div, img, list, prelude::*, px, rgb, rgba,
 };
@@ -19,6 +16,13 @@ use gpui::{
 actions!(
     jarvis,
     [
+        QuitApp,
+        OpenSettings,
+        NewSession,
+        CloseWindow,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
         NextSpace,
         PrevSpace,
         SwitchSpace1,
@@ -32,13 +36,18 @@ actions!(
         SwitchSpace9,
     ]
 );
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Enter, Input, InputEvent, InputState, Paste};
-use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
-use gpui_component::text::TextView;
-use gpui_component::{
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::input::{
+    Enter, Input, InputEvent, InputState, Paste, Textarea, TextareaState,
+};
+use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, Theme, ThemeMode,
-    TitleBar,
+    TitleBar, WindowExt as _,
 };
 use jarvis_core::{
     Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotMeta,
@@ -162,98 +171,6 @@ fn preview_one_line(s: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-/// Splits markdown into individual paragraphs / fenced code blocks / GFM tables so
-/// double-clicking selects just the clicked block and tables can use our custom renderer.
-fn split_markdown_blocks(text: &str) -> Vec<String> {
-    let normalized = text.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.lines().collect();
-    let mut blocks = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    let mut in_fence = false;
-    let mut i = 0;
-
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            if in_fence {
-                current.push(line);
-                blocks.push(current.join("\n"));
-                current.clear();
-                in_fence = false;
-            } else {
-                if !current.is_empty() {
-                    blocks.push(current.join("\n"));
-                    current.clear();
-                }
-                current.push(line);
-                in_fence = true;
-            }
-            i += 1;
-            continue;
-        }
-
-        if in_fence {
-            current.push(line);
-            i += 1;
-            continue;
-        }
-
-        // Detect a GFM table starting at line `i` even without surrounding blank lines.
-        if i + 1 < lines.len() && trimmed.contains('|') && is_table_separator_line(lines[i + 1]) {
-            if !current.is_empty() {
-                blocks.push(current.join("\n"));
-                current.clear();
-            }
-            let mut table_lines = vec![lines[i], lines[i + 1]];
-            i += 2;
-            while i < lines.len() {
-                let row_trimmed = lines[i].trim();
-                if row_trimmed.is_empty()
-                    || row_trimmed.starts_with("```")
-                    || !row_trimmed.contains('|')
-                {
-                    break;
-                }
-                table_lines.push(lines[i]);
-                i += 1;
-            }
-            blocks.push(table_lines.join("\n"));
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            if !current.is_empty() {
-                blocks.push(current.join("\n"));
-                current.clear();
-            }
-        } else {
-            current.push(line);
-        }
-        i += 1;
-    }
-
-    if !current.is_empty() {
-        blocks.push(current.join("\n"));
-    }
-
-    blocks
-}
-
-/// Parses markdown text into cached markdown / GFM table blocks.
-fn parse_markdown_blocks(text: &str) -> Vec<CachedMarkdownBlock> {
-    split_markdown_blocks(text)
-        .into_iter()
-        .map(|block| {
-            if let Some(table) = parse_markdown_table(&block) {
-                CachedMarkdownBlock::Table { raw: block, table }
-            } else {
-                CachedMarkdownBlock::Markdown(block)
-            }
-        })
-        .collect()
 }
 
 /// Converts markdown text into clean plain text for the "Copy as Text" action.
@@ -651,9 +568,7 @@ enum ActiveView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    Vertex,
-    OpenAi,
-    Anthropic,
+    Models,
     SpacesAndProjects,
     General,
 }
@@ -712,20 +627,11 @@ impl SessionRunState {
     }
 }
 
-enum CachedMarkdownBlock {
-    Table {
-        raw: String,
-        table: MarkdownTable,
-    },
-    Markdown(String),
-}
-
 enum CachedTimelineItem {
     UserMessage {
         id: String,
         message_id: String,
         text: String,
-        blocks: Arc<Vec<CachedMarkdownBlock>>,
         images: Vec<ImageAttachment>,
         files: Vec<FileAttachment>,
         pending: bool,
@@ -748,7 +654,6 @@ enum CachedTimelineItem {
         id: String,
         message_id: Option<String>,
         text: String,
-        blocks: Arc<Vec<CachedMarkdownBlock>>,
     },
     Notice {
         id: String,
@@ -899,6 +804,7 @@ pub struct JarvisApp {
     // Navigation & Appearance
     active_view: ActiveView,
     settings_tab: SettingsTab,
+    revealed_providers: HashSet<&'static str>,
     theme_mode: String, // "dark" | "light"
     thinking_level: ThinkingLevel,
     permission_mode: PermissionMode,
@@ -930,12 +836,12 @@ pub struct JarvisApp {
     bot_settings_open: bool,
     new_bot_name_input: Entity<InputState>,
     new_bot_icon: String,
-    new_bot_prompt_input: Entity<InputState>,
+    new_bot_prompt_input: Entity<TextareaState>,
     new_bot_error: Option<String>,
     bot_edit_name_input: Entity<InputState>,
     bot_edit_icon: String,
-    bot_edit_agent_md_input: Entity<InputState>,
-    bot_edit_memory_md_input: Entity<InputState>,
+    bot_edit_agent_md_input: Entity<TextareaState>,
+    bot_edit_memory_md_input: Entity<TextareaState>,
     bot_settings_feedback: Option<String>,
 
     // Built-in floating Jarvis root bot (lives in hidden root space)
@@ -943,7 +849,7 @@ pub struct JarvisApp {
     jarvis_panel_open: bool,
     jarvis_messages: Vec<Message>,
     jarvis_scroll_handle: ScrollHandle,
-    jarvis_composer_input: Entity<InputState>,
+    jarvis_composer_input: Entity<TextareaState>,
     jarvis_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     jarvis_question_input: Entity<InputState>,
 
@@ -952,7 +858,7 @@ pub struct JarvisApp {
     selected_issue_id: Option<String>,
     new_issue_title_input: Entity<InputState>,
     issue_edit_title_input: Entity<InputState>,
-    issue_edit_desc_input: Entity<InputState>,
+    issue_edit_desc_input: Entity<TextareaState>,
 
     // New Session draft selectors (in main content area, defaulted from active space)
     new_session_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
@@ -972,24 +878,19 @@ pub struct JarvisApp {
     // Collapsible activity groups AND nested thought/tool panels (collapsed by default)
     expanded_groups: HashSet<String>,
     expanded_items: HashSet<String>,
-    // Double-click / triple-click selection + copy feedback
+    // Focus + timeline caching + copy feedback
+    app_menu_bar: Entity<AppMenuBar>,
     app_focus_handle: FocusHandle,
-    selection_focus_handle: FocusHandle,
     chat_list_state: ListState,
     cached_timeline: Vec<CachedTimelineItem>,
     cached_timeline_fingerprint: TimelineFingerprint,
-    parsed_markdown_blocks: HashMap<String, (usize, Arc<Vec<CachedMarkdownBlock>>)>,
     pending_scroll_to_bottom: bool,
-    selected_message: Option<(String, String)>, // (message_id, plain_text)
     copied_session_id: bool,
     copied_message: Option<(String, &'static str)>, // (timeline_item_id, "text" | "markdown")
 
-    // Composer state (3-line default InputState + inline narrow Select dropdowns)
-    composer_input: Entity<InputState>,
+    // Composer state (3-line default TextareaState + inline narrow Select dropdowns)
+    composer_input: Entity<TextareaState>,
     pending_attachments: Vec<PendingAttachment>,
-    preview_image: Option<(PathBuf, String)>,
-    expanded_table: Option<(MarkdownTable, String)>,
-    pending_delete: Option<PendingDelete>,
     model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
     permission_mode_select: Entity<SelectState<Vec<PermissionModeOption>>>,
@@ -1025,18 +926,72 @@ pub struct JarvisApp {
 
 impl JarvisApp {
     pub fn register_keybindings(cx: &mut App) {
+        #[cfg(target_os = "macos")]
+        const SPACE_KEYS: [&str; 9] = [
+            "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+        ];
+        #[cfg(not(target_os = "macos"))]
+        const SPACE_KEYS: [&str; 9] = [
+            "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
+            "ctrl-9",
+        ];
+        #[cfg(target_os = "macos")]
+        let app_keys = [
+            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-n", NewSession, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-m", MinimizeWindow, None),
+            KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let app_keys = [
+            KeyBinding::new("ctrl-q", QuitApp, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("ctrl-n", NewSession, None),
+            KeyBinding::new("ctrl-w", CloseWindow, None),
+            KeyBinding::new("alt-f9", MinimizeWindow, None),
+            KeyBinding::new("f11", ToggleFullScreen, None),
+        ];
+        cx.bind_keys(app_keys);
         cx.bind_keys([
             KeyBinding::new("ctrl-tab", NextSpace, None),
             KeyBinding::new("ctrl-shift-tab", PrevSpace, None),
-            KeyBinding::new("secondary-1", SwitchSpace1, None),
-            KeyBinding::new("secondary-2", SwitchSpace2, None),
-            KeyBinding::new("secondary-3", SwitchSpace3, None),
-            KeyBinding::new("secondary-4", SwitchSpace4, None),
-            KeyBinding::new("secondary-5", SwitchSpace5, None),
-            KeyBinding::new("secondary-6", SwitchSpace6, None),
-            KeyBinding::new("secondary-7", SwitchSpace7, None),
-            KeyBinding::new("secondary-8", SwitchSpace8, None),
-            KeyBinding::new("secondary-9", SwitchSpace9, None),
+            KeyBinding::new(SPACE_KEYS[0], SwitchSpace1, None),
+            KeyBinding::new(SPACE_KEYS[1], SwitchSpace2, None),
+            KeyBinding::new(SPACE_KEYS[2], SwitchSpace3, None),
+            KeyBinding::new(SPACE_KEYS[3], SwitchSpace4, None),
+            KeyBinding::new(SPACE_KEYS[4], SwitchSpace5, None),
+            KeyBinding::new(SPACE_KEYS[5], SwitchSpace6, None),
+            KeyBinding::new(SPACE_KEYS[6], SwitchSpace7, None),
+            KeyBinding::new(SPACE_KEYS[7], SwitchSpace8, None),
+            KeyBinding::new(SPACE_KEYS[8], SwitchSpace9, None),
+        ]);
+    }
+
+    pub fn register_menus(cx: &mut App) {
+        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.set_menus(vec![
+            Menu::new("Jarvis").items([
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit Jarvis", QuitApp),
+            ]),
+            Menu::new("File").items([
+                MenuItem::action("New Session", NewSession),
+                MenuItem::separator(),
+                MenuItem::action("Close Window", CloseWindow),
+            ]),
+            Menu::new("View").items([
+                MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+                MenuItem::separator(),
+                MenuItem::action("Next Space", NextSpace),
+                MenuItem::action("Previous Space", PrevSpace),
+            ]),
+            Menu::new("Window").items([
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::action("Zoom / Maximize", ZoomWindow),
+            ]),
         ]);
     }
 
@@ -1061,7 +1016,7 @@ impl JarvisApp {
         cx: &mut Context<Self>,
     ) -> Self {
         // 3 lines tall by default, grows up to 8 lines
-        let composer_input = cx.new(|cx| InputState::new(window, cx).auto_grow(3, 8));
+        let composer_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
         composer_input.update(cx, |s, cx| s.focus(window, cx));
 
         let question_input = cx.new(|cx| {
@@ -1113,18 +1068,18 @@ impl JarvisApp {
             InputState::new(window, cx).placeholder("Bot name (e.g. Reviewer, Ops Bot)")
         });
         let new_bot_prompt_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(4, 12)
                 .placeholder("Instructions for this bot (saved to agent.md in its local bot folder)…")
         });
         let bot_edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
         let bot_edit_agent_md_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(6, 14)
                 .placeholder("Bot instructions (agent.md)")
         });
         let bot_edit_memory_md_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(6, 14)
                 .placeholder("Persistent bot memory (memory.md)")
         });
@@ -1134,7 +1089,7 @@ impl JarvisApp {
         let issue_edit_title_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Issue title"));
         let issue_edit_desc_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(4, 12)
                 .placeholder("Issue description, acceptance criteria, or notes…")
         });
@@ -1611,7 +1566,7 @@ impl JarvisApp {
             .load_messages(&jarvis_bot.session_id)
             .unwrap_or_default();
         let jarvis_composer_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(2, 6)
                 .placeholder("Ask Jarvis to manage spaces, models, bots, settings…")
         });
@@ -1721,6 +1676,9 @@ impl JarvisApp {
             },
         );
 
+        let app_menu_bar = AppMenuBar::new(cx);
+        let sub_bounds = cx.observe_window_bounds(window, |_, _, cx| cx.notify());
+
         let mut app = Self {
             agent,
             store,
@@ -1730,7 +1688,8 @@ impl JarvisApp {
             openai_provider,
             anthropic_provider,
             active_view: ActiveView::Chat,
-            settings_tab: SettingsTab::Vertex,
+            settings_tab: SettingsTab::Models,
+            revealed_providers: HashSet::new(),
             theme_mode: initial_theme,
             thinking_level: initial_thinking,
             permission_mode: initial_permission_mode,
@@ -1786,21 +1745,16 @@ impl JarvisApp {
             question_input,
             expanded_groups: HashSet::new(),
             expanded_items: HashSet::new(),
+            app_menu_bar,
             app_focus_handle: cx.focus_handle(),
-            selection_focus_handle: cx.focus_handle(),
             chat_list_state: ListState::new(0, ListAlignment::Top, px(300.0)),
             cached_timeline: Vec::new(),
             cached_timeline_fingerprint: TimelineFingerprint::default(),
-            parsed_markdown_blocks: HashMap::new(),
             pending_scroll_to_bottom: false,
-            selected_message: None,
             copied_session_id: false,
             copied_message: None,
             composer_input,
             pending_attachments: Vec::new(),
-            preview_image: None,
-            expanded_table: None,
-            pending_delete: None,
             model_select,
             thinking_select,
             permission_mode_select,
@@ -1825,6 +1779,7 @@ impl JarvisApp {
             max_subagents_per_session_input,
             settings_feedback: None,
             _subscriptions: vec![
+                sub_bounds,
                 sub_q,
                 sub_archive_retention,
                 sub_max_subagents,
@@ -1910,15 +1865,40 @@ impl JarvisApp {
         openai_provider: &OpenAiCompatibleProvider,
         anthropic_provider: &AnthropicProvider,
     ) -> Vec<ModelOption> {
+        let v_cfg = vertex_provider.current_config();
+        let oa_cfg = openai_provider.current_config();
+        let an_cfg = anthropic_provider.current_config();
+
+        let v_ready = !v_cfg.project_id.trim().is_empty();
+        let oa_ready = oa_cfg
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+            || (!oa_cfg.base_url.trim().is_empty()
+                && oa_cfg.base_url.trim().trim_end_matches('/') != "https://api.openai.com/v1");
+        let an_ready = an_cfg
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+            || (!an_cfg.base_url.trim().is_empty()
+                && an_cfg.base_url.trim().trim_end_matches('/') != "https://api.anthropic.com");
+        let any_ready = v_ready || oa_ready || an_ready;
+
         let mut all = Vec::new();
-        for m in vertex_provider.current_config().models {
-            all.push(ModelOption::new("vertex", m));
+        if !any_ready || v_ready {
+            for m in v_cfg.models {
+                all.push(ModelOption::new("vertex", m));
+            }
         }
-        for m in openai_provider.current_config().models {
-            all.push(ModelOption::new("openai", m));
+        if !any_ready || oa_ready {
+            for m in oa_cfg.models {
+                all.push(ModelOption::new("openai", m));
+            }
         }
-        for m in anthropic_provider.current_config().models {
-            all.push(ModelOption::new("anthropic", m));
+        if !any_ready || an_ready {
+            for m in an_cfg.models {
+                all.push(ModelOption::new("anthropic", m));
+            }
         }
         all
     }
@@ -2187,7 +2167,6 @@ impl JarvisApp {
             self.messages.clear();
             self.expanded_groups.clear();
             self.expanded_items.clear();
-            self.selected_message = None;
             self.refresh_sessions();
             self.sync_model_select(window, cx);
             self.scroll_chat_to_bottom();
@@ -2196,21 +2175,64 @@ impl JarvisApp {
         }
     }
 
-    fn request_delete(&mut self, action: PendingDelete, cx: &mut Context<Self>) {
-        self.pending_delete = Some(action);
-        cx.notify();
+    fn open_image_preview(
+        &mut self,
+        path: PathBuf,
+        filename: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(filename.clone())
+                .max_w(px(980.0))
+                .overlay_closable(true)
+                .child(
+                    div().flex().items_center().justify_center().child(
+                        img(path.clone())
+                            .max_w(px(920.0))
+                            .max_h(px(620.0))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                )
+        });
     }
 
-    fn cancel_pending_delete(&mut self, cx: &mut Context<Self>) {
-        if self.pending_delete.take().is_some() {
-            cx.notify();
-        }
+    fn request_delete(
+        &mut self,
+        action: PendingDelete,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = action.title().to_string();
+        let description = action.description();
+        let confirm_label = action.confirm_label().to_string();
+        let view = cx.entity().clone();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let action = action.clone();
+            let view = view.clone();
+            dialog
+                .confirm()
+                .title(title.clone())
+                .description(description.clone())
+                .ok_text(confirm_label.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.execute_delete(action.clone(), window, cx);
+                    });
+                    true
+                })
+        });
     }
 
-    fn confirm_pending_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(action) = self.pending_delete.take() else {
-            return;
-        };
+    fn execute_delete(
+        &mut self,
+        action: PendingDelete,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             PendingDelete::Model {
                 provider_id,
@@ -2344,7 +2366,6 @@ impl JarvisApp {
             .unwrap_or_default();
         self.expanded_groups.clear();
         self.expanded_items.clear();
-        self.selected_message = None;
         self.sync_model_select(window, cx);
         self.sync_space_select(window, cx);
         self.sync_space_defaults_ui(window, cx);
@@ -2570,7 +2591,6 @@ impl JarvisApp {
             self.active_view = ActiveView::Chat;
             self.expanded_groups.clear();
             self.expanded_items.clear();
-            self.selected_message = None;
             self.prune_idle_session_runs();
             self.sync_model_select(window, cx);
             self.scroll_chat_to_bottom();
@@ -2809,7 +2829,6 @@ impl JarvisApp {
         self.active_view = ActiveView::Bot;
         self.expanded_groups.clear();
         self.expanded_items.clear();
-        self.selected_message = None;
         self.sync_model_select(window, cx);
         self.scroll_chat_to_bottom();
         self.composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -3326,6 +3345,8 @@ impl JarvisApp {
                     ImageFormat::Bmp => ("bmp", "image/bmp"),
                     ImageFormat::Tiff => ("tiff", "image/tiff"),
                     ImageFormat::Svg => ("svg", "image/svg+xml"),
+                    ImageFormat::Ico => ("ico", "image/x-icon"),
+                    ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
                 };
                 let id = jarvis_core::new_id();
                 let filename = format!("pasted-{}.{ext}", &id[..8]);
@@ -3379,7 +3400,7 @@ impl JarvisApp {
     }
 
     fn scroll_chat_to_bottom_if_sticky(&mut self) {
-        let max_y = self.chat_list_state.max_offset_for_scrollbar().height;
+        let max_y = self.chat_list_state.max_offset_for_scrollbar().y;
         let cur_y = -self.chat_list_state.scroll_px_offset_for_scrollbar().y;
         if max_y <= px(0.0) || (max_y - cur_y) <= px(48.0) {
             self.pending_scroll_to_bottom = true;
@@ -3419,27 +3440,11 @@ impl JarvisApp {
         }
     }
 
-    fn cached_markdown_blocks(&mut self, id: &str, text: &str) -> Arc<Vec<CachedMarkdownBlock>> {
-        if let Some((cached_len, cached_blocks)) = self.parsed_markdown_blocks.get(id)
-            && *cached_len == text.len()
-        {
-            Arc::clone(cached_blocks)
-        } else {
-            let arc = Arc::new(parse_markdown_blocks(text));
-            self.parsed_markdown_blocks
-                .insert(id.to_string(), (text.len(), Arc::clone(&arc)));
-            arc
-        }
-    }
-
     fn ensure_timeline_fresh(&mut self) {
         let fingerprint = self.compute_timeline_fingerprint();
         if fingerprint != self.cached_timeline_fingerprint {
             let session_changed =
                 fingerprint.session_id != self.cached_timeline_fingerprint.session_id;
-            if session_changed {
-                self.parsed_markdown_blocks.clear();
-            }
 
             let active_run = self.active_run();
             let live_thinking = active_run.map(|r| r.live_thinking.as_str()).unwrap_or("");
@@ -3476,12 +3481,10 @@ impl JarvisApp {
                         files,
                         pending,
                     } => {
-                        let blocks = self.cached_markdown_blocks(&id, &text);
                         new_items.push(CachedTimelineItem::UserMessage {
                             id,
                             message_id,
                             text,
-                            blocks,
                             images,
                             files,
                             pending,
@@ -3522,12 +3525,10 @@ impl JarvisApp {
                         message_id,
                         text,
                     } => {
-                        let blocks = self.cached_markdown_blocks(&id, &text);
                         new_items.push(CachedTimelineItem::AssistantText {
                             id,
                             message_id,
                             text,
-                            blocks,
                         });
                     }
                     TimelineItem::Notice { id, text, is_error } => {
@@ -4820,13 +4821,14 @@ impl JarvisApp {
                                                 .text_color(theme.muted_foreground)
                                                 .hover(|s| s.text_color(rgb(0xf85149)))
                                                 .on_click(cx.listener(
-                                                    move |this, _, _, cx| {
+                                                    move |this, _, window, cx| {
                                                         cx.stop_propagation();
                                                         this.request_delete(
                                                             PendingDelete::Session {
                                                                 session_id: sid_del.clone(),
                                                                 session_title: title_del.clone(),
                                                             },
+                                                            window,
                                                             cx,
                                                         );
                                                     },
@@ -4879,14 +4881,43 @@ impl JarvisApp {
             )
     }
 
+    fn is_vertex_configured(&self) -> bool {
+        !self
+            .vertex_provider
+            .current_config()
+            .project_id
+            .trim()
+            .is_empty()
+    }
+
+    fn is_openai_configured(&self) -> bool {
+        let cfg = self.openai_provider.current_config();
+        let has_key = cfg
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        let custom_url = !cfg.base_url.trim().is_empty()
+            && cfg.base_url.trim().trim_end_matches('/') != "https://api.openai.com/v1";
+        has_key || custom_url
+    }
+
+    fn is_anthropic_configured(&self) -> bool {
+        let cfg = self.anthropic_provider.current_config();
+        let has_key = cfg
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        let custom_url = !cfg.base_url.trim().is_empty()
+            && cfg.base_url.trim().trim_end_matches('/') != "https://api.anthropic.com";
+        has_key || custom_url
+    }
+
     fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = [
-            (SettingsTab::Vertex, "Google Vertex AI (ADC)"),
-            (SettingsTab::OpenAi, "OpenAI Compatible"),
-            (SettingsTab::Anthropic, "Anthropic"),
-            (SettingsTab::SpacesAndProjects, "Spaces & Projects"),
-            (SettingsTab::General, "General & Appearance"),
-        ];
+        let selected_tab_ix = match self.settings_tab {
+            SettingsTab::Models => 0,
+            SettingsTab::SpacesAndProjects => 1,
+            SettingsTab::General => 2,
+        };
         let theme = cx.theme();
 
         div()
@@ -4898,10 +4929,9 @@ impl JarvisApp {
             .flex_col()
             .child(
                 div()
-                    .px_5()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .px_6()
+                    .pt_4()
+                    .pb_3()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4909,6 +4939,7 @@ impl JarvisApp {
                         div()
                             .flex()
                             .flex_col()
+                            .gap_0p5()
                             .child(
                                 div()
                                     .text_base()
@@ -4920,7 +4951,17 @@ impl JarvisApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("Configure providers, credentials, default models, and light/dark appearance"),
+                                    .child(match self.settings_tab {
+                                        SettingsTab::Models => {
+                                            "Manage AI providers, credentials, and available session models"
+                                        }
+                                        SettingsTab::SpacesAndProjects => {
+                                            "Organize workspaces, default models, and local project folders"
+                                        }
+                                        SettingsTab::General => {
+                                            "Appearance, session archiving, and subagent limits"
+                                        }
+                                    }),
                             ),
                     )
                     .child(
@@ -4951,28 +4992,30 @@ impl JarvisApp {
             )
             .child(
                 div()
-                    .px_5()
-                    .py_2()
+                    .px_6()
                     .border_b_1()
                     .border_color(theme.border)
-                    .flex()
-                    .gap_2()
-                    .children(tabs.into_iter().map(|(tab, label)| {
-                        let active = self.settings_tab == tab;
-                        let btn = Button::new(SharedString::from(format!("stab-{label}")))
-                            .small()
-                            .label(label);
-                        let btn = if active { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings_tab = tab;
-                            cx.notify();
-                        }))
-                    })),
+                    .child(
+                        TabBar::new("settings-tab-bar")
+                            .underline()
+                            .selected_index(selected_tab_ix)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.settings_tab = match *ix {
+                                    0 => SettingsTab::Models,
+                                    1 => SettingsTab::SpacesAndProjects,
+                                    _ => SettingsTab::General,
+                                };
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label("Models"))
+                            .child(Tab::new().label("Spaces & Projects"))
+                            .child(Tab::new().label("General")),
+                    ),
             )
             .when_some(self.settings_feedback.clone(), |el, msg| {
                 el.child(
                     div()
-                        .mx_5()
+                        .mx_6()
                         .mt_3()
                         .px_3()
                         .py_2()
@@ -4991,16 +5034,13 @@ impl JarvisApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_5()
+                    .px_6()
+                    .py_5()
                     .flex()
                     .flex_col()
                     .gap_4()
                     .child(match self.settings_tab {
-                        SettingsTab::Vertex => self.render_vertex_settings(cx).into_any_element(),
-                        SettingsTab::OpenAi => self.render_openai_settings(cx).into_any_element(),
-                        SettingsTab::Anthropic => {
-                            self.render_anthropic_settings(cx).into_any_element()
-                        }
+                        SettingsTab::Models => self.render_models_settings(cx).into_any_element(),
                         SettingsTab::SpacesAndProjects => self
                             .render_spaces_and_projects_settings(cx)
                             .into_any_element(),
@@ -5009,198 +5049,562 @@ impl JarvisApp {
             )
     }
 
-    fn render_vertex_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let adc_status = detect_adc_status();
+    fn render_provider_header(
+        &self,
+        provider_id: &'static str,
+        title: &'static str,
+        subtitle: &'static str,
+        configured: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(if configured {
+                                gpui::Hsla::from(rgb(0x3fb950))
+                            } else {
+                                theme.muted_foreground.opacity(0.4)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(if configured {
+                                gpui::Hsla::from(rgb(0x3fb950)).opacity(0.14)
+                            } else {
+                                theme.secondary
+                            })
+                            .text_xs()
+                            .text_color(if configured {
+                                gpui::Hsla::from(rgb(0x3fb950))
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if configured {
+                                "Configured"
+                            } else {
+                                "Not set up"
+                            }),
+                    )
+                    .when(!configured, |el| {
+                        el.child(
+                            Button::new(SharedString::from(format!("hide-provider-{provider_id}")))
+                                .ghost()
+                                .xsmall()
+                                .label("Hide")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.revealed_providers.remove(provider_id);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn render_models_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let vertex_configured = self.is_vertex_configured();
+        let openai_configured = self.is_openai_configured();
+        let anthropic_configured = self.is_anthropic_configured();
+
+        let show_vertex = vertex_configured || self.revealed_providers.contains("vertex");
+        let show_openai = openai_configured || self.revealed_providers.contains("openai");
+        let show_anthropic = anthropic_configured || self.revealed_providers.contains("anthropic");
+        let any_shown = show_vertex || show_openai || show_anthropic;
+
+        let hidden_providers: Vec<(&'static str, &'static str, &'static str)> = [
+            (
+                !show_vertex,
+                "vertex",
+                "Google Vertex AI",
+                "Gemini & Claude via GCP ADC",
+            ),
+            (
+                !show_openai,
+                "openai",
+                "OpenAI Compatible",
+                "OpenAI, Ollama, oMLX, OpenRouter",
+            ),
+            (
+                !show_anthropic,
+                "anthropic",
+                "Anthropic",
+                "Direct Anthropic API key",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(hidden, id, name, desc)| hidden.then_some((id, name, desc)))
+        .collect();
 
         div()
-            .max_w(px(640.0))
+            .max_w(px(760.0))
+            .w_full()
             .flex()
             .flex_col()
             .gap_4()
+            .when(!any_shown, |el| {
+                el.child(
+                    GroupBox::new().outline().child(
+                        div()
+                            .py_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("No AI providers configured yet"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Pick a provider below to enter your credentials and select models for your sessions."),
+                            ),
+                    ),
+                )
+            })
+            .when(show_vertex, |el| {
+                el.child(self.render_vertex_settings(vertex_configured, cx))
+            })
+            .when(show_openai, |el| {
+                el.child(self.render_openai_settings(openai_configured, cx))
+            })
+            .when(show_anthropic, |el| {
+                el.child(self.render_anthropic_settings(anthropic_configured, cx))
+            })
+            .when(!hidden_providers.is_empty(), |el| {
+                el.child(
+                    GroupBox::new()
+                        .outline()
+                        .title("Add Provider")
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .children(hidden_providers.into_iter().map(
+                                    |(id, name, desc)| {
+                                        Button::new(SharedString::from(format!(
+                                            "add-provider-{id}"
+                                        )))
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label(format!("{name} · {desc}"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.revealed_providers.insert(id);
+                                            cx.notify();
+                                        }))
+                                    },
+                                )),
+                        ),
+                )
+            })
             .child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                GroupBox::new()
+                    .outline()
+                    .title("Auto Mode Safety Classifier")
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_4()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Application Default Credentials (ADC)"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("Classifier model"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Optional fast model used to evaluate ambiguous shell/tool calls in Auto mode (defaults to active model)."),
+                                    ),
                             )
                             .child(
-                                Button::new("test-adc-btn")
-                                    .primary()
-                                    .xsmall()
-                                    .label("Test ADC Auth")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.test_vertex_adc(cx);
-                                    })),
+                                div().w(px(260.0)).child(
+                                    Select::new(&self.classifier_model_select)
+                                        .small()
+                                        .menu_width(px(260.0)),
+                                ),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(adc_status),
-                    )
-                    .when_some(self.vertex_adc_test_status.clone(), |el, (msg, is_err)| {
-                        el.child(
+                    ),
+            )
+    }
+
+    fn render_vertex_settings(
+        &self,
+        configured: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let adc_status = detect_adc_status();
+        let theme = cx.theme().clone();
+
+        GroupBox::new().outline().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.render_provider_header(
+                    "vertex",
+                    "Google Vertex AI",
+                    "Application Default Credentials (ADC)",
+                    configured,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
                             div()
-                                .p_2()
-                                .rounded_sm()
-                                .bg(theme.background)
-                                .text_xs()
-                                .text_color(if is_err {
-                                    gpui::Hsla::from(rgb(0xf85149))
-                                } else {
-                                    gpui::Hsla::from(rgb(0x3fb950))
-                                })
-                                .child(msg),
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Google Cloud Project ID"),
+                                )
+                                .child(Input::new(&self.vertex_project_input).small()),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Google Cloud Project ID"),
-                    )
-                    .child(Input::new(&self.vertex_project_input).small())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Vertex AI Location (`global` or region like `us-central1`)"),
-                    )
-                    .child(Input::new(&self.vertex_location_input).small())
-                    .child(
-                        div()
-                            .mt_2()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Add Candidate Model for Sessions (searchable dropdown)"),
-                    )
-                    .child(
-                        div().w(px(300.0)).child(
-                            Select::new(&self.vertex_model_select)
-                                .small()
-                                .menu_width(px(300.0)),
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Location"),
+                                )
+                                .child(Input::new(&self.vertex_location_input).small()),
                         ),
-                    )
-                    .child(self.render_candidate_model_chips(
-                        "vertex",
-                        self.vertex_provider.current_config().models,
-                        cx,
-                    )),
-            )
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(adc_status),
+                                )
+                                .child(
+                                    Button::new("test-adc-btn")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Test ADC")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.test_vertex_adc(cx);
+                                        })),
+                                ),
+                        )
+                        .when_some(self.vertex_adc_test_status.clone(), |el, (msg, is_err)| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_err {
+                                        gpui::Hsla::from(rgb(0xf85149))
+                                    } else {
+                                        gpui::Hsla::from(rgb(0x3fb950))
+                                    })
+                                    .child(msg),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("Session Models"),
+                                )
+                                .child(
+                                    div().w(px(280.0)).child(
+                                        Select::new(&self.vertex_model_select)
+                                            .small()
+                                            .menu_width(px(280.0)),
+                                    ),
+                                ),
+                        )
+                        .child(self.render_candidate_model_chips(
+                            "vertex",
+                            self.vertex_provider.current_config().models,
+                            cx,
+                        )),
+                ),
+        )
     }
 
-    fn render_openai_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_openai_settings(
+        &self,
+        configured: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
 
-        div()
-            .max_w(px(640.0))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Base URL (OpenAI, Ollama, oMLX, OpenRouter…)"),
-            )
-            .child(Input::new(&self.openai_base_url_input).small())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("API Key"),
-            )
-            .child(Input::new(&self.openai_api_key_input).small().mask_toggle())
-            .child(
-                div()
-                    .mt_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Add Candidate Model for Sessions (searchable dropdown)"),
-            )
-            .child(
-                div().w(px(300.0)).child(
-                    Select::new(&self.openai_model_select)
-                        .small()
-                        .menu_width(px(300.0)),
+        GroupBox::new().outline().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.render_provider_header(
+                    "openai",
+                    "OpenAI Compatible",
+                    "OpenAI, Ollama, oMLX, OpenRouter, or custom endpoint",
+                    configured,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Base URL"),
+                                )
+                                .child(Input::new(&self.openai_base_url_input).small()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("API Key"),
+                                )
+                                .child(
+                                    Input::new(&self.openai_api_key_input)
+                                        .small()
+                                        .mask_toggle(),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("Session Models"),
+                                )
+                                .child(
+                                    div().w(px(280.0)).child(
+                                        Select::new(&self.openai_model_select)
+                                            .small()
+                                            .menu_width(px(280.0)),
+                                    ),
+                                ),
+                        )
+                        .child(self.render_candidate_model_chips(
+                            "openai",
+                            self.openai_provider.current_config().models,
+                            cx,
+                        )),
                 ),
-            )
-            .child(self.render_candidate_model_chips(
-                "openai",
-                self.openai_provider.current_config().models,
-                cx,
-            ))
+        )
     }
 
-    fn render_anthropic_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_anthropic_settings(
+        &self,
+        configured: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
 
-        div()
-            .max_w(px(640.0))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Base URL"),
-            )
-            .child(Input::new(&self.anthropic_base_url_input).small())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Anthropic API Key"),
-            )
-            .child(
-                Input::new(&self.anthropic_api_key_input)
-                    .small()
-                    .mask_toggle(),
-            )
-            .child(
-                div()
-                    .mt_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Add Candidate Model for Sessions (searchable dropdown)"),
-            )
-            .child(
-                div().w(px(300.0)).child(
-                    Select::new(&self.anthropic_model_select)
-                        .small()
-                        .menu_width(px(300.0)),
+        GroupBox::new().outline().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.render_provider_header(
+                    "anthropic",
+                    "Anthropic",
+                    "Direct Claude API endpoint and key",
+                    configured,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Base URL"),
+                                )
+                                .child(Input::new(&self.anthropic_base_url_input).small()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("API Key"),
+                                )
+                                .child(
+                                    Input::new(&self.anthropic_api_key_input)
+                                        .small()
+                                        .mask_toggle(),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("Session Models"),
+                                )
+                                .child(
+                                    div().w(px(280.0)).child(
+                                        Select::new(&self.anthropic_model_select)
+                                            .small()
+                                            .menu_width(px(280.0)),
+                                    ),
+                                ),
+                        )
+                        .child(self.render_candidate_model_chips(
+                            "anthropic",
+                            self.anthropic_provider.current_config().models,
+                            cx,
+                        )),
                 ),
-            )
-            .child(self.render_candidate_model_chips(
-                "anthropic",
-                self.anthropic_provider.current_config().models,
-                cx,
-            ))
+        )
     }
 
     fn render_candidate_model_chips(
@@ -5211,22 +5615,15 @@ impl JarvisApp {
     ) -> impl IntoElement {
         let theme = cx.theme();
         div()
-            .mt_1()
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Candidate models usable by sessions:"),
-            )
             .when(models.is_empty(), |el| {
                 el.child(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("None selected yet — pick models from the dropdown above."),
+                        .child("No models selected — pick one from the dropdown to enable it in sessions."),
                 )
             })
             .when(!models.is_empty(), |el| {
@@ -5256,12 +5653,13 @@ impl JarvisApp {
                                         .cursor_pointer()
                                         .text_color(theme.muted_foreground)
                                         .hover(|s| s.text_color(rgb(0xf85149)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.request_delete(
                                                 PendingDelete::Model {
                                                     provider_id,
                                                     model_id: m_rm.clone(),
                                                 },
+                                                window,
                                                 cx,
                                             );
                                         }))
@@ -5510,13 +5908,14 @@ impl JarvisApp {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Delete)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
                                                 this.request_delete(
                                                     PendingDelete::Space {
                                                         space_id: sp_id_del.clone(),
                                                         space_name: sp_name_del.clone(),
                                                     },
+                                                    window,
                                                     cx,
                                                 );
                                             })),
@@ -5634,12 +6033,13 @@ impl JarvisApp {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Delete)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.request_delete(
                                             PendingDelete::Project {
                                                 project_id: proj_id.clone(),
                                                 project_name: proj_name_del.clone(),
                                             },
+                                            window,
                                             cx,
                                         );
                                     })),
@@ -5806,37 +6206,6 @@ impl JarvisApp {
                                     .w(px(96.0))
                                     .child(Input::new(&self.max_subagents_per_session_input).small()),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .pt_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child("Auto Mode safety classifier model"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Optional fast model used to evaluate ambiguous shell/tool calls in Auto mode (defaults to active model)."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(240.0))
-                                    .child(Select::new(&self.classifier_model_select).small()),
-                            ),
                     ),
             )
             .child(
@@ -5908,7 +6277,7 @@ impl JarvisApp {
         entries: &[ActivityEntry],
         in_progress: bool,
         live_status: Option<&str>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let expanded = self.expanded_groups.contains(&id);
@@ -5944,7 +6313,7 @@ impl JarvisApp {
                 div()
                     .id(SharedString::from(format!("toggle-{id}")))
                     .px_1()
-                    .py_1()
+                    .py_0p5()
                     .rounded_sm()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.secondary))
@@ -6016,8 +6385,6 @@ impl JarvisApp {
                                         TextView::markdown(
                                             SharedString::from(format!("tv-{thought_key}")),
                                             thought.clone(),
-                                            window,
-                                            cx,
                                         )
                                         .h_auto()
                                         .w_full()
@@ -6136,8 +6503,6 @@ impl JarvisApp {
                                         TextView::markdown(
                                             SharedString::from(format!("tv-in-{tc_key}")),
                                             fenced_in,
-                                            window,
-                                            cx,
                                         )
                                         .h_auto()
                                         .w_full()
@@ -6168,8 +6533,6 @@ impl JarvisApp {
                                             TextView::markdown(
                                                 SharedString::from(format!("tv-out-{tc_key}")),
                                                 fenced_out,
-                                                window,
-                                                cx,
                                             )
                                             .h_auto()
                                             .w_full()
@@ -6614,7 +6977,7 @@ impl JarvisApp {
                                     .text_color(theme.foreground)
                                     .child("Bot Prompt (saved to agent.md)"),
                             )
-                            .child(Input::new(&self.new_bot_prompt_input).small()),
+                            .child(Textarea::new(&self.new_bot_prompt_input).small()),
                     )
                     // Project / Working Dir
                     .child(
@@ -6926,7 +7289,7 @@ impl JarvisApp {
                                                 bot.bot_dir.join("agent.md").display()
                                             )),
                                     )
-                                    .child(Input::new(&self.bot_edit_agent_md_input).small()),
+                                    .child(Textarea::new(&self.bot_edit_agent_md_input).small()),
                             )
                             .child(
                                 div()
@@ -6943,7 +7306,7 @@ impl JarvisApp {
                                                 bot.bot_dir.join("memory.md").display()
                                             )),
                                     )
-                                    .child(Input::new(&self.bot_edit_memory_md_input).small()),
+                                    .child(Textarea::new(&self.bot_edit_memory_md_input).small()),
                             )
                             .when_some(self.bot_settings_feedback.clone(), |el, fb| {
                                 el.child(
@@ -6964,12 +7327,13 @@ impl JarvisApp {
                                             .small()
                                             .icon(IconName::Delete)
                                             .label("Delete Bot")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.request_delete(
                                                     PendingDelete::Bot {
                                                         bot_id: bid_delete.clone(),
                                                         bot_name: bname_delete.clone(),
                                                     },
+                                                    window,
                                                     cx,
                                                 );
                                             })),
@@ -7348,7 +7712,7 @@ impl JarvisApp {
                                                 .text_color(theme.muted_foreground)
                                                 .child("Description"),
                                         )
-                                        .child(Input::new(&self.issue_edit_desc_input).small()),
+                                        .child(Textarea::new(&self.issue_edit_desc_input).small()),
                                 )
                                 // Status pills
                                 .child(
@@ -7532,12 +7896,13 @@ impl JarvisApp {
                                                 .small()
                                                 .icon(IconName::Delete)
                                                 .label("Delete")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.request_delete(
                                                         PendingDelete::Issue {
                                                             issue_id: iid_del.clone(),
                                                             issue_title: ititle_del.clone(),
                                                         },
+                                                        window,
                                                         cx,
                                                     );
                                                 })),
@@ -7722,111 +8087,6 @@ impl JarvisApp {
             )
     }
 
-    fn render_markdown_blocks(
-        &self,
-        item_id: &str,
-        blocks: &[CachedMarkdownBlock],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let theme = cx.theme().clone();
-        blocks
-            .iter()
-            .enumerate()
-            .map(|(idx, block)| {
-                let block_id = format!("{item_id}-b-{idx}");
-                let is_sel = self
-                    .selected_message
-                    .as_ref()
-                    .map(|(sid, _)| sid == &block_id)
-                    .unwrap_or(false);
-                let sel_id = block_id.clone();
-                let sel_text = match block {
-                    CachedMarkdownBlock::Table { raw, .. } => raw.clone(),
-                    CachedMarkdownBlock::Markdown(s) => s.clone(),
-                };
-                div()
-                    .w_full()
-                    .px_1()
-                    .py_0p5()
-                    .rounded_sm()
-                    .when(is_sel, |el| el.bg(theme.selection))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            if ev.click_count >= 3 {
-                                this.selected_message = Some((sel_id.clone(), sel_text.clone()));
-                                this.selection_focus_handle.focus(window);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .text_sm()
-                    .text_left()
-                    .text_color(theme.foreground)
-                    .child(match block {
-                        CachedMarkdownBlock::Table { raw, table } => {
-                            let col_count = table.headers.len();
-                            let row_count = table.rows.len();
-                            let table_for_expand = table.clone();
-                            let raw_for_expand = raw.clone();
-                            let expand_btn_id =
-                                SharedString::from(format!("expand-table-{block_id}"));
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!(
-                                                    "Table · {col_count} cols · {row_count} rows"
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new(expand_btn_id)
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Maximize)
-                                                .label("Expand")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.expanded_table = Some((
-                                                        table_for_expand.clone(),
-                                                        raw_for_expand.clone(),
-                                                    ));
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(render_markdown_table(&block_id, table, window, cx))
-                                .into_any_element()
-                        }
-                        CachedMarkdownBlock::Markdown(md) => TextView::markdown(
-                            SharedString::from(format!("tv-{block_id}")),
-                            md.clone(),
-                            window,
-                            cx,
-                        )
-                        .h_auto()
-                        .w_full()
-                        .text_left()
-                        .selectable(true)
-                        .into_any_element(),
-                    })
-                    .into_any_element()
-            })
-            .collect()
-    }
-
     fn render_timeline_item(
         &self,
         ix: usize,
@@ -7848,7 +8108,6 @@ impl JarvisApp {
                 id,
                 message_id,
                 text,
-                blocks,
                 images,
                 files,
                 pending,
@@ -7973,12 +8232,13 @@ impl JarvisApp {
                                                                 s.border_color(theme.primary)
                                                             })
                                                             .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.preview_image = Some((
+                                                                move |this, _, window, cx| {
+                                                                    this.open_image_preview(
                                                                         preview_path.clone(),
                                                                         preview_label.clone(),
-                                                                    ));
-                                                                    cx.notify();
+                                                                        window,
+                                                                        cx,
+                                                                    );
                                                                 },
                                                             ))
                                                             .child(
@@ -8024,18 +8284,16 @@ impl JarvisApp {
                                                 })),
                                         )
                                     })
-                                    .when(!blocks.is_empty(), |el| {
+                                    .when(has_text, |el| {
                                         el.child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_2()
-                                                .children(
-                                                    self.render_markdown_blocks(
-                                                        id, blocks, window, cx,
-                                                    ),
-                                                ),
+                                            TextView::markdown(
+                                                SharedString::from(format!("tv-user-{id}")),
+                                                text.clone(),
+                                            )
+                                            .w_full()
+                                            .text_sm()
+                                            .text_left()
+                                            .selectable(true),
                                         )
                                     }),
                             ),
@@ -8091,20 +8349,29 @@ impl JarvisApp {
                 id,
                 message_id,
                 text,
-                blocks,
             } => {
                 let has_text = !text.trim().is_empty();
+                let is_streaming = message_id.is_none();
                 let group_name = SharedString::from(format!("msg-group-{id}"));
                 div()
                     .group(group_name.clone())
                     .w_full()
                     .flex_shrink_0()
                     .px_1()
-                    .py_1()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .children(self.render_markdown_blocks(id, blocks, window, cx))
+                    .gap_0p5()
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!("tv-asst-{id}")),
+                            text.clone(),
+                        )
+                        .w_full()
+                        .text_sm()
+                        .text_left()
+                        .selectable(true)
+                        .stream_fade(is_streaming),
+                    )
                     .when(has_text || message_id.is_some(), |el| {
                         el.child(self.render_message_copy_bar(
                             id,
@@ -8140,8 +8407,6 @@ impl JarvisApp {
                     TextView::markdown(
                         SharedString::from(format!("tv-{id}")),
                         text.clone(),
-                        window,
-                        cx,
                     )
                     .h_auto()
                     .w_full()
@@ -8150,12 +8415,25 @@ impl JarvisApp {
                 .into_any_element(),
         };
 
+        let item_pb = if is_last {
+            px(16.0)
+        } else {
+            match item {
+                CachedTimelineItem::AssistantText { .. } => px(2.0),
+                CachedTimelineItem::ActivityGroup { .. } | CachedTimelineItem::AskUser { .. } => {
+                    px(6.0)
+                }
+                CachedTimelineItem::UserMessage { .. } | CachedTimelineItem::Notice { .. } => {
+                    px(12.0)
+                }
+            }
+        };
+
         div()
             .w_full()
             .px(timeline_side_padding)
             .when(is_first, |el| el.pt_4())
-            .when(is_last, |el| el.pb_4())
-            .when(!is_last, |el| el.pb_3())
+            .pb(item_pb)
             .child(content)
             .into_any_element()
     }
@@ -8281,30 +8559,6 @@ impl JarvisApp {
                     let list_state = self.chat_list_state.clone();
                     div()
                         .id("chat-timeline")
-                        .track_focus(&self.selection_focus_handle)
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            let key = event.keystroke.key.as_str();
-                            let mods = &event.keystroke.modifiers;
-                            if let Some((_, text)) = &this.selected_message {
-                                if (mods.platform || mods.control) && key == "c" {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                    cx.stop_propagation();
-                                } else if key == "escape" {
-                                    this.selected_message = None;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                if ev.click_count == 1 && this.selected_message.is_some() {
-                                    this.selected_message = None;
-                                    cx.notify();
-                                }
-                            }),
-                        )
                         .flex_1()
                         .min_h_0()
                         .w_full()
@@ -8562,12 +8816,13 @@ impl JarvisApp {
                                                             .hover(|s| s.border_color(theme.primary))
                                                             .cursor_pointer()
                                                             .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.preview_image = Some((
+                                                                move |this, _, window, cx| {
+                                                                    this.open_image_preview(
                                                                         p_click.clone(),
                                                                         l_click.clone(),
-                                                                    ));
-                                                                    cx.notify();
+                                                                        window,
+                                                                        cx,
+                                                                    );
                                                                 },
                                                             ))
                                                             .child(
@@ -8720,7 +8975,7 @@ impl JarvisApp {
                                             }
                                         },
                                     ))
-                                    .child(Input::new(&self.composer_input).appearance(false)),
+                                    .child(Textarea::new(&self.composer_input).appearance(false)),
                             )
                             .child(
                                 // Integrated bottom control toolbar inside the composer box
@@ -8963,59 +9218,35 @@ impl JarvisApp {
                         )
                     })
                     .children(timeline.into_iter().map(|item| match item {
-                        TimelineItem::UserMessage { id, text, .. } => {
-                            let blocks = split_markdown_blocks(&text);
-                            div()
-                                .id(SharedString::from(format!("sub-user-{id}")))
-                                .w_full()
-                                .flex()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .max_w_full()
-                                        .min_w_0()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .bg(theme.secondary)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .text_sm()
+                        TimelineItem::UserMessage { id, text, .. } => div()
+                            .id(SharedString::from(format!("sub-user-{id}")))
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_sm()
+                                    .text_left()
+                                    .text_color(theme.foreground)
+                                    .child(
+                                        TextView::markdown(
+                                            SharedString::from(format!("sub-user-md-{id}")),
+                                            text,
+                                        )
+                                        .w_full()
                                         .text_left()
-                                        .text_color(theme.foreground)
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .children(blocks.into_iter().enumerate().map(
-                                            |(bi, block)| {
-                                                if let Some(table) = parse_markdown_table(&block) {
-                                                    render_markdown_table(
-                                                        &format!("sub-user-tbl-{id}-{bi}"),
-                                                        &table,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                    .into_any_element()
-                                                } else {
-                                                    TextView::markdown(
-                                                        SharedString::from(format!(
-                                                            "sub-user-md-{id}-{bi}"
-                                                        )),
-                                                        block,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                    .h_auto()
-                                                    .w_full()
-                                                    .text_left()
-                                                    .selectable(true)
-                                                    .into_any_element()
-                                                }
-                                            },
-                                        )),
-                                )
-                                .into_any_element()
-                        }
+                                        .selectable(true),
+                                    ),
+                            )
+                            .into_any_element(),
 
                         TimelineItem::ActivityGroup {
                             id,
@@ -9035,39 +9266,27 @@ impl JarvisApp {
 
                         TimelineItem::AskUser { .. } => div().into_any_element(),
 
-                        TimelineItem::AssistantText { id, text, .. } => {
-                            let blocks = split_markdown_blocks(&text);
-                            div()
-                                .id(SharedString::from(format!("sub-asst-{id}")))
+                        TimelineItem::AssistantText {
+                            id,
+                            message_id,
+                            text,
+                        } => div()
+                            .id(SharedString::from(format!("sub-asst-{id}")))
+                            .w_full()
+                            .px_1()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!("sub-md-{id}")),
+                                    text,
+                                )
                                 .w_full()
-                                .px_1()
-                                .text_sm()
-                                .text_color(theme.foreground)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .children(blocks.into_iter().enumerate().map(|(bi, block)| {
-                                    if let Some(table) = parse_markdown_table(&block) {
-                                        render_markdown_table(
-                                            &format!("sub-tbl-{id}-{bi}"),
-                                            &table,
-                                            window,
-                                            cx,
-                                        )
-                                        .into_any_element()
-                                    } else {
-                                        TextView::markdown(
-                                            SharedString::from(format!("sub-md-{id}-{bi}")),
-                                            block,
-                                            window,
-                                            cx,
-                                        )
-                                        .selectable(true)
-                                        .into_any_element()
-                                    }
-                                }))
-                                .into_any_element()
-                        }
+                                .text_left()
+                                .selectable(true)
+                                .stream_fade(message_id.is_none()),
+                            )
+                            .into_any_element(),
 
                         TimelineItem::Notice { id, text, is_error } => div()
                             .id(SharedString::from(format!("sub-notice-{id}")))
@@ -9096,7 +9315,13 @@ impl JarvisApp {
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let is_fullscreen = window.is_fullscreen();
-        let is_maximized = window.is_maximized();
+        let is_maximized = window.is_maximized()
+            || window.display(cx).is_some_and(|display| {
+                let win_size = window.bounds().size;
+                let screen_size = display.visible_bounds().size;
+                (win_size.width - screen_size.width).abs() <= px(4.0)
+                    && (win_size.height - screen_size.height).abs() <= px(4.0)
+            });
         let title = self
             .active_session
             .as_ref()
@@ -9108,12 +9333,27 @@ impl JarvisApp {
                 div()
                     .flex()
                     .items_center()
+                    .gap_2()
                     .min_w_0()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(title),
+                    .child(
+                        img("icons/jarvis.svg")
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0(),
+                    )
+                    .when(!cfg!(target_os = "macos"), |el| {
+                        el.child(self.app_menu_bar.clone())
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(title),
+                    ),
             )
             .child(
                 div()
@@ -9154,6 +9394,16 @@ impl JarvisApp {
                                         } else {
                                             window.zoom_window();
                                         }
+                                    }),
+                            )
+                            .child(
+                                Button::new("titlebar-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::WindowClose)
+                                    .tooltip("Close Window")
+                                    .on_click(|_, window, _| {
+                                        window.remove_window();
                                     }),
                             )
                         },
@@ -9698,60 +9948,51 @@ impl JarvisApp {
                                         text,
                                         pending,
                                         ..
-                                    } => {
-                                        let blocks = split_markdown_blocks(&text);
-                                        div()
-                                            .id(SharedString::from(format!("jarvis-user-{id}")))
-                                            .w_full()
-                                            .flex()
-                                            .justify_end()
-                                            .child(
-                                                div()
-                                                    .max_w(px(350.0))
-                                                    .min_w_0()
-                                                    .px_3()
-                                                    .py_2()
-                                                    .rounded_lg()
-                                                    .bg(theme.secondary)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .text_sm()
-                                                    .text_color(if pending {
-                                                        theme.muted_foreground
-                                                    } else {
-                                                        theme.foreground
-                                                    })
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .when(pending, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(theme.muted_foreground)
-                                                                .child("Queued"),
-                                                        )
-                                                    })
-                                                    .children(blocks.into_iter().enumerate().map(
-                                                        |(bi, block)| {
-                                                            TextView::markdown(
-                                                                SharedString::from(format!(
-                                                                    "jarvis-user-md-{id}-{bi}"
-                                                                )),
-                                                                block,
-                                                                window,
-                                                                cx,
-                                                            )
-                                                            .h_auto()
-                                                            .w_full()
-                                                            .text_left()
-                                                            .selectable(true)
-                                                            .into_any_element()
-                                                        },
-                                                    )),
-                                            )
-                                            .into_any_element()
-                                    }
+                                    } => div()
+                                        .id(SharedString::from(format!("jarvis-user-{id}")))
+                                        .w_full()
+                                        .flex()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .max_w(px(350.0))
+                                                .min_w_0()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_lg()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_sm()
+                                                .text_color(if pending {
+                                                    theme.muted_foreground
+                                                } else {
+                                                    theme.foreground
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .when(pending, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child("Queued"),
+                                                    )
+                                                })
+                                                .child(
+                                                    TextView::markdown(
+                                                        SharedString::from(format!(
+                                                            "jarvis-user-md-{id}"
+                                                        )),
+                                                        text,
+                                                    )
+                                                    .w_full()
+                                                    .text_left()
+                                                    .selectable(true),
+                                                ),
+                                        )
+                                        .into_any_element(),
                                     TimelineItem::ActivityGroup {
                                         id,
                                         entries,
@@ -9767,48 +10008,27 @@ impl JarvisApp {
                                             cx,
                                         )
                                         .into_any_element(),
-                                    TimelineItem::AssistantText { id, text, .. } => {
-                                        let blocks = split_markdown_blocks(&text);
-                                        div()
-                                            .id(SharedString::from(format!("jarvis-asst-{id}")))
+                                    TimelineItem::AssistantText {
+                                        id,
+                                        message_id,
+                                        text,
+                                    } => div()
+                                        .id(SharedString::from(format!("jarvis-asst-{id}")))
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .text_color(theme.foreground)
+                                        .child(
+                                            TextView::markdown(
+                                                SharedString::from(format!("jarvis-asst-md-{id}")),
+                                                text,
+                                            )
                                             .w_full()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .text_color(theme.foreground)
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1p5()
-                                            .children(blocks.into_iter().enumerate().map(
-                                                |(bi, block)| {
-                                                    if let Some(table) =
-                                                        parse_markdown_table(&block)
-                                                    {
-                                                        render_markdown_table(
-                                                            &format!("jarvis-asst-tbl-{id}-{bi}"),
-                                                            &table,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                        .into_any_element()
-                                                    } else {
-                                                        TextView::markdown(
-                                                            SharedString::from(format!(
-                                                                "jarvis-asst-md-{id}-{bi}"
-                                                            )),
-                                                            block,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                        .h_auto()
-                                                        .w_full()
-                                                        .text_left()
-                                                        .selectable(true)
-                                                        .into_any_element()
-                                                    }
-                                                },
-                                            ))
-                                            .into_any_element()
-                                    }
+                                            .text_left()
+                                            .selectable(true)
+                                            .stream_fade(message_id.is_none()),
+                                        )
+                                        .into_any_element(),
                                     TimelineItem::Notice { id, text, is_error } => div()
                                         .id(SharedString::from(format!("jarvis-notice-{id}")))
                                         .px_2p5()
@@ -9989,7 +10209,7 @@ impl JarvisApp {
                                             },
                                         ))
                                         .child(
-                                            Input::new(&self.jarvis_composer_input)
+                                            Textarea::new(&self.jarvis_composer_input)
                                                 .appearance(false),
                                         ),
                                 )
@@ -10069,6 +10289,25 @@ impl Render for JarvisApp {
         div()
             .id("jarvis-app-root")
             .track_focus(&self.app_focus_handle)
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.active_view = ActiveView::Settings;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NewSession, window, cx| {
+                this.open_new_session_view(window, cx);
+            }))
+            .on_action(|_: &CloseWindow, window, _| {
+                window.remove_window();
+            })
+            .on_action(|_: &MinimizeWindow, window, _| {
+                window.minimize_window();
+            })
+            .on_action(|_: &ZoomWindow, window, _| {
+                window.zoom_window();
+            })
+            .on_action(|_: &ToggleFullScreen, window, _| {
+                window.toggle_fullscreen();
+            })
             .on_action(cx.listener(|this, _: &NextSpace, window, cx| {
                 this.switch_space_by_offset(1, window, cx);
             }))
@@ -10101,12 +10340,6 @@ impl Render for JarvisApp {
             }))
             .on_action(cx.listener(|this, _: &SwitchSpace9, window, cx| {
                 this.switch_space_by_index(8, window, cx);
-            }))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if this.pending_delete.is_some() && event.keystroke.key.as_str() == "escape" {
-                    this.cancel_pending_delete(cx);
-                    cx.stop_propagation();
-                }
             }))
             .relative()
             .size_full()
@@ -10197,279 +10430,7 @@ impl Render for JarvisApp {
                     ),
             )
             .child(self.render_floating_jarvis_bot(window, cx))
-            .when_some(self.preview_image.clone(), |el, (path, filename)| {
-                el.child(
-                    div()
-                        .id("image-preview-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x000000cc))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.preview_image = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .id("image-preview-card")
-                                .max_w(px(980.0))
-                                .max_h(px(700.0))
-                                .p_3()
-                                .rounded_lg()
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.border)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .on_click(|_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child(filename),
-                                        )
-                                        .child(
-                                            Button::new("close-img-preview")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Close)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.preview_image = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    img(path)
-                                        .max_w(px(940.0))
-                                        .max_h(px(620.0))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
-                        ),
-                )
-            })
-            .when_some(self.expanded_table.clone(), |el, (table, raw_md)| {
-                let col_count = table.headers.len();
-                let row_count = table.rows.len();
-                let raw_for_copy = raw_md.clone();
-                el.child(
-                    div()
-                        .id("expanded-table-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x000000b3))
-                        .flex()
-                        .flex_col()
-                        .p_6()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.expanded_table = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .id("expanded-table-panel")
-                                .w_full()
-                                .h_full()
-                                .rounded_lg()
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.border)
-                                .overflow_hidden()
-                                .flex()
-                                .flex_col()
-                                .on_click(|_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .px_4()
-                                        .py_3()
-                                        .border_b_1()
-                                        .border_color(theme.border)
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(theme.foreground)
-                                                        .child("Table View"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "{col_count} columns · {row_count} rows"
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    Button::new("copy-expanded-table-md")
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(IconName::Copy)
-                                                        .label("Copy Markdown")
-                                                        .on_click(cx.listener(
-                                                            move |_, _, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(
-                                                                        raw_for_copy.clone(),
-                                                                    ),
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("close-expanded-table")
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(IconName::Close)
-                                                        .on_click(cx.listener(
-                                                            |this, _, _, cx| {
-                                                                this.expanded_table = None;
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("expanded-table-body")
-                                        .flex_1()
-                                        .min_h_0()
-                                        .w_full()
-                                        .overflow_y_scroll()
-                                        .p_4()
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .child(render_markdown_table(
-                                            "expanded-table",
-                                            &table,
-                                            window,
-                                            cx,
-                                        )),
-                                ),
-                        ),
-                )
-            })
-            .when_some(self.pending_delete.clone(), |el, pending| {
-                let title = pending.title();
-                let description = pending.description();
-                let confirm_label = pending.confirm_label();
-                el.child(
-                    div()
-                        .id("confirm-delete-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x00000099))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_pending_delete(cx);
-                        }))
-                        .child(
-                            div()
-                                .id("confirm-delete-dialog")
-                                .w(px(420.0))
-                                .max_w(px(460.0))
-                                .p_5()
-                                .rounded_lg()
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.border)
-                                .shadow_lg()
-                                .flex()
-                                .flex_col()
-                                .gap_4()
-                                .on_click(|_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child(title),
-                                        )
-                                        .child(
-                                            Button::new("close-confirm-delete-btn")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Close)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_pending_delete(cx);
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(description),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("cancel-delete-btn")
-                                                .ghost()
-                                                .small()
-                                                .label("Cancel")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_pending_delete(cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("confirm-delete-btn")
-                                                .danger()
-                                                .small()
-                                                .icon(IconName::Delete)
-                                                .label(confirm_label)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.confirm_pending_delete(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-                )
-            })
+
     }
 }
 

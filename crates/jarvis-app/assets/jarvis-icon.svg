@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <filter id="shadow" x="18" y="24" width="476" height="480" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.26"/>
+    </filter>
+    <linearGradient id="bg" x1="60" y1="50" x2="452" y2="462" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="50%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#F43F5E"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse"
+                    gradientTransform="translate(160 128) rotate(45) scale(310)">
+      <stop offset="0%" stop-color="#FEF3C7" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="star" x1="170" y1="130" x2="342" y2="382" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FFF7ED"/>
+    </linearGradient>
+  </defs>
+  <!-- macOS HIG-proportioned squircle (412x412 on 512x512 canvas) -->
+  <g filter="url(#shadow)">
+    <rect x="50" y="50" width="412" height="412" rx="92" fill="url(#bg)"/>
+    <rect x="50" y="50" width="412" height="412" rx="92" fill="url(#glow)"/>
+    <rect x="53" y="53" width="406" height="406" rx="89" stroke="#FFFFFF" stroke-opacity="0.30" stroke-width="5"/>
+  </g>
+  <!-- Subtle orbital ring -->
+  <circle cx="256" cy="256" r="134" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="9"/>
+  <!-- Primary luminous 4-point AI spark -->
+  <path d="M246 128C253 196 276 219 344 226C276 233 253 256 246 324C239 256 216 233 148 226C216 219 239 196 246 128Z"
+        fill="url(#star)"/>
+  <!-- Smaller companion spark (bottom-right) -->
+  <path d="M340 286C344 315 354 325 383 329C354 333 344 343 340 372C336 343 326 333 297 329C326 325 336 315 340 286Z"
+        fill="#FEF3C7"/>
+  <!-- Accent dot (top-left) -->
+  <circle cx="164" cy="158" r="12" fill="#FEF3C7" fill-opacity="0.85"/>
+</svg>
