@@ -9061,7 +9061,8 @@ impl JarvisApp {
                                                         "issue-card-{}",
                                                         issue.id
                                                     )))
-                                                    .p_2p5()
+                                                    .px_2p5()
+                                                    .py_2()
                                                     .rounded_md()
                                                     .bg(theme.background)
                                                     .border_1()
@@ -9091,20 +9092,6 @@ impl JarvisApp {
                                                             .text_color(theme.foreground)
                                                             .child(issue.title.clone()),
                                                     )
-                                                    .when(!issue.description.trim().is_empty(), |el| {
-                                                        let preview: String = issue
-                                                            .description
-                                                            .trim()
-                                                            .chars()
-                                                            .take(80)
-                                                            .collect();
-                                                        el.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(theme.muted_foreground)
-                                                                .child(preview),
-                                                        )
-                                                    })
                                                     .child(
                                                         div()
                                                             .flex()
