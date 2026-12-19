@@ -43,7 +43,7 @@ pub fn render_stats_view(
 
     // Header bar with Scope selector, Time Range switcher, and Refresh
     let header = div()
-        .px_5()
+        .px_6()
         .py_3()
         .border_b_1()
         .border_color(theme.border)
@@ -315,7 +315,8 @@ pub fn render_stats_view(
             .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
-            .p_5()
+            .px_6()
+            .py_5()
             .pb_16()
             .flex()
             .flex_col()

@@ -626,15 +626,52 @@ enum ActiveView {
     Chat,
     Bot,
     Issues,
-    Stats,
     Settings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SettingsTab {
+    #[default]
+    General,
     Models,
     SpacesAndProjects,
-    General,
+    Stats,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 4] = [
+        Self::General,
+        Self::Models,
+        Self::SpacesAndProjects,
+        Self::Stats,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::Models => 1,
+            Self::SpacesAndProjects => 2,
+            Self::Stats => 3,
+        }
+    }
+
+    fn from_index(ix: usize) -> Self {
+        match ix {
+            0 => Self::General,
+            1 => Self::Models,
+            2 => Self::SpacesAndProjects,
+            _ => Self::Stats,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Models => "Models",
+            Self::SpacesAndProjects => "Spaces & Projects",
+            Self::Stats => "Stats",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2109,6 +2146,9 @@ impl JarvisApp {
                     }
                     TrayCommand::OpenSettings => {
                         app.active_view = ActiveView::Settings;
+                        if app.settings_tab == SettingsTab::Stats {
+                            app.refresh_stats_summary();
+                        }
                         cx.notify();
                         show_main_windows();
                     }
@@ -2261,7 +2301,7 @@ impl JarvisApp {
             stats_time_range: jarvis_core::MetricsTimeRange::Last7d,
             stats_space_id: None,
             stats_summary: jarvis_core::MetricsSummary::default(),
-            settings_tab: SettingsTab::Models,
+            settings_tab: SettingsTab::default(),
             revealed_providers: HashSet::new(),
             theme_mode: initial_theme,
             thinking_level: initial_thinking,
@@ -4595,7 +4635,8 @@ impl JarvisApp {
 
     fn open_stats_view(&mut self, cx: &mut Context<Self>) {
         self.refresh_stats_summary();
-        self.active_view = ActiveView::Stats;
+        self.settings_tab = SettingsTab::Stats;
+        self.active_view = ActiveView::Settings;
         cx.notify();
     }
 
@@ -7294,7 +7335,9 @@ impl JarvisApp {
                     self.refresh_active_bot_inbox();
                 }
                 self.refresh_sessions();
-                if self.active_view == ActiveView::Stats {
+                if self.active_view == ActiveView::Settings
+                    && self.settings_tab == SettingsTab::Stats
+                {
                     self.refresh_stats_summary();
                 }
                 if !matches!(
@@ -7347,7 +7390,6 @@ impl JarvisApp {
         let active_bot_id = self.active_bot.as_ref().map(|b| b.id.clone());
         let in_settings = self.active_view == ActiveView::Settings;
         let in_issues = self.active_view == ActiveView::Issues;
-        let in_stats = self.active_view == ActiveView::Stats;
         let in_bot = self.active_view == ActiveView::Bot;
         let open_issues_count = self
             .issues
@@ -7526,43 +7568,6 @@ impl JarvisApp {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(format!("{open_issues_count}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-stats-entry")
-                            .px_2()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(if in_stats {
-                                theme.secondary
-                            } else {
-                                theme.sidebar
-                            })
-                            .border_1()
-                            .border_color(if in_stats {
-                                theme.border
-                            } else {
-                                theme.sidebar
-                            })
-                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_stats_view(cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("📊")
-                                    .child("Stats"),
                             ),
                     ),
             )
@@ -7768,6 +7773,9 @@ impl JarvisApp {
                                     this.maybe_start_custom_openai_discovery(window, cx);
                                     this.refresh_projects();
                                     this.sync_space_select(window, cx);
+                                    if this.settings_tab == SettingsTab::Stats {
+                                        this.refresh_stats_summary();
+                                    }
                                     ActiveView::Settings
                                 };
                                 this.settings_feedback = None;
@@ -7809,11 +7817,7 @@ impl JarvisApp {
     }
 
     fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_tab_ix = match self.settings_tab {
-            SettingsTab::Models => 0,
-            SettingsTab::SpacesAndProjects => 1,
-            SettingsTab::General => 2,
-        };
+        let selected_tab_ix = self.settings_tab.index();
         let theme = cx.theme();
 
         div()
@@ -7852,14 +7856,17 @@ impl JarvisApp {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(match self.settings_tab {
+                                        SettingsTab::General => {
+                                            "Appearance, session archiving, and subagent limits"
+                                        }
                                         SettingsTab::Models => {
                                             "Manage AI providers, credentials, and available session models"
                                         }
                                         SettingsTab::SpacesAndProjects => {
                                             "Organize workspaces, default models, and local project folders"
                                         }
-                                        SettingsTab::General => {
-                                            "Appearance, session archiving, and subagent limits"
+                                        SettingsTab::Stats => {
+                                            "Token usage, estimated cost, and session/issue productivity metrics"
                                         }
                                     }),
                             ),
@@ -7870,15 +7877,17 @@ impl JarvisApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                Button::new("save-all-settings-btn")
-                                    .primary()
-                                    .small()
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.persist_all_settings(cx);
-                                    })),
-                            )
+                            .when(self.settings_tab != SettingsTab::Stats, |el| {
+                                el.child(
+                                    Button::new("save-all-settings-btn")
+                                        .primary()
+                                        .small()
+                                        .label("Save")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.persist_all_settings(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("back-to-chat-btn")
                                     .ghost()
@@ -7901,21 +7910,25 @@ impl JarvisApp {
                             .underline()
                             .selected_index(selected_tab_ix)
                             .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.settings_tab = match *ix {
-                                    0 => SettingsTab::Models,
-                                    1 => SettingsTab::SpacesAndProjects,
-                                    _ => SettingsTab::General,
-                                };
-                                if this.settings_tab == SettingsTab::SpacesAndProjects {
-                                    this.computer_control_permissions =
-                                        check_computer_control_permissions();
-                                    this.refresh_active_space_plugins();
+                                this.settings_tab = SettingsTab::from_index(*ix);
+                                match this.settings_tab {
+                                    SettingsTab::SpacesAndProjects => {
+                                        this.computer_control_permissions =
+                                            check_computer_control_permissions();
+                                        this.refresh_active_space_plugins();
+                                    }
+                                    SettingsTab::Stats => {
+                                        this.refresh_stats_summary();
+                                    }
+                                    SettingsTab::General | SettingsTab::Models => {}
                                 }
                                 cx.notify();
                             }))
-                            .child(Tab::new().label("Models"))
-                            .child(Tab::new().label("Spaces & Projects"))
-                            .child(Tab::new().label("General")),
+                            .children(
+                                SettingsTab::ALL
+                                    .into_iter()
+                                    .map(|tab| Tab::new().label(tab.label())),
+                            ),
                     ),
             )
             .when_some(self.settings_feedback.clone(), |el, msg| {
@@ -7934,7 +7947,9 @@ impl JarvisApp {
                         .child(msg),
                 )
             })
-            .child(
+            .child(if self.settings_tab == SettingsTab::Stats {
+                self.render_stats_page(cx)
+            } else {
                 div()
                     .id("settings-scroll")
                     .flex_1()
@@ -7946,13 +7961,15 @@ impl JarvisApp {
                     .flex_col()
                     .gap_4()
                     .child(match self.settings_tab {
+                        SettingsTab::General => self.render_general_settings(cx).into_any_element(),
                         SettingsTab::Models => self.render_models_settings(cx).into_any_element(),
                         SettingsTab::SpacesAndProjects => self
                             .render_spaces_and_projects_settings(cx)
                             .into_any_element(),
-                        SettingsTab::General => self.render_general_settings(cx).into_any_element(),
-                    }),
-            )
+                        SettingsTab::Stats => unreachable!(),
+                    })
+                    .into_any_element()
+            })
     }
 
     fn render_provider_header(
@@ -17429,15 +17446,28 @@ impl JarvisApp {
                 "Stats & Analytics",
                 "Token usage, estimated cost, and session/issue productivity metrics",
                 false,
-                self.active_view == ActiveView::Stats,
+                self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Stats,
                 recency,
                 QuickSwitchTarget::Stats,
             )
-            .with_keywords("stats analytics usage tokens cost metrics productivity"),
+            .with_keywords("stats analytics usage tokens cost metrics productivity settings"),
         );
         recency += 1;
 
         // Settings & quick actions
+        items.push(QuickSwitchItem::new(
+            "settings:general",
+            QuickSwitchKind::Settings,
+            "Settings — General",
+            "Theme, global hotkey, archive retention, subagent limits",
+            false,
+            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::General,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::General,
+            },
+        ));
+        recency += 1;
         items.push(QuickSwitchItem::new(
             "settings:models",
             QuickSwitchKind::Settings,
@@ -17462,19 +17492,6 @@ impl JarvisApp {
             recency,
             QuickSwitchTarget::Settings {
                 tab: QuickSettingsTab::SpacesAndProjects,
-            },
-        ));
-        recency += 1;
-        items.push(QuickSwitchItem::new(
-            "settings:general",
-            QuickSwitchKind::Settings,
-            "Settings — General",
-            "Theme, global hotkey, archive retention, subagent limits",
-            false,
-            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::General,
-            recency,
-            QuickSwitchTarget::Settings {
-                tab: QuickSettingsTab::General,
             },
         ));
         recency += 1;
@@ -18067,6 +18084,9 @@ impl Render for JarvisApp {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.active_view = ActiveView::Settings;
+                if this.settings_tab == SettingsTab::Stats {
+                    this.refresh_stats_summary();
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
@@ -18178,7 +18198,6 @@ impl Render for JarvisApp {
                         ActiveView::Chat => self.render_chat_view(window, cx).into_any_element(),
                         ActiveView::Bot => self.render_bot_view(window, cx).into_any_element(),
                         ActiveView::Issues => self.render_issues_view(cx).into_any_element(),
-                        ActiveView::Stats => self.render_stats_page(cx),
                         ActiveView::Settings => self.render_settings_page(cx).into_any_element(),
                     })
                     .when_some(
@@ -18563,7 +18582,7 @@ where
 mod tests {
     use super::{
         BotSettingsTab, INBOX_BODY_PREVIEW_MAX_CHARS, InboxWaitingReason,
-        IssueOverlayEscapeOutcome, ScheduleDisplayStatus, bot_agent_md_has_content,
+        IssueOverlayEscapeOutcome, ScheduleDisplayStatus, SettingsTab, bot_agent_md_has_content,
         bot_settings_tab_label, classify_inbox_waiting_reason, escape_markdown_inline,
         extract_session_finish_snippet_from_messages, format_inbox_digest_interval,
         format_inbox_muted_events, format_interval_duration, format_issue_datetime,
@@ -19090,6 +19109,29 @@ fn main() {
         let long_preview = inbox_message_body_preview(&long_single);
         assert!(long_preview.is_truncated);
         assert!(long_preview.text.chars().count() <= INBOX_BODY_PREVIEW_MAX_CHARS + 5);
+    }
+
+    #[test]
+    fn settings_tab_order_starts_with_general_and_includes_stats() {
+        let expected = [
+            (SettingsTab::General, "General"),
+            (SettingsTab::Models, "Models"),
+            (SettingsTab::SpacesAndProjects, "Spaces & Projects"),
+            (SettingsTab::Stats, "Stats"),
+        ];
+        assert_eq!(SettingsTab::ALL.len(), expected.len());
+        assert_eq!(SettingsTab::default(), SettingsTab::General);
+        assert_eq!(SettingsTab::General.index(), 0);
+        assert_eq!(SettingsTab::from_index(0), SettingsTab::General);
+
+        for (expected_ix, (tab, label)) in expected.iter().enumerate() {
+            assert_eq!(SettingsTab::ALL[expected_ix], *tab);
+            assert_eq!(tab.index(), expected_ix);
+            assert_eq!(SettingsTab::from_index(expected_ix), *tab);
+            assert_eq!(tab.label(), *label);
+        }
+        assert!(SettingsTab::ALL.contains(&SettingsTab::Stats));
+        assert_eq!(SettingsTab::from_index(99), SettingsTab::Stats);
     }
 
     #[test]
