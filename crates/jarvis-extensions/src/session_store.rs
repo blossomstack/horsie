@@ -2,9 +2,9 @@ use crate::scheduler::{ScheduleKind, ScheduledTask, format_utc_sortable};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use jarvis_core::{
-    AgentError, AgentEvent, BotMeta, ContentBlock, Extension, ExtensionContext, Hook, IssueMeta,
-    IssueStatus, Message, ProjectMeta, Result, Role, SessionEntry, SessionId, SessionMeta,
-    SpaceMeta, StopReason, ThinkingLevel, new_id,
+    AgentError, AgentEvent, BotInboxSettings, BotMeta, ContentBlock, Extension, ExtensionContext,
+    Hook, InboxMessage, InboxSeverity, IssueMeta, IssueStatus, Message, ProjectMeta, Result, Role,
+    SessionEntry, SessionId, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, new_id,
 };
 use rusqlite::{Connection, params};
 use std::fs::{File, OpenOptions};
@@ -53,6 +53,9 @@ impl SessionStore {
         let db_path = data_dir.join("jarvis.db");
         let conn = Connection::open(&db_path)
             .map_err(|e| AgentError::Storage(format!("failed to open sqlite db: {e}")))?;
+
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(|e| AgentError::Storage(format!("failed to enable sqlite foreign keys: {e}")))?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS spaces (
@@ -144,7 +147,31 @@ impl SessionStore {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
-            CREATE INDEX IF NOT EXISTS idx_schedules_session ON schedules(session_id, created_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_schedules_session ON schedules(session_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS bot_inbox_messages (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                source TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'info',
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                notified_at TEXT,
+                acked_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_bot_inbox_messages_bot_created
+                ON bot_inbox_messages(bot_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_bot_inbox_messages_unnotified
+                ON bot_inbox_messages(bot_id, notified_at, created_at ASC);
+            CREATE TABLE IF NOT EXISTS bot_inbox_settings (
+                bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+                immediate_min_severity TEXT NOT NULL DEFAULT 'urgent',
+                digest_interval_secs INTEGER NOT NULL DEFAULT 60,
+                muted_event_types TEXT NOT NULL DEFAULT '[\"session_created\"]',
+                last_digest_at TEXT
+            );",
         )
         .map_err(|e| AgentError::Storage(format!("failed to init sqlite schema: {e}")))?;
 
@@ -2289,6 +2316,313 @@ impl SessionStore {
         std::fs::create_dir_all(&bot.bot_dir)?;
         std::fs::write(bot.bot_dir.join("agent.md"), content)?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Bot Inbox persistence & notification settings
+    // -------------------------------------------------------------------------
+
+    fn row_to_inbox_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxMessage> {
+        let severity_str: String = row.get(4)?;
+        let created_str: String = row.get(8)?;
+        let notified_str: Option<String> = row.get(9)?;
+        let acked_str: Option<String> = row.get(10)?;
+        Ok(InboxMessage {
+            id: row.get(0)?,
+            bot_id: row.get(1)?,
+            source: row.get(2)?,
+            event_type: row.get(3)?,
+            severity: InboxSeverity::from_str_lossy(&severity_str),
+            title: row.get(5)?,
+            body: row.get(6)?,
+            metadata_json: row.get(7)?,
+            created_at: DateTime::parse_from_rfc3339(&created_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            notified_at: notified_str.and_then(|s| {
+                DateTime::parse_from_rfc3339(&s)
+                    .ok()
+                    .map(|d| d.with_timezone(&Utc))
+            }),
+            acked_at: acked_str.and_then(|s| {
+                DateTime::parse_from_rfc3339(&s)
+                    .ok()
+                    .map(|d| d.with_timezone(&Utc))
+            }),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_bot_inbox_message(
+        &self,
+        bot_id: &str,
+        source: &str,
+        event_type: &str,
+        severity: InboxSeverity,
+        title: &str,
+        body: &str,
+        metadata_json: &str,
+    ) -> Result<InboxMessage> {
+        let id = new_id();
+        let now = Utc::now();
+        let now_str = format_utc_sortable(now);
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO bot_inbox_messages
+             (id, bot_id, source, event_type, severity, title, body, metadata_json, created_at, notified_at, acked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL)",
+            params![
+                id,
+                bot_id,
+                source,
+                event_type,
+                severity.as_str(),
+                title,
+                body,
+                metadata_json,
+                now_str,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to enqueue bot inbox message: {e}")))?;
+
+        Ok(InboxMessage {
+            id,
+            bot_id: bot_id.to_string(),
+            source: source.to_string(),
+            event_type: event_type.to_string(),
+            severity,
+            title: title.to_string(),
+            body: body.to_string(),
+            metadata_json: metadata_json.to_string(),
+            created_at: now,
+            notified_at: None,
+            acked_at: None,
+        })
+    }
+
+    pub fn list_bot_inbox_messages(
+        &self,
+        bot_id: &str,
+        unread_only: bool,
+        limit: usize,
+    ) -> Result<Vec<InboxMessage>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let sql = if unread_only {
+            "SELECT id, bot_id, source, event_type, severity, title, body, metadata_json, created_at, notified_at, acked_at
+             FROM bot_inbox_messages
+             WHERE bot_id = ?1 AND acked_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT ?2"
+        } else {
+            "SELECT id, bot_id, source, event_type, severity, title, body, metadata_json, created_at, notified_at, acked_at
+             FROM bot_inbox_messages
+             WHERE bot_id = ?1
+             ORDER BY created_at DESC
+             LIMIT ?2"
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![bot_id, limit as i64], Self::row_to_inbox_message)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_unnotified_bot_inbox_messages(&self, bot_id: &str) -> Result<Vec<InboxMessage>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, source, event_type, severity, title, body, metadata_json, created_at, notified_at, acked_at
+                 FROM bot_inbox_messages
+                 WHERE bot_id = ?1 AND notified_at IS NULL AND acked_at IS NULL
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![bot_id], Self::row_to_inbox_message)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_bot_inbox_notified(
+        &self,
+        bot_id: &str,
+        message_ids: &[String],
+        notified_at: DateTime<Utc>,
+    ) -> Result<usize> {
+        if message_ids.is_empty() {
+            return Ok(0);
+        }
+        let ts = format_utc_sortable(notified_at);
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut updated = 0usize;
+        let mut stmt = conn
+            .prepare(
+                "UPDATE bot_inbox_messages
+                 SET notified_at = ?1
+                 WHERE id = ?2 AND bot_id = ?3 AND notified_at IS NULL",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        for id in message_ids {
+            updated += stmt
+                .execute(params![ts, id, bot_id])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        Ok(updated)
+    }
+
+    pub fn ack_bot_inbox_message(&self, bot_id: &str, message_id: &str) -> Result<bool> {
+        let ts = format_utc_sortable(Utc::now());
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let changed = conn
+            .execute(
+                "UPDATE bot_inbox_messages
+                 SET acked_at = COALESCE(acked_at, ?1)
+                 WHERE id = ?2 AND bot_id = ?3",
+                params![ts, message_id, bot_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    pub fn ack_all_bot_inbox_messages(&self, bot_id: &str) -> Result<usize> {
+        let ts = format_utc_sortable(Utc::now());
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let changed = conn
+            .execute(
+                "UPDATE bot_inbox_messages
+                 SET acked_at = ?1
+                 WHERE bot_id = ?2 AND acked_at IS NULL",
+                params![ts, bot_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(changed)
+    }
+
+    pub fn get_bot_inbox_settings(&self, bot_id: &str) -> Result<BotInboxSettings> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT bot_id, immediate_min_severity, digest_interval_secs, muted_event_types, last_digest_at
+                 FROM bot_inbox_settings
+                 WHERE bot_id = ?1",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![bot_id], |row| {
+                let sev_str: String = row.get(1)?;
+                let digest_secs: i64 = row.get(2)?;
+                let muted_json: String = row.get(3)?;
+                let last_digest_str: Option<String> = row.get(4)?;
+                let muted_event_types: Vec<String> =
+                    serde_json::from_str(&muted_json).unwrap_or_default();
+                let last_digest_at = last_digest_str.and_then(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|d| d.with_timezone(&Utc))
+                });
+                Ok(BotInboxSettings {
+                    bot_id: row.get(0)?,
+                    immediate_min_severity: InboxSeverity::from_str_lossy(&sev_str),
+                    digest_interval_secs: digest_secs.max(0) as u64,
+                    muted_event_types,
+                    last_digest_at,
+                })
+            })
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        match rows.next() {
+            Some(Ok(settings)) => Ok(settings),
+            Some(Err(e)) => Err(AgentError::Storage(e.to_string())),
+            None => Ok(BotInboxSettings::default_for(bot_id)),
+        }
+    }
+
+    pub fn update_bot_inbox_settings(
+        &self,
+        bot_id: &str,
+        immediate_min_severity: Option<InboxSeverity>,
+        digest_interval_secs: Option<u64>,
+        muted_event_types: Option<Vec<String>>,
+        last_digest_at: Option<DateTime<Utc>>,
+    ) -> Result<BotInboxSettings> {
+        let mut settings = self.get_bot_inbox_settings(bot_id)?;
+        if let Some(sev) = immediate_min_severity {
+            settings.immediate_min_severity = sev;
+        }
+        if let Some(interval) = digest_interval_secs {
+            settings.digest_interval_secs = interval;
+        }
+        if let Some(muted) = muted_event_types {
+            settings.muted_event_types = muted;
+        }
+        if let Some(last) = last_digest_at {
+            settings.last_digest_at = Some(last);
+        }
+
+        let muted_json = serde_json::to_string(&settings.muted_event_types)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let last_digest_str = settings.last_digest_at.map(format_utc_sortable);
+
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO bot_inbox_settings
+             (bot_id, immediate_min_severity, digest_interval_secs, muted_event_types, last_digest_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(bot_id) DO UPDATE SET
+                immediate_min_severity = excluded.immediate_min_severity,
+                digest_interval_secs = excluded.digest_interval_secs,
+                muted_event_types = excluded.muted_event_types,
+                last_digest_at = excluded.last_digest_at",
+            params![
+                settings.bot_id,
+                settings.immediate_min_severity.as_str(),
+                settings.digest_interval_secs as i64,
+                muted_json,
+                last_digest_str,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to update bot inbox settings: {e}")))?;
+
+        Ok(settings)
+    }
+
+    /// Returns all unpaused bots that currently have at least one un-notified, un-acked inbox message.
+    pub fn list_bots_with_unnotified_inbox(&self) -> Result<Vec<BotMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.id, b.space_id, b.session_id, b.name, b.icon, b.provider_id, b.model_id,
+                        b.thinking_level, b.working_dir, b.bot_dir, b.auto_compact_threshold, b.paused,
+                        b.created_at, b.updated_at
+                 FROM bots b
+                 WHERE b.paused = 0
+                   AND EXISTS (
+                     SELECT 1 FROM bot_inbox_messages m
+                     WHERE m.bot_id = b.id AND m.notified_at IS NULL AND m.acked_at IS NULL
+                   )",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::row_to_bot_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     /// Returns `<jarvis_dir>/bots/<bot_id>`.

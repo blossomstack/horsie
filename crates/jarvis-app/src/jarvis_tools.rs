@@ -32,6 +32,7 @@ pub enum JarvisStateChange {
         prompt: String,
     },
     IssuesUpdated,
+    BotInboxUpdated { bot_id: String },
 }
 
 /// Shared backend handles used by all `jarvis_*` management tools.
@@ -1952,6 +1953,21 @@ impl Tool for JarvisSessionsTool {
                     working_dir,
                 ) {
                     Ok(sess) => {
+                        if let Some(msg) = crate::bot_inbox_tool::enqueue_space_session_event(
+                            &self.admin.store,
+                            &sess,
+                            "session_created",
+                            jarvis_core::InboxSeverity::Info,
+                            &format!("Session created: {}", sess.title),
+                            &format!(
+                                "New coding session '{}' (id: {}) was created in this space.",
+                                sess.title, sess.id
+                            ),
+                            json!({}),
+                        ) {
+                            self.admin
+                                .emit(JarvisStateChange::BotInboxUpdated { bot_id: msg.bot_id });
+                        }
                         if open_in_ui {
                             self.admin.emit(JarvisStateChange::OpenSession {
                                 space_id: sess.space_id.clone(),

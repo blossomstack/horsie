@@ -490,6 +490,21 @@ impl Tool for SpaceSessionsTool {
                     working_dir,
                 ) {
                     Ok(sess) => {
+                        if let Some(msg) = crate::bot_inbox_tool::enqueue_space_session_event(
+                            &self.admin.store,
+                            &sess,
+                            "session_created",
+                            jarvis_core::InboxSeverity::Info,
+                            &format!("Session created: {}", sess.title),
+                            &format!(
+                                "New coding session '{}' (id: {}) was created in this space.",
+                                sess.title, sess.id
+                            ),
+                            json!({}),
+                        ) {
+                            self.admin
+                                .emit(JarvisStateChange::BotInboxUpdated { bot_id: msg.bot_id });
+                        }
                         self.admin.emit(JarvisStateChange::SessionsUpdated);
                         let delegated = if let Some(prompt_text) = prompt {
                             self.admin.emit(JarvisStateChange::SendSessionMessage {

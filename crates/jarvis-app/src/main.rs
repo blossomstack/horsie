@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod bot_inbox_tool;
 mod jarvis_tools;
 mod quick_switcher;
 mod settings;
@@ -10,6 +11,7 @@ mod timeline;
 mod usage;
 
 use app::JarvisApp;
+use bot_inbox_tool::BotInboxExtension;
 use gpui::{
     App, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions, prelude::*, px, size,
 };
@@ -142,6 +144,9 @@ fn main() {
     extensions
         .register_extension(Arc::new(SpaceBotExtension::new(admin_ctx)))
         .expect("failed to register SpaceBotExtension");
+    extensions
+        .register_extension(Arc::new(BotInboxExtension::new(store.clone())))
+        .expect("failed to register BotInboxExtension");
 
     let agent = Agent::new(extensions);
 

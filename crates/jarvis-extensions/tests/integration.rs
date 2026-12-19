@@ -1602,3 +1602,120 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
+    use chrono::Utc;
+    use jarvis_core::{InboxSeverity, ThinkingLevel};
+
+    let dir = temp_dir("bot_inbox_persistence");
+    let store = SessionStore::open(&dir).unwrap();
+    let bot = store
+        .create_bot(
+            jarvis_extensions::ROOT_SPACE_ID,
+            "Helper Bot",
+            "🤖",
+            "You are a helper bot.",
+            "demo",
+            "jarvis-demo-v1",
+            ThinkingLevel::Medium,
+            dir.clone(),
+        )
+        .unwrap();
+
+    // Default settings when no row exists yet
+    let defaults = store.get_bot_inbox_settings(&bot.id).unwrap();
+    assert_eq!(defaults.bot_id, bot.id);
+    assert_eq!(defaults.immediate_min_severity, InboxSeverity::Urgent);
+    assert_eq!(defaults.digest_interval_secs, 60);
+    assert_eq!(defaults.muted_event_types, vec!["session_created"]);
+    assert!(defaults.last_digest_at.is_none());
+
+    // Partial update persists and preserves unchanged fields
+    let now = Utc::now();
+    let updated = store
+        .update_bot_inbox_settings(
+            &bot.id,
+            Some(InboxSeverity::Warning),
+            Some(30),
+            None,
+            Some(now),
+        )
+        .unwrap();
+    assert_eq!(updated.immediate_min_severity, InboxSeverity::Warning);
+    assert_eq!(updated.digest_interval_secs, 30);
+    assert_eq!(updated.muted_event_types, vec!["session_created"]);
+    assert!(updated.last_digest_at.is_some());
+
+    // Enqueue messages & verify listing / unnotified / mark_notified / ack
+    let m1 = store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "session_event",
+            "session_finished",
+            InboxSeverity::Info,
+            "First",
+            "Body 1",
+            r#"{"session_id":"s1"}"#,
+        )
+        .unwrap();
+    let m2 = store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "session_event",
+            "session_failed",
+            InboxSeverity::Urgent,
+            "Second",
+            "Body 2",
+            r#"{"session_id":"s2"}"#,
+        )
+        .unwrap();
+
+    let unread = store.list_bot_inbox_messages(&bot.id, true, 10).unwrap();
+    assert_eq!(unread.len(), 2);
+
+    let unnotified = store.list_unnotified_bot_inbox_messages(&bot.id).unwrap();
+    assert_eq!(unnotified.len(), 2);
+    assert_eq!(unnotified[0].id, m1.id);
+    assert_eq!(unnotified[1].id, m2.id);
+
+    let bots_with_inbox = store.list_bots_with_unnotified_inbox().unwrap();
+    assert!(bots_with_inbox.iter().any(|b| b.id == bot.id));
+
+    let marked = store
+        .mark_bot_inbox_notified(&bot.id, std::slice::from_ref(&m1.id), Utc::now())
+        .unwrap();
+    assert_eq!(marked, 1);
+    let unnotified = store.list_unnotified_bot_inbox_messages(&bot.id).unwrap();
+    assert_eq!(unnotified.len(), 1);
+    assert_eq!(unnotified[0].id, m2.id);
+
+    assert!(store.ack_bot_inbox_message(&bot.id, &m1.id).unwrap());
+    assert_eq!(store.list_bot_inbox_messages(&bot.id, true, 10).unwrap().len(), 1);
+    assert_eq!(store.list_bot_inbox_messages(&bot.id, false, 10).unwrap().len(), 2);
+
+    let acked_rest = store.ack_all_bot_inbox_messages(&bot.id).unwrap();
+    assert_eq!(acked_rest, 1);
+    assert!(store.list_bot_inbox_messages(&bot.id, true, 10).unwrap().is_empty());
+
+    // Re-enqueue one message and delete the bot: ON DELETE CASCADE must remove messages & settings
+    store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "system",
+            "message",
+            InboxSeverity::Low,
+            "Before delete",
+            "",
+            "{}",
+        )
+        .unwrap();
+    store.delete_bot(&bot.id).unwrap();
+    assert!(store.list_bot_inbox_messages(&bot.id, false, 10).unwrap().is_empty());
+    // Settings row cascaded, so get_bot_inbox_settings falls back to defaults
+    let after_delete = store.get_bot_inbox_settings(&bot.id).unwrap();
+    assert_eq!(after_delete.immediate_min_severity, InboxSeverity::Urgent);
+    assert_eq!(after_delete.digest_interval_secs, 60);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

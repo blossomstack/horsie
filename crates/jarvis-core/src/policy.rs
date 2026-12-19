@@ -102,6 +102,7 @@ pub fn evaluate_deterministic(
                 ))
             }
         }
+        "bot_inbox" => RuleOutcome::Allow("Bot inbox self-management auto-approved".to_string()),
         _ => RuleOutcome::NeedsClassifier(format!(
             "Tool '{}' requires safety review in Auto mode",
             call.name
@@ -788,5 +789,17 @@ mod tests {
             evaluate_deterministic(PermissionMode::Auto, &escape, ToolRisk::Mutating, &ws),
             RuleOutcome::AskUser(_)
         ));
+    }
+
+    #[test]
+    fn bot_inbox_is_auto_approved_in_auto_mode() {
+        let ws = PathBuf::from("/tmp/ws");
+        for action in ["list", "ack", "get_settings", "update_settings"] {
+            let call = make_call("bot_inbox", json!({ "action": action }));
+            assert!(matches!(
+                evaluate_deterministic(PermissionMode::Auto, &call, ToolRisk::Mutating, &ws),
+                RuleOutcome::Allow(_)
+            ));
+        }
     }
 }

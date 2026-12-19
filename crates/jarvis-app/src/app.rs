@@ -1,3 +1,7 @@
+use crate::bot_inbox_tool::{
+    BotInboxWakeup, BotInboxWakeupMode, claim_bot_inbox_wakeup, claim_due_digest_wakeups,
+    enqueue_space_session_event,
+};
 use crate::jarvis_tools::JarvisStateChange;
 use crate::quick_switcher::{
     QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherWindow,
@@ -1917,17 +1921,30 @@ impl JarvisApp {
         })
         .detach();
 
-        // Background scheduler loop: polls due one-shot, interval, and cron wake-ups every second
+        // Background scheduler & bot inbox digest loop:
+        // polls due one-shot, interval, and cron wake-ups every second,
+        // and checks due bot inbox digests every 5 seconds.
         let sched_store = store.clone();
         let (sched_tx, mut sched_rx) = futures_mpsc::unbounded::<ScheduledTask>();
+        let (inbox_tx, mut inbox_rx) = futures_mpsc::unbounded::<BotInboxWakeup>();
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut tick_count: u64 = 0;
             loop {
                 ticker.tick().await;
-                if let Ok(due) = sched_store.claim_due_schedules(chrono::Utc::now()) {
+                tick_count = tick_count.wrapping_add(1);
+                let now = chrono::Utc::now();
+                if let Ok(due) = sched_store.claim_due_schedules(now) {
                     for task in due {
                         if sched_tx.unbounded_send(task).is_err() {
+                            return;
+                        }
+                    }
+                }
+                if tick_count % 5 == 0 {
+                    for wakeup in claim_due_digest_wakeups(&sched_store, now) {
+                        if inbox_tx.unbounded_send(wakeup).is_err() {
                             return;
                         }
                     }
@@ -1938,6 +1955,14 @@ impl JarvisApp {
             while let Some(task) = sched_rx.next().await {
                 let _ = this.update_in(cx, |app, _window, cx| {
                     app.handle_scheduled_wakeup(task, cx);
+                });
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(wakeup) = inbox_rx.next().await {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.deliver_bot_inbox_wakeup(wakeup, cx);
                 });
             }
         })
@@ -3283,6 +3308,7 @@ impl JarvisApp {
             .fork_session_from_message(&source_session_id, &message_id)
         {
             Ok(forked_meta) => {
+                self.notify_space_session_created(&forked_meta, cx);
                 self.refresh_sessions();
                 self.select_session(forked_meta.id, window, cx);
                 self.composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -4436,6 +4462,155 @@ impl JarvisApp {
         }
     }
 
+    fn deliver_bot_inbox_wakeup(&mut self, wakeup: BotInboxWakeup, cx: &mut Context<Self>) {
+        let Ok(Some(session)) = self.store.get_session(&wakeup.bot.session_id) else {
+            return;
+        };
+        if session.archived_at.is_some() {
+            return;
+        }
+        if let Ok(Some(bot)) = self.store.get_bot(&wakeup.bot.id) {
+            if bot.paused {
+                return;
+            }
+        }
+
+        let blocks = vec![ContentBlock::Text {
+            text: wakeup.prompt,
+        }];
+        if self.is_session_running(&session.id) {
+            let queued_msg = Message::new(Role::User, blocks);
+            if self
+                .store
+                .enqueue_pending_message(&session.id, &queued_msg)
+                .is_ok()
+            {
+                self.session_runs
+                    .entry(session.id)
+                    .or_default()
+                    .pending_messages
+                    .push(queued_msg);
+                cx.notify();
+            }
+        } else {
+            self.start_turn_for_session_inner(&session.id, blocks, true, cx);
+        }
+    }
+
+    fn maybe_trigger_immediate_bot_inbox_wakeup(
+        &mut self,
+        bot_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(Some(wakeup)) = claim_bot_inbox_wakeup(
+            &self.store,
+            bot_id,
+            BotInboxWakeupMode::Immediate,
+            chrono::Utc::now(),
+        ) {
+            self.deliver_bot_inbox_wakeup(wakeup, cx);
+        }
+    }
+
+    fn notify_space_session_created(&mut self, session: &SessionMeta, cx: &mut Context<Self>) {
+        if let Some(msg) = enqueue_space_session_event(
+            &self.store,
+            session,
+            "session_created",
+            jarvis_core::InboxSeverity::Info,
+            &format!("Session created: {}", session.title),
+            &format!(
+                "New coding session '{}' (id: {}) was created in this space.",
+                session.title, session.id
+            ),
+            serde_json::json!({}),
+        ) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+        }
+    }
+
+    fn extract_session_finish_snippet(&self, session_id: &str) -> String {
+        let messages = if self.active_session.as_ref().map(|s| s.id.as_str()) == Some(session_id) {
+            self.messages.clone()
+        } else {
+            self.store.load_messages(session_id).unwrap_or_default()
+        };
+
+        let raw = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .map(|m| m.plain_text())
+            .unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        const MAX_CHARS: usize = 300;
+        let mut chars = trimmed.chars();
+        let snippet: String = chars.by_ref().take(MAX_CHARS).collect();
+        if chars.next().is_some() {
+            format!("{snippet}...")
+        } else {
+            snippet
+        }
+    }
+
+    fn notify_space_session_finished(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let Ok(Some(session)) = self.store.get_session(session_id) else {
+            return;
+        };
+        let snippet = self.extract_session_finish_snippet(session_id);
+        let body = if snippet.is_empty() {
+            format!(
+                "Session '{}' (id: {}) completed its turn.",
+                session.title, session.id
+            )
+        } else {
+            format!(
+                "Session '{}' (id: {}) completed its turn.\nSummary: {}",
+                session.title, session.id, snippet
+            )
+        };
+        if let Some(msg) = enqueue_space_session_event(
+            &self.store,
+            &session,
+            "session_finished",
+            jarvis_core::InboxSeverity::Info,
+            &format!("Session finished: {}", session.title),
+            &body,
+            serde_json::json!({ "summary": snippet }),
+        ) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+        }
+    }
+
+    fn notify_space_session_failed(
+        &mut self,
+        session_id: &str,
+        error_message: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(Some(session)) = self.store.get_session(session_id) else {
+            return;
+        };
+        let body = format!(
+            "Session '{}' (id: {}) failed with an error:\n{}",
+            session.title, session.id, error_message
+        );
+        if let Some(msg) = enqueue_space_session_event(
+            &self.store,
+            &session,
+            "session_failed",
+            jarvis_core::InboxSeverity::Urgent,
+            &format!("Session failed: {}", session.title),
+            &body,
+            serde_json::json!({ "error": error_message }),
+        ) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+        }
+    }
+
     fn remove_pending_message(
         &mut self,
         session_id: &str,
@@ -5089,6 +5264,7 @@ impl JarvisApp {
                         | StopReason::Other(_)
                 ) {
                     self.maybe_autocompact_bot(&session_id);
+                    self.notify_space_session_finished(&session_id, cx);
                     self.dispatch_pending_messages(&session_id, cx);
                 }
                 self.prune_idle_session_runs();
@@ -5103,11 +5279,13 @@ impl JarvisApp {
                 if jarvis_session_id == session_id {
                     should_auto_scroll_jarvis = true;
                 }
-                let run = self.session_runs.entry(session_id).or_default();
+                let error_copy = message.clone();
+                let run = self.session_runs.entry(session_id.clone()).or_default();
                 run.notices.push((message, true));
                 run.is_running = false;
                 run.cancel_token = None;
                 run.live_running_tool = None;
+                self.notify_space_session_failed(&session_id, &error_copy, cx);
             }
         }
         if should_auto_scroll {
@@ -11011,6 +11189,9 @@ impl JarvisApp {
                 self.refresh_issues();
                 cx.notify();
             }
+            JarvisStateChange::BotInboxUpdated { bot_id } => {
+                self.maybe_trigger_immediate_bot_inbox_wakeup(&bot_id, cx);
+            }
         }
     }
 
@@ -12136,6 +12317,7 @@ impl JarvisApp {
             model_id,
             working_dir,
         ) {
+            self.notify_space_session_created(&meta, cx);
             self.save_active_session_draft(cx);
             self.active_bot = None;
             self.bot_settings_open = false;

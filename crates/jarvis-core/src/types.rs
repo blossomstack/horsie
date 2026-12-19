@@ -691,3 +691,162 @@ pub struct IssueMeta {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
+/// Severity level for messages in a bot's inbox.
+///
+/// Ordered from lowest (`Low`) to highest (`Urgent`) so threshold comparisons
+/// such as `severity >= settings.immediate_min_severity` work directly.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSeverity {
+    Low,
+    #[default]
+    Info,
+    Warning,
+    Urgent,
+}
+
+impl InboxSeverity {
+    pub fn all() -> [Self; 4] {
+        [Self::Low, Self::Info, Self::Warning, Self::Urgent]
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Urgent => "urgent",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "info" => Some(Self::Info),
+            "warning" | "warn" => Some(Self::Warning),
+            "urgent" => Some(Self::Urgent),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        Self::parse(s).unwrap_or(Self::Info)
+    }
+}
+
+/// A message queued in a bot's persistent inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxMessage {
+    pub id: String,
+    pub bot_id: String,
+    /// Origin of the message: `"session_event" | "user" | "bot" | "system"`.
+    pub source: String,
+    /// Event category: `"session_created" | "session_finished" | "session_failed" | "message"`.
+    pub event_type: String,
+    pub severity: InboxSeverity,
+    pub title: String,
+    pub body: String,
+    pub metadata_json: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_at: Option<DateTime<Utc>>,
+}
+
+/// Per-bot self-configurable inbox notification & wake-up settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotInboxSettings {
+    pub bot_id: String,
+    /// Un-muted events with `severity >= immediate_min_severity` trigger an immediate wake-up.
+    pub immediate_min_severity: InboxSeverity,
+    /// Periodic digest interval in seconds (`0` = pull-only / no automatic digest).
+    pub digest_interval_secs: u64,
+    /// Event types ignored for automatic wake-ups (still stored and queryable via `bot_inbox`).
+    pub muted_event_types: Vec<String>,
+    /// Timestamp of the last delivered digest, used for digest pacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_digest_at: Option<DateTime<Utc>>,
+}
+
+impl BotInboxSettings {
+    pub fn default_for(bot_id: impl Into<String>) -> Self {
+        Self {
+            bot_id: bot_id.into(),
+            immediate_min_severity: InboxSeverity::Urgent,
+            digest_interval_secs: 60,
+            muted_event_types: vec!["session_created".to_string()],
+            last_digest_at: None,
+        }
+    }
+
+    pub fn is_event_muted(&self, event_type: &str) -> bool {
+        self.muted_event_types
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(event_type))
+    }
+
+    pub fn should_wake_immediately(&self, event_type: &str, severity: InboxSeverity) -> bool {
+        !self.is_event_muted(event_type) && severity >= self.immediate_min_severity
+    }
+
+    /// Returns `true` when a digest wake-up is due given the oldest un-notified un-muted message
+    /// timestamp and the current time.
+    pub fn is_digest_due(&self, oldest_unnotified_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        if self.digest_interval_secs == 0 {
+            return false;
+        }
+        let anchor = self
+            .last_digest_at
+            .map_or(oldest_unnotified_at, |last| last.max(oldest_unnotified_at));
+        now.signed_duration_since(anchor)
+            >= chrono::Duration::seconds(self.digest_interval_secs as i64)
+    }
+}
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::*;
+
+    #[test]
+    fn inbox_severity_ordering_and_parsing() {
+        assert!(InboxSeverity::Low < InboxSeverity::Info);
+        assert!(InboxSeverity::Info < InboxSeverity::Warning);
+        assert!(InboxSeverity::Warning < InboxSeverity::Urgent);
+
+        assert_eq!(InboxSeverity::parse("low"), Some(InboxSeverity::Low));
+        assert_eq!(InboxSeverity::parse("INFO"), Some(InboxSeverity::Info));
+        assert_eq!(InboxSeverity::parse("warn"), Some(InboxSeverity::Warning));
+        assert_eq!(InboxSeverity::parse("urgent"), Some(InboxSeverity::Urgent));
+        assert_eq!(InboxSeverity::parse("invalid"), None);
+    }
+
+    #[test]
+    fn bot_inbox_settings_defaults_and_evaluation() {
+        let mut settings = BotInboxSettings::default_for("bot-1");
+        assert_eq!(settings.immediate_min_severity, InboxSeverity::Urgent);
+        assert_eq!(settings.digest_interval_secs, 60);
+        assert!(settings.is_event_muted("session_created"));
+        assert!(!settings.is_event_muted("session_finished"));
+
+        assert!(!settings.should_wake_immediately("session_created", InboxSeverity::Urgent));
+        assert!(!settings.should_wake_immediately("session_finished", InboxSeverity::Info));
+        assert!(settings.should_wake_immediately("session_failed", InboxSeverity::Urgent));
+
+        let t0 = Utc::now();
+        assert!(!settings.is_digest_due(t0, t0 + chrono::Duration::seconds(59)));
+        assert!(settings.is_digest_due(t0, t0 + chrono::Duration::seconds(60)));
+
+        // Pacing respects last_digest_at if it is newer than oldest_unnotified_at
+        settings.last_digest_at = Some(t0 + chrono::Duration::seconds(30));
+        assert!(!settings.is_digest_due(t0, t0 + chrono::Duration::seconds(89)));
+        assert!(settings.is_digest_due(t0, t0 + chrono::Duration::seconds(90)));
+
+        // Pull-only mode (0) never triggers digest
+        settings.digest_interval_secs = 0;
+        assert!(!settings.is_digest_due(t0, t0 + chrono::Duration::seconds(9999)));
+    }
+}

@@ -218,6 +218,7 @@ impl Hook for ProjectContextHook {
                      - Your personal persistent files live in `{}` (`agent.md` for instructions and `memory/` for your own long-term hierarchical memory).\n\
                      - Shared space memory lives in `{}` (read-only for you): read it on demand when helpful, and delegate any updates to coding sessions via `space_sessions`.\n\
                      - You manage this space's issues via `space_issues` and delegate implementation work to coding sessions via `space_sessions`.\n\
+                     - You have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`) for session lifecycle notifications and messages.\n\
                      - Project access is strictly **read-only**: inspect files or run read-only commands to plan and review, but delegate all code edits and task execution to sessions via `space_sessions`.\n\
                      - You are strictly isolated to space \"{}\" and cannot access other spaces' sessions, issues, or memories.\n\
                      </bot_identity>",
@@ -238,7 +239,8 @@ impl Hook for ProjectContextHook {
                 prompt.push_str(&format!(
                     "<bot_identity name=\"{}\" icon=\"{}\" bot_dir=\"{}\">\n\
                      You are a persistent background bot named \"{}\". \
-                     Your persistent files live in `{}` (`agent.md` for your instructions and `memory/` for hierarchical long-term memory).\n\
+                     Your persistent files live in `{}` (`agent.md` for your instructions and `memory/` for hierarchical long-term memory). \
+                     You also have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`).\n\
                      </bot_identity>",
                     bot.name,
                     bot.icon,
