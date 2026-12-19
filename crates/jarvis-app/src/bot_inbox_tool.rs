@@ -72,11 +72,16 @@ pub fn format_coalesced_wakeup(messages: &[InboxMessage], is_digest: bool) -> St
 /// Evaluates whether `bot_id` should wake up now under `mode`, and if so claims all pending
 /// un-notified, un-muted inbox messages by setting `notified_at` (and `last_digest_at` for digests).
 ///
-/// Never wakes a paused bot (`bot.paused == true`).
+/// - When `bot_is_idle == true`, any un-muted un-notified message qualifies for immediate wake-up
+///   as long as either `digest_interval_secs > 0` OR `severity >= immediate_min_severity`.
+/// - When `bot_is_idle == false`, `Immediate` mode only wakes if at least one message meets
+///   `severity >= immediate_min_severity`, while `Digest` mode waits for `is_digest_due`.
+/// - Never wakes a paused bot (`bot.paused == true`) or an archived bot session.
 pub fn claim_bot_inbox_wakeup(
     store: &SessionStore,
     bot_id: &str,
     mode: BotInboxWakeupMode,
+    bot_is_idle: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<BotInboxWakeup>> {
     let Some(bot) = store.get_bot(bot_id)? else {
@@ -84,6 +89,11 @@ pub fn claim_bot_inbox_wakeup(
     };
     if bot.paused {
         return Ok(None);
+    }
+    if let Some(session) = store.get_session(&bot.session_id)? {
+        if session.archived_at.is_some() {
+            return Ok(None);
+        }
     }
 
     let settings = store.get_bot_inbox_settings(bot_id)?;
@@ -103,14 +113,19 @@ pub fn claim_bot_inbox_wakeup(
 
     let is_digest = match mode {
         BotInboxWakeupMode::Immediate => {
-            if !has_immediate {
+            if has_immediate {
+                false
+            } else if bot_is_idle && settings.digest_interval_secs > 0 {
+                true
+            } else {
                 return Ok(None);
             }
-            false
         }
         BotInboxWakeupMode::Digest => {
             if has_immediate {
                 false
+            } else if bot_is_idle && settings.digest_interval_secs > 0 {
+                true
             } else {
                 let oldest = deliverable[0].created_at;
                 if !settings.is_digest_due(oldest, now) {
@@ -145,7 +160,7 @@ pub fn claim_due_digest_wakeups(store: &SessionStore, now: DateTime<Utc>) -> Vec
     let mut wakeups = Vec::new();
     for bot in bots {
         if let Ok(Some(wakeup)) =
-            claim_bot_inbox_wakeup(store, &bot.id, BotInboxWakeupMode::Digest, now)
+            claim_bot_inbox_wakeup(store, &bot.id, BotInboxWakeupMode::Digest, false, now)
         {
             wakeups.push(wakeup);
         }
@@ -979,12 +994,12 @@ mod tests {
             .unwrap();
         let now = created_msg.created_at + Duration::seconds(120);
         assert!(
-            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, now)
+            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, false, now)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Digest, now)
+            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Digest, false, now)
                 .unwrap()
                 .is_none()
         );
@@ -994,7 +1009,7 @@ mod tests {
             1
         );
 
-        // 2. Non-urgent un-muted event (`session_finished`, Info) does not wake immediately,
+        // 2. Non-urgent un-muted event (`session_finished`, Info) does not wake immediately while busy,
         //    waits for digest_interval_secs (60s), then coalesces in a digest.
         let fin_msg = store
             .enqueue_bot_inbox_message(
@@ -1013,6 +1028,7 @@ mod tests {
                 &store,
                 &bot.id,
                 BotInboxWakeupMode::Immediate,
+                false,
                 fin_msg.created_at + Duration::seconds(1),
             )
             .unwrap()
@@ -1024,6 +1040,7 @@ mod tests {
                 &store,
                 &bot.id,
                 BotInboxWakeupMode::Digest,
+                false,
                 fin_msg.created_at + Duration::seconds(30),
             )
             .unwrap()
@@ -1031,9 +1048,10 @@ mod tests {
         );
         // Due at 60s
         let digest_time = fin_msg.created_at + Duration::seconds(60);
-        let wakeup = claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Digest, digest_time)
-            .unwrap()
-            .expect("digest should fire at 60s");
+        let wakeup =
+            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Digest, false, digest_time)
+                .unwrap()
+                .expect("digest should fire at 60s");
         assert!(wakeup.is_digest);
         assert_eq!(wakeup.messages.len(), 1);
         assert_eq!(wakeup.messages[0].id, fin_msg.id);
@@ -1046,6 +1064,7 @@ mod tests {
                 &store,
                 &bot.id,
                 BotInboxWakeupMode::Digest,
+                false,
                 digest_time + Duration::seconds(120),
             )
             .unwrap()
@@ -1100,6 +1119,7 @@ mod tests {
                 &store,
                 &bot.id,
                 BotInboxWakeupMode::Immediate,
+                true,
                 urgent_msg.created_at + Duration::seconds(1),
             )
             .unwrap()
@@ -1117,6 +1137,7 @@ mod tests {
             &store,
             &bot.id,
             BotInboxWakeupMode::Immediate,
+            false,
             urgent_msg.created_at + Duration::seconds(2),
         )
         .unwrap()
@@ -1150,6 +1171,7 @@ mod tests {
                 &store,
                 &bot.id,
                 BotInboxWakeupMode::Digest,
+                false,
                 pull_msg.created_at + Duration::seconds(3600),
             )
             .unwrap()
@@ -1343,9 +1365,10 @@ mod tests {
         assert!(enqueued.iter().any(|m| m.bot_id == bot.id));
 
         let now = Utc::now();
-        let wakeup = claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, now)
-            .unwrap()
-            .expect("app_started should trigger an immediate wake-up under default settings");
+        let wakeup =
+            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, true, now)
+                .unwrap()
+                .expect("app_started should trigger an immediate wake-up under default settings");
         assert!(!wakeup.is_digest);
         assert_eq!(wakeup.messages.len(), 1);
         assert_eq!(wakeup.messages[0].event_type, APP_STARTED_EVENT_TYPE);
@@ -1353,7 +1376,7 @@ mod tests {
 
         // Second claim immediately or via digest returns None (no double-triggering)
         assert!(
-            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, now)
+            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, true, now)
                 .unwrap()
                 .is_none()
         );
@@ -1362,6 +1385,7 @@ mod tests {
                 &store,
                 &bot.id,
                 BotInboxWakeupMode::Digest,
+                true,
                 now + chrono::Duration::seconds(120),
             )
             .unwrap()
@@ -1432,15 +1456,22 @@ mod tests {
             1
         );
         assert!(
-            claim_bot_inbox_wakeup(&store, &muted_bot.id, BotInboxWakeupMode::Immediate, now)
-                .unwrap()
-                .is_none()
+            claim_bot_inbox_wakeup(
+                &store,
+                &muted_bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                now,
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
             claim_bot_inbox_wakeup(
                 &store,
                 &muted_bot.id,
                 BotInboxWakeupMode::Digest,
+                true,
                 now + chrono::Duration::seconds(120),
             )
             .unwrap()
@@ -1455,9 +1486,15 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            claim_bot_inbox_wakeup(&store, &paused_bot.id, BotInboxWakeupMode::Immediate, now)
-                .unwrap()
-                .is_none()
+            claim_bot_inbox_wakeup(
+                &store,
+                &paused_bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                now,
+            )
+            .unwrap()
+            .is_none()
         );
 
         // Also verify space session lifecycle events are dropped while paused
@@ -1497,6 +1534,7 @@ mod tests {
                 &store,
                 &paused_bot.id,
                 BotInboxWakeupMode::Immediate,
+                true,
                 now + chrono::Duration::seconds(1),
             )
             .unwrap()
@@ -1507,11 +1545,377 @@ mod tests {
                 &store,
                 &paused_bot.id,
                 BotInboxWakeupMode::Digest,
+                true,
                 now + chrono::Duration::seconds(120),
             )
             .unwrap()
             .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_bot_wakes_immediately_on_low_and_info_unmuted_notifications() {
+        let dir = temp_dir("idle_immediate_low_info");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("IdleImmediate").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        // Default settings: immediate_min_severity = Urgent, digest_interval_secs = 60
+        let low_msg = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_finished",
+                InboxSeverity::Low,
+                "Low priority update",
+                "Details",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+
+        let wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            true,
+            low_msg.created_at + Duration::seconds(1),
+        )
+        .unwrap()
+        .expect("idle bot should wake immediately on un-muted low notification");
+        assert!(wakeup.is_digest);
+        assert_eq!(wakeup.messages.len(), 1);
+        assert_eq!(wakeup.messages[0].id, low_msg.id);
+
+        // Info notification also wakes immediately when idle
+        let info_msg = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_finished",
+                InboxSeverity::Info,
+                "Info update",
+                "Done",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        let wakeup2 = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            true,
+            info_msg.created_at + Duration::seconds(1),
+        )
+        .unwrap()
+        .expect("idle bot should wake immediately on un-muted info notification");
+        assert!(wakeup2.is_digest);
+        assert_eq!(wakeup2.messages.len(), 1);
+        assert_eq!(wakeup2.messages[0].id, info_msg.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_bot_in_pull_only_mode_defers_info_but_wakes_on_urgent() {
+        let dir = temp_dir("idle_pull_only");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("PullOnlyIdle").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        store
+            .update_bot_inbox_settings(&bot.id, None, Some(0), None, None)
+            .unwrap();
+
+        let info_msg = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_finished",
+                InboxSeverity::Info,
+                "Pull-only info",
+                "Wait",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+
+        // Pull-only mode (digest_interval_secs == 0): idle bot must NOT wake on Info (< Urgent)
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                info_msg.created_at + Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Digest,
+                true,
+                info_msg.created_at + Duration::seconds(3600),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Urgent notification DOES wake even in pull-only mode, coalescing pending un-muted items
+        let urgent_msg = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_failed",
+                InboxSeverity::Urgent,
+                "Critical failure",
+                "Boom",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        let wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            true,
+            urgent_msg.created_at + Duration::seconds(1),
+        )
+        .unwrap()
+        .expect("urgent notification should wake pull-only idle bot");
+        assert!(!wakeup.is_digest);
+        assert_eq!(wakeup.messages.len(), 2);
+        assert_eq!(wakeup.messages[0].id, info_msg.id);
+        assert_eq!(wakeup.messages[1].id, urgent_msg.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_bot_respects_paused_muted_and_archived_session() {
+        let dir = temp_dir("idle_guards");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("IdleGuards").unwrap();
+        let mut bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        // 1. Muted event type (`session_created` is muted by default) does NOT wake even when idle
+        let muted_msg = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_created",
+                InboxSeverity::Urgent,
+                "Created",
+                "Body",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                muted_msg.created_at + Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // 2. Paused bot does NOT wake even when idle with un-muted pending messages
+        let info_msg = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_finished",
+                InboxSeverity::Info,
+                "Pending before pause",
+                "Body",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        bot.paused = true;
+        store.update_bot(&bot).unwrap();
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                info_msg.created_at + Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // 3. Unpausing while idle immediately flushes pending un-notified un-muted message
+        bot.paused = false;
+        store.update_bot(&bot).unwrap();
+        let flushed = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            true,
+            info_msg.created_at + Duration::seconds(2),
+        )
+        .unwrap()
+        .expect("unpausing while idle should flush pending un-notified message");
+        assert!(flushed.is_digest);
+        assert_eq!(flushed.messages.len(), 1);
+        assert_eq!(flushed.messages[0].id, info_msg.id);
+
+        // 4. Archived bot session does NOT wake even when idle
+        let archived_msg = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_failed",
+                InboxSeverity::Urgent,
+                "After archive",
+                "Body",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        store.archive_session(&bot.session_id).unwrap();
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                archived_msg.created_at + Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_bot_defers_info_and_flushes_immediately_when_transitioning_to_idle() {
+        let dir = temp_dir("busy_to_idle_flush");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("BusyToIdle").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        // While busy (`bot_is_idle == false`), Info notifications coalesce and wait
+        let info1 = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_finished",
+                InboxSeverity::Info,
+                "Session A finished",
+                "Summary A",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        let info2 = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_finished",
+                InboxSeverity::Low,
+                "Session B finished",
+                "Summary B",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                false,
+                info2.created_at + Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Transitioning to idle (`bot_is_idle == true`) flushes both immediately without waiting 60s
+        let flushed = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            true,
+            info2.created_at + Duration::seconds(2),
+        )
+        .unwrap()
+        .expect("transitioning to idle should immediately flush pending notifications");
+        assert!(flushed.is_digest);
+        assert_eq!(flushed.messages.len(), 2);
+        assert_eq!(flushed.messages[0].id, info1.id);
+        assert_eq!(flushed.messages[1].id, info2.id);
+
+        // Busy bot still wakes immediately on Urgent (>= immediate_min_severity)
+        let urgent = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_failed",
+                InboxSeverity::Urgent,
+                "Session C failed",
+                "Error",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        let imm = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            false,
+            urgent.created_at + Duration::seconds(1),
+        )
+        .unwrap()
+        .expect("busy bot should still wake immediately on urgent notifications");
+        assert!(!imm.is_digest);
+        assert_eq!(imm.messages.len(), 1);
+        assert_eq!(imm.messages[0].id, urgent.id);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

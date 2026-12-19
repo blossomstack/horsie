@@ -1696,6 +1696,11 @@ impl Tool for JarvisBotsTool {
                         let _ = self.admin.store.clear_pending_messages(&bot.session_id);
                     }
                     self.admin.emit(JarvisStateChange::BotsUpdated);
+                    if !target_paused {
+                        self.admin.emit(JarvisStateChange::BotInboxUpdated {
+                            bot_id: bot.id.clone(),
+                        });
+                    }
                     return Ok(ToolResult::text(
                         &call.id,
                         &call.name,

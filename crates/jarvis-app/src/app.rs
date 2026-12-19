@@ -3657,6 +3657,7 @@ impl JarvisApp {
                 }
             } else {
                 self.dispatch_pending_messages(&bot.session_id, cx);
+                self.maybe_flush_bot_inbox_on_idle(&bot.session_id, cx);
             }
             self.refresh_bots();
             cx.notify();
@@ -5062,15 +5063,52 @@ impl JarvisApp {
         }
     }
 
+    fn is_bot_idle(&self, bot_session_id: &str) -> bool {
+        if self.is_session_running(bot_session_id) {
+            return false;
+        }
+        let has_in_memory_pending = self
+            .session_runs
+            .get(bot_session_id)
+            .map(|r| !r.pending_messages.is_empty())
+            .unwrap_or(false);
+        if has_in_memory_pending {
+            return false;
+        }
+        let has_stored_pending = self
+            .store
+            .list_pending_messages(bot_session_id)
+            .map(|msgs| !msgs.is_empty())
+            .unwrap_or(false);
+        !has_stored_pending
+    }
+
+    fn maybe_flush_bot_inbox_on_idle(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.is_bot_idle(session_id) {
+            return;
+        }
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&bot.id, cx);
+        }
+    }
+
     fn maybe_trigger_immediate_bot_inbox_wakeup(
         &mut self,
         bot_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let bot_is_idle = self
+            .store
+            .get_bot(bot_id)
+            .ok()
+            .flatten()
+            .map(|bot| self.is_bot_idle(&bot.session_id))
+            .unwrap_or(false);
         if let Ok(Some(wakeup)) = claim_bot_inbox_wakeup(
             &self.store,
             bot_id,
             BotInboxWakeupMode::Immediate,
+            bot_is_idle,
             chrono::Utc::now(),
         ) {
             self.deliver_bot_inbox_wakeup(wakeup, cx);
@@ -5996,6 +6034,7 @@ impl JarvisApp {
                     self.maybe_autocompact_bot(&session_id);
                     self.notify_space_session_finished(&session_id, cx);
                     self.dispatch_pending_messages(&session_id, cx);
+                    self.maybe_flush_bot_inbox_on_idle(&session_id, cx);
                 }
                 self.prune_idle_session_runs();
             }
