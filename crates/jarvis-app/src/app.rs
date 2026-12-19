@@ -5562,12 +5562,33 @@ impl JarvisApp {
         // If the agent is currently paused waiting on an `ask_user` prompt, sending a new
         // message dismisses/declines that question, collapses it, records a matching ToolResult
         // so provider history stays valid, and immediately starts a new turn with the user's message.
+        self.dispatch_user_content_to_active_session(
+            &session.id,
+            content,
+            title_prompt,
+            window,
+            cx,
+        );
+    }
+
+    fn dispatch_user_content_to_active_session(
+        &mut self,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        title_prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if content.is_empty() {
+            return;
+        }
+
         let dismissed_question = self
             .session_runs
-            .get_mut(&session.id)
+            .get_mut(session_id)
             .and_then(|r| r.pending_question.take());
         if let Some(req) = dismissed_question {
-            if let Some(run) = self.session_runs.get_mut(&session.id) {
+            if let Some(run) = self.session_runs.get_mut(session_id) {
                 if let Some(token) = run.cancel_token.take() {
                     token.cancel();
                 }
@@ -5578,7 +5599,7 @@ impl JarvisApp {
             }
             self.question_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.agent.question_broker.cancel_session(&session.id);
+            self.agent.question_broker.cancel_session(session_id);
 
             if !req.tool_call_id.is_empty() {
                 let already_has_result = self.messages.iter().any(|m| {
@@ -5593,63 +5614,63 @@ impl JarvisApp {
                         "ask_user",
                         "User declined to answer.",
                     ));
-                    let _ = self.store.append_message(&session.id, &declined_msg);
+                    let _ = self.store.append_message(session_id, &declined_msg);
                     self.messages.push(declined_msg);
                 }
             }
 
             let mut queued = self
                 .store
-                .drain_pending_messages(&session.id)
+                .drain_pending_messages(session_id)
                 .unwrap_or_default();
-            if let Some(run) = self.session_runs.get_mut(&session.id) {
+            if let Some(run) = self.session_runs.get_mut(session_id) {
                 run.pending_messages.clear();
             }
             queued.retain(message_has_content);
             queued.push(Message::new(Role::User, content));
-            self.start_turn_for_session_messages(&session.id, queued, cx);
+            self.start_turn_for_session_messages(session_id, queued, cx);
             return;
         }
 
         let is_paused_bot = self
             .store
-            .get_bot_by_session_id(&session.id)
+            .get_bot_by_session_id(session_id)
             .ok()
             .flatten()
             .map(|b| b.paused)
             .unwrap_or(false);
         if is_paused_bot {
-            self.start_turn_for_session(&session.id, content, cx);
+            self.start_turn_for_session(session_id, content, cx);
             return;
         }
 
-        let is_running = self.is_session_running(&session.id);
+        let is_running = self.is_session_running(session_id);
         let has_pending = !self
             .session_runs
-            .get(&session.id)
+            .get(session_id)
             .map(|r| r.pending_messages.is_empty())
             .unwrap_or(true);
 
         if is_running || has_pending {
             let pending_msg = Message::new(Role::User, content);
-            let _ = self.store.enqueue_pending_message(&session.id, &pending_msg);
+            let _ = self.store.enqueue_pending_message(session_id, &pending_msg);
             self.session_runs
-                .entry(session.id.clone())
+                .entry(session_id.to_string())
                 .or_default()
                 .pending_messages
                 .push(pending_msg);
             if !is_running {
-                self.dispatch_pending_messages(&session.id, cx);
+                self.dispatch_pending_messages(session_id, cx);
             } else {
                 self.scroll_chat_to_bottom();
                 cx.notify();
             }
         } else {
-            self.start_turn_for_session(&session.id, content, cx);
+            self.start_turn_for_session(session_id, content, cx);
         }
 
         if let Some(prompt) = title_prompt {
-            self.spawn_session_title_generation(session.id.clone(), prompt, cx);
+            self.spawn_session_title_generation(session_id.to_string(), prompt, cx);
         }
     }
 
@@ -13563,6 +13584,13 @@ impl JarvisApp {
     }
 
     fn send_jarvis_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        self.send_jarvis_content(vec![ContentBlock::Text { text }], cx);
+    }
+
+    fn send_jarvis_content(&mut self, content: Vec<ContentBlock>, cx: &mut Context<Self>) {
+        if content.is_empty() {
+            return;
+        }
         let Some(session) = self
             .store
             .get_session(&self.jarvis_bot.session_id)
@@ -13571,22 +13599,26 @@ impl JarvisApp {
         else {
             return;
         };
-        let content = vec![ContentBlock::Text { text }];
-        let is_running = self
+        let is_running = self.is_session_running(&session.id);
+        let has_pending = !self
             .session_runs
             .get(&session.id)
-            .map(|r| r.is_running)
-            .unwrap_or(false);
+            .map(|r| r.pending_messages.is_empty())
+            .unwrap_or(true);
 
-        if is_running {
+        if is_running || has_pending {
             let queued_msg = Message::new(Role::User, content);
             let _ = self
                 .store
                 .enqueue_pending_message(&session.id, &queued_msg);
             let run = self.session_runs.entry(session.id.clone()).or_default();
             run.pending_messages.push(queued_msg);
-            self.jarvis_scroll_handle.scroll_to_bottom();
-            cx.notify();
+            if !is_running {
+                self.dispatch_pending_messages(&session.id, cx);
+            } else {
+                self.jarvis_scroll_handle.scroll_to_bottom();
+                cx.notify();
+            }
             return;
         }
 
@@ -14501,6 +14533,29 @@ impl JarvisApp {
             recency += 1;
         }
 
+        // Floating root Jarvis assistant bot
+        let jarvis_running = self
+            .session_runs
+            .get(&self.jarvis_bot.session_id)
+            .is_some_and(|r| r.is_running);
+        items.push(
+            QuickSwitchItem::new(
+                format!("bot:{}", self.jarvis_bot.id),
+                QuickSwitchKind::Bot,
+                format!("{} {}", self.jarvis_bot.icon, self.jarvis_bot.name),
+                "Global Assistant · Bot",
+                jarvis_running,
+                self.jarvis_panel_open,
+                recency,
+                QuickSwitchTarget::Bot {
+                    space_id: self.jarvis_bot.space_id.clone(),
+                    bot_id: self.jarvis_bot.id.clone(),
+                },
+            )
+            .with_keywords("jarvis root assistant global bot"),
+        );
+        recency += 1;
+
         // Settings & quick actions
         items.push(QuickSwitchItem::new(
             "settings:models",
@@ -14962,12 +15017,16 @@ impl JarvisApp {
                 self.select_issue(issue_id, window, cx);
             }
             QuickSwitchTarget::Bot { space_id, bot_id } => {
-                if self.active_space_id != space_id {
-                    self.switch_space(space_id, window, cx);
+                if bot_id == self.jarvis_bot.id {
+                    self.open_jarvis_panel(window, cx);
+                } else {
+                    if self.active_space_id != space_id {
+                        self.switch_space(space_id, window, cx);
+                    }
+                    self.select_bot(bot_id, window, cx);
+                    self.composer_input
+                        .update(cx, |input, cx| input.focus(window, cx));
                 }
-                self.select_bot(bot_id, window, cx);
-                self.composer_input
-                    .update(cx, |input, cx| input.focus(window, cx));
             }
             QuickSwitchTarget::Issues { space_id } => {
                 if self.active_space_id != space_id {
@@ -15016,8 +15075,77 @@ impl JarvisApp {
             } => {
                 self.create_issue_in_space(space_id, title, images, window, cx);
             }
+            QuickSwitchTarget::SendMessageToBot {
+                space_id,
+                bot_id,
+                prompt,
+                images,
+            } => {
+                self.send_message_to_bot_from_quick_switcher(
+                    space_id, bot_id, prompt, images, window, cx,
+                );
+            }
         }
         cx.notify();
+    }
+
+    fn send_message_to_bot_from_quick_switcher(
+        &mut self,
+        space_id: String,
+        bot_id: String,
+        prompt: String,
+        images: Vec<ImageAttachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = prompt.trim().to_string();
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(ContentBlock::Text { text });
+        }
+        for img in images {
+            content.push(ContentBlock::Image(img));
+        }
+
+        if bot_id == self.jarvis_bot.id {
+            self.open_jarvis_panel(window, cx);
+            if !content.is_empty() {
+                self.send_jarvis_content(content, cx);
+            }
+            return;
+        }
+
+        let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+            return;
+        };
+        let target_space_id = if bot.space_id.is_empty() {
+            space_id
+        } else {
+            bot.space_id.clone()
+        };
+        if self.active_space_id != target_space_id {
+            self.switch_space(target_space_id, window, cx);
+        }
+        self.select_bot(bot.id.clone(), window, cx);
+
+        if content.is_empty() {
+            return;
+        }
+
+        if self
+            .active_session
+            .as_ref()
+            .map(|s| s.id.as_str())
+            == Some(bot.session_id.as_str())
+        {
+            self.dispatch_user_content_to_active_session(
+                &bot.session_id,
+                content,
+                None,
+                window,
+                cx,
+            );
+        }
     }
 }
 

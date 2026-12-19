@@ -119,6 +119,12 @@ pub enum QuickSwitchTarget {
         title: String,
         images: Vec<ImageAttachment>,
     },
+    SendMessageToBot {
+        space_id: String,
+        bot_id: String,
+        prompt: String,
+        images: Vec<ImageAttachment>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -521,8 +527,146 @@ impl QuickSwitcherVimState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ComposeMode {
-    Space { space_id: String, space_name: String },
-    Issue { space_id: String, space_name: String },
+    Space {
+        space_id: String,
+        space_name: String,
+    },
+    Issue {
+        space_id: String,
+        space_name: String,
+    },
+    Bot {
+        space_id: String,
+        bot_id: String,
+        bot_name: String,
+    },
+}
+
+impl ComposeMode {
+    fn from_item(item: &QuickSwitchItem) -> Option<Self> {
+        match &item.target {
+            QuickSwitchTarget::Space { space_id } => Some(Self::Space {
+                space_id: space_id.clone(),
+                space_name: item.title.clone(),
+            }),
+            QuickSwitchTarget::Issues { space_id } => {
+                let space_name = item
+                    .title
+                    .strip_prefix("Issues — ")
+                    .unwrap_or(&item.title)
+                    .to_string();
+                Some(Self::Issue {
+                    space_id: space_id.clone(),
+                    space_name,
+                })
+            }
+            QuickSwitchTarget::Bot { space_id, bot_id } => Some(Self::Bot {
+                space_id: space_id.clone(),
+                bot_id: bot_id.clone(),
+                bot_name: item.title.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn placeholder(&self) -> String {
+        match self {
+            Self::Space { space_name, .. } => {
+                format!("New in {space_name}… Enter for session, Shift+Enter for issue")
+            }
+            Self::Issue { space_name, .. } => {
+                format!("New issue in {space_name}… type issue contents and press Enter")
+            }
+            Self::Bot { bot_name, .. } => {
+                format!("Message {bot_name}… press Enter to send")
+            }
+        }
+    }
+
+    fn tab_hint_label(&self) -> &'static str {
+        match self {
+            Self::Space { .. } => "New",
+            Self::Issue { .. } => "New Issue",
+            Self::Bot { .. } => "Message",
+        }
+    }
+
+    fn into_submit_target(
+        self,
+        text: String,
+        images: Vec<ImageAttachment>,
+        shift: bool,
+    ) -> QuickSwitchTarget {
+        match self {
+            Self::Space { space_id, .. } => {
+                if shift {
+                    QuickSwitchTarget::CreateIssueInSpace {
+                        space_id,
+                        title: text,
+                        images,
+                    }
+                } else {
+                    QuickSwitchTarget::CreateSessionInSpace {
+                        space_id,
+                        prompt: text,
+                        images,
+                    }
+                }
+            }
+            Self::Issue { space_id, .. } => QuickSwitchTarget::CreateIssueInSpace {
+                space_id,
+                title: text,
+                images,
+            },
+            Self::Bot {
+                space_id, bot_id, ..
+            } => QuickSwitchTarget::SendMessageToBot {
+                space_id,
+                bot_id,
+                prompt: text,
+                images,
+            },
+        }
+    }
+}
+
+fn compose_target_for_selection(
+    items: &[QuickSwitchItem],
+    filtered: &[usize],
+    selected: usize,
+) -> Option<ComposeMode> {
+    if filtered.is_empty() {
+        return None;
+    }
+    let sel = selected.min(filtered.len() - 1);
+    let item = items.get(*filtered.get(sel)?)?;
+    ComposeMode::from_item(item)
+}
+
+fn try_enter_compose(
+    compose_mode: &mut Option<ComposeMode>,
+    vim: &mut QuickSwitcherVimState,
+    target: Option<ComposeMode>,
+) -> Option<ComposeMode> {
+    if compose_mode.is_some() {
+        return None;
+    }
+    let mode = target?;
+    *compose_mode = Some(mode.clone());
+    vim.enter_insert();
+    Some(mode)
+}
+
+fn exit_compose(
+    compose_mode: &mut Option<ComposeMode>,
+    vim: &mut QuickSwitcherVimState,
+) -> bool {
+    if compose_mode.take().is_some() {
+        vim.enter_insert();
+        true
+    } else {
+        false
+    }
 }
 
 /// Standalone floating Quick Switcher window (shown by global hotkey or menu bar
@@ -585,30 +729,7 @@ impl QuickSwitcherWindow {
                     if let Some(mode) = this.compose_mode.clone() {
                         let text = this.input.read(cx).value().trim().to_string();
                         let images = std::mem::take(&mut this.pasted_images);
-                        let target = match mode {
-                            ComposeMode::Space { space_id, .. } => {
-                                if *shift {
-                                    QuickSwitchTarget::CreateIssueInSpace {
-                                        space_id,
-                                        title: text,
-                                        images,
-                                    }
-                                } else {
-                                    QuickSwitchTarget::CreateSessionInSpace {
-                                        space_id,
-                                        prompt: text,
-                                        images,
-                                    }
-                                }
-                            }
-                            ComposeMode::Issue { space_id, .. } => {
-                                QuickSwitchTarget::CreateIssueInSpace {
-                                    space_id,
-                                    title: text,
-                                    images,
-                                }
-                            }
-                        };
+                        let target = mode.into_submit_target(text, images, *shift);
                         let _ = this.select_tx.unbounded_send(target);
                         window.remove_window();
                     } else if !this.filtered.is_empty() {
@@ -699,45 +820,15 @@ impl QuickSwitcherWindow {
     }
 
     fn selected_compose_target(&self) -> Option<ComposeMode> {
-        if self.filtered.is_empty() {
-            return None;
-        }
-        let sel = self.selected.min(self.filtered.len() - 1);
-        let item = self.items.get(*self.filtered.get(sel)?)?;
-        match &item.target {
-            QuickSwitchTarget::Space { space_id } => Some(ComposeMode::Space {
-                space_id: space_id.clone(),
-                space_name: item.title.clone(),
-            }),
-            QuickSwitchTarget::Issues { space_id } => {
-                let space_name = item
-                    .title
-                    .strip_prefix("Issues — ")
-                    .unwrap_or(&item.title)
-                    .to_string();
-                Some(ComposeMode::Issue {
-                    space_id: space_id.clone(),
-                    space_name,
-                })
-            }
-            _ => None,
-        }
+        compose_target_for_selection(&self.items, &self.filtered, self.selected)
     }
 
     fn enter_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(mode) = self.selected_compose_target() else {
+        let target = self.selected_compose_target();
+        let Some(mode) = try_enter_compose(&mut self.compose_mode, &mut self.vim, target) else {
             return false;
         };
-        let placeholder = match &mode {
-            ComposeMode::Space { space_name, .. } => {
-                format!("New in {space_name}… Enter for session, Shift+Enter for issue")
-            }
-            ComposeMode::Issue { space_name, .. } => {
-                format!("New issue in {space_name}… type issue contents and press Enter")
-            }
-        };
-        self.compose_mode = Some(mode);
-        self.vim.enter_insert();
+        let placeholder = mode.placeholder();
         self.pasted_images.clear();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -749,8 +840,7 @@ impl QuickSwitcherWindow {
     }
 
     fn exit_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.compose_mode = None;
-        self.vim.enter_insert();
+        exit_compose(&mut self.compose_mode, &mut self.vim);
         self.pasted_images.clear();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -959,6 +1049,11 @@ impl Render for QuickSwitcherWindow {
                                 IconName::Calendar,
                                 format!("New issue in {space_name}"),
                             ),
+                            ComposeMode::Bot { bot_name, .. } => (
+                                rgba(0x8b5cf6f2),
+                                IconName::Bot,
+                                format!("Message {bot_name}"),
+                            ),
                         };
                         el.child(
                             div()
@@ -1037,6 +1132,12 @@ impl Render for QuickSwitcherWindow {
                         format!("Create a new issue in “{space_name}”"),
                         "Adds the issue to this space's Todo column.",
                         "Press Enter to create, or Esc to go back.",
+                    ),
+                    ComposeMode::Bot { bot_name, .. } => (
+                        QuickSwitchKind::Bot,
+                        format!("Send a message to “{bot_name}”"),
+                        "Dispatches immediately to this bot's session (or queues if busy).",
+                        "Press Enter to send, or Esc to go back.",
                     ),
                 };
                 el.child(
@@ -1184,6 +1285,7 @@ impl Render for QuickSwitcherWindow {
                             let is_selected = row_ix == selected_ix;
                             let is_space = item.kind == QuickSwitchKind::Space;
                             let is_issues = item.kind == QuickSwitchKind::Issues;
+                            let is_bot = item.kind == QuickSwitchKind::Bot;
                             div()
                                 .id(SharedString::from(format!("fqs-row-{}", item.id)))
                                 .px_2()
@@ -1296,6 +1398,18 @@ impl Render for QuickSwitcherWindow {
                                                     .child("⇥ New Issue"),
                                             )
                                         })
+                                        .when(is_bot && is_selected, |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0x8b5cf626))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xa78bfa))
+                                                    .child("⇥ Message"),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .text_xs()
@@ -1335,6 +1449,9 @@ impl Render for QuickSwitcherWindow {
                                 }
                                 Some(ComposeMode::Issue { space_name, .. }) => {
                                     format!("New issue in {space_name}")
+                                }
+                                Some(ComposeMode::Bot { bot_name, .. }) => {
+                                    format!("Message {bot_name}")
                                 }
                                 None => format!(
                                     "{filtered_count} result{} · {}",
@@ -1419,6 +1536,34 @@ impl Render for QuickSwitcherWindow {
                                                 theme.muted_foreground,
                                             )),
                                     ),
+                                ComposeMode::Bot { .. } => el
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(theme.foreground)
+                                            .child("Send Message")
+                                            .child(render_keycap(
+                                                "↵",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child("Back")
+                                            .child(render_keycap(
+                                                "Esc",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    ),
                             })
                             .when(self.compose_mode.is_none(), |el| {
                                 el.child(
@@ -1436,10 +1581,7 @@ impl Render for QuickSwitcherWindow {
                                         )),
                                 )
                                 .when_some(selected_compose.clone(), |el, mode| {
-                                    let label = match mode {
-                                        ComposeMode::Space { .. } => "New",
-                                        ComposeMode::Issue { .. } => "New Issue",
-                                    };
+                                    let label = mode.tab_hint_label();
                                     el.child(
                                         div()
                                             .flex()
@@ -1799,5 +1941,115 @@ mod tests {
         vim.enter_normal();
         assert_eq!(vim.on_confirm(0), VimNavOutcome::None);
         assert_eq!(vim.on_confirm(3), VimNavOutcome::Confirm);
+    }
+
+    #[test]
+    fn selected_compose_target_resolves_bot_space_and_ignores_non_composable_items() {
+        let items = sample_items();
+        let filtered: Vec<usize> = (0..items.len()).collect();
+
+        // Space item -> ComposeMode::Space
+        assert_eq!(
+            compose_target_for_selection(&items, &filtered, 0),
+            Some(ComposeMode::Space {
+                space_id: "work".into(),
+                space_name: "Work".into(),
+            })
+        );
+
+        // Session item -> None
+        assert_eq!(compose_target_for_selection(&items, &filtered, 1), None);
+
+        // Bot item -> ComposeMode::Bot with tab hint & placeholder
+        let bot_mode = compose_target_for_selection(&items, &filtered, 3);
+        assert_eq!(
+            bot_mode,
+            Some(ComposeMode::Bot {
+                space_id: "work".into(),
+                bot_id: "b1".into(),
+                bot_name: "Daily Standup Digest".into(),
+            })
+        );
+        let bot_mode = bot_mode.unwrap();
+        assert_eq!(bot_mode.tab_hint_label(), "Message");
+        assert_eq!(
+            bot_mode.placeholder(),
+            "Message Daily Standup Digest… press Enter to send"
+        );
+
+        // Settings item -> None
+        assert_eq!(compose_target_for_selection(&items, &filtered, 4), None);
+
+        // Empty filtered list -> None
+        assert_eq!(compose_target_for_selection(&items, &[], 0), None);
+    }
+
+    #[test]
+    fn bot_compose_mode_transitions_reset_vim_mode_and_exit_cleanly_on_esc() {
+        let items = sample_items();
+        let filtered = filter_and_rank_items(&items, "standup");
+        assert_eq!(filtered.len(), 1);
+
+        let mut compose_mode: Option<ComposeMode> = None;
+        let mut vim = QuickSwitcherVimState::new();
+
+        // User enters Vim Normal mode with pending `g` while browsing search results
+        vim.enter_normal();
+        assert_eq!(vim.on_g(filtered.len()), VimNavOutcome::None);
+        assert!(vim.is_normal());
+        assert!(vim.pending_g());
+
+        // Pressing Tab on a bot enters ComposeMode::Bot and resets Vim cleanly to Insert mode
+        let target = compose_target_for_selection(&items, &filtered, 0);
+        let entered = try_enter_compose(&mut compose_mode, &mut vim, target);
+        assert_eq!(
+            entered,
+            Some(ComposeMode::Bot {
+                space_id: "work".into(),
+                bot_id: "b1".into(),
+                bot_name: "Daily Standup Digest".into(),
+            })
+        );
+        assert_eq!(compose_mode, entered);
+        assert_eq!(vim.mode(), VimMode::Insert);
+        assert!(!vim.pending_g());
+
+        // Pressing Tab again while already in compose mode is a no-op
+        assert_eq!(
+            try_enter_compose(
+                &mut compose_mode,
+                &mut vim,
+                compose_target_for_selection(&items, &filtered, 0),
+            ),
+            None
+        );
+
+        // Submitting emits SendMessageToBot with prompt and pasted images
+        let img = ImageAttachment {
+            id: "img-1".into(),
+            media_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            filename: Some("pasted.png".into()),
+            source_path: None,
+        };
+        let submitted = compose_mode
+            .clone()
+            .unwrap()
+            .into_submit_target("Summarize today's PRs".into(), vec![img.clone()], false);
+        assert_eq!(
+            submitted,
+            QuickSwitchTarget::SendMessageToBot {
+                space_id: "work".into(),
+                bot_id: "b1".into(),
+                prompt: "Summarize today's PRs".into(),
+                images: vec![img],
+            }
+        );
+
+        // Pressing Esc exits compose mode back to search in Insert mode
+        assert!(exit_compose(&mut compose_mode, &mut vim));
+        assert_eq!(compose_mode, None);
+        assert_eq!(vim.mode(), VimMode::Insert);
+        assert!(!exit_compose(&mut compose_mode, &mut vim));
     }
 }
