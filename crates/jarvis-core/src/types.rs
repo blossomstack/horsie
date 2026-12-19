@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -601,6 +601,223 @@ pub enum SessionEntry {
     },
 }
 
+fn default_working_hours_start() -> String {
+    "09:00".to_string()
+}
+
+fn default_working_hours_end() -> String {
+    "18:00".to_string()
+}
+
+fn default_working_days() -> Vec<u8> {
+    vec![1, 2, 3, 4, 5, 6, 7]
+}
+
+/// Opt-in recurring local working-hours schedule that keeps a bot active during
+/// the configured window and automatically pauses it outside working hours.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkingHours {
+    /// Strictly opt-in (defaults to `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Local 24-hour start time (`"HH:MM"`, e.g. `"09:00"`). Inclusive boundary.
+    #[serde(default = "default_working_hours_start")]
+    pub start_at: String,
+    /// Local 24-hour end time (`"HH:MM"`, e.g. `"18:00"`). Exclusive boundary.
+    #[serde(default = "default_working_hours_end")]
+    pub end_at: String,
+    /// Days of week `1..=7` (`1 = Mon .. 7 = Sun`) when the working window starts.
+    #[serde(default = "default_working_days")]
+    pub days: Vec<u8>,
+}
+
+impl Default for BotWorkingHours {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_at: default_working_hours_start(),
+            end_at: default_working_hours_end(),
+            days: default_working_days(),
+        }
+    }
+}
+
+/// Parses a 24-hour `"HH:MM"` local time string (`00:00..=23:59`) into minute-of-day (`0..=1439`).
+pub fn parse_hhmm(raw: &str) -> std::result::Result<u16, String> {
+    let trimmed = raw.trim();
+    let Some((h_str, m_str)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "Invalid time \"{trimmed}\": expected 24-hour HH:MM (e.g. 09:00)."
+        ));
+    };
+    if h_str.len() != 2
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!(
+            "Invalid time \"{trimmed}\": expected 24-hour HH:MM (e.g. 09:00)."
+        ));
+    }
+    let hours: u16 = h_str
+        .parse()
+        .map_err(|_| format!("Invalid hour in \"{trimmed}\"."))?;
+    let minutes: u16 = m_str
+        .parse()
+        .map_err(|_| format!("Invalid minute in \"{trimmed}\"."))?;
+    if hours > 23 || minutes > 59 {
+        return Err(format!(
+            "Invalid time \"{trimmed}\": hours must be 00–23 and minutes 00–59."
+        ));
+    }
+    Ok(hours * 60 + minutes)
+}
+
+impl BotWorkingHours {
+    /// Returns a normalized copy with trimmed time strings and sorted, deduplicated days (`1..=7`).
+    pub fn normalized(&self) -> Self {
+        let mut days: Vec<u8> = self
+            .days
+            .iter()
+            .copied()
+            .filter(|d| (1..=7).contains(d))
+            .collect();
+        days.sort_unstable();
+        days.dedup();
+        Self {
+            enabled: self.enabled,
+            start_at: self.start_at.trim().to_string(),
+            end_at: self.end_at.trim().to_string(),
+            days,
+        }
+    }
+
+    /// Validates `start_at`, `end_at`, non-equal window bounds, and `days`.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let start_min =
+            parse_hhmm(&self.start_at).map_err(|e| format!("Invalid Start time — {e}"))?;
+        let end_min = parse_hhmm(&self.end_at).map_err(|e| format!("Invalid End time — {e}"))?;
+        if start_min == end_min {
+            return Err("Start time and End time cannot be the same.".to_string());
+        }
+        if self.days.is_empty() {
+            return Err("Select at least one day of the week.".to_string());
+        }
+        if self.days.iter().any(|d| !(1..=7).contains(d)) {
+            return Err("Days must be between 1 (Mon) and 7 (Sun).".to_string());
+        }
+        Ok(())
+    }
+
+    /// Short human-readable summary of selected days (e.g. `"Daily"`, `"Weekdays"`, `"Mon, Wed, Fri"`).
+    pub fn days_summary(&self) -> String {
+        let norm = self.normalized();
+        match norm.days.as_slice() {
+            [1, 2, 3, 4, 5, 6, 7] => "Daily".to_string(),
+            [1, 2, 3, 4, 5] => "Weekdays".to_string(),
+            [6, 7] => "Weekends".to_string(),
+            [] => "No days".to_string(),
+            days => days
+                .iter()
+                .map(|d| match d {
+                    1 => "Mon",
+                    2 => "Tue",
+                    3 => "Wed",
+                    4 => "Thu",
+                    5 => "Fri",
+                    6 => "Sat",
+                    7 => "Sun",
+                    _ => "?",
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+}
+
+/// Pure deterministic check of whether `(weekday, minute_of_day)` falls inside `schedule`'s
+/// local working-hours window.
+///
+/// - `weekday`: `1..=7` (`1 = Mon .. 7 = Sun`)
+/// - `minute_of_day`: `0..=1439`
+/// - `start_at` is **inclusive**, `end_at` is **exclusive**.
+/// - For overnight working shifts (`start_at > end_at`, e.g. `22:00 -> 06:00`), early-morning
+///   minutes (`00:00..end_at`) belong to the **previous** weekday's shift.
+pub fn is_in_working_hours_at(schedule: &BotWorkingHours, weekday: u8, minute_of_day: u16) -> bool {
+    if !schedule.enabled || !(1..=7).contains(&weekday) || minute_of_day >= 24 * 60 {
+        return false;
+    }
+    if schedule.validate().is_err() {
+        return false;
+    }
+    let Ok(start_min) = parse_hhmm(&schedule.start_at) else {
+        return false;
+    };
+    let Ok(end_min) = parse_hhmm(&schedule.end_at) else {
+        return false;
+    };
+
+    if start_min < end_min {
+        // Same-day working hours (e.g. 09:00 -> 18:00)
+        schedule.days.contains(&weekday)
+            && minute_of_day >= start_min
+            && minute_of_day < end_min
+    } else {
+        // Overnight working shift (e.g. 22:00 -> 06:00)
+        let prev_day = if weekday == 1 { 7 } else { weekday - 1 };
+        let evening_part = minute_of_day >= start_min && schedule.days.contains(&weekday);
+        let morning_part = minute_of_day < end_min && schedule.days.contains(&prev_day);
+        evening_part || morning_part
+    }
+}
+
+/// Checks whether `local_dt` falls inside `schedule`'s configured local working hours.
+pub fn is_in_working_hours(schedule: &BotWorkingHours, local_dt: DateTime<Local>) -> bool {
+    let weekday = local_dt.weekday().number_from_monday() as u8;
+    let minute_of_day = (local_dt.hour() * 60 + local_dt.minute()) as u16;
+    is_in_working_hours_at(schedule, weekday, minute_of_day)
+}
+
+/// Automatic pause/resume transition decision emitted by [`evaluate_working_hours_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingHoursTransition {
+    NoChange,
+    Pause,
+    Resume,
+}
+
+/// Evaluates whether a bot should automatically pause or resume on a periodic tick
+/// according to its working hours, respecting manual user overrides mid-window.
+///
+/// - When `schedule.enabled` is `false`, clears `last_in_working_hours` and returns `NoChange`.
+/// - On first evaluation (`*last_in_working_hours == None`, e.g. app startup or after saving):
+///   if currently **outside** working hours and not paused, returns `Pause`.
+/// - On boundary crossing `true -> false` (leaving working hours): if not paused, returns `Pause`.
+/// - On boundary crossing `false -> true` (entering working hours): if paused, returns `Resume`.
+/// - While staying on the same side of the boundary (`true -> true` or `false -> false`),
+///   returns `NoChange` so manual `Pause`/`Resume` clicks are never immediately reverted.
+pub fn evaluate_working_hours_transition(
+    schedule: &BotWorkingHours,
+    is_paused: bool,
+    in_working_hours: bool,
+    last_in_working_hours: &mut Option<bool>,
+) -> WorkingHoursTransition {
+    if !schedule.enabled {
+        *last_in_working_hours = None;
+        return WorkingHoursTransition::NoChange;
+    }
+
+    let prev = *last_in_working_hours;
+    *last_in_working_hours = Some(in_working_hours);
+
+    match (prev, in_working_hours) {
+        (None, false) if !is_paused => WorkingHoursTransition::Pause,
+        (Some(true), false) if !is_paused => WorkingHoursTransition::Pause,
+        (Some(false), true) if is_paused => WorkingHoursTransition::Resume,
+        _ => WorkingHoursTransition::NoChange,
+    }
+}
+
 /// Persistent background bot persisted in SQLite with its own local folder (`agent.md`, `memory/index.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotMeta {
@@ -616,6 +833,8 @@ pub struct BotMeta {
     pub bot_dir: PathBuf,
     pub auto_compact_threshold: usize,
     pub paused: bool,
+    #[serde(default)]
+    pub working_hours: BotWorkingHours,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -872,5 +1091,162 @@ mod inbox_tests {
         // Pull-only mode (0) never triggers digest
         settings.digest_interval_secs = 0;
         assert!(!settings.is_digest_due(t0, t0 + chrono::Duration::seconds(9999)));
+    }
+
+    #[test]
+    fn bot_working_hours_validation() {
+        let mut sched = BotWorkingHours::default();
+        assert!(!sched.enabled);
+        assert_eq!(sched.start_at, "09:00");
+        assert_eq!(sched.end_at, "18:00");
+        assert_eq!(sched.days, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert!(sched.validate().is_ok());
+
+        // Bounds on HH:MM
+        assert_eq!(parse_hhmm("00:00"), Ok(0));
+        assert_eq!(parse_hhmm("23:59"), Ok(23 * 60 + 59));
+        assert!(parse_hhmm("24:00").is_err());
+        assert!(parse_hhmm("12:60").is_err());
+        assert!(parse_hhmm("9:00").is_err());
+        assert!(parse_hhmm("bad").is_err());
+
+        // Equal times rejected
+        sched.start_at = "09:00".to_string();
+        sched.end_at = "09:00".to_string();
+        assert!(sched.validate().is_err());
+
+        // Empty days rejected
+        sched.end_at = "18:00".to_string();
+        sched.days.clear();
+        assert!(sched.validate().is_err());
+
+        // Out-of-range weekday rejected
+        sched.days = vec![0, 8];
+        assert!(sched.validate().is_err());
+    }
+
+    #[test]
+    fn bot_working_hours_same_day_and_boundaries() {
+        let sched = BotWorkingHours {
+            enabled: true,
+            start_at: "09:00".to_string(),
+            end_at: "18:00".to_string(),
+            days: vec![1, 3, 5], // Mon, Wed, Fri
+        };
+
+        // Monday (1): start_at inclusive, end_at exclusive
+        assert!(!is_in_working_hours_at(&sched, 1, 8 * 60 + 59));
+        assert!(is_in_working_hours_at(&sched, 1, 9 * 60));
+        assert!(is_in_working_hours_at(&sched, 1, 12 * 60 + 30));
+        assert!(is_in_working_hours_at(&sched, 1, 17 * 60 + 59));
+        assert!(!is_in_working_hours_at(&sched, 1, 18 * 60));
+
+        // Tuesday (2) not in days
+        assert!(!is_in_working_hours_at(&sched, 2, 12 * 60));
+
+        // Disabled schedule returns false
+        let mut disabled = sched.clone();
+        disabled.enabled = false;
+        assert!(!is_in_working_hours_at(&disabled, 1, 12 * 60));
+    }
+
+    #[test]
+    fn bot_working_hours_overnight_shift_and_weekday_rollover() {
+        let sched = BotWorkingHours {
+            enabled: true,
+            start_at: "22:00".to_string(),
+            end_at: "06:00".to_string(),
+            days: vec![1, 7], // Monday night -> Tuesday morning, Sunday night -> Monday morning
+        };
+
+        // Monday 21:59 -> false, Monday 22:00 -> true, Monday 23:59 -> true
+        assert!(!is_in_working_hours_at(&sched, 1, 21 * 60 + 59));
+        assert!(is_in_working_hours_at(&sched, 1, 22 * 60));
+        assert!(is_in_working_hours_at(&sched, 1, 23 * 60 + 59));
+
+        // Tuesday 00:00..05:59 belongs to Monday's overnight working shift
+        assert!(is_in_working_hours_at(&sched, 2, 0));
+        assert!(is_in_working_hours_at(&sched, 2, 2 * 60));
+        assert!(is_in_working_hours_at(&sched, 2, 5 * 60 + 59));
+        // Tuesday 06:00 is exclusive -> false
+        assert!(!is_in_working_hours_at(&sched, 2, 6 * 60));
+        // Tuesday 22:00 is NOT in days -> false
+        assert!(!is_in_working_hours_at(&sched, 2, 22 * 60));
+        // Wednesday 02:00 belongs to Tuesday (not in days) -> false
+        assert!(!is_in_working_hours_at(&sched, 3, 2 * 60));
+
+        // Sunday (7) night -> Monday (1) morning rollover
+        assert!(is_in_working_hours_at(&sched, 7, 22 * 60));
+        assert!(is_in_working_hours_at(&sched, 1, 2 * 60));
+        assert!(!is_in_working_hours_at(&sched, 1, 6 * 60));
+    }
+
+    #[test]
+    fn working_hours_transition_state_machine_respects_manual_overrides() {
+        let sched = BotWorkingHours {
+            enabled: true,
+            start_at: "09:00".to_string(),
+            end_at: "18:00".to_string(),
+            days: vec![1, 2, 3, 4, 5],
+        };
+        let mut last: Option<bool> = None;
+
+        // 1. Startup outside working hours while bot is active -> auto-pause
+        assert_eq!(
+            evaluate_working_hours_transition(&sched, false, false, &mut last),
+            WorkingHoursTransition::Pause
+        );
+        assert_eq!(last, Some(false));
+
+        // 2. User manually clicks Resume while STILL outside working hours -> must NOT re-pause!
+        assert_eq!(
+            evaluate_working_hours_transition(&sched, false, false, &mut last),
+            WorkingHoursTransition::NoChange
+        );
+        assert_eq!(last, Some(false));
+
+        // 3. Working hours start (false -> true) while bot is already active -> NoChange
+        assert_eq!(
+            evaluate_working_hours_transition(&sched, false, true, &mut last),
+            WorkingHoursTransition::NoChange
+        );
+        assert_eq!(last, Some(true));
+
+        // 4. User manually clicks Pause during working hours -> must NOT auto-resume!
+        assert_eq!(
+            evaluate_working_hours_transition(&sched, true, true, &mut last),
+            WorkingHoursTransition::NoChange
+        );
+        assert_eq!(last, Some(true));
+
+        // 5. Working hours end (true -> false) while already paused -> NoChange
+        assert_eq!(
+            evaluate_working_hours_transition(&sched, true, false, &mut last),
+            WorkingHoursTransition::NoChange
+        );
+        assert_eq!(last, Some(false));
+
+        // 6. Next morning working hours start (false -> true) while paused -> auto-resume!
+        assert_eq!(
+            evaluate_working_hours_transition(&sched, true, true, &mut last),
+            WorkingHoursTransition::Resume
+        );
+        assert_eq!(last, Some(true));
+
+        // 7. Working hours end (true -> false) while active -> auto-pause!
+        assert_eq!(
+            evaluate_working_hours_transition(&sched, false, false, &mut last),
+            WorkingHoursTransition::Pause
+        );
+        assert_eq!(last, Some(false));
+
+        // 8. Disabling working hours clears tracked state and emits NoChange
+        let mut disabled = sched.clone();
+        disabled.enabled = false;
+        assert_eq!(
+            evaluate_working_hours_transition(&disabled, true, true, &mut last),
+            WorkingHoursTransition::NoChange
+        );
+        assert_eq!(last, None);
     }
 }

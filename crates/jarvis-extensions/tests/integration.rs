@@ -2743,3 +2743,83 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn bot_working_hours_migration_and_persistence() {
+    use jarvis_core::BotWorkingHours;
+
+    let dir = temp_dir("bot_working_hours_migration");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("jarvis.db");
+
+    // Simulate a legacy database whose `bots` table lacks `working_hours_json`
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bots (
+                id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL DEFAULT 'default',
+                session_id TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT '🤖',
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                thinking_level TEXT NOT NULL DEFAULT 'medium',
+                working_dir TEXT NOT NULL,
+                bot_dir TEXT NOT NULL,
+                auto_compact_threshold INTEGER NOT NULL DEFAULT 1000,
+                paused INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO bots (id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at)
+            VALUES ('legacy-bot', 'default', 'bot-legacy', 'Legacy', '🤖', 'demo', 'demo-v1', 'medium', '/tmp', '/tmp', 1000, 0, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    // Opening SessionStore runs the idempotent migration cleanly
+    {
+        let store = SessionStore::open(&dir).unwrap();
+        let legacy = store.get_bot("legacy-bot").unwrap().unwrap();
+        assert!(!legacy.working_hours.enabled);
+        assert_eq!(legacy.working_hours.start_at, "09:00");
+        assert_eq!(legacy.working_hours.end_at, "18:00");
+        assert_eq!(legacy.working_hours.days, vec![1, 2, 3, 4, 5, 6, 7]);
+
+        // Reject invalid enabled schedule
+        let invalid = BotWorkingHours {
+            enabled: true,
+            start_at: "10:00".to_string(),
+            end_at: "10:00".to_string(),
+            days: vec![1, 2],
+        };
+        assert!(store.set_bot_working_hours("legacy-bot", &invalid).is_err());
+
+        // Save valid enabled schedule (with unsorted/duplicate days to verify normalization)
+        let sched = BotWorkingHours {
+            enabled: true,
+            start_at: " 08:30 ".to_string(),
+            end_at: "17:45".to_string(),
+            days: vec![5, 1, 3, 1],
+        };
+        let updated = store.set_bot_working_hours("legacy-bot", &sched).unwrap();
+        assert!(updated.working_hours.enabled);
+        assert_eq!(updated.working_hours.start_at, "08:30");
+        assert_eq!(updated.working_hours.end_at, "17:45");
+        assert_eq!(updated.working_hours.days, vec![1, 3, 5]);
+    }
+
+    // Reopen SessionStore to verify persistence across restarts
+    {
+        let store = SessionStore::open(&dir).unwrap();
+        let reloaded = store.get_bot("legacy-bot").unwrap().unwrap();
+        assert!(reloaded.working_hours.enabled);
+        assert_eq!(reloaded.working_hours.start_at, "08:30");
+        assert_eq!(reloaded.working_hours.end_at, "17:45");
+        assert_eq!(reloaded.working_hours.days, vec![1, 3, 5]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

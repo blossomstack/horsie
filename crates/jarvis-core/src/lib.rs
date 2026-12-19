@@ -52,11 +52,12 @@ pub use subagent::{
 pub use title::{TitleKind, generate_title, sanitize_generated_title};
 pub use tool::{Tool, ToolContext, ToolDefinition, ToolRegistry, ToolRisk};
 pub use types::{
-    ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta, ClassifierConfig, ContentBlock,
-    FileAttachment, ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta,
-    IssueStatus, Message,
-    MessageId, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, QuestionAnswer,
-    QuestionOption, QuestionRequest, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta,
-    StopReason, ThinkingLevel, ToolCall, ToolCallId, ToolResult, Usage, guess_media_type,
-    is_image_path, new_id,
+    ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta, BotWorkingHours,
+    ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, InboxMessage, InboxSeverity,
+    IssueComment, IssueMeta, IssueStatus, Message, MessageId, PermissionMode,
+    PolicyDecisionSource, PolicyVerdict, ProjectMeta, QuestionAnswer, QuestionOption,
+    QuestionRequest, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta, StopReason,
+    ThinkingLevel, ToolCall, ToolCallId, ToolResult, Usage, WorkingHoursTransition,
+    evaluate_working_hours_transition, guess_media_type, is_image_path, is_in_working_hours,
+    is_in_working_hours_at, new_id, parse_hhmm,
 };

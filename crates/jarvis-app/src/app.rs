@@ -76,12 +76,12 @@ use gpui_kit::component::{
 };
 use jarvis_core::{
     Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotInboxSettings,
-    BotMeta, ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, InboxMessage,
-    InboxSeverity, IssueComment, IssueMeta, IssueRef, IssueStatus, JarvisLink, Message,
-    PermissionMode,
-    PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry, QuestionAnswer,
-    QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
-    ThinkingLevel, TitleKind, ToolCall, ToolResult, generate_title, is_image_path,
+    BotMeta, BotWorkingHours, ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment,
+    InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef, IssueStatus, JarvisLink,
+    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry,
+    QuestionAnswer, QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta,
+    SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall, ToolResult, WorkingHoursTransition,
+    evaluate_working_hours_transition, generate_title, is_image_path, is_in_working_hours,
 };
 use jarvis_extensions::{
     ComputerControlPermissions, DiscoveredPlugin, EnableComputerControlOutcome,
@@ -1065,6 +1065,11 @@ pub struct JarvisApp {
     bot_settings_tab: BotSettingsTab,
     bot_edit_name_input: Entity<InputState>,
     bot_edit_icon: String,
+    bot_working_hours_enabled: bool,
+    bot_working_hours_start_input: Entity<InputState>,
+    bot_working_hours_end_input: Entity<InputState>,
+    bot_working_hours_days: Vec<u8>,
+    bot_working_hours_state: HashMap<String, bool>,
     bot_edit_agent_md_input: Entity<TextareaState>,
     bot_agent_md_content: String,
     bot_agent_md_editing: bool,
@@ -1382,6 +1387,16 @@ impl JarvisApp {
         });
         let rename_space_input = cx.new(|cx| InputState::new(window, cx).placeholder("Space name"));
         let bot_edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
+        let bot_working_hours_start_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("09:00");
+            input.set_value("09:00".to_string(), window, cx);
+            input
+        });
+        let bot_working_hours_end_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("18:00");
+            input.set_value("18:00".to_string(), window, cx);
+            input
+        });
         let bot_plugin_install_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Local folder path or Git URL...")
         });
@@ -2116,6 +2131,7 @@ impl JarvisApp {
         let shutdown_data_dir = data_dir.clone();
         let (sched_tx, mut sched_rx) = futures_mpsc::unbounded::<ScheduledTask>();
         let (inbox_tx, mut inbox_rx) = futures_mpsc::unbounded::<BotInboxWakeup>();
+        let (pause_sched_tx, mut pause_sched_rx) = futures_mpsc::unbounded::<()>();
         let (autocompact_tx, mut autocompact_rx) = futures_mpsc::unbounded::<()>();
         let (shutdown_tx, mut shutdown_rx) = futures_mpsc::unbounded::<()>();
         runtime.spawn(async move {
@@ -2128,6 +2144,11 @@ impl JarvisApp {
                 tick_count = tick_count.wrapping_add(1);
                 if jarvis_core::has_graceful_shutdown_request(&shutdown_data_dir, current_pid)
                     && shutdown_tx.unbounded_send(()).is_err()
+                {
+                    return;
+                }
+                if (tick_count == 1 || tick_count % 5 == 0)
+                    && pause_sched_tx.unbounded_send(()).is_err()
                 {
                     return;
                 }
@@ -2190,6 +2211,14 @@ impl JarvisApp {
             while let Some(wakeup) = inbox_rx.next().await {
                 let _ = this.update_in(cx, |app, _window, cx| {
                     app.deliver_bot_inbox_wakeup(wakeup, cx);
+                });
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while pause_sched_rx.next().await.is_some() {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.check_bot_working_hours(cx);
                 });
             }
         })
@@ -2259,6 +2288,11 @@ impl JarvisApp {
             bot_settings_tab: BotSettingsTab::General,
             bot_edit_name_input,
             bot_edit_icon: "🤖".to_string(),
+            bot_working_hours_enabled: false,
+            bot_working_hours_start_input,
+            bot_working_hours_end_input,
+            bot_working_hours_days: vec![1, 2, 3, 4, 5, 6, 7],
+            bot_working_hours_state: HashMap::new(),
             bot_edit_agent_md_input,
             bot_agent_md_content: String::new(),
             bot_agent_md_editing: false,
@@ -4022,6 +4056,18 @@ impl JarvisApp {
         self.bot_edit_name_input
             .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
         self.bot_edit_icon = bot.icon.clone();
+        self.bot_working_hours_enabled = bot.working_hours.enabled;
+        self.bot_working_hours_start_input.update(cx, |s, cx| {
+            s.set_value(bot.working_hours.start_at.clone(), window, cx)
+        });
+        self.bot_working_hours_end_input.update(cx, |s, cx| {
+            s.set_value(bot.working_hours.end_at.clone(), window, cx)
+        });
+        self.bot_working_hours_days = if bot.working_hours.days.is_empty() {
+            vec![1, 2, 3, 4, 5, 6, 7]
+        } else {
+            bot.working_hours.days.clone()
+        };
         self.bot_agent_md_content = agent_md.clone();
         self.bot_edit_agent_md_input
             .update(cx, |s, cx| s.set_value(agent_md, window, cx));
@@ -4102,11 +4148,13 @@ impl JarvisApp {
         cx.notify();
     }
 
-    fn toggle_bot_pause(&mut self, bot_id: String, cx: &mut Context<Self>) {
-        let Ok(Some(current)) = self.store.get_bot(&bot_id) else {
-            return;
-        };
-        let target_paused = !current.paused;
+    fn apply_bot_pause_state(
+        &mut self,
+        bot_id: String,
+        target_paused: bool,
+        show_manual_feedback: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Ok(Some(bot)) = self
             .store
             .set_bot_paused(&bot_id, target_paused, chrono::Utc::now())
@@ -4126,7 +4174,8 @@ impl JarvisApp {
             self.refresh_bots();
             self.refresh_active_bot_schedules();
             self.refresh_active_bot_inbox();
-            if self.bot_settings_open
+            if show_manual_feedback
+                && self.bot_settings_open
                 && self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str())
             {
                 self.bot_settings_feedback = Some(if bot.paused {
@@ -4137,6 +4186,152 @@ impl JarvisApp {
             }
             cx.notify();
         }
+    }
+
+    fn toggle_bot_pause(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let Ok(Some(current)) = self.store.get_bot(&bot_id) else {
+            return;
+        };
+        let target_paused = !current.paused;
+        self.apply_bot_pause_state(bot_id, target_paused, true, cx);
+    }
+
+    fn check_bot_working_hours(&mut self, cx: &mut Context<Self>) {
+        let Ok(all_bots) = self.store.list_all_bots() else {
+            return;
+        };
+        let now_local = chrono::Local::now();
+        let live_ids: HashSet<String> = all_bots.iter().map(|b| b.id.clone()).collect();
+        self.bot_working_hours_state
+            .retain(|id, _| live_ids.contains(id));
+
+        for bot in all_bots {
+            if !bot.working_hours.enabled {
+                self.bot_working_hours_state.remove(&bot.id);
+                continue;
+            }
+            let in_working = is_in_working_hours(&bot.working_hours, now_local);
+            let mut last_state = self.bot_working_hours_state.get(&bot.id).copied();
+            let transition = evaluate_working_hours_transition(
+                &bot.working_hours,
+                bot.paused,
+                in_working,
+                &mut last_state,
+            );
+            if let Some(state) = last_state {
+                self.bot_working_hours_state.insert(bot.id.clone(), state);
+            } else {
+                self.bot_working_hours_state.remove(&bot.id);
+            }
+
+            match transition {
+                WorkingHoursTransition::Pause => {
+                    tracing::info!(
+                        bot_id = %bot.id,
+                        bot_name = %bot.name,
+                        start_at = %bot.working_hours.start_at,
+                        end_at = %bot.working_hours.end_at,
+                        "outside working hours; auto-pausing bot"
+                    );
+                    self.apply_bot_pause_state(bot.id, true, false, cx);
+                }
+                WorkingHoursTransition::Resume => {
+                    tracing::info!(
+                        bot_id = %bot.id,
+                        bot_name = %bot.name,
+                        start_at = %bot.working_hours.start_at,
+                        end_at = %bot.working_hours.end_at,
+                        "working hours started; auto-resuming bot"
+                    );
+                    self.apply_bot_pause_state(bot.id, false, false, cx);
+                }
+                WorkingHoursTransition::NoChange => {}
+            }
+        }
+    }
+
+    fn toggle_bot_working_day(&mut self, day: u8, cx: &mut Context<Self>) {
+        if !(1..=7).contains(&day) {
+            return;
+        }
+        if let Some(pos) = self.bot_working_hours_days.iter().position(|&d| d == day) {
+            self.bot_working_hours_days.remove(pos);
+        } else {
+            self.bot_working_hours_days.push(day);
+            self.bot_working_hours_days.sort_unstable();
+        }
+        cx.notify();
+    }
+
+    fn save_bot_working_hours(&mut self, cx: &mut Context<Self>) {
+        let Some(bot) = self.active_bot.clone() else {
+            return;
+        };
+        let start_at = self
+            .bot_working_hours_start_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let end_at = self
+            .bot_working_hours_end_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let schedule = BotWorkingHours {
+            enabled: self.bot_working_hours_enabled,
+            start_at,
+            end_at,
+            days: self.bot_working_hours_days.clone(),
+        }
+        .normalized();
+
+        if schedule.enabled {
+            if let Err(err) = schedule.validate() {
+                self.bot_settings_feedback = Some(format!("Invalid schedule: {err}"));
+                cx.notify();
+                return;
+            }
+        }
+
+        match self.store.set_bot_working_hours(&bot.id, &schedule) {
+            Ok(updated) => {
+                // Reset tracked window state so the newly saved working hours evaluate cleanly immediately.
+                self.bot_working_hours_state.remove(&updated.id);
+                self.bot_working_hours_enabled = updated.working_hours.enabled;
+                self.bot_working_hours_days = if updated.working_hours.days.is_empty() {
+                    vec![1, 2, 3, 4, 5, 6, 7]
+                } else {
+                    updated.working_hours.days.clone()
+                };
+                self.active_bot = Some(updated.clone());
+                self.refresh_bots();
+                self.check_bot_working_hours(cx);
+                self.bot_settings_feedback = Some(if updated.working_hours.enabled {
+                    let in_working =
+                        is_in_working_hours(&updated.working_hours, chrono::Local::now());
+                    let state_label = if in_working {
+                        "Active now"
+                    } else {
+                        "Outside working hours (paused)"
+                    };
+                    format!(
+                        "Saved working hours: {} – {} local ({}) · {}",
+                        updated.working_hours.start_at,
+                        updated.working_hours.end_at,
+                        updated.working_hours.days_summary(),
+                        state_label,
+                    )
+                } else {
+                    "Working hours disabled.".to_string()
+                });
+            }
+            Err(err) => {
+                self.bot_settings_feedback = Some(format!("Failed to save working hours: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     fn compact_bot_now(&mut self, bot_id: String, cx: &mut Context<Self>) {
@@ -10854,7 +11049,7 @@ impl JarvisApp {
             )
             // Optional feedback banner
             .when_some(self.bot_settings_feedback.clone(), |el, fb| {
-                let is_err = fb.starts_with("Failed");
+                let is_err = fb.starts_with("Failed") || fb.starts_with("Invalid");
                 let accent = if is_err {
                     gpui::Hsla::from(rgb(0xf85149))
                 } else {
@@ -11392,7 +11587,274 @@ impl JarvisApp {
                                                 this.compact_bot_now(bid_compact.clone(), cx);
                                             })),
                                     ),
-                            ),
+                            )
+                            // Working Hours sub-section
+                            .child({
+                                let draft_schedule = BotWorkingHours {
+                                    enabled: self.bot_working_hours_enabled,
+                                    start_at: self
+                                        .bot_working_hours_start_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string(),
+                                    end_at: self
+                                        .bot_working_hours_end_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string(),
+                                    days: self.bot_working_hours_days.clone(),
+                                }
+                                .normalized();
+                                let schedule_summary = if draft_schedule.enabled {
+                                    if draft_schedule.validate().is_ok() {
+                                        let in_working = is_in_working_hours(
+                                            &draft_schedule,
+                                            chrono::Local::now(),
+                                        );
+                                        let live_state = if in_working {
+                                            "Active now"
+                                        } else {
+                                            "Outside working hours (paused)"
+                                        };
+                                        format!(
+                                            "Working hours: {} – {} local ({}) · {}",
+                                            draft_schedule.start_at,
+                                            draft_schedule.end_at,
+                                            draft_schedule.days_summary(),
+                                            live_state,
+                                        )
+                                    } else {
+                                        "Enter valid 24h HH:MM times and at least one day to save."
+                                            .to_string()
+                                    }
+                                } else {
+                                    "Working hours are off. Enable to run this bot only during local working hours."
+                                        .to_string()
+                                };
+                                let day_options: [(u8, &str); 7] = [
+                                    (1, "Mon"),
+                                    (2, "Tue"),
+                                    (3, "Wed"),
+                                    (4, "Thu"),
+                                    (5, "Fri"),
+                                    (6, "Sat"),
+                                    (7, "Sun"),
+                                ];
+                                let toggle_btn = {
+                                    let btn = Button::new("bot-working-hours-toggle-btn")
+                                        .small()
+                                        .label(if self.bot_working_hours_enabled {
+                                            "Enabled"
+                                        } else {
+                                            "Off"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.bot_working_hours_enabled =
+                                                !this.bot_working_hours_enabled;
+                                            cx.notify();
+                                        }));
+                                    if self.bot_working_hours_enabled {
+                                        btn.primary()
+                                    } else {
+                                        btn.outline()
+                                    }
+                                };
+                                let show_save_when_off =
+                                    !self.bot_working_hours_enabled && bot.working_hours.enabled;
+
+                                div()
+                                    .min_w_0()
+                                    .pt_3()
+                                    .mt_1()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.foreground)
+                                                            .child("Working Hours"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(schedule_summary),
+                                                    ),
+                                            )
+                                            .child(toggle_btn),
+                                    )
+                                    .when(self.bot_working_hours_enabled, |el| {
+                                        el.child(
+                                            div()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_end()
+                                                .flex_wrap()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .w(px(120.0))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(theme.muted_foreground)
+                                                                .child("Start (local)"),
+                                                        )
+                                                        .child(
+                                                            Input::new(
+                                                                &self.bot_working_hours_start_input,
+                                                            )
+                                                            .small(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(120.0))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(theme.muted_foreground)
+                                                                .child("End (local)"),
+                                                        )
+                                                        .child(
+                                                            Input::new(
+                                                                &self.bot_working_hours_end_input,
+                                                            )
+                                                            .small(),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Days"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .flex_wrap()
+                                                        .gap_1p5()
+                                                        .children(day_options.iter().map(
+                                                            |(day_num, label)| {
+                                                                let day_val = *day_num;
+                                                                let is_sel = self
+                                                                    .bot_working_hours_days
+                                                                    .contains(&day_val);
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "bot-working-day-{day_val}"
+                                                                    )))
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded_md()
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .font_weight(if is_sel {
+                                                                        gpui::FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        gpui::FontWeight::NORMAL
+                                                                    })
+                                                                    .bg(if is_sel {
+                                                                        theme.background
+                                                                    } else {
+                                                                        theme.secondary
+                                                                    })
+                                                                    .text_color(if is_sel {
+                                                                        theme.foreground
+                                                                    } else {
+                                                                        theme.muted_foreground
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if is_sel {
+                                                                        theme.primary
+                                                                    } else {
+                                                                        theme.border
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.toggle_bot_working_day(
+                                                                                day_val, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(*label)
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .child(
+                                                    Button::new("save-bot-working-hours-btn")
+                                                        .primary()
+                                                        .small()
+                                                        .label("Save Schedule")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.save_bot_working_hours(cx);
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                                    .when(show_save_when_off, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .child(
+                                                    Button::new("save-bot-working-hours-off-btn")
+                                                        .primary()
+                                                        .small()
+                                                        .label("Save Schedule")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.save_bot_working_hours(cx);
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                            }),
                     ),
             )
             // Bot Identity (Name & Icon) section

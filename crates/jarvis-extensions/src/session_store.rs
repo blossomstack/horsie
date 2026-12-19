@@ -2,7 +2,8 @@ use crate::scheduler::{ScheduleKind, ScheduledTask, format_utc_sortable};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use jarvis_core::{
-    ActivityEvent, ActivityKind, AgentError, AgentEvent, BotInboxSettings, BotMeta, ContentBlock,
+    ActivityEvent, ActivityKind, AgentError, AgentEvent, BotInboxSettings, BotMeta,
+    BotWorkingHours, ContentBlock,
     Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity, IssueComment, IssueMeta,
     IssueStatus, Message, MetricsStore, ProjectMeta, Result, Role, SessionEntry, SessionId,
     SessionMeta, SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel, new_id,
@@ -125,6 +126,7 @@ impl SessionStore {
                 bot_dir TEXT NOT NULL,
                 auto_compact_threshold INTEGER NOT NULL DEFAULT 1000,
                 paused INTEGER NOT NULL DEFAULT 0,
+                working_hours_json TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -248,6 +250,10 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE bots ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE bots ADD COLUMN working_hours_json TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -2221,6 +2227,21 @@ impl SessionStore {
         }
     }
 
+    fn parse_working_hours_json(raw: &str) -> BotWorkingHours {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            BotWorkingHours::default()
+        } else {
+            serde_json::from_str::<BotWorkingHours>(trimmed)
+                .map(|s| s.normalized())
+                .unwrap_or_default()
+        }
+    }
+
+    fn serialize_working_hours(schedule: &BotWorkingHours) -> String {
+        serde_json::to_string(&schedule.normalized()).unwrap_or_default()
+    }
+
     fn row_to_bot_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotMeta> {
         let thinking_str: String = row.get(7)?;
         let wd: String = row.get(8)?;
@@ -2229,6 +2250,7 @@ impl SessionStore {
         let paused: i64 = row.get(11)?;
         let created_str: String = row.get(12)?;
         let updated_str: String = row.get(13)?;
+        let working_hours_raw: String = row.get(14).unwrap_or_default();
         Ok(BotMeta {
             id: row.get(0)?,
             space_id: row.get(1)?,
@@ -2242,6 +2264,7 @@ impl SessionStore {
             bot_dir: PathBuf::from(bd),
             auto_compact_threshold: threshold.max(10) as usize,
             paused: paused != 0,
+            working_hours: Self::parse_working_hours_json(&working_hours_raw),
             created_at: DateTime::parse_from_rfc3339(&created_str)
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
@@ -2335,6 +2358,7 @@ impl SessionStore {
             bot_dir: bot_dir.clone(),
             auto_compact_threshold,
             paused: false,
+            working_hours: BotWorkingHours::default(),
             created_at: now,
             updated_at: now,
         };
@@ -2385,7 +2409,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json
                  FROM bots
                  ORDER BY created_at ASC",
             )
@@ -2404,7 +2428,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json
                  FROM bots
                  WHERE space_id = ?1
                  ORDER BY created_at ASC",
@@ -2424,7 +2448,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json
                  FROM bots WHERE id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -2442,7 +2466,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json
                  FROM bots WHERE session_id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -2458,12 +2482,13 @@ impl SessionStore {
 
     pub fn update_bot(&self, bot: &BotMeta) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let working_hours_json = Self::serialize_working_hours(&bot.working_hours);
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
             "UPDATE bots
              SET name = ?1, icon = ?2, provider_id = ?3, model_id = ?4, thinking_level = ?5,
-                 working_dir = ?6, auto_compact_threshold = ?7, paused = ?8, updated_at = ?9
-             WHERE id = ?10",
+                 working_dir = ?6, auto_compact_threshold = ?7, paused = ?8, working_hours_json = ?9, updated_at = ?10
+             WHERE id = ?11",
             params![
                 bot.name,
                 bot.icon,
@@ -2473,6 +2498,7 @@ impl SessionStore {
                 bot.working_dir.to_string_lossy().as_ref(),
                 bot.auto_compact_threshold as i64,
                 if bot.paused { 1 } else { 0 },
+                working_hours_json,
                 now,
                 bot.id,
             ],
@@ -2493,6 +2519,33 @@ impl SessionStore {
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Persists a bot's opt-in local working-hours schedule and returns the updated `BotMeta`.
+    pub fn set_bot_working_hours(
+        &self,
+        bot_id: &str,
+        schedule: &BotWorkingHours,
+    ) -> Result<BotMeta> {
+        let normalized = schedule.normalized();
+        if normalized.enabled {
+            normalized.validate().map_err(AgentError::Other)?;
+        }
+        let Some(mut bot) = self.get_bot(bot_id)? else {
+            return Err(AgentError::Storage(format!("bot not found: {bot_id}")));
+        };
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let json = Self::serialize_working_hours(&normalized);
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE bots SET working_hours_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![json, now_str, bot.id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        bot.working_hours = normalized;
+        bot.updated_at = now;
+        Ok(bot)
     }
 
     /// Atomically sets a bot's paused state and pauses/resumes its session schedules cleanly:
@@ -2685,6 +2738,7 @@ impl SessionStore {
             bot_dir,
             auto_compact_threshold,
             paused: false,
+            working_hours: BotWorkingHours::default(),
             created_at: now,
             updated_at: now,
         })
@@ -2852,6 +2906,7 @@ impl SessionStore {
             bot_dir,
             auto_compact_threshold,
             paused: false,
+            working_hours: BotWorkingHours::default(),
             created_at: now,
             updated_at: now,
         })
@@ -3285,7 +3340,7 @@ impl SessionStore {
             .prepare(
                 "SELECT b.id, b.space_id, b.session_id, b.name, b.icon, b.provider_id, b.model_id,
                         b.thinking_level, b.working_dir, b.bot_dir, b.auto_compact_threshold, b.paused,
-                        b.created_at, b.updated_at
+                        b.created_at, b.updated_at, b.working_hours_json
                  FROM bots b
                  WHERE b.paused = 0
                    AND EXISTS (
