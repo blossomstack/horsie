@@ -10,6 +10,12 @@ pub const WINDOW_TITLE_ENV: &str = "JARVIS_WINDOW_TITLE";
 /// Default main window title when neither `--window-title` nor `JARVIS_WINDOW_TITLE` is set.
 pub const DEFAULT_WINDOW_TITLE: &str = "Jarvis";
 
+/// Filename storing the running Jarvis instance PID inside `<data_dir>`.
+pub const PID_FILENAME: &str = "jarvis.pid";
+
+/// Filename used to signal an idle-aware graceful shutdown inside `<data_dir>`.
+pub const SHUTDOWN_REQUEST_FILENAME: &str = "jarvis.shutdown";
+
 static CONFIGURED_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// Resolved per-instance launch configuration (data directory + window title).
@@ -42,6 +48,100 @@ impl InstanceConfig {
 
     pub fn attachments_dir(&self) -> PathBuf {
         self.data_dir.join("attachments")
+    }
+
+    pub fn pid_path(&self) -> PathBuf {
+        pid_file_path(&self.data_dir)
+    }
+
+    pub fn shutdown_request_path(&self) -> PathBuf {
+        shutdown_request_path(&self.data_dir)
+    }
+}
+
+/// Returns `<data_dir>/jarvis.pid`.
+pub fn pid_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PID_FILENAME)
+}
+
+/// Returns `<data_dir>/jarvis.shutdown`.
+pub fn shutdown_request_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SHUTDOWN_REQUEST_FILENAME)
+}
+
+/// Writes `pid` to `<data_dir>/jarvis.pid`, creating `data_dir` if necessary.
+pub fn write_pid_file(data_dir: &Path, pid: u32) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = pid_file_path(data_dir);
+    std::fs::write(&path, format!("{pid}\n"))?;
+    Ok(path)
+}
+
+/// Reads the PID from `<data_dir>/jarvis.pid`, if present and valid.
+pub fn read_pid_file(data_dir: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(pid_file_path(data_dir)).ok()?;
+    raw.trim().parse::<u32>().ok()
+}
+
+/// Removes `<data_dir>/jarvis.pid` only if it currently contains `expected_pid`,
+/// preventing an exiting instance from clobbering a newly started instance's PID file.
+pub fn remove_pid_file(data_dir: &Path, expected_pid: u32) {
+    if read_pid_file(data_dir) == Some(expected_pid) {
+        let _ = std::fs::remove_file(pid_file_path(data_dir));
+    }
+}
+
+/// Returns `true` if `<data_dir>/jarvis.shutdown` exists and targets `current_pid`
+/// (either empty file or matching PID). Requests targeting a different PID are ignored.
+pub fn has_graceful_shutdown_request(data_dir: &Path, current_pid: u32) -> bool {
+    let path = shutdown_request_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed
+        .parse::<u32>()
+        .map(|target_pid| target_pid == current_pid)
+        .unwrap_or(false)
+}
+
+/// Removes `<data_dir>/jarvis.shutdown` if present.
+pub fn clear_graceful_shutdown_request(data_dir: &Path) {
+    let _ = std::fs::remove_file(shutdown_request_path(data_dir));
+}
+
+/// RAII guard that records the current process PID in `<data_dir>/jarvis.pid` on startup,
+/// clears any stale `<data_dir>/jarvis.shutdown` marker, and removes the PID file on drop.
+#[derive(Debug)]
+pub struct InstancePidGuard {
+    data_dir: PathBuf,
+    pid: u32,
+}
+
+impl InstancePidGuard {
+    pub fn acquire(data_dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let data_dir = data_dir.into();
+        let pid = std::process::id();
+        clear_graceful_shutdown_request(&data_dir);
+        write_pid_file(&data_dir, pid)?;
+        Ok(Self { data_dir, pid })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn pid_path(&self) -> PathBuf {
+        pid_file_path(&self.data_dir)
+    }
+}
+
+impl Drop for InstancePidGuard {
+    fn drop(&mut self) {
+        remove_pid_file(&self.data_dir, self.pid);
     }
 }
 
@@ -484,5 +584,81 @@ mod tests {
             cfg.attachments_dir(),
             PathBuf::from("/tmp/jarvis-isolated/attachments")
         );
+        assert_eq!(
+            cfg.pid_path(),
+            PathBuf::from("/tmp/jarvis-isolated/jarvis.pid")
+        );
+        assert_eq!(
+            cfg.shutdown_request_path(),
+            PathBuf::from("/tmp/jarvis-isolated/jarvis.shutdown")
+        );
+    }
+
+    #[test]
+    fn pid_file_write_read_and_guarded_remove() {
+        let dir = std::env::temp_dir().join(format!("jarvis-pid-test-{}", crate::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(read_pid_file(&dir), None);
+        let written = write_pid_file(&dir, 4242).unwrap();
+        assert_eq!(written, dir.join(PID_FILENAME));
+        assert_eq!(read_pid_file(&dir), Some(4242));
+
+        // Removing with a non-matching PID leaves the file intact
+        remove_pid_file(&dir, 9999);
+        assert_eq!(read_pid_file(&dir), Some(4242));
+
+        // Removing with the matching PID deletes the file
+        remove_pid_file(&dir, 4242);
+        assert_eq!(read_pid_file(&dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_pid_guard_clears_stale_shutdown_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("jarvis-guard-test-{}", crate::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(shutdown_request_path(&dir), "1111\n").unwrap();
+
+        {
+            let guard = InstancePidGuard::acquire(&dir).unwrap();
+            assert_eq!(guard.pid(), std::process::id());
+            assert_eq!(guard.pid_path(), dir.join(PID_FILENAME));
+            assert_eq!(read_pid_file(&dir), Some(std::process::id()));
+            assert!(!shutdown_request_path(&dir).exists());
+        }
+
+        // Dropped guard removes PID file
+        assert_eq!(read_pid_file(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn graceful_shutdown_request_matches_empty_or_current_pid_only() {
+        let dir = std::env::temp_dir().join(format!("jarvis-shutdown-test-{}", crate::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(!has_graceful_shutdown_request(&dir, 5000));
+
+        // Empty marker targets any running instance in this data_dir
+        std::fs::write(shutdown_request_path(&dir), "").unwrap();
+        assert!(has_graceful_shutdown_request(&dir, 5000));
+
+        // Matching PID triggers shutdown
+        std::fs::write(shutdown_request_path(&dir), "5000\n").unwrap();
+        assert!(has_graceful_shutdown_request(&dir, 5000));
+
+        // Non-matching PID is ignored (stale request for an older process)
+        assert!(!has_graceful_shutdown_request(&dir, 5001));
+
+        // Invalid content is ignored
+        std::fs::write(shutdown_request_path(&dir), "not-a-pid").unwrap();
+        assert!(!has_graceful_shutdown_request(&dir, 5000));
+
+        clear_graceful_shutdown_request(&dir);
+        assert!(!shutdown_request_path(&dir).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

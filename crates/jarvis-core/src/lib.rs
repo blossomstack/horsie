@@ -20,10 +20,12 @@ pub use error::{AgentError, Result};
 pub use event::AgentEvent;
 pub use extension::{Extension, ExtensionContext, ExtensionHost, Hook, HookAction};
 pub use paths::{
-    CliOverrides, DATA_DIR_ENV, DEFAULT_WINDOW_TITLE, InstanceConfig, WINDOW_TITLE_ENV, data_dir,
-    expand_and_normalize_path, parse_cli_overrides, resolve_data_dir, resolve_data_dir_with,
+    CliOverrides, DATA_DIR_ENV, DEFAULT_WINDOW_TITLE, InstanceConfig, InstancePidGuard,
+    PID_FILENAME, SHUTDOWN_REQUEST_FILENAME, WINDOW_TITLE_ENV, clear_graceful_shutdown_request,
+    data_dir, expand_and_normalize_path, has_graceful_shutdown_request, parse_cli_overrides,
+    pid_file_path, read_pid_file, remove_pid_file, resolve_data_dir, resolve_data_dir_with,
     resolve_instance_config, resolve_instance_config_with, resolve_window_title,
-    resolve_window_title_with, set_data_dir,
+    resolve_window_title_with, set_data_dir, shutdown_request_path, write_pid_file,
 };
 pub use policy::{
     COMPUTER_CONTROL_TOOL_NAME, RuleOutcome, SpacePolicyContext, evaluate_deterministic,

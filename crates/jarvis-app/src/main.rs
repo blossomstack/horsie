@@ -94,6 +94,24 @@ fn main() {
     );
 
     let store = SessionStore::open(&data_dir).expect("failed to initialize session store");
+    let _pid_guard = match jarvis_core::InstancePidGuard::acquire(&data_dir) {
+        Ok(guard) => {
+            tracing::debug!(
+                pid = guard.pid(),
+                pid_file = %guard.pid_path().display(),
+                "recorded Jarvis instance PID file"
+            );
+            Some(guard)
+        }
+        Err(err) => {
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                error = %err,
+                "failed to write Jarvis instance PID file"
+            );
+            None
+        }
+    };
     let app_settings = AppSettings::load(&data_dir);
     let _ = store.purge_expired_archived_sessions(app_settings.archive_retention_days);
     let initial_theme = app_settings.theme.clone();

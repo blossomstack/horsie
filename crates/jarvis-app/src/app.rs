@@ -1086,6 +1086,7 @@ impl JarvisApp {
 
     pub fn register_menus(cx: &mut App) {
         cx.on_action(|_: &QuitApp, cx| {
+            jarvis_core::remove_pid_file(&jarvis_core::data_dir(), std::process::id());
             mark_allow_quit();
             cx.quit();
         });
@@ -1920,6 +1921,7 @@ impl JarvisApp {
                         show_main_windows();
                     }
                     TrayCommand::Quit => {
+                        jarvis_core::remove_pid_file(&app.data_dir, std::process::id());
                         mark_allow_quit();
                         cx.quit();
                     }
@@ -1928,19 +1930,28 @@ impl JarvisApp {
         })
         .detach();
 
-        // Background scheduler & bot inbox digest loop:
+        // Background scheduler, bot inbox digest, and graceful shutdown loop:
         // polls due one-shot, interval, and cron wake-ups every second,
+        // checks `<data_dir>/jarvis.shutdown` every second,
         // and checks due bot inbox digests every 5 seconds.
         let sched_store = store.clone();
+        let shutdown_data_dir = data_dir.clone();
         let (sched_tx, mut sched_rx) = futures_mpsc::unbounded::<ScheduledTask>();
         let (inbox_tx, mut inbox_rx) = futures_mpsc::unbounded::<BotInboxWakeup>();
+        let (shutdown_tx, mut shutdown_rx) = futures_mpsc::unbounded::<()>();
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut tick_count: u64 = 0;
+            let current_pid = std::process::id();
             loop {
                 ticker.tick().await;
                 tick_count = tick_count.wrapping_add(1);
+                if jarvis_core::has_graceful_shutdown_request(&shutdown_data_dir, current_pid)
+                    && shutdown_tx.unbounded_send(()).is_err()
+                {
+                    return;
+                }
                 let now = chrono::Utc::now();
                 if let Ok(due) = sched_store.claim_due_schedules(now) {
                     for task in due {
@@ -1958,6 +1969,33 @@ impl JarvisApp {
                 }
             }
         });
+        cx.spawn_in(window, async move |this, cx| {
+            while shutdown_rx.next().await.is_some() {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    let running_count = app
+                        .session_runs
+                        .values()
+                        .filter(|r| r.is_running)
+                        .count();
+                    if running_count == 0 {
+                        tracing::info!(
+                            data_dir = %app.data_dir.display(),
+                            "graceful shutdown requested and no active turns running; exiting"
+                        );
+                        jarvis_core::clear_graceful_shutdown_request(&app.data_dir);
+                        jarvis_core::remove_pid_file(&app.data_dir, std::process::id());
+                        mark_allow_quit();
+                        cx.quit();
+                    } else {
+                        tracing::debug!(
+                            running_count,
+                            "graceful shutdown requested; waiting for active turns to finish"
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             while let Some(task) = sched_rx.next().await {
                 let _ = this.update_in(cx, |app, _window, cx| {

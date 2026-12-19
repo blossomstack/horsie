@@ -49,5 +49,26 @@ To use a real model, set `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_
 
 ```bash
 cd jarvis
-cargo test
+cargo test --workspace
 ```
+
+## Self-Development & Verification
+
+Jarvis includes helper scripts for isolated UI testing and graceful self-restart:
+
+```bash
+# 1. Run all tests
+cargo test --workspace
+
+# 2. Build and launch an isolated test instance (leaves ~/.jarvis untouched)
+scripts/test-instance.sh start --build
+
+# 3. Verify visually / interactively (e.g. via computer_control), then tear down
+scripts/test-instance.sh stop --clean
+
+# 4. Preview or execute a graceful self-restart of your live Jarvis instance
+scripts/restart-jarvis.sh --dry-run
+scripts/restart-jarvis.sh
+```
+
+See [docs/self-development.md](docs/self-development.md) for the complete workflow.
