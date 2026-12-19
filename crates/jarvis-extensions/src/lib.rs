@@ -45,7 +45,8 @@ pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
 pub use session_store::{
     BOT_MEMORY_INDEX_FILENAME, BUILTIN_JARVIS_BOT_ID, BUILTIN_JARVIS_SESSION_ID, DEFAULT_SPACE_ID,
     ROOT_SPACE_ID, SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension,
-    ensure_custom_plugins_dir, is_space_bot, space_bot_id, space_bot_session_id,
+    ensure_custom_plugins_dir, extract_issue_numbers, is_space_bot, space_bot_id,
+    space_bot_session_id,
 };
 pub use skills::{
     DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,

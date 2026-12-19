@@ -110,6 +110,9 @@ fn main() {
             ) {
                 tracing::warn!(error = %err, "failed to backfill baseline metrics");
             }
+            if let Err(err) = backfill_store.backfill_issue_session_links() {
+                tracing::warn!(error = %err, "failed to backfill issue session links");
+            }
         });
     }
     let _pid_guard = match jarvis_core::InstancePidGuard::acquire(&data_dir) {

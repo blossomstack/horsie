@@ -54,7 +54,7 @@ pub use tool::{Tool, ToolContext, ToolDefinition, ToolRegistry, ToolRisk};
 pub use types::{
     ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta, BotWorkingHours,
     ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, InboxMessage, InboxSeverity,
-    IssueComment, IssueMeta, IssueStatus, Message, MessageId, PermissionMode,
+    IssueComment, IssueMeta, IssueSessionLink, IssueStatus, Message, MessageId, PermissionMode,
     PolicyDecisionSource, PolicyVerdict, ProjectMeta, QuestionAnswer, QuestionOption,
     QuestionRequest, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta, StopReason,
     ThinkingLevel, ToolCall, ToolCallId, ToolResult, Usage, WorkingHoursTransition,

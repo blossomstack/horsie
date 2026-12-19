@@ -3,12 +3,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use jarvis_core::{
     ActivityEvent, ActivityKind, AgentError, AgentEvent, BotInboxSettings, BotMeta,
-    BotWorkingHours, ContentBlock,
-    Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity, IssueComment, IssueMeta,
-    IssueStatus, Message, MetricsStore, ProjectMeta, Result, Role, SessionEntry, SessionId,
-    SessionMeta, SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel, new_id,
+    BotWorkingHours, ContentBlock, Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity,
+    IssueComment, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, JarvisLink, Message,
+    MetricsStore, ProjectMeta, Result, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta,
+    SpacePolicyContext, StopReason, ThinkingLevel, new_id,
 };
 use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -164,6 +165,20 @@ impl SessionStore {
             );
             CREATE INDEX IF NOT EXISTS idx_issue_comments_issue_created
                 ON issue_comments(issue_id, created_at ASC);
+            CREATE TABLE IF NOT EXISTS issue_session_links (
+                id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                message_id TEXT NOT NULL DEFAULT '',
+                source_kind TEXT NOT NULL,
+                snippet TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(issue_id, session_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_issue_session_links_issue_created
+                ON issue_session_links(issue_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_issue_session_links_session
+                ON issue_session_links(session_id);
             CREATE TABLE IF NOT EXISTS schedules (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -1183,6 +1198,16 @@ impl SessionStore {
             cycle_time_secs: None,
         });
 
+        let _ = self.link_extracted_issues_for_text(
+            &meta.id,
+            &meta.space_id,
+            &meta.title,
+            None,
+            "title",
+            None,
+            meta.created_at,
+        );
+
         Ok(meta)
     }
 
@@ -1521,12 +1546,42 @@ impl SessionStore {
             meta.title.clone()
         };
 
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE sessions SET title = ?1, updated_at = ?2, message_count = ?3 WHERE id = ?4",
-            params![new_title, now.to_rfc3339(), new_count as i64, session_id],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "UPDATE sessions SET title = ?1, updated_at = ?2, message_count = ?3 WHERE id = ?4",
+                params![new_title, now.to_rfc3339(), new_count as i64, session_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+
+        if new_title != meta.title {
+            let _ = self.link_extracted_issues_for_text(
+                session_id,
+                &meta.space_id,
+                &new_title,
+                None,
+                "title",
+                None,
+                now,
+            );
+        }
+
+        if matches!(message.role, Role::User | Role::Assistant) {
+            let text = message.plain_text();
+            if !text.trim().is_empty() {
+                let snippet = extract_mention_snippet(&text, 120);
+                let _ = self.link_extracted_issues_for_text(
+                    session_id,
+                    &meta.space_id,
+                    &text,
+                    Some(&message.id),
+                    "message",
+                    snippet.as_deref(),
+                    message.created_at,
+                );
+            }
+        }
 
         Ok(())
     }
@@ -1724,6 +1779,15 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(e.to_string()))?;
 
         drop(conn);
+        let _ = self.link_extracted_issues_for_text(
+            session_id,
+            &meta.space_id,
+            trimmed,
+            None,
+            "title",
+            None,
+            now,
+        );
         self.append_entry(
             &meta.jsonl_path,
             &SessionEntry::MetaUpdated {
@@ -1871,6 +1935,11 @@ impl SessionStore {
             .map_err(|e| AgentError::Storage(e.to_string()))?;
             conn.execute(
                 "DELETE FROM schedules WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM issue_session_links WHERE session_id = ?1",
                 params![session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -4090,6 +4159,11 @@ impl SessionStore {
             params![issue_id],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM issue_session_links WHERE issue_id = ?1",
+            params![issue_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM issues WHERE id = ?1", params![issue_id])
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         if let Some((space_id, status_str)) = existing {
@@ -4200,6 +4274,451 @@ impl SessionStore {
         Ok(out)
     }
 
+    // ---- Issue <-> Session / Message Auto-Links ----
+
+    fn link_extracted_issues_for_text(
+        &self,
+        session_id: &str,
+        _space_id: &str,
+        text: &str,
+        message_id: Option<&str>,
+        source_kind: &str,
+        snippet: Option<&str>,
+        created_at: DateTime<Utc>,
+    ) -> Result<usize> {
+        if !might_contain_issue_ref(text) {
+            return Ok(0);
+        }
+
+        let spaces: Vec<(String, String)> = {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            let mut stmt = conn
+                .prepare("SELECT id, name FROM spaces WHERE id != ?1")
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![ROOT_SPACE_ID], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            rows.flatten().collect()
+        };
+
+        let mut matched_targets: Vec<(String, i64)> = Vec::new();
+        for (target_space_id, target_space_name) in &spaces {
+            let mut numbers = extract_issue_numbers(text, target_space_name);
+            if !target_space_id.is_empty()
+                && !target_space_id.eq_ignore_ascii_case(target_space_name)
+            {
+                for num in extract_issue_numbers(text, target_space_id) {
+                    if !numbers.contains(&num) {
+                        numbers.push(num);
+                    }
+                }
+            }
+            for num in numbers {
+                matched_targets.push((target_space_id.clone(), num));
+            }
+        }
+        if matched_targets.is_empty() {
+            return Ok(0);
+        }
+
+        let msg_id_key = message_id.unwrap_or("");
+        let created_s = created_at.to_rfc3339();
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut inserted = 0usize;
+        for (target_space_id, number) in matched_targets {
+            let issue_id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM issues WHERE space_id = ?1 AND number = ?2",
+                    params![target_space_id, number],
+                    |row| row.get(0),
+                )
+                .ok();
+            let Some(issue_id) = issue_id else {
+                continue;
+            };
+            let changed = conn
+                .execute(
+                    "INSERT OR IGNORE INTO issue_session_links
+                     (id, issue_id, session_id, message_id, source_kind, snippet, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        new_id(),
+                        issue_id,
+                        session_id,
+                        msg_id_key,
+                        source_kind,
+                        snippet,
+                        created_s,
+                    ],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            inserted += changed;
+        }
+        Ok(inserted)
+    }
+
+    /// Returns `(space_name, issue_numbers)` for all non-root spaces that have at least one issue.
+    pub fn list_all_space_issue_numbers(&self) -> Result<Vec<(String, HashSet<i64>)>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.name, i.number
+                 FROM issues i
+                 INNER JOIN spaces s ON s.id = i.space_id
+                 WHERE s.id != ?1",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![ROOT_SPACE_ID], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut by_space: HashMap<String, HashSet<i64>> = HashMap::new();
+        for r in rows.flatten() {
+            by_space.entry(r.0).or_default().insert(r.1);
+        }
+        let mut out: Vec<(String, HashSet<i64>)> = by_space.into_iter().collect();
+        // Longest space names first so overlapping prefixes (e.g. "My Space" vs "My") match cleanly.
+        out.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
+    }
+
+    pub fn link_issue_to_session(
+        &self,
+        issue_id: &str,
+        session_id: &str,
+        message_id: Option<&str>,
+        source_kind: &str,
+        snippet: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let msg_id_key = message_id.unwrap_or("");
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let issue_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM issues WHERE id = ?1)",
+                params![issue_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        let session_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        if !issue_exists || !session_exists {
+            return Ok(false);
+        }
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO issue_session_links
+                 (id, issue_id, session_id, message_id, source_kind, snippet, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    new_id(),
+                    issue_id,
+                    session_id,
+                    msg_id_key,
+                    source_kind,
+                    snippet,
+                    now.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_issue_session_links(&self, issue_id: &str) -> Result<Vec<IssueSessionLink>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT l.id,
+                        l.issue_id,
+                        l.session_id,
+                        CASE WHEN EXISTS(SELECT 1 FROM bots b WHERE b.session_id = s.id) THEN 1 ELSE 0 END AS is_bot,
+                        s.title,
+                        CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END AS session_archived,
+                        l.message_id,
+                        l.source_kind,
+                        l.snippet,
+                        l.created_at
+                 FROM issue_session_links l
+                 INNER JOIN sessions s ON s.id = l.session_id
+                 WHERE l.issue_id = ?1
+                 ORDER BY l.created_at DESC, l.rowid DESC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![issue_id], |row| {
+                let is_bot_i: i64 = row.get(3)?;
+                let archived_i: i64 = row.get(5)?;
+                let raw_msg_id: String = row.get(6)?;
+                let created_s: String = row.get(9)?;
+                let created_at = DateTime::parse_from_rfc3339(&created_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(IssueSessionLink {
+                    id: row.get(0)?,
+                    issue_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    is_bot: is_bot_i != 0,
+                    session_title: row.get(4)?,
+                    session_archived: archived_i != 0,
+                    message_id: if raw_msg_id.is_empty() {
+                        None
+                    } else {
+                        Some(raw_msg_id)
+                    },
+                    source_kind: row.get(7)?,
+                    snippet: row.get(8)?,
+                    created_at,
+                })
+            })
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Idempotent backfill that scans existing sessions' titles and JSONL messages
+    /// and inserts any missing `issue_session_links` using `INSERT OR IGNORE`.
+    /// Uses short, chunked transactions so `jarvis.db` is never held locked during I/O.
+    pub fn backfill_issue_session_links(&self) -> Result<usize> {
+        let (space_names, space_issues, sessions) = {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+
+            let mut space_names: HashMap<String, String> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT id, name FROM spaces WHERE id != ?1")
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![ROOT_SPACE_ID], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                for r in rows.flatten() {
+                    space_names.insert(r.0, r.1);
+                }
+            }
+
+            let mut space_issues: HashMap<String, HashMap<i64, String>> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT id, space_id, number FROM issues")
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                for r in rows.flatten() {
+                    if space_names.contains_key(&r.1) {
+                        space_issues.entry(r.1).or_default().insert(r.2, r.0);
+                    }
+                }
+            }
+
+            if space_issues.is_empty() {
+                return Ok(0);
+            }
+
+            let mut sessions: Vec<(String, String, String, PathBuf, String)> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT id, space_id, title, jsonl_path, created_at FROM sessions")
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            PathBuf::from(row.get::<_, String>(3)?),
+                            row.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                for r in rows.flatten() {
+                    sessions.push(r);
+                }
+            }
+
+            (space_names, space_issues, sessions)
+        };
+
+        // Precompute `(space_id, space_name)` pairs that have issues for cross-space matching.
+        let active_target_spaces: Vec<(String, String)> = space_issues
+            .keys()
+            .filter_map(|sid| space_names.get(sid).map(|name| (sid.clone(), name.clone())))
+            .collect();
+
+        struct PendingLink {
+            issue_id: String,
+            session_id: String,
+            message_id: String,
+            source_kind: &'static str,
+            snippet: Option<String>,
+            created_at: String,
+        }
+
+        let mut total_inserted = 0usize;
+        let mut batch: Vec<PendingLink> = Vec::new();
+
+        let flush_batch = |batch: &mut Vec<PendingLink>| -> Result<usize> {
+            if batch.is_empty() {
+                return Ok(0);
+            }
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = conn
+                .transaction()
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut inserted = 0usize;
+            for item in batch.drain(..) {
+                let changed = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO issue_session_links
+                         (id, issue_id, session_id, message_id, source_kind, snippet, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            new_id(),
+                            item.issue_id,
+                            item.session_id,
+                            item.message_id,
+                            item.source_kind,
+                            item.snippet,
+                            item.created_at,
+                        ],
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                inserted += changed;
+            }
+            tx.commit()
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            Ok(inserted)
+        };
+
+        for (session_id, space_id, title, jsonl_path, session_created_at) in sessions {
+            let own_issue_map = space_issues.get(&space_id);
+
+            let collect_for_text = |text: &str,
+                                    msg_id: &str,
+                                    source_kind: &'static str,
+                                    snippet: Option<String>,
+                                    created_at: String,
+                                    batch: &mut Vec<PendingLink>| {
+                if !might_contain_issue_ref(text) {
+                    return;
+                }
+                let mut seen_issue_ids: HashSet<String> = HashSet::new();
+
+                // Match explicit `<SpaceName>#N` and `jarvis://issue/<SpaceName>/N` across all non-root spaces.
+                for (target_space_id, target_space_name) in &active_target_spaces {
+                    let Some(target_issue_map) = space_issues.get(target_space_id) else {
+                        continue;
+                    };
+                    let mut numbers = extract_issue_numbers(text, target_space_name);
+                    if !target_space_id.is_empty()
+                        && !target_space_id.eq_ignore_ascii_case(target_space_name)
+                    {
+                        for num in extract_issue_numbers(text, target_space_id) {
+                            if !numbers.contains(&num) {
+                                numbers.push(num);
+                            }
+                        }
+                    }
+                    for num in numbers {
+                        if let Some(issue_id) = target_issue_map.get(&num) {
+                            if seen_issue_ids.insert(issue_id.clone()) {
+                                batch.push(PendingLink {
+                                    issue_id: issue_id.clone(),
+                                    session_id: session_id.clone(),
+                                    message_id: msg_id.to_string(),
+                                    source_kind,
+                                    snippet: snippet.clone(),
+                                    created_at: created_at.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // During historical backfill of session titles ONLY, also recognize trailing `(#N)`
+                // (e.g. `Fix login bug (#41)`) scoped strictly to the session's OWN space.
+                if source_kind == "title" {
+                    if let (Some(issue_map), Some(num)) = (
+                        own_issue_map,
+                        extract_historical_trailing_paren_issue_number(text),
+                    ) {
+                        if let Some(issue_id) = issue_map.get(&num) {
+                            if seen_issue_ids.insert(issue_id.clone()) {
+                                batch.push(PendingLink {
+                                    issue_id: issue_id.clone(),
+                                    session_id: session_id.clone(),
+                                    message_id: msg_id.to_string(),
+                                    source_kind,
+                                    snippet: snippet.clone(),
+                                    created_at: created_at.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            };
+
+            collect_for_text(&title, "", "title", None, session_created_at, &mut batch);
+
+            if jsonl_path.exists() {
+                if let Ok(file) = File::open(&jsonl_path) {
+                    let reader = BufReader::new(file);
+                    for line in reader.lines().map_while(|l| l.ok()) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(SessionEntry::Message { message }) =
+                            serde_json::from_str::<SessionEntry>(trimmed)
+                        {
+                            if matches!(message.role, Role::User | Role::Assistant) {
+                                let text = message.plain_text();
+                                if !text.trim().is_empty() && might_contain_issue_ref(&text) {
+                                    let snippet = extract_mention_snippet(&text, 120);
+                                    collect_for_text(
+                                        &text,
+                                        &message.id,
+                                        "message",
+                                        snippet,
+                                        message.created_at.to_rfc3339(),
+                                        &mut batch,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if batch.len() >= 64 {
+                total_inserted += flush_batch(&mut batch)?;
+            }
+        }
+
+        total_inserted += flush_batch(&mut batch)?;
+        Ok(total_inserted)
+    }
+
     fn append_entry(&self, jsonl_path: &Path, entry: &SessionEntry) -> Result<()> {
         if let Some(parent) = jsonl_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -4212,6 +4731,181 @@ impl SessionStore {
         writeln!(file, "{line}")?;
         Ok(())
     }
+}
+
+fn might_contain_issue_ref(text: &str) -> bool {
+    text.contains('#')
+        || text.len() >= 15
+            && text
+                .as_bytes()
+                .windows(15)
+                .any(|w| w.eq_ignore_ascii_case(b"jarvis://issue/"))
+}
+
+/// Extracts deduplicated Kanban issue numbers (in appearance order) from `text`
+/// for a given `space_name`.
+///
+/// Recognizes ONLY unambiguous Jarvis references (bare `#N` is intentionally ignored
+/// so GitHub PR/issue references like `PR #42` or `Closes #18` never collide):
+/// - `<space_name>#N` (case-insensitive, with clean word boundaries before `<space_name>` and after `N`).
+/// - `jarvis://issue/<space_name>/N` (case-insensitive, URL-decoded space segment).
+pub fn extract_issue_numbers(text: &str, space_name: &str) -> Vec<i64> {
+    let space_trimmed = space_name.trim();
+    if space_trimmed.is_empty() || !might_contain_issue_ref(text) {
+        return Vec::new();
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_num = |num: i64| {
+        if num > 0 && seen.insert(num) {
+            out.push(num);
+        }
+    };
+
+    let mut i = 0usize;
+    while i < len {
+        // 1. Check `jarvis://issue/...` deep links (case-insensitive).
+        if i + 15 <= len && bytes[i..i + 15].eq_ignore_ascii_case(b"jarvis://issue/") {
+            let start = i;
+            let mut end = i + 15;
+            while end < len {
+                let b = bytes[end];
+                if b.is_ascii_whitespace()
+                    || matches!(
+                        b,
+                        b')' | b']' | b'}' | b'>' | b'"' | b'\'' | b',' | b';' | b'`'
+                    )
+                {
+                    break;
+                }
+                end += 1;
+            }
+            let candidate =
+                text[start..end].trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
+            if let Ok(JarvisLink::Issue(IssueRef::SpaceNumber { space, number })) =
+                JarvisLink::parse(candidate)
+            {
+                if space.eq_ignore_ascii_case(space_trimmed) {
+                    push_num(number);
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        // 2. Check `<space_name>#N` (case-insensitive, clean word boundaries).
+        if text.is_char_boundary(i) {
+            let prev_ok = i == 0
+                || text[..i]
+                    .chars()
+                    .next_back()
+                    .map(|c| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(true);
+            if prev_ok {
+                let rem = &text[i..];
+                let space_byte_len = space_trimmed.len();
+                if rem.len() > space_byte_len
+                    && rem.is_char_boundary(space_byte_len)
+                    && rem[..space_byte_len].eq_ignore_ascii_case(space_trimmed)
+                    && bytes[i + space_byte_len] == b'#'
+                {
+                    let digit_start = i + space_byte_len + 1;
+                    if digit_start < len && matches!(bytes[digit_start], b'1'..=b'9') {
+                        let mut digit_end = digit_start;
+                        while digit_end < len && bytes[digit_end].is_ascii_digit() {
+                            digit_end += 1;
+                        }
+                        let next_ok = digit_end == len
+                            || text[digit_end..]
+                                .chars()
+                                .next()
+                                .map(|c| !c.is_alphanumeric() && c != '_')
+                                .unwrap_or(true);
+                        if next_ok && (digit_end - digit_start) <= 9 {
+                            if let Ok(num) = text[digit_start..digit_end].parse::<i64>() {
+                                push_num(num);
+                                i = digit_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Advance by one UTF-8 character.
+        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+
+    out
+}
+
+/// Historical-backfill-only helper for pre-#49 session titles ending in `(#N)`
+/// (e.g. `"Implement feature (#41)"`). Only matches a clean trailing `(#<digits>)`
+/// with 1..=5 digits starting with `1..=9`.
+fn extract_historical_trailing_paren_issue_number(title: &str) -> Option<i64> {
+    let trimmed = title.trim_end();
+    let without_close = trimmed.strip_suffix(')')?;
+    let open_idx = without_close.rfind("(#")?;
+    // Require start-of-string or whitespace before `(#` so things like `foo(#1)` don't match.
+    if open_idx > 0 {
+        let prev = without_close[..open_idx].chars().next_back()?;
+        if !prev.is_whitespace() {
+            return None;
+        }
+    }
+    let digits = &without_close[open_idx + 2..];
+    if digits.is_empty()
+        || digits.len() > 5
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || digits.starts_with('0')
+    {
+        return None;
+    }
+    digits.parse::<i64>().ok().filter(|&n| n > 0)
+}
+
+fn extract_mention_snippet(text: &str, max_chars: usize) -> Option<String> {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() <= max_chars {
+        return Some(normalized);
+    }
+
+    // Center the snippet around the first `#` or `jarvis://issue/` mention.
+    let anchor_byte = normalized
+        .find('#')
+        .or_else(|| {
+            normalized
+                .as_bytes()
+                .windows(15)
+                .position(|w| w.eq_ignore_ascii_case(b"jarvis://issue/"))
+        })
+        .unwrap_or(0);
+    let anchor_char = normalized[..anchor_byte].chars().count();
+
+    let lead = max_chars / 3;
+    let start = anchor_char.saturating_sub(lead);
+    let end = (start + max_chars).min(chars.len());
+    let start = end.saturating_sub(max_chars);
+
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    for &c in &chars[start..end] {
+        out.push(c);
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    Some(out)
 }
 
 fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -5071,6 +5765,274 @@ mod tests {
         assert!(store.list_issue_comments(&issue.id).unwrap().is_empty());
         assert_eq!(store.list_issue_comments(&other.id).unwrap().len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_issue_numbers_only_matches_unambiguous_jarvis_refs() {
+        // Space-qualified `<SpaceName>#N` (case-insensitive) and `jarvis://issue/<SpaceName>/N`.
+        assert_eq!(
+            extract_issue_numbers(
+                "Working on Jarvis#49, jarvis#7, and jarvis://issue/Jarvis/49 plus jarvis://issue/Jarvis/12.",
+                "Jarvis"
+            ),
+            vec![49, 7, 12]
+        );
+
+        // Space names with spaces (both raw and URL-encoded in jarvis://).
+        assert_eq!(
+            extract_issue_numbers(
+                "See My Space#3 and jarvis://issue/My%20Space/8",
+                "My Space"
+            ),
+            vec![3, 8]
+        );
+
+        // Bare `#N`, GitHub PR/issue refs, hex colors, URL anchors, non-digits, and other spaces MUST NOT match.
+        assert!(extract_issue_numbers(
+            "PR #49, Closes #18, bare #1, color #123456, #fff, https://example.com/page#12, OtherSpace#49, MyJarvis#49, Jarvis#49abc, Jarvis#0, jarvis://issue/OtherSpace/49",
+            "Jarvis"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn issue_session_links_autolink_dedupe_isolate_cascade_and_backfill() {
+        let dir = std::env::temp_dir().join(format!("jarvis-issue-links-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+
+        let space_a = store.create_space("Jarvis").unwrap();
+        let space_b = store.create_space("Other").unwrap();
+
+        let issue_a1 = store
+            .create_issue(&space_a.id, "Auth bug", "", IssueStatus::Todo, None)
+            .unwrap();
+        let issue_a2 = store
+            .create_issue(&space_a.id, "Deep jump", "", IssueStatus::Todo, None)
+            .unwrap();
+        let issue_b1 = store
+            .create_issue(&space_b.id, "Other space #1", "", IssueStatus::Todo, None)
+            .unwrap();
+
+        // 1. Session creation with `<SpaceName>#N` in title creates a title-level link.
+        let sess1 = store
+            .create_session_in_space(
+                &space_a.id,
+                None,
+                Some("Fix auth (Jarvis#1)".to_string()),
+                "demo",
+                "demo-v1",
+                dir.clone(),
+            )
+            .unwrap();
+        let links_a1 = store.list_issue_session_links(&issue_a1.id).unwrap();
+        assert_eq!(links_a1.len(), 1);
+        assert_eq!(links_a1[0].session_id, sess1.id);
+        assert_eq!(links_a1[0].message_id, None);
+        assert_eq!(links_a1[0].source_kind, "title");
+        assert!(!links_a1[0].is_bot);
+        assert!(!links_a1[0].session_archived);
+
+        // 2. Bare `#2` in title/message MUST NOT create a link; non-existent `Jarvis#999` MUST NOT.
+        let bare_msg = Message::user_text("PR #2 and Closes #1 and Jarvis#999");
+        store.append_message(&sess1.id, &bare_msg).unwrap();
+        assert!(store.list_issue_session_links(&issue_a2.id).unwrap().is_empty());
+        assert_eq!(store.list_issue_session_links(&issue_a1.id).unwrap().len(), 1);
+
+        // 3. `update_session_title` links newly referenced issue and deduplicates existing title link.
+        store
+            .update_session_title(&sess1.id, "Fix Jarvis#1 and Jarvis#2")
+            .unwrap();
+        assert_eq!(store.list_issue_session_links(&issue_a1.id).unwrap().len(), 1);
+        let links_a2 = store.list_issue_session_links(&issue_a2.id).unwrap();
+        assert_eq!(links_a2.len(), 1);
+        assert_eq!(links_a2[0].source_kind, "title");
+
+        // 4. `append_message` with `Jarvis#2` and `jarvis://issue/Jarvis/2` creates 1 deduplicated message link.
+        let msg = Message::user_text("Investigating Jarvis#2 via jarvis://issue/Jarvis/2 right now.");
+        store.append_message(&sess1.id, &msg).unwrap();
+        let links_a2 = store.list_issue_session_links(&issue_a2.id).unwrap();
+        assert_eq!(links_a2.len(), 2);
+        let msg_link = links_a2.iter().find(|l| l.message_id.is_some()).unwrap();
+        assert_eq!(msg_link.message_id.as_deref(), Some(msg.id.as_str()));
+        assert_eq!(msg_link.source_kind, "message");
+        assert!(msg_link
+            .snippet
+            .as_deref()
+            .unwrap_or("")
+            .contains("Jarvis#2"));
+
+        // 5. Cross-space linking: explicit `<SpaceName>#N` in Space B cleanly links to Space A's issue,
+        //    and explicit `link_issue_to_session` across spaces succeeds!
+        let sess_b = store
+            .create_session_in_space(
+                &space_b.id,
+                None,
+                Some("Mentions Jarvis#1".to_string()),
+                "demo",
+                "demo-v1",
+                dir.clone(),
+            )
+            .unwrap();
+        assert!(store.list_issue_session_links(&issue_b1.id).unwrap().is_empty());
+        assert_eq!(store.list_issue_session_links(&issue_a1.id).unwrap().len(), 2);
+        assert!(
+            store
+                .list_issue_session_links(&issue_a1.id)
+                .unwrap()
+                .iter()
+                .any(|l| l.session_id == sess_b.id && l.source_kind == "title")
+        );
+
+        // Cross-space explicit link via `link_issue_to_session` is allowed.
+        assert!(store
+            .link_issue_to_session(
+                &issue_a2.id,
+                &sess_b.id,
+                None,
+                "send_to_bot",
+                Some("Cross-space")
+            )
+            .unwrap());
+        assert!(
+            store
+                .list_issue_session_links(&issue_a2.id)
+                .unwrap()
+                .iter()
+                .any(|l| l.session_id == sess_b.id)
+        );
+
+        // 6. Explicit `link_issue_to_session` (e.g. Send to Space Bot) + `is_bot` flag.
+        let bot = store
+            .create_bot(
+                &space_a.id,
+                "Space Manager",
+                "🤖",
+                "Manage space",
+                "demo",
+                "demo-v1",
+                ThinkingLevel::Off,
+                dir.clone(),
+            )
+            .unwrap();
+        assert!(store
+            .link_issue_to_session(&issue_a2.id, &bot.session_id, None, "send_to_bot", Some("Deep jump"))
+            .unwrap());
+        // Duplicate returns false.
+        assert!(!store
+            .link_issue_to_session(&issue_a2.id, &bot.session_id, None, "send_to_bot", Some("Deep jump"))
+            .unwrap());
+        let links_a2 = store.list_issue_session_links(&issue_a2.id).unwrap();
+        let bot_link = links_a2.iter().find(|l| l.session_id == bot.session_id).unwrap();
+        assert!(bot_link.is_bot);
+        assert_eq!(bot_link.source_kind, "send_to_bot");
+
+        // 7. Archiving session reflects live `session_archived == true`.
+        store.archive_session(&sess1.id).unwrap();
+        let links_a1 = store.list_issue_session_links(&issue_a1.id).unwrap();
+        assert!(
+            links_a1
+                .iter()
+                .find(|l| l.session_id == sess1.id)
+                .unwrap()
+                .session_archived
+        );
+
+        // 8. Backfill is idempotent, restores missing links from titles + JSONL,
+        //    and also links pre-#49 historical session titles ending in `(#N)` when `N` exists.
+        let legacy_sess = store
+            .create_session_in_space(
+                &space_a.id,
+                None,
+                Some("Legacy auth fix (#1)".to_string()),
+                "demo",
+                "demo-v1",
+                dir.clone(),
+            )
+            .unwrap();
+        let legacy_nonexistent = store
+            .create_session_in_space(
+                &space_a.id,
+                None,
+                Some("Legacy nonexistent (#999)".to_string()),
+                "demo",
+                "demo-v1",
+                dir.clone(),
+            )
+            .unwrap();
+        // Live create_session_in_space must NOT link bare `(#1)`.
+        assert!(
+            !store
+                .list_issue_session_links(&issue_a1.id)
+                .unwrap()
+                .iter()
+                .any(|l| l.session_id == legacy_sess.id)
+        );
+        {
+            let conn = store.db.lock().unwrap();
+            conn.execute("DELETE FROM issue_session_links", []).unwrap();
+        }
+        assert!(store.list_issue_session_links(&issue_a2.id).unwrap().is_empty());
+        let inserted_first = store.backfill_issue_session_links().unwrap();
+        assert_eq!(inserted_first, 5); // sess1 title->a1, sess1 title->a2, sess1 msg->a2, sess_b title->a1, legacy_sess title->a1
+        let inserted_second = store.backfill_issue_session_links().unwrap();
+        assert_eq!(inserted_second, 0);
+        assert!(
+            store
+                .list_issue_session_links(&issue_a1.id)
+                .unwrap()
+                .iter()
+                .any(|l| l.session_id == sess_b.id && l.source_kind == "title")
+        );
+        assert!(
+            store
+                .list_issue_session_links(&issue_a1.id)
+                .unwrap()
+                .iter()
+                .any(|l| l.session_id == legacy_sess.id && l.source_kind == "title")
+        );
+        assert!(
+            !store
+                .list_issue_session_links(&issue_a1.id)
+                .unwrap()
+                .iter()
+                .any(|l| l.session_id == legacy_nonexistent.id)
+        );
+        // Trailing `(#1)` in Space B links ONLY to Space B's `#1`, NOT Space A's `#1`.
+        let legacy_b = store
+            .create_session_in_space(
+                &space_b.id,
+                None,
+                Some("Legacy Space B task (#1)".to_string()),
+                "demo",
+                "demo-v1",
+                dir.clone(),
+            )
+            .unwrap();
+        assert_eq!(store.backfill_issue_session_links().unwrap(), 1);
+        assert!(
+            store
+                .list_issue_session_links(&issue_b1.id)
+                .unwrap()
+                .iter()
+                .any(|l| l.session_id == legacy_b.id)
+        );
+        assert!(
+            !store
+                .list_issue_session_links(&issue_a1.id)
+                .unwrap()
+                .iter()
+                .any(|l| l.session_id == legacy_b.id)
+        );
+
+        // 9. Cascade cleanup on `delete_session` and `delete_issue`.
+        store.delete_issue(&issue_a1.id).unwrap();
+        assert!(store.list_issue_session_links(&issue_a1.id).unwrap().is_empty());
+        store.delete_session(&sess1.id).unwrap();
+        assert!(store.list_issue_session_links(&issue_a2.id).unwrap().is_empty());
+
+        let _ = sess_b;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

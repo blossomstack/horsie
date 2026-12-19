@@ -934,6 +934,24 @@ pub struct IssueComment {
     pub created_at: DateTime<Utc>,
 }
 
+/// Automatic or explicit link between a Kanban issue and a session (or specific message).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueSessionLink {
+    pub id: String,
+    pub issue_id: String,
+    pub session_id: String,
+    pub is_bot: bool,
+    pub session_title: String,
+    pub session_archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Link source: `"title"`, `"message"`, or `"send_to_bot"`.
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Severity level for messages in a bot's inbox.
 ///
 /// Ordered from lowest (`Low`) to highest (`Urgent`) so threshold comparisons

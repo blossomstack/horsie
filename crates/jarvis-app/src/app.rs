@@ -78,7 +78,8 @@ use gpui_kit::component::{
 use jarvis_core::{
     Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotInboxSettings,
     BotMeta, BotWorkingHours, ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment,
-    InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef, IssueStatus, JarvisLink,
+    InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef, IssueSessionLink, IssueStatus,
+    JarvisLink,
     Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry,
     QuestionAnswer, QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta,
     SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall, ToolResult, WorkingHoursTransition,
@@ -1140,8 +1141,13 @@ pub struct JarvisApp {
 
     // Issues + Kanban board (scoped to a space)
     issues: Vec<IssueMeta>,
+    /// Cached `(space_name, issue_numbers)` across all non-root spaces (longest name first)
+    /// for cross-space `<SpaceName>#N` Markdown auto-linking without per-frame DB queries.
+    all_space_issue_numbers: Vec<(String, HashSet<i64>)>,
     selected_issue_id: Option<String>,
     selected_issue_comments: Vec<IssueComment>,
+    selected_issue_links: Vec<IssueSessionLink>,
+    issue_bot_mentions_expanded: bool,
     issue_editing: bool,
     issue_overlay_focus_handle: FocusHandle,
     new_issue_title_input: Entity<InputState>,
@@ -1184,6 +1190,9 @@ pub struct JarvisApp {
     cached_timeline: Vec<CachedTimelineItem>,
     cached_timeline_fingerprint: TimelineFingerprint,
     pending_scroll_to_bottom: bool,
+    pending_scroll_to_message_id: Option<String>,
+    highlighted_message_id: Option<String>,
+    highlight_generation: u64,
     copied_session_id: bool,
     usage_dropdown_open: bool,
     copied_message: Option<(String, &'static str)>, // (timeline_item_id, "text" | "markdown")
@@ -2296,6 +2305,8 @@ impl JarvisApp {
             .map(|b| b.id)
             .collect();
 
+        let all_space_issue_numbers = store.list_all_space_issue_numbers().unwrap_or_default();
+
         let mut app = Self {
             agent,
             store,
@@ -2370,8 +2381,11 @@ impl JarvisApp {
             jarvis_model_select,
             jarvis_question_input,
             issues,
+            all_space_issue_numbers,
             selected_issue_id: None,
             selected_issue_comments: Vec::new(),
+            selected_issue_links: Vec::new(),
+            issue_bot_mentions_expanded: false,
             issue_editing: false,
             issue_overlay_focus_handle: cx.focus_handle(),
             new_issue_title_input,
@@ -2401,6 +2415,9 @@ impl JarvisApp {
             cached_timeline: Vec::new(),
             cached_timeline_fingerprint: TimelineFingerprint::default(),
             pending_scroll_to_bottom: false,
+            pending_scroll_to_message_id: None,
+            highlighted_message_id: None,
+            highlight_generation: 0,
             copied_session_id: false,
             usage_dropdown_open: false,
             copied_message: None,
@@ -3800,6 +3817,8 @@ impl JarvisApp {
             }
             self.sync_model_select(window, cx);
             self.sync_session_project_select(window, cx);
+            self.pending_scroll_to_message_id = None;
+            self.highlighted_message_id = None;
             self.scroll_chat_to_bottom();
             cx.notify();
         }
@@ -3893,14 +3912,21 @@ impl JarvisApp {
             .store
             .list_issues_in_space(&self.active_space_id)
             .unwrap_or_default();
+        self.all_space_issue_numbers = self
+            .store
+            .list_all_space_issue_numbers()
+            .unwrap_or_default();
         if let Some(ref sel) = self.selected_issue_id {
             if !self.issues.iter().any(|i| &i.id == sel) {
                 self.selected_issue_id = None;
                 self.selected_issue_comments.clear();
+                self.selected_issue_links.clear();
+                self.issue_bot_mentions_expanded = false;
                 self.issue_editing = false;
             }
         }
         self.refresh_selected_issue_comments();
+        self.refresh_selected_issue_links();
     }
 
     fn refresh_selected_issue_comments(&mut self) {
@@ -3908,6 +3934,14 @@ impl JarvisApp {
             .selected_issue_id
             .as_deref()
             .and_then(|id| self.store.list_issue_comments(id).ok())
+            .unwrap_or_default();
+    }
+
+    fn refresh_selected_issue_links(&mut self) {
+        self.selected_issue_links = self
+            .selected_issue_id
+            .as_deref()
+            .and_then(|id| self.store.list_issue_session_links(id).ok())
             .unwrap_or_default();
     }
 
@@ -4212,6 +4246,8 @@ impl JarvisApp {
             self.load_active_session_draft(window, cx);
         }
         self.sync_model_select(window, cx);
+        self.pending_scroll_to_message_id = None;
+        self.highlighted_message_id = None;
         self.scroll_chat_to_bottom();
         self.composer_input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
@@ -4787,8 +4823,10 @@ impl JarvisApp {
         if switching_issue {
             self.issue_comment_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.issue_bot_mentions_expanded = false;
         }
         self.refresh_selected_issue_comments();
+        self.refresh_selected_issue_links();
         self.issue_overlay_focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -4857,6 +4895,8 @@ impl JarvisApp {
     fn close_issue_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_issue_id = None;
         self.selected_issue_comments.clear();
+        self.selected_issue_links.clear();
+        self.issue_bot_mentions_expanded = false;
         self.issue_editing = false;
         self.app_focus_handle.focus(window, cx);
         cx.notify();
@@ -4977,16 +5017,33 @@ impl JarvisApp {
 
     // ---- Deep Links (jarvis://) & Markdown Rendering ----
 
-    /// Builds a Markdown `TextView` that intercepts `jarvis://` links in-app and
-    /// passes standard external URLs (`https://`, `http://`, `mailto:`, etc.) to the OS.
+    /// Builds a Markdown `TextView` that intercepts `jarvis://` links in-app,
+    /// auto-links unambiguous `<SpaceName>#N` Kanban issue references across all
+    /// spaces, and passes standard external URLs (`https://`, `http://`, `mailto:`, etc.)
+    /// to the OS.
     fn markdown_view(
         &self,
         id: impl Into<gpui::ElementId>,
         markdown: impl Into<SharedString>,
         cx: &Context<Self>,
     ) -> TextView {
+        let raw: SharedString = markdown.into();
+        let processed: SharedString =
+            if raw.contains('#') && !self.all_space_issue_numbers.is_empty() {
+                let rewritten = autolink_issue_refs_markdown_multi(
+                    raw.as_ref(),
+                    &self.all_space_issue_numbers,
+                );
+                if rewritten == raw.as_ref() {
+                    raw
+                } else {
+                    SharedString::from(rewritten)
+                }
+            } else {
+                raw
+            };
         let weak = cx.entity().downgrade();
-        TextView::markdown(id, markdown).on_link_click(move |url, event, window, cx| {
+        TextView::markdown(id, processed).on_link_click(move |url, event, window, cx| {
             let is_primary_click = match event {
                 gpui::ClickEvent::Mouse(click) => {
                     matches!(click.up.button, gpui::MouseButton::Left | gpui::MouseButton::Middle)
@@ -5266,6 +5323,97 @@ impl JarvisApp {
         }
     }
 
+    fn jump_to_session_message(
+        &mut self,
+        session_id: String,
+        message_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_issue_overlay(window, cx);
+
+        // Open the target session (bot, Jarvis panel, subagent, or coding session).
+        if session_id == self.jarvis_bot.session_id {
+            self.open_jarvis_panel(window, cx);
+            return;
+        }
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session_id) {
+            if bot.id == self.jarvis_bot.id {
+                self.open_jarvis_panel(window, cx);
+                return;
+            }
+            if !self.spaces.iter().any(|s| s.id == bot.space_id) {
+                self.spaces = self.store.list_spaces().unwrap_or_default();
+            }
+            if self.active_space_id != bot.space_id {
+                self.switch_space(bot.space_id.clone(), window, cx);
+            }
+            self.select_bot(bot.id, window, cx);
+        } else {
+            let Ok(Some(meta)) = self.store.get_session(&session_id) else {
+                self.push_toast(
+                    NotificationType::Warning,
+                    format!("Session not found: {session_id}"),
+                    window,
+                    cx,
+                );
+                return;
+            };
+            if !meta.space_id.is_empty() {
+                if !self.spaces.iter().any(|s| s.id == meta.space_id) {
+                    self.spaces = self.store.list_spaces().unwrap_or_default();
+                }
+                if self.spaces.iter().any(|s| s.id == meta.space_id)
+                    && self.active_space_id != meta.space_id
+                {
+                    self.switch_space(meta.space_id.clone(), window, cx);
+                }
+            }
+            if let (Some(parent_sid), Some(tc_id)) = (
+                meta.parent_session_id.as_deref(),
+                meta.parent_tool_call_id.as_deref(),
+            ) {
+                if self.store.get_session(parent_sid).ok().flatten().is_some() {
+                    self.select_session(parent_sid.to_string(), window, cx);
+                    self.open_subagent_panel_for_tool_call(tc_id, cx);
+                    return;
+                }
+            }
+            let is_archived = meta.archived_at.is_some();
+            let title = meta.title.clone();
+            self.select_session(meta.id, window, cx);
+            if is_archived {
+                self.push_toast(
+                    NotificationType::Info,
+                    format!("Viewing archived session \"{title}\""),
+                    window,
+                    cx,
+                );
+            }
+        }
+
+        if let Some(mid) = message_id {
+            self.pending_scroll_to_bottom = false;
+            self.pending_scroll_to_message_id = Some(mid.clone());
+            self.highlighted_message_id = Some(mid);
+            self.highlight_generation = self.highlight_generation.wrapping_add(1);
+            let generation = self.highlight_generation;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(6))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.highlight_generation == generation {
+                        this.highlighted_message_id = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+        }
+    }
+
     fn delete_issue(&mut self, issue_id: String, cx: &mut Context<Self>) {
         let deleted = self
             .issues
@@ -5309,15 +5457,25 @@ impl JarvisApp {
             let _ = self.store.move_issue(&issue.id, IssueStatus::InProgress);
             self.refresh_issues();
         }
+        let _ = self.store.link_issue_to_session(
+            &issue.id,
+            &bot.session_id,
+            None,
+            "send_to_bot",
+            Some(&issue.title),
+        );
+        let space_name = self
+            .spaces
+            .iter()
+            .find(|s| s.id == issue.space_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or(&issue.space_id);
+        let issue_ref = format!("{space_name}#{}", issue.number);
         let prompt = if issue.description.trim().is_empty() {
-            format!(
-                "Please work on issue #{}:\n\n**{}**",
-                issue.number, issue.title
-            )
+            format!("Please work on issue {issue_ref}:\n\n**{}**", issue.title)
         } else {
             format!(
-                "Please work on issue #{}:\n\n**{}**\n\n{}",
-                issue.number,
+                "Please work on issue {issue_ref}:\n\n**{}**\n\n{}",
                 issue.title,
                 issue.description.trim()
             )
@@ -5938,7 +6096,22 @@ impl JarvisApp {
             self.cached_timeline_fingerprint = fingerprint;
         }
 
-        if self.pending_scroll_to_bottom {
+        if let Some(target_mid) = self.pending_scroll_to_message_id.take() {
+            self.pending_scroll_to_bottom = false;
+            let found_ix = self.cached_timeline.iter().position(|item| match item {
+                CachedTimelineItem::UserMessage { message_id, .. } => message_id == &target_mid,
+                CachedTimelineItem::AssistantText { message_id, .. } => {
+                    message_id.as_deref() == Some(target_mid.as_str())
+                }
+                _ => false,
+            });
+            if let Some(item_ix) = found_ix {
+                self.chat_list_state.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+            }
+        } else if self.pending_scroll_to_bottom {
             self.pending_scroll_to_bottom = false;
             let count = self.chat_list_state.item_count();
             self.chat_list_state.scroll_to(ListOffset {
@@ -13891,6 +14064,334 @@ impl JarvisApp {
                                         ),
                                 )
                             })
+                            // ---- Linked Sessions & Mentions Section ----
+                            .child({
+                                let links = self.selected_issue_links.clone();
+                                let now_local = Local::now();
+
+                                struct CodingSessionGroup {
+                                    session_id: String,
+                                    session_title: String,
+                                    session_archived: bool,
+                                    mentions: Vec<IssueSessionLink>,
+                                }
+
+                                let mut coding_groups: Vec<CodingSessionGroup> = Vec::new();
+                                let mut coding_idx: HashMap<String, usize> = HashMap::new();
+                                let mut bot_mentions: Vec<IssueSessionLink> = Vec::new();
+
+                                for link in links {
+                                    if link.is_bot {
+                                        bot_mentions.push(link);
+                                    } else if let Some(&idx) = coding_idx.get(&link.session_id) {
+                                        if link.message_id.is_some() {
+                                            coding_groups[idx].mentions.push(link);
+                                        }
+                                    } else {
+                                        let idx = coding_groups.len();
+                                        coding_idx.insert(link.session_id.clone(), idx);
+                                        let mut mentions = Vec::new();
+                                        let sid = link.session_id.clone();
+                                        let stitle = link.session_title.clone();
+                                        let sarchived = link.session_archived;
+                                        if link.message_id.is_some() {
+                                            mentions.push(link);
+                                        }
+                                        coding_groups.push(CodingSessionGroup {
+                                            session_id: sid,
+                                            session_title: stitle,
+                                            session_archived: sarchived,
+                                            mentions,
+                                        });
+                                    }
+                                }
+
+                                let coding_count = coding_groups.len();
+                                let bot_count = bot_mentions.len();
+                                let bot_expanded = self.issue_bot_mentions_expanded;
+                                let heading = if coding_count == 0 {
+                                    "Linked Sessions".to_string()
+                                } else {
+                                    format!("Linked Sessions ({coding_count})")
+                                };
+
+                                div()
+                                    .id("issue-linked-sessions-section")
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .pt_4()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child(heading),
+                                    )
+                                    .when(coding_groups.is_empty() && bot_mentions.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("No linked sessions yet."),
+                                        )
+                                    })
+                                    .when(!coding_groups.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .children(coding_groups.into_iter().map(|group| {
+                                                    let sid_header = group.session_id.clone();
+                                                    let short_id: String = group
+                                                        .session_id
+                                                        .chars()
+                                                        .take(8)
+                                                        .collect();
+                                                    let card_id = SharedString::from(format!(
+                                                        "issue-linked-sess-{}",
+                                                        group.session_id
+                                                    ));
+                                                    let title_id = SharedString::from(format!(
+                                                        "issue-linked-sess-title-{}",
+                                                        group.session_id
+                                                    ));
+                                                    div()
+                                                        .id(card_id)
+                                                        .w_full()
+                                                        .px_3()
+                                                        .py_2()
+                                                        .rounded_lg()
+                                                        .bg(theme.sidebar)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_2()
+                                                                        .min_w_0()
+                                                                        .child(
+                                                                            div()
+                                                                                .id(title_id)
+                                                                                .text_xs()
+                                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                                .text_color(theme.link)
+                                                                                .cursor_pointer()
+                                                                                .hover(|s| s.underline())
+                                                                                .truncate()
+                                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                    this.jump_to_session_message(
+                                                                                        sid_header.clone(),
+                                                                                        None,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                }))
+                                                                                .child(group.session_title),
+                                                                        )
+                                                                        .when(group.session_archived, |el| {
+                                                                            el.child(
+                                                                                div()
+                                                                                    .px_1p5()
+                                                                                    .py(px(1.0))
+                                                                                    .rounded_sm()
+                                                                                    .bg(theme.background)
+                                                                                    .border_1()
+                                                                                    .border_color(theme.border)
+                                                                                    .text_xs()
+                                                                                    .text_color(theme.muted_foreground)
+                                                                                    .flex_shrink_0()
+                                                                                    .child("Archived"),
+                                                                            )
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(theme.muted_foreground)
+                                                                        .flex_shrink_0()
+                                                                        .child(short_id),
+                                                                ),
+                                                        )
+                                                        .when(!group.mentions.is_empty(), |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap_1()
+                                                                    .pt_1()
+                                                                    .border_t_1()
+                                                                    .border_color(theme.border)
+                                                                    .children(group.mentions.into_iter().map(|m| {
+                                                                        let sid_jump = m.session_id.clone();
+                                                                        let mid_jump = m.message_id.clone();
+                                                                        let row_id = SharedString::from(format!(
+                                                                            "issue-linked-msg-{}",
+                                                                            m.id
+                                                                        ));
+                                                                        let snippet = m
+                                                                            .snippet
+                                                                            .unwrap_or_else(|| "Mentioned issue".to_string());
+                                                                        let ts = format_issue_datetime(
+                                                                            m.created_at.with_timezone(&Local),
+                                                                            now_local,
+                                                                        );
+                                                                        div()
+                                                                            .id(row_id)
+                                                                            .w_full()
+                                                                            .px_2()
+                                                                            .py_1()
+                                                                            .rounded_md()
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| s.bg(theme.secondary))
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .gap_2()
+                                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                this.jump_to_session_message(
+                                                                                    sid_jump.clone(),
+                                                                                    mid_jump.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            }))
+                                                                            .child(
+                                                                                div()
+                                                                                    .min_w_0()
+                                                                                    .flex_1()
+                                                                                    .text_xs()
+                                                                                    .text_color(theme.foreground)
+                                                                                    .truncate()
+                                                                                    .child(snippet),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .text_color(theme.muted_foreground)
+                                                                                    .flex_shrink_0()
+                                                                                    .child(ts),
+                                                                            )
+                                                                    })),
+                                                            )
+                                                        })
+                                                })),
+                                        )
+                                    })
+                                    .when(bot_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .id("issue-bot-mentions-toggle")
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .hover(|s| s.text_color(theme.foreground))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.issue_bot_mentions_expanded =
+                                                                !this.issue_bot_mentions_expanded;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            Icon::new(if bot_expanded {
+                                                                IconName::ChevronDown
+                                                            } else {
+                                                                IconName::ChevronRight
+                                                            })
+                                                            .size_3(),
+                                                        )
+                                                        .child(format!("Bot mentions ({bot_count})")),
+                                                )
+                                                .when(bot_expanded, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_1()
+                                                            .pl_3()
+                                                            .children(bot_mentions.into_iter().map(|m| {
+                                                                let sid_jump = m.session_id.clone();
+                                                                let mid_jump = m.message_id.clone();
+                                                                let row_id = SharedString::from(format!(
+                                                                    "issue-bot-mention-{}",
+                                                                    m.id
+                                                                ));
+                                                                let snippet = m.snippet.unwrap_or_else(|| {
+                                                                    if m.source_kind == "send_to_bot" {
+                                                                        format!("Sent to {}", m.session_title)
+                                                                    } else {
+                                                                        m.session_title.clone()
+                                                                    }
+                                                                });
+                                                                let ts = format_issue_datetime(
+                                                                    m.created_at.with_timezone(&Local),
+                                                                    now_local,
+                                                                );
+                                                                div()
+                                                                    .id(row_id)
+                                                                    .w_full()
+                                                                    .px_2p5()
+                                                                    .py_1p5()
+                                                                    .rounded_md()
+                                                                    .bg(theme.sidebar)
+                                                                    .border_1()
+                                                                    .border_color(theme.border)
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| s.bg(theme.secondary))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                                        this.jump_to_session_message(
+                                                                            sid_jump.clone(),
+                                                                            mid_jump.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }))
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .flex_1()
+                                                                            .text_xs()
+                                                                            .text_color(theme.foreground)
+                                                                            .truncate()
+                                                                            .child(snippet),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(theme.muted_foreground)
+                                                                            .flex_shrink_0()
+                                                                            .child(ts),
+                                                                    )
+                                                            })),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                            })
                             // ---- Comments Section ----
                             .child({
                                 let comments = self.selected_issue_comments.clone();
@@ -14314,6 +14815,8 @@ impl JarvisApp {
                 let sid_for_pending = active_session_id.clone();
                 let mid_for_remove = message_id.clone();
                 let sid_for_send = active_session_id.clone();
+                let is_highlighted =
+                    self.highlighted_message_id.as_deref() == Some(message_id.as_str());
                 div()
                     .group(group_name.clone())
                     .w_full()
@@ -14334,8 +14837,15 @@ impl JarvisApp {
                                     .min_w_0()
                                     .p_3()
                                     .rounded_lg()
-                                    .bg(theme.secondary)
-                                    .when(pending, |el| {
+                                    .bg(if is_highlighted {
+                                        theme.primary.opacity(0.14)
+                                    } else {
+                                        theme.secondary
+                                    })
+                                    .when(is_highlighted, |el| {
+                                        el.border_2().border_color(theme.primary)
+                                    })
+                                    .when(pending && !is_highlighted, |el| {
                                         el.border_1()
                                             .border_color(gpui::Hsla::from(rgb(0xd29922)))
                                             .opacity(0.9)
@@ -14574,11 +15084,21 @@ impl JarvisApp {
                     if is_expanded { "full" } else { "preview" }
                 ));
                 let group_name = SharedString::from(format!("msg-group-{id}"));
+                let is_highlighted = message_id.is_some()
+                    && self.highlighted_message_id.as_deref() == message_id.as_deref();
                 div()
                     .group(group_name.clone())
                     .w_full()
                     .flex_shrink_0()
                     .px_1()
+                    .when(is_highlighted, |el| {
+                        el.rounded_lg()
+                            .px_3()
+                            .py_2()
+                            .bg(theme.primary.opacity(0.08))
+                            .border_2()
+                            .border_color(theme.primary)
+                    })
                     .flex()
                     .flex_col()
                     .gap_0p5()
@@ -18857,6 +19377,283 @@ where
     }
 }
 
+/// Rewrites unambiguous `<SpaceName>#N` issue references across all spaces
+/// (where `N` exists in that space's issue numbers) into clickable
+/// `[<SpaceName>#N](jarvis://issue/<space>/N)` Markdown links.
+///
+/// Bare `#N` references (e.g. `PR #42`, `Closes #18`) are intentionally left untouched
+/// so GitHub PR/issue references never collide. Fenced code blocks, inline code spans,
+/// existing Markdown links, and URLs are skipped cleanly.
+fn autolink_issue_refs_markdown_multi(
+    md: &str,
+    space_issues: &[(String, HashSet<i64>)],
+) -> String {
+    if space_issues.is_empty() || !md.contains('#') {
+        return md.to_string();
+    }
+    let mut active_spaces: Vec<(&str, &HashSet<i64>)> = space_issues
+        .iter()
+        .filter_map(|(name, nums)| {
+            let trimmed = name.trim();
+            (!trimmed.is_empty() && !nums.is_empty()).then_some((trimmed, nums))
+        })
+        .collect();
+    if active_spaces.is_empty() {
+        return md.to_string();
+    }
+    // Sort longest space names first so overlapping prefixes (e.g. "My Space" vs "My") match cleanly.
+    active_spaces.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+
+    let mut out = String::with_capacity(md.len() + 32);
+    let mut in_fence: Option<(u8, usize)> = None;
+
+    for segment in md.split_inclusive('\n') {
+        let (line, ending) = if let Some(stripped) = segment.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = segment.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (segment, "")
+        };
+
+        // Track fenced code blocks (``` or ~~~).
+        let trimmed_start = line.trim_start_matches(' ');
+        let leading_spaces = line.len() - trimmed_start.len();
+        if leading_spaces <= 3 {
+            let first = trimmed_start.as_bytes().first().copied();
+            if matches!(first, Some(b'`') | Some(b'~')) {
+                let fence_byte = first.unwrap();
+                let count = trimmed_start
+                    .bytes()
+                    .take_while(|&b| b == fence_byte)
+                    .count();
+                if count >= 3 {
+                    match in_fence {
+                        None => {
+                            if fence_byte != b'`' || !trimmed_start[count..].contains('`') {
+                                in_fence = Some((fence_byte, count));
+                                out.push_str(line);
+                                out.push_str(ending);
+                                continue;
+                            }
+                        }
+                        Some((open_byte, open_count)) => {
+                            if fence_byte == open_byte
+                                && count >= open_count
+                                && trimmed_start[count..].trim().is_empty()
+                            {
+                                in_fence = None;
+                                out.push_str(line);
+                                out.push_str(ending);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if in_fence.is_some() {
+            out.push_str(line);
+            out.push_str(ending);
+            continue;
+        }
+
+        autolink_issue_refs_line_multi(line, &active_spaces, &mut out);
+        out.push_str(ending);
+    }
+
+    out
+}
+
+#[cfg(test)]
+fn autolink_issue_refs_markdown(
+    md: &str,
+    space_name: &str,
+    existing_issue_numbers: &HashSet<i64>,
+) -> String {
+    let list = vec![(space_name.to_string(), existing_issue_numbers.clone())];
+    autolink_issue_refs_markdown_multi(md, &list)
+}
+
+fn autolink_issue_refs_line_multi(
+    line: &str,
+    active_spaces: &[(&str, &HashSet<i64>)],
+    out: &mut String,
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // 1. Inline code span (`...`).
+        if bytes[i] == b'`' {
+            let start = i;
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            i += ticks;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'`' {
+                    let close_ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                    i += close_ticks;
+                    if close_ticks == ticks {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                }
+            }
+            if closed {
+                out.push_str(&line[start..i]);
+            } else {
+                out.push_str(&line[start..start + ticks]);
+                i = start + ticks;
+            }
+            continue;
+        }
+
+        // 2. Existing Markdown link `[label](dest)`.
+        if bytes[i] == b'[' {
+            if let Some(link_end) = find_markdown_link_end(line, i) {
+                out.push_str(&line[i..link_end]);
+                i = link_end;
+                continue;
+            }
+        }
+
+        // 3. Raw URLs (`http://`, `https://`, `jarvis://`, `mailto:`, `file://`).
+        if starts_with_url_scheme(&line[i..]) {
+            let start = i;
+            while i < len {
+                let b = bytes[i];
+                if b.is_ascii_whitespace()
+                    || matches!(b, b')' | b']' | b'}' | b'>' | b'"' | b'\'')
+                {
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+
+        // 4. `<SpaceName>#N` across all spaces (longest space name first, case-insensitive).
+        if line.is_char_boundary(i) {
+            let prev_ok = i == 0
+                || line[..i]
+                    .chars()
+                    .next_back()
+                    .map(|c| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(true);
+            if prev_ok {
+                let rem = &line[i..];
+                let mut matched_end: Option<usize> = None;
+                for &(space_name, existing_issue_numbers) in active_spaces {
+                    let space_byte_len = space_name.len();
+                    if rem.len() > space_byte_len
+                        && rem.is_char_boundary(space_byte_len)
+                        && rem[..space_byte_len].eq_ignore_ascii_case(space_name)
+                        && bytes[i + space_byte_len] == b'#'
+                    {
+                        let digit_start = i + space_byte_len + 1;
+                        if digit_start < len && matches!(bytes[digit_start], b'1'..=b'9') {
+                            let mut digit_end = digit_start;
+                            while digit_end < len && bytes[digit_end].is_ascii_digit() {
+                                digit_end += 1;
+                            }
+                            let next_ok = digit_end == len
+                                || line[digit_end..]
+                                    .chars()
+                                    .next()
+                                    .map(|c| !c.is_alphanumeric() && c != '_')
+                                    .unwrap_or(true);
+                            if next_ok && (digit_end - digit_start) <= 9 {
+                                if let Ok(num) = line[digit_start..digit_end].parse::<i64>() {
+                                    if existing_issue_numbers.contains(&num) {
+                                        let matched = &line[i..digit_end];
+                                        let uri =
+                                            JarvisLink::issue_number(space_name, num).to_uri();
+                                        out.push('[');
+                                        out.push_str(matched);
+                                        out.push_str("](");
+                                        out.push_str(&uri);
+                                        out.push(')');
+                                        matched_end = Some(digit_end);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = matched_end {
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+fn find_markdown_link_end(line: &str, open_bracket: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = open_bracket + 1;
+    let mut bracket_depth = 1usize;
+    while i < len {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                i += 1;
+                if bracket_depth == 0 {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if bracket_depth != 0 || i >= len || bytes[i] != b'(' {
+        return None;
+    }
+    i += 1; // skip '('
+    let mut paren_depth = 1usize;
+    while i < len {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                i += 1;
+                if paren_depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn starts_with_url_scheme(s: &str) -> bool {
+    const SCHEMES: [&str; 5] = ["http://", "https://", "jarvis://", "mailto:", "file://"];
+    SCHEMES.iter().any(|scheme| {
+        s.len() >= scheme.len() && s.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -19615,5 +20412,94 @@ fn main() {
         assert!(reloaded.paused);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autolink_issue_refs_markdown_rewrites_only_space_qualified_existing_refs() {
+        use super::autolink_issue_refs_markdown;
+        use std::collections::HashSet;
+
+        let existing: HashSet<i64> = [1, 2, 49].into_iter().collect();
+
+        // Rewrites unambiguous `<SpaceName>#N` (case-insensitive) for existing issues.
+        let out = autolink_issue_refs_markdown(
+            "Depends on Jarvis#1 and jarvis#49 (see JARVIS#2).",
+            "Jarvis",
+            &existing,
+        );
+        assert_eq!(
+            out,
+            "Depends on [Jarvis#1](jarvis://issue/Jarvis/1) and [jarvis#49](jarvis://issue/Jarvis/49) (see [JARVIS#2](jarvis://issue/Jarvis/2))."
+        );
+
+        // Bare `#N` and GitHub PR/issue references MUST NOT be auto-linked.
+        let bare = "PR #49, Closes #1, bare #2, color #123456, #fff";
+        assert_eq!(
+            autolink_issue_refs_markdown(bare, "Jarvis", &existing),
+            bare
+        );
+
+        // Non-existent issue numbers and other spaces are untouched.
+        let missing = "See Jarvis#999 and OtherSpace#1 and MyJarvis#1 and Jarvis#1abc.";
+        assert_eq!(
+            autolink_issue_refs_markdown(missing, "Jarvis", &existing),
+            missing
+        );
+
+        // Spaces with whitespace in name are URL-encoded cleanly.
+        assert_eq!(
+            autolink_issue_refs_markdown("Track My Space#2 here.", "My Space", &existing),
+            "Track [My Space#2](jarvis://issue/My%20Space/2) here."
+        );
+
+        // Fenced code blocks, inline code, existing Markdown links, and URLs are skipped.
+        let complex = concat!(
+            "Inline `Jarvis#1` and [Jarvis#2](jarvis://issue/Jarvis/2) and ",
+            "https://example.com/Jarvis#1 stay untouched.\n",
+            "```rust\n",
+            "// Jarvis#49 inside fenced code block\n",
+            "```\n",
+            "Outside Jarvis#49 is linked, but PR #49 is not."
+        );
+        let expected = concat!(
+            "Inline `Jarvis#1` and [Jarvis#2](jarvis://issue/Jarvis/2) and ",
+            "https://example.com/Jarvis#1 stay untouched.\n",
+            "```rust\n",
+            "// Jarvis#49 inside fenced code block\n",
+            "```\n",
+            "Outside [Jarvis#49](jarvis://issue/Jarvis/49) is linked, but PR #49 is not."
+        );
+        assert_eq!(
+            autolink_issue_refs_markdown(complex, "Jarvis", &existing),
+            expected
+        );
+    }
+
+    #[test]
+    fn autolink_issue_refs_markdown_multi_supports_cross_space_and_prefix_disambiguation() {
+        use super::autolink_issue_refs_markdown_multi;
+        use std::collections::HashSet;
+
+        let space_issues = vec![
+            ("Jarvis".to_string(), [49].into_iter().collect::<HashSet<_>>()),
+            (
+                "OtherSpace".to_string(),
+                [5].into_iter().collect::<HashSet<_>>(),
+            ),
+            ("My".to_string(), [1].into_iter().collect::<HashSet<_>>()),
+            (
+                "My Space".to_string(),
+                [1].into_iter().collect::<HashSet<_>>(),
+            ),
+        ];
+
+        let out = autolink_issue_refs_markdown_multi(
+            "Link Jarvis#49, OtherSpace#5, My Space#1, and My#1 — but leave PR #49 and #5 alone.",
+            &space_issues,
+        );
+        assert_eq!(
+            out,
+            "Link [Jarvis#49](jarvis://issue/Jarvis/49), [OtherSpace#5](jarvis://issue/OtherSpace/5), [My Space#1](jarvis://issue/My%20Space/1), and [My#1](jarvis://issue/My/1) — but leave PR #49 and #5 alone."
+        );
     }
 }

@@ -938,7 +938,7 @@ impl Tool for SpaceIssuesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "space_issues".to_string(),
-            description: "Manage issues on THIS space's Kanban board: list (ordered by position ASC, created_at ASC), get (includes comments), create, update, move status/position (todo, in_progress, review, done), reorder within a column, comment / list_comments, or delete.".to_string(),
+            description: "Manage issues on THIS space's Kanban board: list (ordered by position ASC, created_at ASC), get (includes comments), create, update, move status/position (todo, in_progress, review, done), reorder within a column, comment / list_comments, or delete. Always refer to Kanban issues in text using `<space_name>#N` (e.g. `Jarvis#49` or `[Jarvis#49](jarvis://issue/Jarvis/49)`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -987,6 +987,14 @@ impl Tool for SpaceIssuesTool {
             ));
         };
         let space_id = caller.space_id().to_string();
+        let space_name = self
+            .admin
+            .store
+            .get_space(&space_id)
+            .ok()
+            .flatten()
+            .map(|s| s.name)
+            .unwrap_or_else(|| space_id.clone());
 
         let action = call
             .arguments
@@ -1020,7 +1028,7 @@ impl Tool for SpaceIssuesTool {
                         json!({
                             "id": i.id,
                             "number": i.number,
-                            "ref": format!("#{}", i.number),
+                            "ref": format!("{space_name}#{}", i.number),
                             "title": i.title,
                             "description": i.description,
                             "status": i.status.as_str(),
@@ -1062,7 +1070,7 @@ impl Tool for SpaceIssuesTool {
                             "id": issue.id,
                             "space_id": issue.space_id,
                             "number": issue.number,
-                            "ref": format!("#{}", issue.number),
+                            "ref": format!("{space_name}#{}", issue.number),
                             "title": issue.title,
                             "description": issue.description,
                             "status": issue.status.as_str(),
@@ -1098,7 +1106,7 @@ impl Tool for SpaceIssuesTool {
                     serde_json::to_string_pretty(&json!({
                         "issue_id": issue.id,
                         "number": issue.number,
-                        "ref": format!("#{}", issue.number),
+                        "ref": format!("{space_name}#{}", issue.number),
                         "comments": comments,
                     }))
                     .unwrap_or_default(),
@@ -1141,7 +1149,7 @@ impl Tool for SpaceIssuesTool {
                                 "ok": true,
                                 "issue_id": issue.id,
                                 "number": issue.number,
-                                "ref": format!("#{}", issue.number),
+                                "ref": format!("{space_name}#{}", issue.number),
                                 "comment": issue_comment_to_json(&comment),
                             }))
                             .unwrap_or_default(),
@@ -1203,7 +1211,7 @@ impl Tool for SpaceIssuesTool {
                                 "issue": {
                                     "id": issue.id,
                                     "number": issue.number,
-                                    "ref": format!("#{}", issue.number),
+                                    "ref": format!("{space_name}#{}", issue.number),
                                     "title": issue.title,
                                     "description": issue.description,
                                     "status": issue.status.as_str(),
@@ -1244,7 +1252,7 @@ impl Tool for SpaceIssuesTool {
                                 "ok": true,
                                 "deleted_issue_id": issue.id,
                                 "number": issue.number,
-                                "ref": format!("#{}", issue.number),
+                                "ref": format!("{space_name}#{}", issue.number),
                             }))
                             .unwrap_or_default(),
                         ))
@@ -1304,7 +1312,7 @@ impl Tool for SpaceIssuesTool {
                                 "ok": true,
                                 "issue_id": updated.id,
                                 "number": updated.number,
-                                "ref": format!("#{}", updated.number),
+                                "ref": format!("{space_name}#{}", updated.number),
                                 "status": updated.status.as_str(),
                                 "position": updated.position,
                             }))
@@ -1359,7 +1367,7 @@ impl Tool for SpaceIssuesTool {
                                 "issue": {
                                     "id": issue.id,
                                     "number": issue.number,
-                                    "ref": format!("#{}", issue.number),
+                                    "ref": format!("{space_name}#{}", issue.number),
                                     "title": issue.title,
                                     "description": issue.description,
                                     "status": issue.status.as_str(),
@@ -1884,7 +1892,7 @@ mod tests {
         assert!(!res1.is_error, "{}", result_text(&res1));
         let v1: serde_json::Value = serde_json::from_str(&result_text(&res1)).unwrap();
         assert_eq!(v1["issue"]["number"], 1);
-        assert_eq!(v1["issue"]["ref"], "#1");
+        assert_eq!(v1["issue"]["ref"], "Jarvis#1");
         let issue1_uuid = v1["issue"]["id"].as_str().unwrap().to_string();
 
         let res2 = issues_tool
@@ -1901,7 +1909,7 @@ mod tests {
         assert!(!res2.is_error, "{}", result_text(&res2));
         let v2: serde_json::Value = serde_json::from_str(&result_text(&res2)).unwrap();
         assert_eq!(v2["issue"]["number"], 2);
-        assert_eq!(v2["issue"]["ref"], "#2");
+        assert_eq!(v2["issue"]["ref"], "Jarvis#2");
 
         // `list` returns `number` and `ref`
         let list_res = issues_tool
@@ -1912,8 +1920,8 @@ mod tests {
         let list_v: serde_json::Value = serde_json::from_str(&result_text(&list_res)).unwrap();
         let listed = list_v["issues"].as_array().unwrap();
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().any(|i| i["number"] == 1 && i["ref"] == "#1"));
-        assert!(listed.iter().any(|i| i["number"] == 2 && i["ref"] == "#2"));
+        assert!(listed.iter().any(|i| i["number"] == 1 && i["ref"] == "Jarvis#1"));
+        assert!(listed.iter().any(|i| i["number"] == 2 && i["ref"] == "Jarvis#2"));
 
         // `get` by `#1`
         let get_hash = issues_tool
@@ -1927,7 +1935,7 @@ mod tests {
         let gv: serde_json::Value = serde_json::from_str(&result_text(&get_hash)).unwrap();
         assert_eq!(gv["issue"]["id"], issue1_uuid);
         assert_eq!(gv["issue"]["number"], 1);
-        assert_eq!(gv["issue"]["ref"], "#1");
+        assert_eq!(gv["issue"]["ref"], "Jarvis#1");
 
         // `get` by bare number `"2"`
         let get_bare = issues_tool
@@ -1961,7 +1969,7 @@ mod tests {
         assert!(!upd_res.is_error, "{}", result_text(&upd_res));
         let uv: serde_json::Value = serde_json::from_str(&result_text(&upd_res)).unwrap();
         assert_eq!(uv["issue"]["number"], 1);
-        assert_eq!(uv["issue"]["ref"], "#1");
+        assert_eq!(uv["issue"]["ref"], "Jarvis#1");
         assert_eq!(uv["issue"]["title"], "First Issue Updated");
 
         // `move` by full UUID (backward compatibility)
@@ -1983,7 +1991,7 @@ mod tests {
         assert!(!mv_res.is_error, "{}", result_text(&mv_res));
         let mv_v: serde_json::Value = serde_json::from_str(&result_text(&mv_res)).unwrap();
         assert_eq!(mv_v["number"], 1);
-        assert_eq!(mv_v["ref"], "#1");
+        assert_eq!(mv_v["ref"], "Jarvis#1");
         assert_eq!(mv_v["status"], "in_progress");
 
         // Reject mismatched space name (`OtherSpace#1`)
@@ -2027,7 +2035,7 @@ mod tests {
         assert!(!del_res.is_error, "{}", result_text(&del_res));
         let dv: serde_json::Value = serde_json::from_str(&result_text(&del_res)).unwrap();
         assert_eq!(dv["number"], 2);
-        assert_eq!(dv["ref"], "#2");
+        assert_eq!(dv["ref"], "Jarvis#2");
 
         // Next created issue is #3 (not #2)
         let res3 = issues_tool
@@ -2040,7 +2048,7 @@ mod tests {
         assert!(!res3.is_error, "{}", result_text(&res3));
         let v3: serde_json::Value = serde_json::from_str(&result_text(&res3)).unwrap();
         assert_eq!(v3["issue"]["number"], 3);
-        assert_eq!(v3["issue"]["ref"], "#3");
+        assert_eq!(v3["issue"]["ref"], "Jarvis#3");
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);
@@ -2605,7 +2613,7 @@ mod tests {
             .unwrap();
         assert!(!create_res.is_error, "{}", result_text(&create_res));
         let created: serde_json::Value = serde_json::from_str(&result_text(&create_res)).unwrap();
-        assert_eq!(created["issue"]["ref"], "#1");
+        assert_eq!(created["issue"]["ref"], "Alpha#1");
 
         // Regular session cannot read, comment on, modify, or delete Space B's issue.
         for (cid, args) in [
