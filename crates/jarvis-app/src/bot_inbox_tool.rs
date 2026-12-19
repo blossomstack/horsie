@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 pub const BOT_INBOX_TOOL_NAME: &str = "bot_inbox";
 pub const APP_STARTED_EVENT_TYPE: &str = "app_started";
+pub const BOT_RESUMED_EVENT_TYPE: &str = "bot_resumed";
 pub const SCHEDULE_FIRED_EVENT_TYPE: &str = "schedule_fired";
 pub const ISSUE_CREATED_EVENT_TYPE: &str = "issue_created";
 pub const ISSUE_UPDATED_EVENT_TYPE: &str = "issue_updated";
@@ -637,6 +638,60 @@ pub fn enqueue_app_started_events(
     }
 
     enqueued
+}
+
+/// Enqueues an urgent `bot_resumed` inbox event when a paused bot transitions back to active
+/// (`paused: true -> false`), so the bot wakes immediately to catch up on any work, sessions,
+/// or issues that changed while it was paused.
+///
+/// Guards against paused bots (`bot.paused == true`), uses `InboxSeverity::Urgent` so it triggers
+/// an immediate wake-up under default `BotInboxSettings`, and respects `muted_event_types`.
+pub fn enqueue_bot_resumed_event(
+    store: &SessionStore,
+    bot: &BotMeta,
+    reason: &str,
+) -> Option<InboxMessage> {
+    if bot.paused {
+        return None;
+    }
+
+    let resumed_at = Utc::now();
+    let resumed_at_rfc3339 = resumed_at.to_rfc3339();
+    let resumed_at_human = resumed_at.format("%Y-%m-%d %H:%M:%S UTC");
+    let reason_clean = reason.trim();
+    let reason_value = if reason_clean.is_empty() {
+        "manual"
+    } else {
+        reason_clean
+    };
+    let reason_display = reason_value.replace('_', " ");
+
+    let title = format!("Bot resumed: {} ({})", bot.name, reason_display);
+    let body = format!(
+        "Bot '{}' was resumed ({}) at {resumed_at_human}. Review any in-progress work, open issues, or pending sessions that changed while paused and resume as needed.",
+        bot.name, reason_display
+    );
+
+    let metadata_json = json!({
+        "bot_id": bot.id,
+        "space_id": bot.space_id,
+        "reason": reason_value,
+        "resumed_at": resumed_at_rfc3339,
+    })
+    .to_string();
+
+    store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "system",
+            BOT_RESUMED_EVENT_TYPE,
+            InboxSeverity::Urgent,
+            &title,
+            &body,
+            &metadata_json,
+        )
+        .ok()
+        .flatten()
 }
 
 // ============================================================================
@@ -1873,6 +1928,141 @@ mod tests {
                 BotInboxWakeupMode::Digest,
                 true,
                 now + chrono::Duration::seconds(120),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_bot_resumed_event_enqueues_urgent_with_metadata_and_wakes_immediately() {
+        let dir = temp_dir("bot_resumed_urgent_wakeup");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("ResumeSpace").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        let now = Utc::now();
+        store.set_bot_paused(&bot.id, true, now).unwrap();
+        let resumed_bot = store
+            .set_bot_paused(&bot.id, false, now + chrono::Duration::seconds(5))
+            .unwrap()
+            .unwrap();
+        assert!(!resumed_bot.paused);
+
+        let msg = enqueue_bot_resumed_event(&store, &resumed_bot, "working_hours")
+            .expect("should enqueue bot_resumed for active bot");
+        assert_eq!(msg.bot_id, resumed_bot.id);
+        assert_eq!(msg.source, "system");
+        assert_eq!(msg.event_type, BOT_RESUMED_EVENT_TYPE);
+        assert_eq!(msg.severity, InboxSeverity::Urgent);
+        assert_eq!(
+            msg.title,
+            format!("Bot resumed: {} (working hours)", resumed_bot.name)
+        );
+        assert!(msg.body.contains("working hours"));
+        assert!(msg.body.contains(&resumed_bot.name));
+
+        let parsed: Value = serde_json::from_str(&msg.metadata_json).unwrap();
+        assert_eq!(parsed["bot_id"], resumed_bot.id);
+        assert_eq!(parsed["space_id"], space.id);
+        assert_eq!(parsed["reason"], "working_hours");
+        assert!(parsed["resumed_at"].as_str().is_some());
+
+        // Triggers immediate urgent wake-up even if bot_is_idle == false
+        let wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &resumed_bot.id,
+            BotInboxWakeupMode::Immediate,
+            false,
+            Utc::now(),
+        )
+        .unwrap()
+        .expect("bot_resumed (URGENT) must trigger immediate wake-up");
+        assert!(!wakeup.is_digest);
+        assert_eq!(wakeup.messages.len(), 1);
+        assert_eq!(wakeup.messages[0].event_type, BOT_RESUMED_EVENT_TYPE);
+        assert!(wakeup.prompt.contains("[Bot Inbox Urgent Wake-Up:"));
+        assert!(wakeup.prompt.contains("[URGENT][bot_resumed]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_bot_resumed_event_skips_paused_bot_and_respects_muted_event_types() {
+        let dir = temp_dir("bot_resumed_guards");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("ResumeGuards").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        let now = Utc::now();
+        let paused_bot = store.set_bot_paused(&bot.id, true, now).unwrap().unwrap();
+        assert!(paused_bot.paused);
+
+        // Guard: must skip if bot.paused == true
+        assert!(enqueue_bot_resumed_event(&store, &paused_bot, "manual").is_none());
+        assert!(
+            store
+                .list_bot_inbox_messages(&paused_bot.id, true, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Unpause bot, but mute `bot_resumed`
+        let active_bot = store
+            .set_bot_paused(&bot.id, false, now + chrono::Duration::seconds(2))
+            .unwrap()
+            .unwrap();
+        store
+            .update_bot_inbox_settings(
+                &active_bot.id,
+                None,
+                None,
+                Some(vec![BOT_RESUMED_EVENT_TYPE.to_string()]),
+                None,
+            )
+            .unwrap();
+
+        let msg = enqueue_bot_resumed_event(&store, &active_bot, "manual")
+            .expect("message still recorded in inbox");
+        assert_eq!(msg.event_type, BOT_RESUMED_EVENT_TYPE);
+
+        // Muted event must NOT trigger immediate or digest wake-up
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &active_bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                Utc::now(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &active_bot.id,
+                BotInboxWakeupMode::Digest,
+                true,
+                Utc::now() + chrono::Duration::seconds(120),
             )
             .unwrap()
             .is_none()

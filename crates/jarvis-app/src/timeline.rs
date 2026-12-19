@@ -296,6 +296,10 @@ fn extract_bot_inbox_key_param(event_type: &str, clean_title: &str) -> Option<St
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|ver| format!("Jarvis {ver}")),
+        "bot_resumed" => strip_prefix_ignore_ascii_case(clean, "Bot resumed:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         _ => None,
     };
 
@@ -1804,6 +1808,58 @@ mod tests {
         assert_eq!(
             parsed_urgent.bot_inbox_items[1].key_param.as_deref(),
             Some("Jarvis v0.1.0")
+        );
+    }
+
+    #[test]
+    fn parse_bot_inbox_summary_items_formats_bot_resumed_compactly() {
+        use crate::bot_inbox_tool::format_coalesced_wakeup;
+        use jarvis_core::{InboxMessage, InboxSeverity};
+
+        let now = Utc::now();
+        let make_msg = |id: &str, title: &str| InboxMessage {
+            id: id.to_string(),
+            bot_id: "bot-1".to_string(),
+            source: "system".to_string(),
+            event_type: "bot_resumed".to_string(),
+            severity: InboxSeverity::Urgent,
+            title: title.to_string(),
+            body: "Bot resumed body.".to_string(),
+            metadata_json: "{}".to_string(),
+            created_at: now,
+            notified_at: None,
+            acked_at: None,
+        };
+
+        let messages = vec![
+            make_msg("r1", "Bot resumed: Default Manager (manual)"),
+            make_msg("r2", "Bot resumed: Default Manager (working hours)"),
+            make_msg("r3", "Bot resumed: Default Manager"),
+        ];
+
+        let prompt = format_coalesced_wakeup(&messages, false);
+        let parsed =
+            parse_event_notification(&prompt).expect("should parse bot_resumed urgent wake-up");
+        assert_eq!(parsed.kind, EventNotificationKind::BotInboxUrgent);
+        assert_eq!(
+            parsed.bot_inbox_items,
+            vec![
+                BotInboxSummaryItem {
+                    severity: "URGENT".to_string(),
+                    event_type: "bot_resumed".to_string(),
+                    key_param: Some("Default Manager (manual)".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "URGENT".to_string(),
+                    event_type: "bot_resumed".to_string(),
+                    key_param: Some("Default Manager (working hours)".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "URGENT".to_string(),
+                    event_type: "bot_resumed".to_string(),
+                    key_param: Some("Default Manager".to_string()),
+                },
+            ]
         );
     }
 

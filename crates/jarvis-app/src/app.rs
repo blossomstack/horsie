@@ -1,8 +1,8 @@
 use crate::bot_inbox_tool::{
     AppStartedMetadata, BotInboxWakeup, BotInboxWakeupMode, claim_bot_inbox_wakeup,
-    claim_due_digest_wakeups, enqueue_app_started_events, enqueue_bot_schedule_fired,
-    enqueue_issue_created, enqueue_issue_deleted, enqueue_issue_moved, enqueue_issue_reordered,
-    enqueue_issue_updated, enqueue_space_session_event,
+    claim_due_digest_wakeups, enqueue_app_started_events, enqueue_bot_resumed_event,
+    enqueue_bot_schedule_fired, enqueue_issue_created, enqueue_issue_deleted, enqueue_issue_moved,
+    enqueue_issue_reordered, enqueue_issue_updated, enqueue_space_session_event,
 };
 use crate::jarvis_tools::JarvisStateChange;
 use crate::quick_switcher::{
@@ -1107,6 +1107,7 @@ pub struct JarvisApp {
     bot_working_hours_end_input: Entity<InputState>,
     bot_working_hours_days: Vec<u8>,
     bot_working_hours_state: HashMap<String, bool>,
+    known_paused_bots: HashSet<String>,
     bot_edit_agent_md_input: Entity<TextareaState>,
     bot_agent_md_content: String,
     bot_agent_md_editing: bool,
@@ -2284,6 +2285,13 @@ impl JarvisApp {
 
         let app_menu_bar = AppMenuBar::new(cx);
         let sub_bounds = cx.observe_window_bounds(window, |_, _, cx| cx.notify());
+        let known_paused_bots: HashSet<String> = store
+            .list_all_bots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.paused)
+            .map(|b| b.id)
+            .collect();
 
         let mut app = Self {
             agent,
@@ -2333,6 +2341,7 @@ impl JarvisApp {
             bot_working_hours_end_input,
             bot_working_hours_days: vec![1, 2, 3, 4, 5, 6, 7],
             bot_working_hours_state: HashMap::new(),
+            known_paused_bots,
             bot_edit_agent_md_input,
             bot_agent_md_content: String::new(),
             bot_agent_md_editing: false,
@@ -4193,13 +4202,22 @@ impl JarvisApp {
         bot_id: String,
         target_paused: bool,
         show_manual_feedback: bool,
+        resume_reason: &str,
         cx: &mut Context<Self>,
     ) {
+        let was_paused = self
+            .store
+            .get_bot(&bot_id)
+            .ok()
+            .flatten()
+            .map(|b| b.paused)
+            .unwrap_or(false);
         if let Ok(Some(bot)) = self
             .store
             .set_bot_paused(&bot_id, target_paused, chrono::Utc::now())
         {
             if bot.paused {
+                self.known_paused_bots.insert(bot.id.clone());
                 let _ = self.store.clear_pending_messages(&bot.session_id);
                 if let Some(run) = self.session_runs.get_mut(&bot.session_id) {
                     run.pending_messages.clear();
@@ -4208,6 +4226,12 @@ impl JarvisApp {
                     }
                 }
             } else {
+                self.known_paused_bots.remove(&bot.id);
+                if was_paused {
+                    if let Some(msg) = enqueue_bot_resumed_event(&self.store, &bot, resume_reason) {
+                        self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+                    }
+                }
                 self.dispatch_pending_messages(&bot.session_id, cx);
                 self.maybe_flush_bot_inbox_on_idle(&bot.session_id, cx);
             }
@@ -4233,7 +4257,7 @@ impl JarvisApp {
             return;
         };
         let target_paused = !current.paused;
-        self.apply_bot_pause_state(bot_id, target_paused, true, cx);
+        self.apply_bot_pause_state(bot_id, target_paused, true, "manual", cx);
     }
 
     fn check_bot_working_hours(&mut self, cx: &mut Context<Self>) {
@@ -4273,7 +4297,7 @@ impl JarvisApp {
                         end_at = %bot.working_hours.end_at,
                         "outside working hours; auto-pausing bot"
                     );
-                    self.apply_bot_pause_state(bot.id, true, false, cx);
+                    self.apply_bot_pause_state(bot.id, true, false, "working_hours", cx);
                 }
                 WorkingHoursTransition::Resume => {
                     tracing::info!(
@@ -4283,7 +4307,7 @@ impl JarvisApp {
                         end_at = %bot.working_hours.end_at,
                         "working hours started; auto-resuming bot"
                     );
-                    self.apply_bot_pause_state(bot.id, false, false, cx);
+                    self.apply_bot_pause_state(bot.id, false, false, "working_hours", cx);
                 }
                 WorkingHoursTransition::NoChange => {}
             }
@@ -16314,14 +16338,15 @@ impl JarvisApp {
                 cx.notify();
             }
             JarvisStateChange::BotsUpdated => {
-                let previously_paused: HashSet<String> = self
-                    .bots
+                let previously_paused = self.known_paused_bots.clone();
+                self.refresh_bots();
+                let all_bots = self.store.list_all_bots().unwrap_or_default();
+                self.known_paused_bots = all_bots
                     .iter()
                     .filter(|b| b.paused)
                     .map(|b| b.id.clone())
                     .collect();
-                self.refresh_bots();
-                for bot in &self.bots {
+                for bot in all_bots {
                     if bot.paused && !previously_paused.contains(&bot.id) {
                         let _ = self.store.clear_pending_messages(&bot.session_id);
                         if let Some(run) = self.session_runs.get_mut(&bot.session_id) {
@@ -16330,8 +16355,15 @@ impl JarvisApp {
                                 token.cancel();
                             }
                         }
+                    } else if !bot.paused && previously_paused.contains(&bot.id) {
+                        if let Some(msg) = enqueue_bot_resumed_event(&self.store, &bot, "admin") {
+                            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+                        }
+                        self.dispatch_pending_messages(&bot.session_id, cx);
+                        self.maybe_flush_bot_inbox_on_idle(&bot.session_id, cx);
                     }
                 }
+                self.refresh_active_bot_inbox();
                 cx.notify();
             }
             JarvisStateChange::OpenBot { space_id, bot_id } => {
