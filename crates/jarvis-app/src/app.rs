@@ -3838,9 +3838,22 @@ impl JarvisApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_view == ActiveView::Bot || self.active_bot.is_some() {
+            return;
+        }
         let Some(source_session_id) = self.active_session.as_ref().map(|s| s.id.clone()) else {
             return;
         };
+        if source_session_id == self.jarvis_bot.session_id
+            || self
+                .store
+                .get_bot_by_session_id(&source_session_id)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return;
+        }
         match self
             .store
             .fork_session_from_message(&source_session_id, &message_id)
@@ -14242,6 +14255,9 @@ impl JarvisApp {
             .rposition(|it| matches!(it, CachedTimelineItem::AssistantText { .. }));
         let is_running = self.active_run().map(|r| r.is_running).unwrap_or(false);
         let active_session_id = self.active_session.as_ref().map(|s| s.id.clone());
+        let is_bot_session_view = self.active_view == ActiveView::Bot
+            || self.active_bot.is_some()
+            || active_session_id.as_deref() == Some(self.jarvis_bot.session_id.as_str());
         let theme = cx.theme().clone();
 
         let content: AnyElement = match item {
@@ -14485,7 +14501,7 @@ impl JarvisApp {
                     )
                     .child(self.render_message_copy_bar(
                         id,
-                        (!pending).then(|| message_id.clone()),
+                        (!is_bot_session_view && !pending).then(|| message_id.clone()),
                         group_name.clone(),
                         text,
                         Some(*created_at),
@@ -14585,7 +14601,11 @@ impl JarvisApp {
                     .when(has_text || message_id.is_some() || created_at.is_some(), |el| {
                         el.child(self.render_message_copy_bar(
                             id,
-                            message_id.clone(),
+                            if is_bot_session_view {
+                                None
+                            } else {
+                                message_id.clone()
+                            },
                             group_name.clone(),
                             text,
                             *created_at,

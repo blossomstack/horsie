@@ -1540,11 +1540,17 @@ impl SessionStore {
         source_session_id: &str,
         message_id: &str,
     ) -> Result<SessionMeta> {
-        let Some(source_meta) = self.get_session(source_session_id)? else {
+        let Some((source_meta, is_bot)) = self.get_session_with_is_bot(source_session_id)? else {
             return Err(AgentError::Storage(format!(
                 "session not found: {source_session_id}"
             )));
         };
+
+        if is_bot || self.get_bot_by_session_id(source_session_id)?.is_some() {
+            return Err(AgentError::Storage(
+                "Bot sessions cannot be forked".to_string(),
+            ));
+        }
 
         let all_messages = self.load_messages(source_session_id)?;
         let Some(target_idx) = all_messages.iter().position(|m| m.id == message_id) else {

@@ -509,6 +509,81 @@ fn test_fork_session_from_message() {
 }
 
 #[test]
+fn test_fork_session_from_message_rejects_bot_sessions() {
+    use jarvis_core::{Message, ThinkingLevel};
+
+    let dir = temp_dir("fork_reject_bots");
+    let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("Work").unwrap();
+
+    // 1. Regular coding session can still be forked
+    let coding_sess = store
+        .create_session_in_space(
+            space.id.clone(),
+            None,
+            Some("Coding Chat".into()),
+            "demo",
+            "jarvis-demo-v1",
+            dir.clone(),
+        )
+        .unwrap();
+    let coding_msg = Message::user_text("hello coding");
+    store.append_message(&coding_sess.id, &coding_msg).unwrap();
+    let forked = store
+        .fork_session_from_message(&coding_sess.id, &coding_msg.id)
+        .unwrap();
+    assert_eq!(forked.title, "Coding Chat (Fork)");
+    assert_eq!(forked.message_count, 1);
+
+    // 2. Space Manager bot session cannot be forked
+    let space_bot = store
+        .create_bot(
+            space.id.clone(),
+            "Space Manager",
+            "🤖",
+            "",
+            "demo",
+            "jarvis-demo-v1",
+            ThinkingLevel::Medium,
+            dir.clone(),
+        )
+        .unwrap();
+    let bot_msg = Message::user_text("hello manager");
+    store
+        .append_message(&space_bot.session_id, &bot_msg)
+        .unwrap();
+    let err = store
+        .fork_session_from_message(&space_bot.session_id, &bot_msg.id)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Bot sessions cannot be forked"),
+        "unexpected error for space bot: {err}"
+    );
+
+    // 3. Built-in root Jarvis bot session cannot be forked
+    let jarvis_bot = store
+        .ensure_builtin_jarvis_bot("demo", "jarvis-demo-v1", ThinkingLevel::Medium, dir.clone())
+        .unwrap();
+    let jarvis_msg = Message::user_text("hello jarvis");
+    store
+        .append_message(&jarvis_bot.session_id, &jarvis_msg)
+        .unwrap();
+    let err = store
+        .fork_session_from_message(&jarvis_bot.session_id, &jarvis_msg.id)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Bot sessions cannot be forked"),
+        "unexpected error for jarvis bot: {err}"
+    );
+
+    // Verify no extra sessions were created in the space or globally
+    let sessions_in_space = store.list_sessions_in_space(&space.id).unwrap();
+    assert_eq!(sessions_in_space.len(), 2); // coding_sess + forked
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_bots_folder_compaction_and_issues_kanban() {
     use jarvis_core::{IssueStatus, Message, ThinkingLevel};
 
