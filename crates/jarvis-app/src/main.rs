@@ -83,7 +83,16 @@ fn main() {
             .expect("failed to build tokio runtime"),
     );
 
-    let data_dir = SessionStore::default_data_dir();
+    let instance = jarvis_core::resolve_instance_config();
+    jarvis_core::set_data_dir(instance.data_dir.clone());
+    let data_dir = instance.data_dir;
+    let window_title = instance.window_title;
+    tracing::info!(
+        data_dir = %data_dir.display(),
+        window_title = %window_title,
+        "starting Jarvis instance"
+    );
+
     let store = SessionStore::open(&data_dir).expect("failed to initialize session store");
     let app_settings = AppSettings::load(&data_dir);
     let _ = store.purge_expired_archived_sessions(app_settings.archive_retention_days);
@@ -158,7 +167,11 @@ fn main() {
             gpui_kit::init(cx);
             #[cfg(target_os = "macos")]
             set_macos_dock_icon();
-            let tray_rx = system_tray::init_system_tray(JARVIS_ICON_PNG, initial_global_hotkey);
+            let tray_rx = system_tray::init_system_tray(
+                JARVIS_ICON_PNG,
+                initial_global_hotkey,
+                &window_title,
+            );
             JarvisApp::register_keybindings(cx);
             JarvisApp::register_menus(cx);
         let mode = if initial_theme == "light" {
@@ -172,6 +185,7 @@ fn main() {
         let agent = agent.clone();
         let store = store.clone();
         let data_dir = data_dir.clone();
+        let window_title = window_title.clone();
         let runtime = runtime.clone();
         let vertex_provider = vertex_provider.clone();
         let openai_provider = openai_provider.clone();
@@ -184,7 +198,7 @@ fn main() {
         let state_changes_tx = state_changes_tx.clone();
 
         let mut titlebar = TitleBar::title_bar_options();
-        titlebar.title = Some(SharedString::from("Jarvis"));
+        titlebar.title = Some(SharedString::from(window_title.clone()));
 
         let mut tray_rx = Some(tray_rx);
         gpui_kit::open_window(
@@ -212,6 +226,7 @@ fn main() {
                         agent,
                         store,
                         data_dir,
+                        window_title,
                         runtime,
                         providers,
                         vertex_provider,

@@ -446,12 +446,15 @@ pub fn is_within_workspace(resolved_path: &Path, working_dir: &Path) -> bool {
 }
 
 /// Returns `true` if `resolved_path` points to a `.md` file inside
-/// `~/.jarvis/spaces/<space_id>/memory/...`.
+/// `<data_dir>/spaces/<space_id>/memory/...`.
 pub fn is_within_jarvis_space_memory(resolved_path: &Path) -> bool {
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
-        return false;
-    };
-    let spaces_root = canonicalize_best_effort(&PathBuf::from(home).join(".jarvis").join("spaces"));
+    is_within_jarvis_space_memory_in(resolved_path, &crate::paths::data_dir())
+}
+
+/// Returns `true` if `resolved_path` points to a `.md` file inside
+/// `<data_dir>/spaces/<space_id>/memory/...` for the given `data_dir`.
+pub fn is_within_jarvis_space_memory_in(resolved_path: &Path, data_dir: &Path) -> bool {
+    let spaces_root = canonicalize_best_effort(&data_dir.join("spaces"));
     let Ok(rel) = resolved_path.strip_prefix(&spaces_root) else {
         return false;
     };
@@ -472,12 +475,16 @@ pub fn is_within_jarvis_space_memory(resolved_path: &Path) -> bool {
 }
 
 /// Returns `true` if `resolved_path` points to a `.md` file inside
-/// `~/.jarvis/bots/<bot_id>/memory/...` or `~/.jarvis/bots/<bot_id>/agent.md`.
+/// `<data_dir>/bots/<bot_id>/memory/...` or `<data_dir>/bots/<bot_id>/agent.md`.
 pub fn is_within_jarvis_bot_memory(resolved_path: &Path) -> bool {
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
-        return false;
-    };
-    let bots_root = canonicalize_best_effort(&PathBuf::from(home).join(".jarvis").join("bots"));
+    is_within_jarvis_bot_memory_in(resolved_path, &crate::paths::data_dir())
+}
+
+/// Returns `true` if `resolved_path` points to a `.md` file inside
+/// `<data_dir>/bots/<bot_id>/memory/...` or `<data_dir>/bots/<bot_id>/agent.md`
+/// for the given `data_dir`.
+pub fn is_within_jarvis_bot_memory_in(resolved_path: &Path, data_dir: &Path) -> bool {
+    let bots_root = canonicalize_best_effort(&data_dir.join("bots"));
     let Ok(rel) = resolved_path.strip_prefix(&bots_root) else {
         return false;
     };
@@ -497,14 +504,14 @@ pub fn is_within_jarvis_bot_memory(resolved_path: &Path) -> bool {
     if !is_md {
         return false;
     }
-    // Allow ~/.jarvis/bots/<bot_id>/agent.md
+    // Allow <data_dir>/bots/<bot_id>/agent.md
     if comps.len() == 2 {
         return matches!(
             comps[1],
             Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("agent.md")
         );
     }
-    // Allow ~/.jarvis/bots/<bot_id>/memory/<file_or_subdir>/.../*.md
+    // Allow <data_dir>/bots/<bot_id>/memory/<file_or_subdir>/.../*.md
     let is_memory_dir = matches!(comps[1], Component::Normal(s) if s == "memory");
     let all_normal = comps[2..].iter().all(|c| matches!(c, Component::Normal(_)));
     is_memory_dir && all_normal
@@ -678,14 +685,9 @@ mod tests {
 
     #[test]
     fn auto_mode_allows_space_memory_markdown_writes_and_blocks_escapes() {
-        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-        else {
-            return;
-        };
         let ws = std::env::temp_dir().join("jarvis-policy-space-mem-test");
         let _ = std::fs::create_dir_all(&ws);
-        let mem_base = PathBuf::from(&home)
-            .join(".jarvis")
+        let mem_base = crate::paths::data_dir()
             .join("spaces")
             .join("space-123")
             .join("memory");
@@ -731,16 +733,9 @@ mod tests {
 
     #[test]
     fn auto_mode_allows_bot_memory_markdown_writes_and_blocks_escapes() {
-        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-        else {
-            return;
-        };
         let ws = std::env::temp_dir().join("jarvis-policy-bot-mem-test");
         let _ = std::fs::create_dir_all(&ws);
-        let bot_base = PathBuf::from(&home)
-            .join(".jarvis")
-            .join("bots")
-            .join("bot-123");
+        let bot_base = crate::paths::data_dir().join("bots").join("bot-123");
         let mem_base = bot_base.join("memory");
 
         let index_write = make_call(
@@ -780,7 +775,7 @@ mod tests {
             RuleOutcome::AskUser(_)
         ));
 
-        // Traversal out of bot memory dir into ~/.jarvis/jarvis.db requires approval
+        // Traversal out of bot memory dir into <data_dir>/jarvis.db requires approval
         let escape = make_call(
             "write",
             json!({"path": mem_base.join("../../../jarvis.db").to_string_lossy(), "content": "bad"}),
@@ -789,6 +784,44 @@ mod tests {
             evaluate_deterministic(PermissionMode::Auto, &escape, ToolRisk::Mutating, &ws),
             RuleOutcome::AskUser(_)
         ));
+    }
+
+    #[test]
+    fn isolated_data_dir_scopes_space_and_bot_memory_checks() {
+        let custom_dir = std::env::temp_dir().join("jarvis-isolated-policy-test");
+        let other_dir = std::env::temp_dir().join("jarvis-other-policy-test");
+
+        let custom_space_md = canonicalize_best_effort(
+            &custom_dir
+                .join("spaces")
+                .join("s1")
+                .join("memory")
+                .join("notes.md"),
+        );
+        let other_space_md = canonicalize_best_effort(
+            &other_dir
+                .join("spaces")
+                .join("s1")
+                .join("memory")
+                .join("notes.md"),
+        );
+        assert!(is_within_jarvis_space_memory_in(
+            &custom_space_md,
+            &custom_dir
+        ));
+        assert!(!is_within_jarvis_space_memory_in(
+            &other_space_md,
+            &custom_dir
+        ));
+
+        let custom_bot_md = canonicalize_best_effort(
+            &custom_dir.join("bots").join("b1").join("agent.md"),
+        );
+        let other_bot_md = canonicalize_best_effort(
+            &other_dir.join("bots").join("b1").join("agent.md"),
+        );
+        assert!(is_within_jarvis_bot_memory_in(&custom_bot_md, &custom_dir));
+        assert!(!is_within_jarvis_bot_memory_in(&other_bot_md, &custom_dir));
     }
 
     #[test]

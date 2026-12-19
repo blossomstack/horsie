@@ -4,6 +4,7 @@ pub mod classifier;
 pub mod error;
 pub mod event;
 pub mod extension;
+pub mod paths;
 pub mod policy;
 pub mod provider;
 pub mod question;
@@ -18,6 +19,12 @@ pub use classifier::{ClassifierResult, evaluate_with_classifier};
 pub use error::{AgentError, Result};
 pub use event::AgentEvent;
 pub use extension::{Extension, ExtensionContext, ExtensionHost, Hook, HookAction};
+pub use paths::{
+    CliOverrides, DATA_DIR_ENV, DEFAULT_WINDOW_TITLE, InstanceConfig, WINDOW_TITLE_ENV, data_dir,
+    expand_and_normalize_path, parse_cli_overrides, resolve_data_dir, resolve_data_dir_with,
+    resolve_instance_config, resolve_instance_config_with, resolve_window_title,
+    resolve_window_title_with, set_data_dir,
+};
 pub use policy::{RuleOutcome, evaluate_deterministic};
 pub use provider::{
     ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent,

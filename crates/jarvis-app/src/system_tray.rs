@@ -215,6 +215,7 @@ mod macos {
     }
 
     struct TrayState {
+        app_title: String,
         status_item: Retained<NSStatusItem>,
         status_menu_item: Retained<NSMenuItem>,
         quick_switcher_menu_item: Retained<NSMenuItem>,
@@ -278,6 +279,7 @@ mod macos {
     pub fn init(
         icon_png: &[u8],
         initial_hotkey: GlobalHotkeyPreset,
+        app_title: &str,
     ) -> futures_mpsc::UnboundedReceiver<TrayCommand> {
         let (tx, rx) = futures_mpsc::unbounded();
         let _ = TRAY_TX.set(tx);
@@ -298,17 +300,18 @@ mod macos {
             } else {
                 button.setTitle(&NSString::from_str("J"));
             }
-            button.setToolTip(Some(&NSString::from_str("Jarvis")));
+            button.setToolTip(Some(&NSString::from_str(app_title)));
         }
 
         let target = JarvisTrayTarget::new(mtm);
-        let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Jarvis"));
+        let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(app_title));
         menu.setAutoenablesItems(false);
 
+        let idle_title = format!("{app_title} — Idle");
         let status_menu_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str("Jarvis — Idle"),
+                &NSString::from_str(&idle_title),
                 None,
                 &NSString::from_str(""),
             )
@@ -334,14 +337,14 @@ mod macos {
             item
         };
 
-        let show_item = make_item("Show Jarvis", sel!(onShowWindow:));
+        let show_item = make_item(&format!("Show {app_title}"), sel!(onShowWindow:));
         let quick_switcher_menu_item = make_item(
             &quick_switcher_menu_title(initial_hotkey),
             sel!(onQuickSwitcher:),
         );
         let new_session_item = make_item("New Session", sel!(onNewSession:));
         let settings_item = make_item("Settings…", sel!(onOpenSettings:));
-        let quit_item = make_item("Quit Jarvis", sel!(onQuit:));
+        let quit_item = make_item(&format!("Quit {app_title}"), sel!(onQuit:));
 
         menu.addItem(&show_item);
         menu.addItem(&quick_switcher_menu_item);
@@ -377,6 +380,7 @@ mod macos {
 
         TRAY_STATE.with(|slot| {
             *slot.borrow_mut() = Some(TrayState {
+                app_title: app_title.to_string(),
                 status_item,
                 status_menu_item,
                 quick_switcher_menu_item,
@@ -399,9 +403,9 @@ mod macos {
                 return;
             };
             let status_text = match running_count {
-                0 => "Jarvis — Idle".to_string(),
-                1 => "Jarvis — 1 session running".to_string(),
-                n => format!("Jarvis — {n} sessions running"),
+                0 => format!("{} — Idle", state.app_title),
+                1 => format!("{} — 1 session running", state.app_title),
+                n => format!("{} — {n} sessions running", state.app_title),
             };
             state
                 .status_menu_item
@@ -514,6 +518,7 @@ mod fallback {
     pub fn init(
         _icon_png: &[u8],
         _initial_hotkey: GlobalHotkeyPreset,
+        _app_title: &str,
     ) -> futures_mpsc::UnboundedReceiver<TrayCommand> {
         let (_tx, rx) = futures_mpsc::unbounded();
         rx
@@ -533,14 +538,15 @@ mod fallback {
 pub fn init_system_tray(
     icon_png: &[u8],
     initial_hotkey: GlobalHotkeyPreset,
+    app_title: &str,
 ) -> futures_mpsc::UnboundedReceiver<TrayCommand> {
     #[cfg(target_os = "macos")]
     {
-        macos::init(icon_png, initial_hotkey)
+        macos::init(icon_png, initial_hotkey, app_title)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        fallback::init(icon_png, initial_hotkey)
+        fallback::init(icon_png, initial_hotkey, app_title)
     }
 }
 

@@ -8,14 +8,23 @@ const CANDIDATE_FILENAMES: &[&str] = &["AGENT.md", "AGENTS.md", "agent.md", "age
 const MAX_INLINE_SPACE_INDEX_BYTES: usize = 16 * 1024;
 
 /// Discovers and reads project instruction files (`AGENT.md` / `AGENTS.md` / `agent.md`)
-/// in `working_dir` (and optional global `~/.jarvis/AGENT.md`).
+/// in `working_dir` (and optional global `<data_dir>/AGENT.md`).
 pub fn load_agent_markdown(working_dir: &Path) -> Vec<(PathBuf, String)> {
+    let global_dir = SessionStore::default_data_dir();
+    load_agent_markdown_with_data_dir(working_dir, &global_dir)
+}
+
+/// Discovers and reads project instruction files (`AGENT.md` / `AGENTS.md` / `agent.md`)
+/// in `working_dir` and the specified `data_dir`.
+pub fn load_agent_markdown_with_data_dir(
+    working_dir: &Path,
+    data_dir: &Path,
+) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    // 1. Optional global instructions in ~/.jarvis/
-    let global_dir = SessionStore::default_data_dir();
-    if let Some((p, content)) = find_first_in_dir(&global_dir) {
+    // 1. Optional global instructions in <data_dir>/
+    if let Some((p, content)) = find_first_in_dir(data_dir) {
         if let Ok(canon) = std::fs::canonicalize(&p) {
             if seen.insert(canon) {
                 found.push((p, content));
@@ -302,7 +311,7 @@ impl Hook for ProjectContextHook {
             .map(|m| m.working_dir)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        let docs = load_agent_markdown(&working_dir);
+        let docs = load_agent_markdown_with_data_dir(&working_dir, self.store.data_dir());
         for (path, content) in docs {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
@@ -347,5 +356,36 @@ impl Extension for ProjectContextExtension {
             store: self.store.clone(),
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jarvis_core::new_id;
+
+    #[test]
+    fn load_agent_markdown_with_data_dir_isolates_global_instructions() {
+        let base = std::env::temp_dir().join(format!("jarvis-proj-ctx-test-{}", new_id()));
+        let isolated_data_dir = base.join("isolated-data");
+        let work_dir = base.join("work");
+        std::fs::create_dir_all(&isolated_data_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        std::fs::write(
+            isolated_data_dir.join("AGENT.md"),
+            "Isolated global instructions",
+        )
+        .unwrap();
+        std::fs::write(work_dir.join("AGENTS.md"), "Workspace instructions").unwrap();
+
+        let docs = load_agent_markdown_with_data_dir(&work_dir, &isolated_data_dir);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].0, isolated_data_dir.join("AGENT.md"));
+        assert_eq!(docs[0].1, "Isolated global instructions");
+        assert_eq!(docs[1].0, work_dir.join("AGENTS.md"));
+        assert_eq!(docs[1].1, "Workspace instructions");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

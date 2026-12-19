@@ -896,6 +896,7 @@ pub struct JarvisApp {
     agent: Arc<Agent>,
     store: Arc<SessionStore>,
     data_dir: PathBuf,
+    window_title: String,
     runtime: Arc<tokio::runtime::Runtime>,
     providers: Arc<ProviderRegistry>,
     vertex_provider: Arc<VertexProvider>,
@@ -1116,6 +1117,7 @@ impl JarvisApp {
         agent: Arc<Agent>,
         store: Arc<SessionStore>,
         data_dir: PathBuf,
+        window_title: String,
         runtime: Arc<tokio::runtime::Runtime>,
         providers: Arc<ProviderRegistry>,
         vertex_provider: Arc<VertexProvider>,
@@ -1985,6 +1987,7 @@ impl JarvisApp {
             agent,
             store,
             data_dir,
+            window_title,
             runtime,
             providers,
             vertex_provider,
@@ -10916,8 +10919,8 @@ impl JarvisApp {
         let title = self
             .active_session
             .as_ref()
-            .map(|s| format!("Jarvis — {}", s.title))
-            .unwrap_or_else(|| "Jarvis".to_string());
+            .map(|s| format!("{} — {}", self.window_title, s.title))
+            .unwrap_or_else(|| self.window_title.clone());
 
         TitleBar::new()
             .child(

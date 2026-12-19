@@ -35,6 +35,7 @@ pub fn is_space_bot(bot: &BotMeta) -> bool {
 /// and session history in per-session `.jsonl` files.
 pub struct SessionStore {
     db: Mutex<Connection>,
+    data_dir: PathBuf,
     sessions_dir: PathBuf,
     bots_dir: PathBuf,
     spaces_dir: PathBuf,
@@ -250,6 +251,7 @@ impl SessionStore {
 
         let store = Arc::new(Self {
             db: Mutex::new(conn),
+            data_dir: data_dir.to_path_buf(),
             sessions_dir,
             bots_dir,
             spaces_dir,
@@ -266,9 +268,11 @@ impl SessionStore {
     }
 
     pub fn default_data_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".jarvis")
+        jarvis_core::data_dir()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn bots_dir(&self) -> &Path {
