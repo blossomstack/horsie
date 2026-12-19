@@ -117,7 +117,7 @@ impl SessionStore {
                 thinking_level TEXT NOT NULL DEFAULT 'medium',
                 working_dir TEXT NOT NULL,
                 bot_dir TEXT NOT NULL,
-                auto_compact_threshold INTEGER NOT NULL DEFAULT 40,
+                auto_compact_threshold INTEGER NOT NULL DEFAULT 1000,
                 paused INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -229,6 +229,11 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE schedules ADD COLUMN paused_by_bot INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // Upgrade existing bots still using the legacy 40-message default to the new 1000-message fallback default.
+        let _ = conn.execute(
+            "UPDATE bots SET auto_compact_threshold = 1000 WHERE auto_compact_threshold = 40",
             [],
         );
 
@@ -2091,7 +2096,7 @@ impl SessionStore {
             },
         )?;
 
-        let auto_compact_threshold = 40usize;
+        let auto_compact_threshold = 1000usize;
         let meta = BotMeta {
             id: id.clone(),
             space_id: space_id.clone(),
@@ -2149,6 +2154,25 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(format!("failed to insert bot: {e}")))?;
 
         Ok(meta)
+    }
+
+    pub fn list_all_bots(&self) -> Result<Vec<BotMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at
+                 FROM bots
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::row_to_bot_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     pub fn list_bots_in_space(&self, space_id: &str) -> Result<Vec<BotMeta>> {
@@ -2380,7 +2404,7 @@ impl SessionStore {
             ThinkingLevel::Medium => "medium",
             ThinkingLevel::High => "high",
         };
-        let auto_compact_threshold: usize = 40;
+        let auto_compact_threshold: usize = 1000;
 
         {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
@@ -2547,7 +2571,7 @@ impl SessionStore {
             )?;
         }
 
-        let auto_compact_threshold = 40usize;
+        let auto_compact_threshold = 1000usize;
         {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             conn.execute(
@@ -3116,6 +3140,14 @@ impl SessionStore {
         }
         let split_at = messages.len().saturating_sub(keep_recent);
         let older = &messages[..split_at];
+        if older.len() == 1
+            && older[0]
+                .plain_text()
+                .trim_start()
+                .starts_with("<compacted_history")
+        {
+            return Ok(0);
+        }
         let recent = &messages[split_at..];
 
         let summary = summary_text

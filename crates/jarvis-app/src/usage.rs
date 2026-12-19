@@ -291,6 +291,90 @@ pub fn format_usd(cost: f64) -> String {
     }
 }
 
+/// Context usage ratio threshold (> 50%) for compacting an idle bot session.
+pub const BOT_AUTOCOMPACT_IDLE_CONTEXT_RATIO: f64 = 0.50;
+/// Context usage ratio threshold (> 70%) for compacting a bot session anytime.
+pub const BOT_AUTOCOMPACT_ACTIVE_CONTEXT_RATIO: f64 = 0.70;
+/// Minimum idle duration (5 minutes) before the idle (> 50%) compaction threshold applies.
+pub const BOT_AUTOCOMPACT_IDLE_MIN_SECS: i64 = 5 * 60;
+/// Number of most recent messages preserved intact when auto-compacting a bot session.
+pub const BOT_AUTOCOMPACT_KEEP_RECENT: usize = 16;
+/// Default fallback message-count threshold when the model's `context_window` is unknown.
+pub const BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD: usize = 1000;
+
+/// Inputs to the pure bot auto-compaction decision function.
+#[derive(Debug, Clone, Copy)]
+pub struct BotAutoCompactInput {
+    /// Context usage ratio (`context_used / context_window`), or `None` when `context_window`
+    /// is unknown or no usage metadata has been recorded yet.
+    pub context_ratio: Option<f64>,
+    /// Total message count currently in the bot session.
+    pub message_count: usize,
+    /// Fallback message-count threshold used when `context_ratio` is `None`.
+    pub fallback_message_threshold: usize,
+    /// Whether the bot is currently idle (no running turn and no queued/pending messages).
+    pub is_idle: bool,
+    /// Seconds elapsed since the last message / activity in the bot session, if known.
+    pub idle_duration_secs: Option<i64>,
+}
+
+/// Reason a bot session should be auto-compacted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BotAutoCompactReason {
+    /// Context usage exceeded the active (> 70%) threshold.
+    ActiveContextThreshold { context_ratio: f64 },
+    /// Bot has been idle for 5+ minutes and context usage exceeded the idle (> 50%) threshold.
+    IdleContextThreshold { context_ratio: f64 },
+    /// Context window is unknown; fell back to the message-count threshold.
+    FallbackMessageCount {
+        message_count: usize,
+        threshold: usize,
+    },
+}
+
+/// Pure decision function for bot auto-compaction:
+/// - When `context_ratio` is known:
+///   - Compact anytime if `context_ratio > 0.70` (> 70%).
+///   - Compact if `is_idle`, `idle_duration_secs >= 300` (5+ minutes), and `context_ratio > 0.50` (> 50%).
+///   - Otherwise do not compact.
+/// - When `context_ratio` is `None` (unknown `context_window` or no usage metadata):
+///   - Fall back to `message_count >= fallback_message_threshold` (default 1000).
+pub fn decide_bot_autocompact(input: BotAutoCompactInput) -> Option<BotAutoCompactReason> {
+    if let Some(ratio) = input.context_ratio {
+        if ratio > BOT_AUTOCOMPACT_ACTIVE_CONTEXT_RATIO {
+            return Some(BotAutoCompactReason::ActiveContextThreshold {
+                context_ratio: ratio,
+            });
+        }
+        if input.is_idle
+            && input
+                .idle_duration_secs
+                .map(|secs| secs >= BOT_AUTOCOMPACT_IDLE_MIN_SECS)
+                .unwrap_or(false)
+            && ratio > BOT_AUTOCOMPACT_IDLE_CONTEXT_RATIO
+        {
+            return Some(BotAutoCompactReason::IdleContextThreshold {
+                context_ratio: ratio,
+            });
+        }
+        return None;
+    }
+
+    let threshold = if input.fallback_message_threshold == 0 {
+        BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD
+    } else {
+        input.fallback_message_threshold
+    };
+    if input.message_count >= threshold {
+        Some(BotAutoCompactReason::FallbackMessageCount {
+            message_count: input.message_count,
+            threshold,
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +428,132 @@ mod tests {
         assert_eq!(format_usd(0.0025), "$0.0025");
         assert_eq!(format_usd(0.425), "$0.425");
         assert_eq!(format_usd(12.345), "$12.35");
+    }
+
+    #[test]
+    fn autocompact_idle_above_50_pct_triggers() {
+        let decision = decide_bot_autocompact(BotAutoCompactInput {
+            context_ratio: Some(0.51),
+            message_count: 50,
+            fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+            is_idle: true,
+            idle_duration_secs: Some(BOT_AUTOCOMPACT_IDLE_MIN_SECS),
+        });
+        assert_eq!(
+            decision,
+            Some(BotAutoCompactReason::IdleContextThreshold {
+                context_ratio: 0.51,
+            })
+        );
+    }
+
+    #[test]
+    fn autocompact_idle_at_or_below_50_pct_skipped() {
+        for ratio in [0.0, 0.25, 0.50] {
+            let decision = decide_bot_autocompact(BotAutoCompactInput {
+                context_ratio: Some(ratio),
+                message_count: 200,
+                fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+                is_idle: true,
+                idle_duration_secs: Some(600),
+            });
+            assert_eq!(decision, None, "ratio {ratio} should not trigger idle compact");
+        }
+    }
+
+    #[test]
+    fn autocompact_idle_under_5_min_skipped_when_between_50_and_70_pct() {
+        let decision = decide_bot_autocompact(BotAutoCompactInput {
+            context_ratio: Some(0.65),
+            message_count: 200,
+            fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+            is_idle: true,
+            idle_duration_secs: Some(BOT_AUTOCOMPACT_IDLE_MIN_SECS - 1),
+        });
+        assert_eq!(decision, None);
+
+        // Even when idle duration is unknown, do not trigger idle compaction.
+        let decision_none = decide_bot_autocompact(BotAutoCompactInput {
+            context_ratio: Some(0.65),
+            message_count: 200,
+            fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+            is_idle: true,
+            idle_duration_secs: None,
+        });
+        assert_eq!(decision_none, None);
+    }
+
+    #[test]
+    fn autocompact_active_at_or_below_70_pct_skipped() {
+        for ratio in [0.51, 0.65, 0.70] {
+            let decision = decide_bot_autocompact(BotAutoCompactInput {
+                context_ratio: Some(ratio),
+                message_count: 200,
+                fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+                is_idle: false,
+                idle_duration_secs: Some(600),
+            });
+            assert_eq!(decision, None, "active ratio {ratio} should be skipped");
+        }
+    }
+
+    #[test]
+    fn autocompact_active_above_70_pct_triggers_anytime() {
+        // Active (not idle)
+        let active_decision = decide_bot_autocompact(BotAutoCompactInput {
+            context_ratio: Some(0.71),
+            message_count: 40,
+            fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+            is_idle: false,
+            idle_duration_secs: None,
+        });
+        assert_eq!(
+            active_decision,
+            Some(BotAutoCompactReason::ActiveContextThreshold {
+                context_ratio: 0.71,
+            })
+        );
+
+        // Idle for < 5 min still triggers when > 70%
+        let recent_idle_decision = decide_bot_autocompact(BotAutoCompactInput {
+            context_ratio: Some(0.75),
+            message_count: 40,
+            fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+            is_idle: true,
+            idle_duration_secs: Some(30),
+        });
+        assert_eq!(
+            recent_idle_decision,
+            Some(BotAutoCompactReason::ActiveContextThreshold {
+                context_ratio: 0.75,
+            })
+        );
+    }
+
+    #[test]
+    fn autocompact_unknown_context_window_falls_back_to_1000_messages() {
+        let below = decide_bot_autocompact(BotAutoCompactInput {
+            context_ratio: None,
+            message_count: 999,
+            fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+            is_idle: true,
+            idle_duration_secs: Some(600),
+        });
+        assert_eq!(below, None);
+
+        let at_threshold = decide_bot_autocompact(BotAutoCompactInput {
+            context_ratio: None,
+            message_count: 1000,
+            fallback_message_threshold: BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD,
+            is_idle: false,
+            idle_duration_secs: None,
+        });
+        assert_eq!(
+            at_threshold,
+            Some(BotAutoCompactReason::FallbackMessageCount {
+                message_count: 1000,
+                threshold: 1000,
+            })
+        );
     }
 }

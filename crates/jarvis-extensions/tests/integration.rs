@@ -547,12 +547,18 @@ fn test_bots_folder_compaction_and_issues_kanban() {
             .append_message(&bot.session_id, &Message::user_text(format!("message {i}")))
             .unwrap();
     }
+    assert_eq!(bot.auto_compact_threshold, 1000);
     let before_compact_memory = store.read_bot_memory_index(&bot.id);
     let compacted = store.compact_session_history(&bot.session_id, 3, None).unwrap();
     assert_eq!(compacted, 7);
     let after = store.load_messages(&bot.session_id).unwrap();
     assert_eq!(after.len(), 4); // 1 summary message + 3 recent messages
     assert!(after[0].plain_text().contains("<compacted_history"));
+    // Re-compacting immediately with the same keep_recent is a no-op (does not re-wrap summary)
+    assert_eq!(
+        store.compact_session_history(&bot.session_id, 3, None).unwrap(),
+        0
+    );
     // Compaction must NOT auto-append ## Compaction dumps into bot memory or create legacy memory.md
     assert_eq!(store.read_bot_memory_index(&bot.id), before_compact_memory);
     assert!(!store.read_bot_memory_index(&bot.id).contains("## Compaction"));

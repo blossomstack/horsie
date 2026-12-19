@@ -16,7 +16,10 @@ use crate::timeline::{
     ActivityEntry, AskUserStatus, ParsedEventNotification, TimelineItem, build_timeline,
     format_message_local_timestamp, parse_event_notification, tool_call_brief,
 };
-use crate::usage::{format_token_count, format_usd, summarize_session_usage};
+use crate::usage::{
+    BOT_AUTOCOMPACT_KEEP_RECENT, BotAutoCompactInput, BotAutoCompactReason,
+    decide_bot_autocompact, format_token_count, format_usd, summarize_session_usage,
+};
 use base64::Engine as _;
 use chrono::{DateTime, Local, Utc};
 use futures::StreamExt;
@@ -1949,14 +1952,16 @@ impl JarvisApp {
         })
         .detach();
 
-        // Background scheduler, bot inbox digest, and graceful shutdown loop:
+        // Background scheduler, bot inbox digest, idle bot auto-compaction, and graceful shutdown loop:
         // polls due one-shot, interval, and cron wake-ups every second,
         // checks `<data_dir>/jarvis.shutdown` every second,
-        // and checks due bot inbox digests every 5 seconds.
+        // checks due bot inbox digests every 5 seconds,
+        // and checks idle bot sessions for auto-compaction every 60 seconds.
         let sched_store = store.clone();
         let shutdown_data_dir = data_dir.clone();
         let (sched_tx, mut sched_rx) = futures_mpsc::unbounded::<ScheduledTask>();
         let (inbox_tx, mut inbox_rx) = futures_mpsc::unbounded::<BotInboxWakeup>();
+        let (autocompact_tx, mut autocompact_rx) = futures_mpsc::unbounded::<()>();
         let (shutdown_tx, mut shutdown_rx) = futures_mpsc::unbounded::<()>();
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1985,6 +1990,9 @@ impl JarvisApp {
                             return;
                         }
                     }
+                }
+                if tick_count % 60 == 0 && autocompact_tx.unbounded_send(()).is_err() {
+                    return;
                 }
             }
         });
@@ -2027,6 +2035,14 @@ impl JarvisApp {
             while let Some(wakeup) = inbox_rx.next().await {
                 let _ = this.update_in(cx, |app, _window, cx| {
                     app.deliver_bot_inbox_wakeup(wakeup, cx);
+                });
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while autocompact_rx.next().await.is_some() {
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.check_idle_bots_autocompact(cx);
                 });
             }
         })
@@ -3706,42 +3722,128 @@ impl JarvisApp {
         cx.notify();
     }
 
+    fn lookup_model_context_window(&self, provider_id: &str, model_id: &str) -> Option<usize> {
+        self.providers.get(provider_id).ok().and_then(|p| {
+            let models = p.models();
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .and_then(|m| m.context_window)
+        })
+    }
+
+    fn evaluate_and_compact_bot(
+        &mut self,
+        bot: &BotMeta,
+        is_idle: bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let session_id = bot.session_id.as_str();
+        let Ok(Some(sess)) = self.store.get_session(session_id) else {
+            return false;
+        };
+        let Ok(messages) = self.store.load_messages(session_id) else {
+            return false;
+        };
+        if messages.len() <= BOT_AUTOCOMPACT_KEEP_RECENT {
+            return false;
+        }
+
+        let context_window = self.lookup_model_context_window(&sess.provider_id, &sess.model_id);
+        let summary =
+            summarize_session_usage(&messages, &sess.provider_id, &sess.model_id, context_window);
+        let context_ratio = summary
+            .has_usage()
+            .then(|| summary.context_ratio())
+            .flatten();
+
+        let idle_duration_secs = if is_idle {
+            let last_activity = messages
+                .last()
+                .map(|m| m.created_at.max(sess.updated_at))
+                .unwrap_or(sess.updated_at);
+            Some((now - last_activity).num_seconds().max(0))
+        } else {
+            None
+        };
+
+        let Some(reason) = decide_bot_autocompact(BotAutoCompactInput {
+            context_ratio,
+            message_count: messages.len(),
+            fallback_message_threshold: bot.auto_compact_threshold,
+            is_idle,
+            idle_duration_secs,
+        }) else {
+            return false;
+        };
+
+        let Ok(compacted) =
+            self.store
+                .compact_session_history(session_id, BOT_AUTOCOMPACT_KEEP_RECENT, None)
+        else {
+            return false;
+        };
+        if compacted == 0 {
+            return false;
+        }
+
+        if self
+            .active_session
+            .as_ref()
+            .map(|s| s.id == session_id)
+            .unwrap_or(false)
+        {
+            self.messages = self.store.load_messages(session_id).unwrap_or_default();
+        }
+        if session_id == self.jarvis_bot.session_id {
+            self.jarvis_messages = self.store.load_messages(session_id).unwrap_or_default();
+        }
+
+        let notice = match reason {
+            BotAutoCompactReason::ActiveContextThreshold { context_ratio } => format!(
+                "Auto-compacted {compacted} earlier messages (context at {}%).",
+                (context_ratio * 100.0).round() as u64
+            ),
+            BotAutoCompactReason::IdleContextThreshold { context_ratio } => format!(
+                "Auto-compacted {compacted} earlier messages while idle (context at {}%).",
+                (context_ratio * 100.0).round() as u64
+            ),
+            BotAutoCompactReason::FallbackMessageCount { .. } => {
+                format!("Auto-compacted {compacted} earlier messages.")
+            }
+        };
+        let run = self
+            .session_runs
+            .entry(session_id.to_string())
+            .or_default();
+        run.notices.push((notice, false));
+        true
+    }
+
     fn maybe_autocompact_bot(&mut self, session_id: &str) {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
             return;
         };
-        let Ok(Some(sess)) = self.store.get_session(session_id) else {
+        self.evaluate_and_compact_bot(&bot, false, Utc::now());
+    }
+
+    fn check_idle_bots_autocompact(&mut self, cx: &mut Context<Self>) {
+        let Ok(bots) = self.store.list_all_bots() else {
             return;
         };
-        if sess.message_count >= bot.auto_compact_threshold {
-            let keep_recent = (bot.auto_compact_threshold / 3).max(8);
-            if let Ok(compacted) =
-                self.store
-                    .compact_session_history(session_id, keep_recent, None)
-            {
-                if compacted > 0 {
-                    if self
-                        .active_session
-                        .as_ref()
-                        .map(|s| s.id == session_id)
-                        .unwrap_or(false)
-                    {
-                        self.messages = self.store.load_messages(session_id).unwrap_or_default();
-                    }
-                    if session_id == self.jarvis_bot.session_id {
-                        self.jarvis_messages =
-                            self.store.load_messages(session_id).unwrap_or_default();
-                    }
-                    let run = self
-                        .session_runs
-                        .entry(session_id.to_string())
-                        .or_default();
-                    run.notices.push((
-                        format!("Auto-compacted {compacted} earlier messages."),
-                        false,
-                    ));
-                }
+        let now = Utc::now();
+        let mut any_compacted = false;
+        for bot in &bots {
+            if !self.is_bot_idle(&bot.session_id) {
+                continue;
             }
+            if self.evaluate_and_compact_bot(bot, true, now) {
+                any_compacted = true;
+            }
+        }
+        if any_compacted {
+            self.refresh_sessions();
+            cx.notify();
         }
     }
 

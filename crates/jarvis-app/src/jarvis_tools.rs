@@ -1393,7 +1393,7 @@ impl Tool for JarvisBotsTool {
                     "auto_compact_threshold": {
                         "type": "integer",
                         "minimum": 5,
-                        "description": "Message count threshold for auto-compaction."
+                        "description": "Fallback message count threshold for auto-compaction when the model's context window is unknown (default 1000)."
                     }
                 },
                 "required": ["action"]
