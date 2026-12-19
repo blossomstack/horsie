@@ -1,8 +1,36 @@
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use jarvis_core::{
     ContentBlock, FileAttachment, ImageAttachment, Message, QuestionOption, QuestionRequest, Role,
     ToolCall,
 };
 use std::collections::HashMap;
+
+/// Format a message timestamp in the local timezone using a compact relative-to-today format:
+/// - Same local calendar day as `now`: `HH:MM` (e.g. `14:32`)
+/// - Earlier in the same local year: `MMM D HH:MM` (e.g. `Dec 18 14:32`, `Jan 5 09:07`)
+/// - Prior (or different) year: `YYYY-MM-DD HH:MM` (e.g. `2025-12-18 14:32`)
+pub fn format_message_local_timestamp(ts: DateTime<Local>, now: DateTime<Local>) -> String {
+    if ts.date_naive() == now.date_naive() {
+        format!("{:02}:{:02}", ts.hour(), ts.minute())
+    } else if ts.year() == now.year() {
+        format!(
+            "{} {} {:02}:{:02}",
+            ts.format("%b"),
+            ts.day(),
+            ts.hour(),
+            ts.minute()
+        )
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            ts.year(),
+            ts.month(),
+            ts.day(),
+            ts.hour(),
+            ts.minute()
+        )
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GroupedToolCall {
@@ -161,6 +189,7 @@ pub enum TimelineItem {
         images: Vec<ImageAttachment>,
         files: Vec<FileAttachment>,
         pending: bool,
+        created_at: DateTime<Utc>,
     },
     /// Chronologically ordered thoughts + tool calls (collapsed by default in the UI).
     ActivityGroup {
@@ -182,6 +211,7 @@ pub enum TimelineItem {
         id: String,
         message_id: Option<String>,
         text: String,
+        created_at: Option<DateTime<Utc>>,
     },
     Notice {
         id: String,
@@ -532,6 +562,7 @@ fn flush_activity_entries(
 fn flush_assistant_texts(
     items: &mut Vec<TimelineItem>,
     msg_id: &str,
+    created_at: DateTime<Utc>,
     text_idx: &mut usize,
     msg_texts: &mut Vec<String>,
 ) {
@@ -548,6 +579,7 @@ fn flush_assistant_texts(
         id,
         message_id: Some(msg_id.to_string()),
         text: std::mem::take(msg_texts).join("\n"),
+        created_at: Some(created_at),
     });
 }
 
@@ -602,6 +634,7 @@ pub fn build_timeline(
                     images,
                     files,
                     pending: false,
+                    created_at: msg.created_at,
                 });
             }
             Role::Assistant => {
@@ -622,6 +655,7 @@ pub fn build_timeline(
                                 flush_assistant_texts(
                                     &mut items,
                                     &msg.id,
+                                    msg.created_at,
                                     &mut text_idx,
                                     &mut msg_texts,
                                 );
@@ -645,6 +679,7 @@ pub fn build_timeline(
                             flush_assistant_texts(
                                 &mut items,
                                 &msg.id,
+                                msg.created_at,
                                 &mut text_idx,
                                 &mut msg_texts,
                             );
@@ -688,6 +723,7 @@ pub fn build_timeline(
                             flush_assistant_texts(
                                 &mut items,
                                 &msg.id,
+                                msg.created_at,
                                 &mut text_idx,
                                 &mut msg_texts,
                             );
@@ -739,7 +775,13 @@ pub fn build_timeline(
                     &mut msg_entries,
                     &mut running_status,
                 );
-                flush_assistant_texts(&mut items, &msg.id, &mut text_idx, &mut msg_texts);
+                flush_assistant_texts(
+                    &mut items,
+                    &msg.id,
+                    msg.created_at,
+                    &mut text_idx,
+                    &mut msg_texts,
+                );
             }
         }
     }
@@ -777,6 +819,7 @@ pub fn build_timeline(
             id: "text-live".to_string(),
             message_id: None,
             text: live_text.to_string(),
+            created_at: None,
         });
     }
 
@@ -808,6 +851,7 @@ pub fn build_timeline(
             images,
             files,
             pending: true,
+            created_at: msg.created_at,
         });
     }
 
@@ -1152,6 +1196,101 @@ mod tests {
                 None,
                 "unexpectedly matched regular user message: {text:?}"
             );
+        }
+    }
+
+    fn local_dt(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+        use chrono::TimeZone;
+        Local
+            .with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .earliest()
+            .expect("valid local datetime")
+    }
+
+    #[test]
+    fn format_message_local_timestamp_same_day() {
+        let now = local_dt(2026, 4, 21, 16, 45);
+        let earlier_today = local_dt(2026, 4, 21, 14, 32);
+        let midnight_today = local_dt(2026, 4, 21, 0, 5);
+
+        assert_eq!(format_message_local_timestamp(earlier_today, now), "14:32");
+        assert_eq!(format_message_local_timestamp(midnight_today, now), "00:05");
+    }
+
+    #[test]
+    fn format_message_local_timestamp_earlier_same_year() {
+        let now = local_dt(2026, 12, 20, 10, 0);
+        let single_digit_day = local_dt(2026, 1, 5, 9, 7);
+        let double_digit_day = local_dt(2026, 12, 18, 14, 32);
+
+        assert_eq!(
+            format_message_local_timestamp(single_digit_day, now),
+            "Jan 5 09:07"
+        );
+        assert_eq!(
+            format_message_local_timestamp(double_digit_day, now),
+            "Dec 18 14:32"
+        );
+    }
+
+    #[test]
+    fn format_message_local_timestamp_prior_year() {
+        let now = local_dt(2026, 4, 21, 10, 0);
+        let prev_year = local_dt(2025, 12, 18, 14, 32);
+        let prev_year_single_digits = local_dt(2024, 3, 4, 8, 5);
+
+        assert_eq!(
+            format_message_local_timestamp(prev_year, now),
+            "2025-12-18 14:32"
+        );
+        assert_eq!(
+            format_message_local_timestamp(prev_year_single_digits, now),
+            "2024-03-04 08:05"
+        );
+    }
+
+    #[test]
+    fn build_timeline_propagates_created_at() {
+        let user_msg = Message::user_text("hello");
+        let asst_msg = Message::assistant(vec![ContentBlock::Text {
+            text: "hi there".to_string(),
+        }]);
+        let expected_user_ts = user_msg.created_at;
+        let expected_asst_ts = asst_msg.created_at;
+
+        let items = build_timeline(
+            &[user_msg, asst_msg],
+            "",
+            "streaming...",
+            None,
+            None,
+            &[],
+            &[],
+        );
+
+        assert_eq!(items.len(), 3);
+        match &items[0] {
+            TimelineItem::UserMessage { created_at, .. } => {
+                assert_eq!(*created_at, expected_user_ts);
+            }
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+        match &items[1] {
+            TimelineItem::AssistantText { created_at, .. } => {
+                assert_eq!(*created_at, Some(expected_asst_ts));
+            }
+            other => panic!("expected AssistantText, got {other:?}"),
+        }
+        match &items[2] {
+            TimelineItem::AssistantText {
+                message_id,
+                created_at,
+                ..
+            } => {
+                assert!(message_id.is_none());
+                assert!(created_at.is_none());
+            }
+            other => panic!("expected live AssistantText, got {other:?}"),
         }
     }
 }

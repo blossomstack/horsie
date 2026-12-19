@@ -14,10 +14,11 @@ use crate::system_tray::{
 };
 use crate::timeline::{
     ActivityEntry, AskUserStatus, ParsedEventNotification, TimelineItem, build_timeline,
-    parse_event_notification, tool_call_brief,
+    format_message_local_timestamp, parse_event_notification, tool_call_brief,
 };
 use crate::usage::{format_token_count, format_usd, summarize_session_usage};
 use base64::Engine as _;
+use chrono::{DateTime, Local, Utc};
 use futures::StreamExt;
 use futures::channel::mpsc as futures_mpsc;
 use gpui::{
@@ -730,6 +731,7 @@ enum CachedTimelineItem {
         images: Vec<ImageAttachment>,
         files: Vec<FileAttachment>,
         pending: bool,
+        created_at: DateTime<Utc>,
     },
     ActivityGroup {
         id: String,
@@ -749,6 +751,7 @@ enum CachedTimelineItem {
         id: String,
         message_id: Option<String>,
         text: String,
+        created_at: Option<DateTime<Utc>>,
     },
     Notice {
         id: String,
@@ -4751,6 +4754,7 @@ impl JarvisApp {
                         images,
                         files,
                         pending,
+                        created_at,
                     } => {
                         new_items.push(CachedTimelineItem::UserMessage {
                             id,
@@ -4759,6 +4763,7 @@ impl JarvisApp {
                             images,
                             files,
                             pending,
+                            created_at,
                         });
                     }
                     TimelineItem::ActivityGroup {
@@ -4795,11 +4800,13 @@ impl JarvisApp {
                         id,
                         message_id,
                         text,
+                        created_at,
                     } => {
                         new_items.push(CachedTimelineItem::AssistantText {
                             id,
                             message_id,
                             text,
+                            created_at,
                         });
                     }
                     TimelineItem::Notice { id, text, is_error } => {
@@ -5536,14 +5543,18 @@ impl JarvisApp {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_message_copy_bar(
         &self,
         msg_id: &str,
         fork_message_id: Option<String>,
         group_name: SharedString,
         raw_text: &str,
+        created_at: Option<DateTime<Utc>>,
+        align_end: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = cx.theme();
         let has_text = !raw_text.trim().is_empty();
         let copied_text = self
             .copied_message
@@ -5562,11 +5573,15 @@ impl JarvisApp {
         let id_for_md = msg_id.to_string();
         let raw_for_md = raw_text.to_string();
         let fork_btn_id = SharedString::from(format!("fork-msg-{msg_id}"));
+        let timestamp_label = created_at
+            .map(|ts| format_message_local_timestamp(ts.with_timezone(&Local), Local::now()));
 
         div()
+            .w_full()
             .flex()
             .items_center()
-            .justify_start()
+            .when(align_end, |el| el.justify_end())
+            .when(!align_end, |el| el.justify_start())
             .gap_1()
             .opacity(if any_copied { 1.0 } else { 0.0 })
             .group_hover(group_name, |s| s.opacity(1.0))
@@ -5616,6 +5631,17 @@ impl JarvisApp {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.fork_session_from_message(target_msg_id.clone(), window, cx);
                         })),
+                )
+            })
+            .when_some(timestamp_label, |el, ts| {
+                el.child(
+                    div()
+                        .when(!align_end, |el| el.ml_auto())
+                        .pl_2()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(ts),
                 )
             })
     }
@@ -10398,6 +10424,7 @@ impl JarvisApp {
                 images,
                 files,
                 pending,
+                created_at,
             } => {
                 let pending = *pending;
                 if images.is_empty() && files.is_empty() {
@@ -10606,15 +10633,15 @@ impl JarvisApp {
                                     }),
                             ),
                     )
-                    .when(has_text || !pending, |el| {
-                        el.child(self.render_message_copy_bar(
-                            id,
-                            (!pending).then(|| message_id.clone()),
-                            group_name.clone(),
-                            text,
-                            cx,
-                        ))
-                    })
+                    .child(self.render_message_copy_bar(
+                        id,
+                        (!pending).then(|| message_id.clone()),
+                        group_name.clone(),
+                        text,
+                        Some(*created_at),
+                        true,
+                        cx,
+                    ))
                     .into_any_element()
             }
 
@@ -10657,6 +10684,7 @@ impl JarvisApp {
                 id,
                 message_id,
                 text,
+                created_at,
             } => {
                 let has_text = !text.trim().is_empty();
                 let is_streaming = message_id.is_none();
@@ -10681,12 +10709,14 @@ impl JarvisApp {
                         .selectable(true)
                         .stream_fade(is_streaming),
                     )
-                    .when(has_text || message_id.is_some(), |el| {
+                    .when(has_text || message_id.is_some() || created_at.is_some(), |el| {
                         el.child(self.render_message_copy_bar(
                             id,
                             message_id.clone(),
                             group_name.clone(),
                             text,
+                            *created_at,
+                            false,
                             cx,
                         ))
                     })
@@ -12114,6 +12144,7 @@ impl JarvisApp {
                             images,
                             files,
                             pending,
+                            created_at,
                         } => {
                             if images.is_empty() && files.is_empty() {
                                 if let Some(parsed) = parse_event_notification(&text) {
@@ -12129,35 +12160,57 @@ impl JarvisApp {
                                     );
                                 }
                             }
+                            let group_name = SharedString::from(format!("sub-msg-group-{id}"));
+                            let copy_id = format!("sub-{id}");
                             div()
                                 .id(SharedString::from(format!("sub-user-{id}")))
+                                .group(group_name.clone())
                                 .w_full()
                                 .flex()
-                                .justify_end()
+                                .flex_col()
+                                .items_end()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .max_w_full()
-                                        .min_w_0()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .bg(theme.secondary)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .text_sm()
-                                        .text_left()
-                                        .text_color(theme.foreground)
+                                        .w_full()
+                                        .flex()
+                                        .justify_end()
                                         .child(
-                                            self.markdown_view(
-                                                SharedString::from(format!("sub-user-md-{id}")),
-                                                text,
-                                                cx,
-                                            )
-                                            .w_full()
-                                            .text_left()
-                                            .selectable(true),
+                                            div()
+                                                .max_w_full()
+                                                .min_w_0()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_lg()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_sm()
+                                                .text_left()
+                                                .text_color(theme.foreground)
+                                                .child(
+                                                    self.markdown_view(
+                                                        SharedString::from(format!(
+                                                            "sub-user-md-{id}"
+                                                        )),
+                                                        text.clone(),
+                                                        cx,
+                                                    )
+                                                    .w_full()
+                                                    .text_left()
+                                                    .selectable(true),
+                                                ),
                                         ),
                                 )
+                                .child(self.render_message_copy_bar(
+                                    &copy_id,
+                                    None,
+                                    group_name,
+                                    &text,
+                                    Some(created_at),
+                                    true,
+                                    cx,
+                                ))
                                 .into_any_element()
                         }
 
@@ -12183,24 +12236,45 @@ impl JarvisApp {
                             id,
                             message_id,
                             text,
-                        } => div()
-                            .id(SharedString::from(format!("sub-asst-{id}")))
-                            .w_full()
-                            .px_1()
-                            .text_sm()
-                            .text_color(theme.foreground)
-                            .child(
-                                self.markdown_view(
-                                    SharedString::from(format!("sub-md-{id}")),
-                                    text,
-                                    cx,
-                                )
+                            created_at,
+                        } => {
+                            let has_text = !text.trim().is_empty();
+                            let group_name = SharedString::from(format!("sub-msg-group-{id}"));
+                            let copy_id = format!("sub-{id}");
+                            div()
+                                .id(SharedString::from(format!("sub-asst-{id}")))
+                                .group(group_name.clone())
                                 .w_full()
-                                .text_left()
-                                .selectable(true)
-                                .stream_fade(message_id.is_none()),
-                            )
-                            .into_any_element(),
+                                .px_1()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(
+                                    self.markdown_view(
+                                        SharedString::from(format!("sub-md-{id}")),
+                                        text.clone(),
+                                        cx,
+                                    )
+                                    .w_full()
+                                    .text_left()
+                                    .selectable(true)
+                                    .stream_fade(message_id.is_none()),
+                                )
+                                .when(has_text || created_at.is_some(), |el| {
+                                    el.child(self.render_message_copy_bar(
+                                        &copy_id,
+                                        None,
+                                        group_name,
+                                        &text,
+                                        created_at,
+                                        false,
+                                        cx,
+                                    ))
+                                })
+                                .into_any_element()
+                        }
 
                         TimelineItem::Notice { id, text, is_error } => div()
                             .id(SharedString::from(format!("sub-notice-{id}")))
@@ -13017,6 +13091,7 @@ impl JarvisApp {
                                         images,
                                         files,
                                         pending,
+                                        created_at,
                                     } => {
                                         if images.is_empty() && files.is_empty() {
                                             if let Some(parsed) = parse_event_notification(&text) {
@@ -13032,51 +13107,74 @@ impl JarvisApp {
                                                 );
                                             }
                                         }
+                                        let group_name =
+                                            SharedString::from(format!("jarvis-msg-group-{id}"));
+                                        let copy_id = format!("jarvis-{id}");
                                         div()
                                             .id(SharedString::from(format!("jarvis-user-{id}")))
+                                            .group(group_name.clone())
                                             .w_full()
                                             .flex()
-                                            .justify_end()
+                                            .flex_col()
+                                            .items_end()
+                                            .gap_1()
                                             .child(
                                                 div()
-                                                    .max_w(px(350.0))
-                                                    .min_w_0()
-                                                    .px_3()
-                                                    .py_2()
-                                                    .rounded_lg()
-                                                    .bg(theme.secondary)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .text_sm()
-                                                    .text_color(if pending {
-                                                        theme.muted_foreground
-                                                    } else {
-                                                        theme.foreground
-                                                    })
+                                                    .w_full()
                                                     .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .when(pending, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(theme.muted_foreground)
-                                                                .child("Queued"),
-                                                        )
-                                                    })
+                                                    .justify_end()
                                                     .child(
-                                                        self.markdown_view(
-                                                            SharedString::from(format!(
-                                                                "jarvis-user-md-{id}"
-                                                            )),
-                                                            text,
-                                                            cx,
-                                                        )
-                                                        .w_full()
-                                                        .text_left()
-                                                        .selectable(true),
+                                                        div()
+                                                            .max_w(px(350.0))
+                                                            .min_w_0()
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded_lg()
+                                                            .bg(theme.secondary)
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .text_sm()
+                                                            .text_color(if pending {
+                                                                theme.muted_foreground
+                                                            } else {
+                                                                theme.foreground
+                                                            })
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_1()
+                                                            .when(pending, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .child("Queued"),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                self.markdown_view(
+                                                                    SharedString::from(format!(
+                                                                        "jarvis-user-md-{id}"
+                                                                    )),
+                                                                    text.clone(),
+                                                                    cx,
+                                                                )
+                                                                .w_full()
+                                                                .text_left()
+                                                                .selectable(true),
+                                                            ),
                                                     ),
                                             )
+                                            .child(self.render_message_copy_bar(
+                                                &copy_id,
+                                                None,
+                                                group_name,
+                                                &text,
+                                                Some(created_at),
+                                                true,
+                                                cx,
+                                            ))
                                             .into_any_element()
                                     }
                                     TimelineItem::ActivityGroup {
@@ -13098,24 +13196,48 @@ impl JarvisApp {
                                         id,
                                         message_id,
                                         text,
-                                    } => div()
-                                        .id(SharedString::from(format!("jarvis-asst-{id}")))
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .child(
-                                            self.markdown_view(
-                                                SharedString::from(format!("jarvis-asst-md-{id}")),
-                                                text,
-                                                cx,
-                                            )
+                                        created_at,
+                                    } => {
+                                        let has_text = !text.trim().is_empty();
+                                        let group_name =
+                                            SharedString::from(format!("jarvis-msg-group-{id}"));
+                                        let copy_id = format!("jarvis-{id}");
+                                        div()
+                                            .id(SharedString::from(format!("jarvis-asst-{id}")))
+                                            .group(group_name.clone())
                                             .w_full()
-                                            .text_left()
-                                            .selectable(true)
-                                            .stream_fade(message_id.is_none()),
-                                        )
-                                        .into_any_element(),
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .text_sm()
+                                            .text_color(theme.foreground)
+                                            .child(
+                                                self.markdown_view(
+                                                    SharedString::from(format!(
+                                                        "jarvis-asst-md-{id}"
+                                                    )),
+                                                    text.clone(),
+                                                    cx,
+                                                )
+                                                .w_full()
+                                                .text_left()
+                                                .selectable(true)
+                                                .stream_fade(message_id.is_none()),
+                                            )
+                                            .when(has_text || created_at.is_some(), |el| {
+                                                el.child(self.render_message_copy_bar(
+                                                    &copy_id,
+                                                    None,
+                                                    group_name,
+                                                    &text,
+                                                    created_at,
+                                                    false,
+                                                    cx,
+                                                ))
+                                            })
+                                            .into_any_element()
+                                    }
                                     TimelineItem::Notice { id, text, is_error } => div()
                                         .id(SharedString::from(format!("jarvis-notice-{id}")))
                                         .px_2p5()
