@@ -4219,7 +4219,7 @@ impl JarvisApp {
                 && self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str())
             {
                 self.bot_settings_feedback = Some(if bot.paused {
-                    "Bot paused. Active runs, inbox wake-ups, and schedules suspended.".to_string()
+                    "Bot paused. Background wake-ups, schedules, and auto-compaction suspended (direct messages allowed).".to_string()
                 } else {
                     "Bot resumed.".to_string()
                 });
@@ -4436,6 +4436,9 @@ impl JarvisApp {
         is_idle: bool,
         now: DateTime<Utc>,
     ) -> bool {
+        if !should_allow_bot_autocompact(bot.paused) {
+            return false;
+        }
         let session_id = bot.session_id.as_str();
         let Ok(Some(sess)) = self.store.get_session(session_id) else {
             return false;
@@ -5282,9 +5285,7 @@ impl JarvisApp {
                 content.push(ContentBlock::Image(img_att));
             }
         }
-        if bot.paused {
-            self.start_turn_for_session(&bot.session_id, content, cx);
-        } else if self.is_session_running(&bot.session_id) {
+        if self.is_session_running(&bot.session_id) {
             let msg = Message::new(Role::User, content);
             if self.store.enqueue_pending_message(&bot.session_id, &msg).is_ok() {
                 self.session_runs
@@ -5953,13 +5954,7 @@ impl JarvisApp {
 
         let bot_meta = self.store.get_bot_by_session_id(&session.id).ok().flatten();
         if let Some(ref bot) = bot_meta {
-            if bot.paused {
-                let run = self.session_runs.entry(session.id.clone()).or_default();
-                run.notices.push((
-                    format!("Bot \"{}\" is paused. Resume it to run turns.", bot.name),
-                    false,
-                ));
-                cx.notify();
+            if !should_allow_bot_turn(bot.paused, unattended) {
                 return;
             }
         }
@@ -6035,11 +6030,6 @@ impl JarvisApp {
     fn dispatch_pending_messages(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if self.is_session_running(session_id) {
             return;
-        }
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            if bot.paused {
-                return;
-            }
         }
         let mut pending = self
             .store
@@ -6466,18 +6456,6 @@ impl JarvisApp {
             queued.retain(message_has_content);
             queued.push(Message::new(Role::User, content));
             self.start_turn_for_session_messages(session_id, queued, cx);
-            return;
-        }
-
-        let is_paused_bot = self
-            .store
-            .get_bot_by_session_id(session_id)
-            .ok()
-            .flatten()
-            .map(|b| b.paused)
-            .unwrap_or(false);
-        if is_paused_bot {
-            self.start_turn_for_session(session_id, content, cx);
             return;
         }
 
@@ -10817,7 +10795,10 @@ impl JarvisApp {
         } else if is_running {
             (gpui::Hsla::from(rgb(0x3fb950)), "Running in background")
         } else if bot.paused {
-            (theme.muted_foreground, "Paused")
+            (
+                theme.muted_foreground,
+                "Paused · Background wake-ups & schedules suspended (direct messages allowed)",
+            )
         } else {
             (theme.muted_foreground, "Idle · Auto-compact enabled")
         };
@@ -11581,9 +11562,9 @@ impl JarvisApp {
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
                                                     .child(if bot.paused {
-                                                        "Paused bots ignore inbox wake-ups and suspend scheduled tasks until resumed."
+                                                        "Background wake-ups, scheduled tasks, and auto-compaction are suspended until resumed. Direct user messages are still allowed."
                                                     } else {
-                                                        "Pause to suspend background runs, inbox wake-ups, and schedules, or compact older context now."
+                                                        "Pause to suspend background wake-ups, schedules, and auto-compaction (direct messages remain allowed), or compact older context now."
                                                     }),
                                             ),
                                     ),
@@ -16318,9 +16299,15 @@ impl JarvisApp {
                 cx.notify();
             }
             JarvisStateChange::BotsUpdated => {
+                let previously_paused: HashSet<String> = self
+                    .bots
+                    .iter()
+                    .filter(|b| b.paused)
+                    .map(|b| b.id.clone())
+                    .collect();
                 self.refresh_bots();
                 for bot in &self.bots {
-                    if bot.paused {
+                    if bot.paused && !previously_paused.contains(&bot.id) {
                         let _ = self.store.clear_pending_messages(&bot.session_id);
                         if let Some(run) = self.session_runs.get_mut(&bot.session_id) {
                             run.pending_messages.clear();
@@ -16369,18 +16356,6 @@ impl JarvisApp {
                 let title_prompt =
                     (session.title == "New Session" && !prompt.trim().is_empty()).then(|| prompt.clone());
                 let content = vec![ContentBlock::Text { text: prompt }];
-                let is_paused_bot = self
-                    .store
-                    .get_bot_by_session_id(&session.id)
-                    .ok()
-                    .flatten()
-                    .map(|b| b.paused)
-                    .unwrap_or(false);
-                if is_paused_bot {
-                    self.start_turn_for_session(&session.id, content, cx);
-                    cx.notify();
-                    return;
-                }
 
                 let is_running = self.is_session_running(&session.id);
                 let has_pending = !self
@@ -18426,6 +18401,22 @@ fn format_inbox_muted_events(muted: &[String]) -> String {
     }
 }
 
+/// Returns whether a bot turn should be allowed to start given its `paused` state and whether
+/// the turn is `unattended` (scheduled wake-up or Bot Inbox notification/digest).
+///
+/// Direct user-initiated messages (`unattended == false`) are always allowed even when a bot is
+/// paused, whereas automated/background wake-ups (`unattended == true`) remain suspended while
+/// `is_paused == true`.
+fn should_allow_bot_turn(is_paused: bool, unattended: bool) -> bool {
+    !is_paused || !unattended
+}
+
+/// Returns whether background/post-turn auto-compaction should run for a bot.
+/// Auto-compaction is suspended while a bot is paused.
+fn should_allow_bot_autocompact(is_paused: bool) -> bool {
+    !is_paused
+}
+
 fn classify_inbox_waiting_reason(
     msg: &InboxMessage,
     settings: &BotInboxSettings,
@@ -19242,5 +19233,99 @@ fn main() {
             resolve_comment_author_link("bot", Some("   "), |_| true, |_| true),
             None
         );
+    }
+
+    #[test]
+    fn paused_bot_allows_direct_user_turns_but_blocks_unattended_and_autocompact() {
+        use super::{should_allow_bot_autocompact, should_allow_bot_turn};
+
+        // Active (unpaused) bot allows both direct user turns and unattended wake-ups
+        assert!(should_allow_bot_turn(false, false));
+        assert!(should_allow_bot_turn(false, true));
+        assert!(should_allow_bot_autocompact(false));
+
+        // Paused bot allows direct user turns (unattended == false)
+        assert!(should_allow_bot_turn(true, false));
+
+        // Paused bot blocks automated/background wake-ups (unattended == true) and auto-compaction
+        assert!(!should_allow_bot_turn(true, true));
+        assert!(!should_allow_bot_autocompact(true));
+    }
+
+    #[test]
+    fn paused_bot_still_suspends_inbox_notifications_and_schedules() {
+        use super::{should_allow_bot_autocompact, should_allow_bot_turn, SessionStore};
+
+        let now = Utc::now();
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis_paused_bot_direct_msg_test_{}_{}",
+            std::process::id(),
+            now.timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir.join("test.db")).unwrap();
+
+        let space = store.create_space("PauseTest").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "demo",
+                "demo-model",
+                jarvis_core::ThinkingLevel::Off,
+                dir.clone(),
+            )
+            .unwrap();
+
+        // Add an active schedule for the bot
+        let sched = ScheduledTask {
+            id: "sched_pause_test".to_string(),
+            session_id: bot.session_id.clone(),
+            label: Some("Check status".to_string()),
+            prompt: "Run periodic check".to_string(),
+            kind: ScheduleKind::Interval { interval_secs: 60 },
+            next_run_at: Some(now - chrono::Duration::seconds(5)),
+            last_run_at: None,
+            run_count: 0,
+            max_runs: None,
+            enabled: true,
+            paused_by_bot: false,
+            created_at: now - chrono::Duration::seconds(60),
+            severity: InboxSeverity::Urgent,
+        };
+        store.create_schedule(&sched).unwrap();
+
+        // Pause the bot
+        let paused_bot = store.set_bot_paused(&bot.id, true, now).unwrap().unwrap();
+        assert!(paused_bot.paused);
+
+        // Direct user turn is allowed while paused
+        assert!(should_allow_bot_turn(paused_bot.paused, false));
+        // Unattended turn & auto-compaction are suspended while paused
+        assert!(!should_allow_bot_turn(paused_bot.paused, true));
+        assert!(!should_allow_bot_autocompact(paused_bot.paused));
+
+        // Inbox notifications are still dropped while paused
+        let dropped = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_failed",
+                "test",
+                InboxSeverity::Urgent,
+                "Failure while paused",
+                "Should be dropped",
+                "{}",
+            )
+            .unwrap();
+        assert!(dropped.is_none());
+
+        // Schedules are still suspended while paused
+        let due = store.claim_due_schedules(now + chrono::Duration::minutes(5)).unwrap();
+        assert!(due.is_empty());
+
+        // Bot remains paused (direct user messaging does not unpause it)
+        let reloaded = store.get_bot(&bot.id).unwrap().unwrap();
+        assert!(reloaded.paused);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
