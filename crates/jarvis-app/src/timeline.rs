@@ -63,6 +63,135 @@ pub enum EventNotificationKind {
     BotInboxOther,
 }
 
+impl EventNotificationKind {
+    pub fn is_bot_inbox(&self) -> bool {
+        matches!(
+            self,
+            Self::BotInboxDigest | Self::BotInboxUrgent | Self::BotInboxOther
+        )
+    }
+}
+
+/// Default character budget for collapsed Bot Inbox notification previews in the chat UI.
+pub const BOT_INBOX_PREVIEW_MAX_CHARS: usize = 500;
+/// Default line budget for collapsed Bot Inbox notification previews in the chat UI.
+pub const BOT_INBOX_PREVIEW_MAX_LINES: usize = 6;
+
+/// Result of computing a collapsible preview for a notification body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationPreview {
+    /// Text to display when collapsed (or the full trimmed body when `is_truncated == false`).
+    pub text: String,
+    /// `true` when the body exceeded the preview thresholds and should show an expand/collapse toggle.
+    pub is_truncated: bool,
+    /// Number of remaining lines omitted from the preview (0 when not truncated or single-line).
+    pub hidden_lines: usize,
+}
+
+fn truncate_line_to_chars(line: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let char_count = line.chars().count();
+    if char_count <= max_chars {
+        return line.trim_end().to_string();
+    }
+    let slice: String = line.chars().take(max_chars).collect();
+    // Prefer breaking on whitespace near the end so we don't chop a word in half.
+    let min_word_break = max_chars.saturating_mul(3) / 4;
+    if let Some((byte_idx, _)) = slice.rmatch_indices(char::is_whitespace).next() {
+        let prefix = &slice[..byte_idx];
+        if prefix.chars().count() >= min_word_break {
+            return prefix.trim_end().to_string();
+        }
+    }
+    slice.trim_end().to_string()
+}
+
+/// Builds a clean collapsed preview for a Bot Inbox notification body.
+///
+/// Short bodies (`<= max_chars` characters and `<= max_lines` lines) are returned intact with
+/// `is_truncated = false` so the UI renders them uncollapsed with no unnecessary toggle.
+pub fn build_notification_preview(
+    body: &str,
+    max_chars: usize,
+    max_lines: usize,
+) -> NotificationPreview {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return NotificationPreview {
+            text: String::new(),
+            is_truncated: false,
+            hidden_lines: 0,
+        };
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let total_lines = lines.len();
+    let total_chars = trimmed.chars().count();
+
+    if total_lines <= max_lines && total_chars <= max_chars {
+        return NotificationPreview {
+            text: trimmed.to_string(),
+            is_truncated: false,
+            hidden_lines: 0,
+        };
+    }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    let mut truncated_mid_line = false;
+
+    for line in lines.iter().take(max_lines) {
+        let sep_cost = if kept.is_empty() { 0 } else { 1 };
+        let line_chars = line.chars().count();
+        if used_chars + sep_cost + line_chars <= max_chars {
+            kept.push((*line).to_string());
+            used_chars += sep_cost + line_chars;
+        } else {
+            let remaining = max_chars.saturating_sub(used_chars + sep_cost);
+            if remaining > 0 {
+                let partial = truncate_line_to_chars(line, remaining);
+                if !partial.is_empty() {
+                    kept.push(partial);
+                    truncated_mid_line = true;
+                }
+            }
+            break;
+        }
+    }
+
+    // Drop trailing blank lines from the preview so the ellipsis sits cleanly.
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+
+    let shown_lines = kept.len();
+    let hidden_lines = total_lines.saturating_sub(shown_lines);
+
+    // Close any unclosed triple-backtick code fence so the preview renders cleanly as Markdown.
+    let fence_count = kept
+        .iter()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    let has_unclosed_fence = fence_count % 2 == 1;
+
+    let mut preview_text = kept.join("\n");
+    if has_unclosed_fence {
+        preview_text.push_str("\n```\n…");
+    } else if truncated_mid_line {
+        preview_text.push('…');
+    } else if !preview_text.is_empty() {
+        preview_text.push_str("\n…");
+    }
+
+    NotificationPreview {
+        text: preview_text,
+        is_truncated: true,
+        hidden_lines,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedEventNotification {
     pub kind: EventNotificationKind,
@@ -1247,6 +1376,102 @@ mod tests {
             format_message_local_timestamp(prev_year_single_digits, now),
             "2024-03-04 08:05"
         );
+    }
+
+    #[test]
+    fn build_notification_preview_keeps_short_bodies_uncollapsed() {
+        let empty = build_notification_preview("   \n\t ", 500, 6);
+        assert!(!empty.is_truncated);
+        assert!(empty.text.is_empty());
+        assert_eq!(empty.hidden_lines, 0);
+
+        let short = "1. [INFO][session_created] Session created: Fix bug\n   New coding session created.\n\nUse `bot_inbox` once handled.";
+        let preview = build_notification_preview(short, 500, 6);
+        assert!(!preview.is_truncated);
+        assert_eq!(preview.text, short);
+        assert_eq!(preview.hidden_lines, 0);
+    }
+
+    #[test]
+    fn build_notification_preview_truncates_long_multiline_and_tracks_hidden_lines() {
+        let lines: Vec<String> = (1..=12).map(|i| format!("Line {i}: details here")).collect();
+        let body = lines.join("\n");
+
+        let preview = build_notification_preview(&body, 500, 6);
+        assert!(preview.is_truncated);
+        assert_eq!(preview.hidden_lines, 6);
+        assert!(preview.text.contains("Line 1: details here"));
+        assert!(preview.text.contains("Line 6: details here"));
+        assert!(!preview.text.contains("Line 7: details here"));
+        assert!(preview.text.ends_with('…'));
+    }
+
+    #[test]
+    fn build_notification_preview_truncates_long_single_line_utf8_safely() {
+        let body = format!("Summary: {} 🎉", "你好世界 ".repeat(40));
+        let preview = build_notification_preview(&body, 80, 6);
+        assert!(preview.is_truncated);
+        assert_eq!(preview.hidden_lines, 0);
+        assert!(preview.text.ends_with('…'));
+        assert!(preview.text.chars().count() <= 81);
+    }
+
+    #[test]
+    fn build_notification_preview_closes_unclosed_code_fence() {
+        let body = "Header\n```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n```\nFooter";
+        let preview = build_notification_preview(body, 500, 4);
+        assert!(preview.is_truncated);
+        let fence_count = preview
+            .text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(fence_count % 2, 0, "code fence should be balanced in preview");
+        assert!(preview.text.ends_with('…'));
+    }
+
+    #[test]
+    fn bot_inbox_long_digest_parses_full_body_and_builds_collapsible_preview() {
+        use crate::bot_inbox_tool::format_coalesced_wakeup;
+        use chrono::Utc;
+        use jarvis_core::{InboxMessage, InboxSeverity};
+
+        let long_summary = (1..=10)
+            .map(|i| format!("- Completed subtask {i}: {}", "details ".repeat(10)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let msg = InboxMessage {
+            id: "msg-long".to_string(),
+            bot_id: "bot-1".to_string(),
+            source: "session_event".to_string(),
+            event_type: "session_finished".to_string(),
+            severity: InboxSeverity::Info,
+            title: "Session finished: Big Refactor".to_string(),
+            body: format!(
+                "Session 'Big Refactor' (id: s1) completed its turn.\nSummary:\n{long_summary}"
+            ),
+            metadata_json: "{}".to_string(),
+            created_at: Utc::now(),
+            notified_at: None,
+            acked_at: None,
+        };
+
+        let prompt = format_coalesced_wakeup(&[msg], true);
+        let parsed = parse_event_notification(&prompt).expect("should parse long digest");
+        assert!(parsed.kind.is_bot_inbox());
+        // Full content (>300 chars) is preserved in parsed.body
+        assert!(parsed.body.contains("Completed subtask 10"));
+        assert!(parsed.body.chars().count() > 600);
+
+        // Preview collapses it cleanly
+        let preview = build_notification_preview(
+            &parsed.body,
+            BOT_INBOX_PREVIEW_MAX_CHARS,
+            BOT_INBOX_PREVIEW_MAX_LINES,
+        );
+        assert!(preview.is_truncated);
+        assert!(preview.hidden_lines > 0);
+        assert!(!preview.text.contains("Completed subtask 10"));
     }
 
     #[test]

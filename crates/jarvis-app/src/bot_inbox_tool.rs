@@ -57,8 +57,16 @@ pub fn format_coalesced_wakeup(messages: &[InboxMessage], is_digest: bool) -> St
             msg.id,
             ts,
         );
-        if !msg.body.trim().is_empty() {
-            entry.push_str(&format!("\n   {}", msg.body.trim().replace('\n', "\n   ")));
+        let trimmed_body = msg.body.trim();
+        if !trimmed_body.is_empty() {
+            for line in trimmed_body.lines() {
+                if line.trim().is_empty() {
+                    entry.push('\n');
+                } else {
+                    entry.push_str("\n   ");
+                    entry.push_str(line);
+                }
+            }
         }
         lines.push(entry);
     }
@@ -1918,5 +1926,37 @@ mod tests {
         assert_eq!(imm.messages[0].id, urgent.id);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_coalesced_wakeup_preserves_full_multiline_body_cleanly() {
+        let long_body = format!(
+            "Session 'Refactor' (id: s1) completed its turn.\r\nSummary:\r\n- Item 1: {}\r\n\r\n- Item 2: {}",
+            "x".repeat(200),
+            "y".repeat(250),
+        );
+        let msg = InboxMessage {
+            id: "msg-multiline".to_string(),
+            bot_id: "bot-1".to_string(),
+            source: "session_event".to_string(),
+            event_type: "session_finished".to_string(),
+            severity: InboxSeverity::Info,
+            title: "Session finished: Refactor".to_string(),
+            body: long_body,
+            metadata_json: "{}".to_string(),
+            created_at: Utc::now(),
+            notified_at: None,
+            acked_at: None,
+        };
+
+        let digest = format_coalesced_wakeup(&[msg], true);
+        assert!(digest.contains(&"x".repeat(200)));
+        assert!(digest.contains(&"y".repeat(250)));
+        assert!(!digest.contains('\r'), "CRLF should be normalized to LF");
+        // Blank lines inside multi-line bodies should not have dangling trailing indentation
+        assert!(
+            !digest.lines().any(|line| !line.is_empty() && line.trim().is_empty()),
+            "blank lines should not contain trailing spaces"
+        );
     }
 }

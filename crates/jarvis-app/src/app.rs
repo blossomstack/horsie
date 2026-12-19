@@ -13,7 +13,8 @@ use crate::system_tray::{
     mark_allow_quit, show_main_windows, update_global_hotkey, update_running_sessions,
 };
 use crate::timeline::{
-    ActivityEntry, AskUserStatus, ParsedEventNotification, TimelineItem, build_timeline,
+    ActivityEntry, AskUserStatus, BOT_INBOX_PREVIEW_MAX_CHARS, BOT_INBOX_PREVIEW_MAX_LINES,
+    ParsedEventNotification, TimelineItem, build_notification_preview, build_timeline,
     format_message_local_timestamp, parse_event_notification, tool_call_brief,
 };
 use crate::usage::{
@@ -5248,24 +5249,7 @@ impl JarvisApp {
             self.store.load_messages(session_id).unwrap_or_default()
         };
 
-        let raw = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Assistant)
-            .map(|m| m.plain_text())
-            .unwrap_or_default();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-        const MAX_CHARS: usize = 300;
-        let mut chars = trimmed.chars();
-        let snippet: String = chars.by_ref().take(MAX_CHARS).collect();
-        if chars.next().is_some() {
-            format!("{snippet}...")
-        } else {
-            snippet
-        }
+        extract_session_finish_snippet_from_messages(&messages)
     }
 
     fn notify_space_session_finished(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -5273,17 +5257,7 @@ impl JarvisApp {
             return;
         };
         let snippet = self.extract_session_finish_snippet(session_id);
-        let body = if snippet.is_empty() {
-            format!(
-                "Session '{}' (id: {}) completed its turn.",
-                session.title, session.id
-            )
-        } else {
-            format!(
-                "Session '{}' (id: {}) completed its turn.\nSummary: {}",
-                session.title, session.id, snippet
-            )
-        };
+        let body = format_session_finish_body(&session.title, &session.id, &snippet);
         if let Some(msg) = enqueue_space_session_event(
             &self.store,
             &session,
@@ -5781,49 +5755,91 @@ impl JarvisApp {
         is_running: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let expanded = self.expanded_event_notifications.contains(message_id);
-        let toggle_key = message_id.to_string();
         let theme = cx.theme().clone();
-        let chevron = if expanded {
-            IconName::ChevronDown
+        let is_bot_inbox = parsed.kind.is_bot_inbox();
+        let bot_inbox_preview = if is_bot_inbox {
+            Some(build_notification_preview(
+                &parsed.body,
+                BOT_INBOX_PREVIEW_MAX_CHARS,
+                BOT_INBOX_PREVIEW_MAX_LINES,
+            ))
         } else {
-            IconName::ChevronRight
+            None
         };
 
-        let clickable_title = div()
-            .id(SharedString::from(format!("{dom_id_prefix}-evt-{id}")))
-            .flex_1()
-            .min_w_0()
-            .px_2p5()
-            .py_1p5()
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.secondary))
-            .flex()
-            .items_center()
-            .gap_2()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_event_notification(toggle_key.clone(), cx);
-            }))
-            .child(
-                Icon::new(chevron)
-                    .xsmall()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.foreground)
-                    .child(parsed.title),
-            );
+        // Bot Inbox notifications are collapsible only when their body exceeds the preview
+        // thresholds; short Bot Inbox notifications render uncollapsed with no toggle.
+        // Scheduled wake-ups remain compact/collapsible whenever they have a body.
+        let is_collapsible = match &bot_inbox_preview {
+            Some(preview) => preview.is_truncated,
+            None => !parsed.body.is_empty(),
+        };
+        let expanded = is_collapsible && self.expanded_event_notifications.contains(message_id);
+        let toggle_key = message_id.to_string();
+
+        let title_el = if is_collapsible {
+            let chevron = if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            let header_toggle_key = toggle_key.clone();
+            div()
+                .id(SharedString::from(format!("{dom_id_prefix}-evt-{id}")))
+                .flex_1()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.secondary))
+                .flex()
+                .items_center()
+                .gap_2()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_event_notification(header_toggle_key.clone(), cx);
+                }))
+                .child(
+                    Icon::new(chevron)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(parsed.title),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!("{dom_id_prefix}-evt-{id}")))
+                .flex_1()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(parsed.title),
+                )
+                .into_any_element()
+        };
 
         let mut header_row = div()
             .w_full()
             .flex()
             .items_center()
-            .child(clickable_title);
+            .child(title_el);
 
         if pending {
             let mut pending_controls = div()
@@ -5887,7 +5903,74 @@ impl JarvisApp {
             .flex_col()
             .child(header_row);
 
-        if expanded && !parsed.body.is_empty() {
+        if let Some(preview) = bot_inbox_preview {
+            if !parsed.body.is_empty() {
+                let (md_id, md_text) = if preview.is_truncated && !expanded {
+                    (
+                        format!("{dom_id_prefix}-evt-md-preview-{id}"),
+                        preview.text,
+                    )
+                } else {
+                    (format!("{dom_id_prefix}-evt-md-full-{id}"), parsed.body)
+                };
+
+                let mut body_container = div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_left()
+                    .text_color(theme.foreground)
+                    .child(
+                        self.markdown_view(SharedString::from(md_id), md_text, cx)
+                            .w_full()
+                            .text_left()
+                            .selectable(true),
+                    );
+
+                if preview.is_truncated {
+                    let toggle_label = if expanded {
+                        "Show less".to_string()
+                    } else if preview.hidden_lines > 0 {
+                        format!(
+                            "Show more ({} more line{})",
+                            preview.hidden_lines,
+                            if preview.hidden_lines == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        "Show more".to_string()
+                    };
+                    let toggle_icon = if expanded {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    };
+                    let btn_toggle_key = toggle_key;
+                    body_container = body_container.child(
+                        div().w_full().flex().justify_start().child(
+                            Button::new(SharedString::from(format!(
+                                "{dom_id_prefix}-evt-toggle-{id}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(toggle_icon)
+                            .label(toggle_label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_event_notification(btn_toggle_key.clone(), cx);
+                            })),
+                        ),
+                    );
+                }
+
+                card = card.child(body_container);
+            }
+        } else if expanded && !parsed.body.is_empty() {
             card = card.child(
                 div()
                     .w_full()
@@ -14429,6 +14512,36 @@ impl Render for JarvisApp {
     }
 }
 
+/// Extracts the full trimmed text of the last non-empty assistant message for Bot Inbox
+/// `session_finished` notifications without truncating long summaries.
+fn extract_session_finish_snippet_from_messages(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| m.plain_text())
+        .map(|text| text.trim().to_string())
+        .find(|text| !text.is_empty())
+        .unwrap_or_default()
+}
+
+/// Formats the `session_finished` Bot Inbox notification body cleanly for both single-line
+/// and multi-line assistant summaries.
+fn format_session_finish_body(session_title: &str, session_id: &str, summary: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        format!("Session '{session_title}' (id: {session_id}) completed its turn.")
+    } else if trimmed.contains('\n') {
+        format!(
+            "Session '{session_title}' (id: {session_id}) completed its turn.\nSummary:\n{trimmed}"
+        )
+    } else {
+        format!(
+            "Session '{session_title}' (id: {session_id}) completed its turn.\nSummary: {trimmed}"
+        )
+    }
+}
+
 fn open_folder_in_os(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
@@ -14440,8 +14553,11 @@ fn open_folder_in_os(path: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{combine_pending_messages, markdown_to_plain_text, preview_one_line};
-    use jarvis_core::{ContentBlock, FileAttachment, Message, Role};
+    use super::{
+        combine_pending_messages, extract_session_finish_snippet_from_messages,
+        format_session_finish_body, markdown_to_plain_text, preview_one_line,
+    };
+    use jarvis_core::{ContentBlock, FileAttachment, Message, Role, ToolCall};
 
     #[test]
     fn combine_pending_messages_merges_text_and_preserves_attachments() {
@@ -14523,5 +14639,82 @@ fn main() {
         );
         assert_eq!(preview_one_line("## Analyzing Entity Deletions", 76), "Analyzing Entity Deletions");
         assert_eq!(preview_one_line("**Streaming thought", 76), "Streaming thought");
+    }
+
+    #[test]
+    fn extract_session_finish_snippet_preserves_full_content_over_300_chars() {
+        let long_summary = format!(
+            "### Changes Implemented\n\n- {}\n- {}\n\nVerification: `cargo test` passed.",
+            "a".repeat(220),
+            "b".repeat(260),
+        );
+        assert!(
+            long_summary.chars().count() > 500,
+            "test fixture should exceed 300 chars"
+        );
+
+        let messages = vec![
+            Message::user_text("Implement issue #29"),
+            Message::assistant(vec![ContentBlock::Text {
+                text: format!("\n  {long_summary}  \n\n"),
+            }]),
+        ];
+
+        let extracted = extract_session_finish_snippet_from_messages(&messages);
+        assert_eq!(extracted, long_summary);
+        assert!(!extracted.ends_with("..."));
+    }
+
+    #[test]
+    fn extract_session_finish_snippet_skips_trailing_tool_only_assistant_message() {
+        let earlier_summary = "Detailed summary ".repeat(30); // > 300 chars
+        let tool_only = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::json!({ "path": "Cargo.toml" }),
+                provider_meta: Default::default(),
+            })],
+        );
+        let messages = vec![
+            Message::user_text("Run checks"),
+            Message::assistant(vec![ContentBlock::Text {
+                text: earlier_summary.clone(),
+            }]),
+            tool_only,
+        ];
+
+        let extracted = extract_session_finish_snippet_from_messages(&messages);
+        assert_eq!(extracted, earlier_summary.trim());
+    }
+
+    #[test]
+    fn extract_session_finish_snippet_returns_empty_when_no_assistant_text() {
+        let messages = vec![
+            Message::user_text("Hello"),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "   \n\t  ".to_string(),
+            }]),
+        ];
+        assert!(extract_session_finish_snippet_from_messages(&messages).is_empty());
+    }
+
+    #[test]
+    fn format_session_finish_body_handles_empty_single_and_multiline_summaries() {
+        let empty = format_session_finish_body("Build", "sess-1", "   ");
+        assert_eq!(empty, "Session 'Build' (id: sess-1) completed its turn.");
+
+        let single = format_session_finish_body("Build", "sess-1", "  All tests pass.  ");
+        assert_eq!(
+            single,
+            "Session 'Build' (id: sess-1) completed its turn.\nSummary: All tests pass."
+        );
+
+        let multi = format_session_finish_body("Build", "sess-1", "Line 1\n\nLine 2");
+        assert_eq!(
+            multi,
+            "Session 'Build' (id: sess-1) completed its turn.\nSummary:\nLine 1\n\nLine 2"
+        );
     }
 }
