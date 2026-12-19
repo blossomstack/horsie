@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod approval;
 pub mod classifier;
+pub mod deep_link;
 pub mod error;
 pub mod event;
 pub mod extension;
@@ -16,6 +17,7 @@ pub mod types;
 pub use agent::{Agent, AgentRunConfig, DEFAULT_SYSTEM_PROMPT, SpacePolicyResolver};
 pub use approval::ApprovalBroker;
 pub use classifier::{ClassifierResult, evaluate_with_classifier};
+pub use deep_link::{IssueRef, JARVIS_LINK_SCHEME, JarvisLink, JarvisLinkError};
 pub use error::{AgentError, Result};
 pub use event::AgentEvent;
 pub use extension::{Extension, ExtensionContext, ExtensionHost, Hook, HookAction};

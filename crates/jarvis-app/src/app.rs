@@ -57,6 +57,7 @@ use gpui_kit::component::input::{
     Enter, Input, InputEvent, InputState, Paste, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextView;
@@ -66,11 +67,11 @@ use gpui_kit::component::{
 };
 use jarvis_core::{
     Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotMeta,
-    ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, IssueMeta, IssueStatus,
-    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry,
-    QuestionAnswer, QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta,
-    SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall, ToolResult, generate_title,
-    is_image_path,
+    ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, IssueMeta, IssueRef,
+    IssueStatus, JarvisLink, Message, PermissionMode, PolicyDecisionSource, PolicyVerdict,
+    ProjectMeta, ProviderRegistry, QuestionAnswer, QuestionOption, QuestionRequest, Role,
+    SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall,
+    ToolResult, generate_title, is_image_path,
 };
 use jarvis_extensions::{ScheduledTask, SessionStore};
 use jarvis_providers::{
@@ -959,6 +960,7 @@ pub struct JarvisApp {
     // Issues + Kanban board (scoped to a space)
     issues: Vec<IssueMeta>,
     selected_issue_id: Option<String>,
+    issue_desc_editing: bool,
     new_issue_title_input: Entity<InputState>,
     issue_edit_title_input: Entity<InputState>,
     issue_edit_desc_input: Entity<TextareaState>,
@@ -2083,6 +2085,7 @@ impl JarvisApp {
             jarvis_question_input,
             issues,
             selected_issue_id: None,
+            issue_desc_editing: false,
             new_issue_title_input,
             issue_edit_title_input,
             issue_edit_desc_input,
@@ -3702,6 +3705,7 @@ impl JarvisApp {
             return;
         };
         self.selected_issue_id = Some(issue.id.clone());
+        self.issue_desc_editing = issue.description.trim().is_empty();
         self.issue_edit_title_input
             .update(cx, |s, cx| s.set_value(issue.title.clone(), window, cx));
         self.issue_edit_desc_input
@@ -3748,8 +3752,300 @@ impl JarvisApp {
         }
         issue.description = self.issue_edit_desc_input.read(cx).value().to_string();
         let _ = self.store.update_issue(&issue);
+        self.issue_desc_editing = issue.description.trim().is_empty();
         self.refresh_issues();
         cx.notify();
+    }
+
+    // ---- Deep Links (jarvis://) & Markdown Rendering ----
+
+    /// Builds a Markdown `TextView` that intercepts `jarvis://` links in-app and
+    /// passes standard external URLs (`https://`, `http://`, `mailto:`, etc.) to the OS.
+    fn markdown_view(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        markdown: impl Into<SharedString>,
+        cx: &Context<Self>,
+    ) -> TextView {
+        let weak = cx.entity().downgrade();
+        TextView::markdown(id, markdown).on_link_click(move |url, event, window, cx| {
+            let is_primary_click = match event {
+                gpui::ClickEvent::Mouse(click) => {
+                    matches!(click.up.button, gpui::MouseButton::Left | gpui::MouseButton::Middle)
+                }
+                gpui::ClickEvent::Keyboard(_) => true,
+                gpui::ClickEvent::Touch(click) => !click.long_press,
+            };
+            if !is_primary_click {
+                return;
+            }
+            let url_str = url.to_string();
+            if !JarvisLink::is_jarvis_uri(&url_str) {
+                cx.open_url(&url_str);
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.handle_jarvis_link_url(&url_str, window, cx);
+            });
+        })
+    }
+
+    fn push_toast(
+        &self,
+        kind: NotificationType,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.push_notification(Notification::new().with_type(kind).message(message), cx);
+    }
+
+    fn open_jarvis_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.jarvis_panel_open = true;
+        self.jarvis_messages = self
+            .store
+            .load_messages(&self.jarvis_bot.session_id)
+            .unwrap_or_default();
+        self.jarvis_scroll_handle.scroll_to_bottom();
+        self.jarvis_composer_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn resolve_space_by_id_or_name(&self, space_ref: &str) -> Option<SpaceMeta> {
+        if let Ok(Some(space)) = self.store.get_space(space_ref) {
+            return Some(space);
+        }
+        let spaces = self.store.list_spaces().unwrap_or_default();
+        if let Some(exact_name) = spaces
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(space_ref))
+        {
+            return Some(exact_name.clone());
+        }
+        // Fallback: unambiguous UUID prefix match (at least 4 chars).
+        if space_ref.len() >= 4 {
+            let needle = space_ref.to_ascii_lowercase();
+            let matches: Vec<_> = spaces
+                .into_iter()
+                .filter(|s| s.id.to_ascii_lowercase().starts_with(&needle))
+                .collect();
+            if matches.len() == 1 {
+                return matches.into_iter().next();
+            }
+        }
+        None
+    }
+
+    fn resolve_issue_by_ref(&self, issue_ref: &IssueRef) -> Result<IssueMeta, String> {
+        match issue_ref {
+            IssueRef::Id(id) => {
+                if let Ok(Some(issue)) = self.store.get_issue(id) {
+                    return Ok(issue);
+                }
+                if id.len() >= 4 {
+                    let needle = id.to_ascii_lowercase();
+                    let mut matches = Vec::new();
+                    for space in self.store.list_spaces().unwrap_or_default() {
+                        for issue in self
+                            .store
+                            .list_issues_in_space(&space.id)
+                            .unwrap_or_default()
+                        {
+                            if issue.id.to_ascii_lowercase().starts_with(&needle) {
+                                matches.push(issue);
+                            }
+                        }
+                    }
+                    if matches.len() == 1 {
+                        return Ok(matches.remove(0));
+                    }
+                    if matches.len() > 1 {
+                        return Err(format!(
+                            "Multiple issues match prefix '{id}'. Use a full issue ID or space/number link."
+                        ));
+                    }
+                }
+                Err(format!("Issue not found: {id}"))
+            }
+            IssueRef::SpaceNumber { space, number } => {
+                let Some(resolved_space) = self.resolve_space_by_id_or_name(space) else {
+                    return Err(format!("Space not found: {space}"));
+                };
+                match self.store.get_issue_by_number(&resolved_space.id, *number) {
+                    Ok(Some(issue)) => Ok(issue),
+                    _ => Err(format!(
+                        "Issue #{number} not found in space \"{}\"",
+                        resolved_space.name
+                    )),
+                }
+            }
+        }
+    }
+
+    fn handle_jarvis_link_url(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match JarvisLink::parse(url) {
+            Ok(link) => self.navigate_jarvis_link(link, window, cx),
+            Err(err) => {
+                self.push_toast(
+                    NotificationType::Warning,
+                    format!("Invalid Jarvis link: {err}"),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn navigate_jarvis_link(
+        &mut self,
+        link: JarvisLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match link {
+            JarvisLink::Space(space_ref) => {
+                let Some(space) = self.resolve_space_by_id_or_name(&space_ref) else {
+                    self.push_toast(
+                        NotificationType::Warning,
+                        format!("Space not found: {space_ref}"),
+                        window,
+                        cx,
+                    );
+                    return;
+                };
+                if !self.spaces.iter().any(|s| s.id == space.id) {
+                    self.spaces = self.store.list_spaces().unwrap_or_default();
+                }
+                if self.active_space_id != space.id {
+                    self.switch_space(space.id, window, cx);
+                } else if self.active_view == ActiveView::Settings {
+                    self.active_view = if self.active_bot.is_some() {
+                        ActiveView::Bot
+                    } else {
+                        ActiveView::Chat
+                    };
+                    cx.notify();
+                }
+            }
+
+            JarvisLink::Issue(issue_ref) => match self.resolve_issue_by_ref(&issue_ref) {
+                Ok(issue) => {
+                    if !self.spaces.iter().any(|s| s.id == issue.space_id) {
+                        self.spaces = self.store.list_spaces().unwrap_or_default();
+                    }
+                    if self.active_space_id != issue.space_id {
+                        self.switch_space(issue.space_id.clone(), window, cx);
+                    }
+                    // Close the floating Jarvis panel if open so it doesn't obscure the right-side issue drawer.
+                    self.jarvis_panel_open = false;
+                    self.open_issues_view(cx);
+                    self.select_issue(issue.id, window, cx);
+                }
+                Err(msg) => {
+                    self.push_toast(NotificationType::Warning, msg, window, cx);
+                }
+            },
+
+            JarvisLink::Session(session_id) => {
+                // If this session belongs to a bot, focus that bot's view directly.
+                if session_id == self.jarvis_bot.session_id {
+                    self.open_jarvis_panel(window, cx);
+                    return;
+                }
+                if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session_id) {
+                    if bot.id == self.jarvis_bot.id {
+                        self.open_jarvis_panel(window, cx);
+                        return;
+                    }
+                    if !self.spaces.iter().any(|s| s.id == bot.space_id) {
+                        self.spaces = self.store.list_spaces().unwrap_or_default();
+                    }
+                    if self.active_space_id != bot.space_id {
+                        self.switch_space(bot.space_id.clone(), window, cx);
+                    }
+                    self.select_bot(bot.id, window, cx);
+                    return;
+                }
+
+                let Ok(Some(meta)) = self.store.get_session(&session_id) else {
+                    self.push_toast(
+                        NotificationType::Warning,
+                        format!("Session not found: {session_id}"),
+                        window,
+                        cx,
+                    );
+                    return;
+                };
+
+                if !meta.space_id.is_empty() {
+                    if !self.spaces.iter().any(|s| s.id == meta.space_id) {
+                        self.spaces = self.store.list_spaces().unwrap_or_default();
+                    }
+                    if self.spaces.iter().any(|s| s.id == meta.space_id)
+                        && self.active_space_id != meta.space_id
+                    {
+                        self.switch_space(meta.space_id.clone(), window, cx);
+                    }
+                }
+
+                // If this is a subagent session with a parent tool call, focus the parent session and subagent drawer.
+                if let (Some(parent_sid), Some(tc_id)) = (
+                    meta.parent_session_id.as_deref(),
+                    meta.parent_tool_call_id.as_deref(),
+                ) {
+                    if self.store.get_session(parent_sid).ok().flatten().is_some() {
+                        self.select_session(parent_sid.to_string(), window, cx);
+                        self.open_subagent_panel_for_tool_call(tc_id, cx);
+                        return;
+                    }
+                }
+
+                let is_archived = meta.archived_at.is_some();
+                let title = meta.title.clone();
+                self.select_session(meta.id, window, cx);
+                if is_archived {
+                    self.push_toast(
+                        NotificationType::Info,
+                        format!("Viewing archived session \"{title}\""),
+                        window,
+                        cx,
+                    );
+                }
+            }
+
+            JarvisLink::Bot(bot_id) => {
+                if bot_id == self.jarvis_bot.id || bot_id.eq_ignore_ascii_case("jarvis") {
+                    self.open_jarvis_panel(window, cx);
+                    return;
+                }
+                let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+                    self.push_toast(
+                        NotificationType::Warning,
+                        format!("Bot not found: {bot_id}"),
+                        window,
+                        cx,
+                    );
+                    return;
+                };
+                if bot.id == self.jarvis_bot.id {
+                    self.open_jarvis_panel(window, cx);
+                    return;
+                }
+                if !self.spaces.iter().any(|s| s.id == bot.space_id) {
+                    self.spaces = self.store.list_spaces().unwrap_or_default();
+                }
+                if self.active_space_id != bot.space_id {
+                    self.switch_space(bot.space_id.clone(), window, cx);
+                }
+                self.select_bot(bot.id, window, cx);
+            }
+        }
     }
 
     fn delete_issue(&mut self, issue_id: String, cx: &mut Context<Self>) {
@@ -5297,9 +5593,10 @@ impl JarvisApp {
                     .text_left()
                     .text_color(theme.foreground)
                     .child(
-                        TextView::markdown(
+                        self.markdown_view(
                             SharedString::from(format!("{dom_id_prefix}-evt-md-{id}")),
                             parsed.body,
+                            cx,
                         )
                         .w_full()
                         .text_left()
@@ -8145,9 +8442,10 @@ impl JarvisApp {
                                     .py_1()
                                     .text_xs()
                                     .child(
-                                        TextView::markdown(
+                                        self.markdown_view(
                                             SharedString::from(format!("tv-{thought_key}")),
                                             thought.clone(),
+                                            cx,
                                         )
                                         .h_auto()
                                         .w_full()
@@ -8263,9 +8561,10 @@ impl JarvisApp {
                                 )
                                 .child(
                                     div().text_xs().child(
-                                        TextView::markdown(
+                                        self.markdown_view(
                                             SharedString::from(format!("tv-in-{tc_key}")),
                                             fenced_in,
+                                            cx,
                                         )
                                         .h_auto()
                                         .w_full()
@@ -8293,9 +8592,10 @@ impl JarvisApp {
                                     )
                                     .child(
                                         div().text_xs().child(
-                                            TextView::markdown(
+                                            self.markdown_view(
                                                 SharedString::from(format!("tv-out-{tc_key}")),
                                                 fenced_out,
+                                                cx,
                                             )
                                             .h_auto()
                                             .w_full()
@@ -9258,19 +9558,78 @@ impl JarvisApp {
                                         )
                                         .child(Input::new(&self.issue_edit_title_input).small()),
                                 )
-                                .child(
+                                .child({
+                                    let current_desc =
+                                        self.issue_edit_desc_input.read(cx).value().to_string();
+                                    let show_preview =
+                                        !self.issue_desc_editing && !current_desc.trim().is_empty();
+                                    let preview_id =
+                                        SharedString::from(format!("issue-desc-md-{}", issue.id));
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap_1()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Description"),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Description"),
+                                                )
+                                                .when(!current_desc.trim().is_empty(), |el| {
+                                                    let is_editing = self.issue_desc_editing;
+                                                    el.child(
+                                                        Button::new("toggle-issue-desc-mode")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(if is_editing {
+                                                                "Preview"
+                                                            } else {
+                                                                "Edit"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.issue_desc_editing =
+                                                                        !this.issue_desc_editing;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
                                         )
-                                        .child(Textarea::new(&self.issue_edit_desc_input).small()),
-                                )
+                                        .child(if show_preview {
+                                            div()
+                                                .w_full()
+                                                .min_h(px(72.0))
+                                                .px_2p5()
+                                                .py_2()
+                                                .rounded_md()
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(
+                                                    self.markdown_view(
+                                                        preview_id,
+                                                        current_desc,
+                                                        cx,
+                                                    )
+                                                    .w_full()
+                                                    .text_left()
+                                                    .selectable(true),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            Textarea::new(&self.issue_edit_desc_input)
+                                                .small()
+                                                .into_any_element()
+                                        })
+                                })
                                 .when(!issue.image_paths.is_empty(), |el| {
                                     el.child(
                                         div()
@@ -9737,9 +10096,10 @@ impl JarvisApp {
                                     })
                                     .when(has_text, |el| {
                                         el.child(
-                                            TextView::markdown(
+                                            self.markdown_view(
                                                 SharedString::from(format!("tv-user-{id}")),
                                                 text.clone(),
+                                                cx,
                                             )
                                             .w_full()
                                             .text_sm()
@@ -9813,9 +10173,10 @@ impl JarvisApp {
                     .flex_col()
                     .gap_0p5()
                     .child(
-                        TextView::markdown(
+                        self.markdown_view(
                             SharedString::from(format!("tv-asst-{id}")),
                             text.clone(),
+                            cx,
                         )
                         .w_full()
                         .text_sm()
@@ -9855,9 +10216,10 @@ impl JarvisApp {
                     theme.muted_foreground
                 })
                 .child(
-                    TextView::markdown(
+                    self.markdown_view(
                         SharedString::from(format!("tv-{id}")),
                         text.clone(),
+                        cx,
                     )
                     .h_auto()
                     .w_full()
@@ -9893,6 +10255,11 @@ impl JarvisApp {
         let is_running = self.active_run().map(|r| r.is_running).unwrap_or(false);
         let timeline_is_empty = self.cached_timeline.is_empty();
 
+        let is_archived_session = self
+            .active_session
+            .as_ref()
+            .and_then(|s| s.archived_at)
+            .is_some();
         let header_title = self
             .active_session
             .as_ref()
@@ -9976,6 +10343,21 @@ impl JarvisApp {
                                             .text_color(theme.foreground)
                                             .child(header_title),
                                     )
+                                    .when(is_archived_session, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(rgb(0xd29922))
+                                                .child("Archived"),
+                                        )
+                                    })
                                     .when(self.active_session.is_some(), |el| {
                                         el.child(
                                             div()
@@ -11269,9 +11651,10 @@ impl JarvisApp {
                                         .text_left()
                                         .text_color(theme.foreground)
                                         .child(
-                                            TextView::markdown(
+                                            self.markdown_view(
                                                 SharedString::from(format!("sub-user-md-{id}")),
                                                 text,
+                                                cx,
                                             )
                                             .w_full()
                                             .text_left()
@@ -11310,9 +11693,10 @@ impl JarvisApp {
                             .text_sm()
                             .text_color(theme.foreground)
                             .child(
-                                TextView::markdown(
+                                self.markdown_view(
                                     SharedString::from(format!("sub-md-{id}")),
                                     text,
+                                    cx,
                                 )
                                 .w_full()
                                 .text_left()
@@ -12158,11 +12542,12 @@ impl JarvisApp {
                                                         )
                                                     })
                                                     .child(
-                                                        TextView::markdown(
+                                                        self.markdown_view(
                                                             SharedString::from(format!(
                                                                 "jarvis-user-md-{id}"
                                                             )),
                                                             text,
+                                                            cx,
                                                         )
                                                         .w_full()
                                                         .text_left()
@@ -12197,9 +12582,10 @@ impl JarvisApp {
                                         .text_sm()
                                         .text_color(theme.foreground)
                                         .child(
-                                            TextView::markdown(
+                                            self.markdown_view(
                                                 SharedString::from(format!("jarvis-asst-md-{id}")),
                                                 text,
+                                                cx,
                                             )
                                             .w_full()
                                             .text_left()
