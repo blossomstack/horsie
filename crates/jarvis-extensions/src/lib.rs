@@ -7,12 +7,16 @@ pub mod session_store;
 
 pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
 pub use computer_control::{
-    ComputerControlAction, ComputerControlExtension, ComputerControlTool, DisplayInfo,
-    ImageOutputFormat, KeyModifiers, MAX_RETAINED_SCREENSHOTS, ParsedKeyCombo,
-    PostActionScreenshot, TextSegment, WindowBounds, WindowInfo, is_app_allowed,
-    macos_virtual_keycode, match_window, parse_action, parse_image_dimensions,
-    parse_jpeg_dimensions, parse_key_combo, parse_png_dimensions,
-    prune_old_computer_control_screenshots, resolve_coordinates, split_text_for_typing,
+    ComputerControlAction, ComputerControlExtension, ComputerControlPermissions,
+    ComputerControlTool, DisplayInfo, EnableComputerControlOutcome, ImageOutputFormat,
+    KeyModifiers, MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL,
+    MAX_RETAINED_SCREENSHOTS, ParsedKeyCombo, PermissionPromptRequest, PostActionScreenshot,
+    TextSegment, WindowBounds, WindowInfo, check_computer_control_permissions,
+    enable_space_computer_control, enable_space_computer_control_with_checker, is_app_allowed,
+    macos_virtual_keycode, match_window, open_macos_privacy_settings, parse_action,
+    parse_image_dimensions, parse_jpeg_dimensions, parse_key_combo, parse_png_dimensions,
+    prune_old_computer_control_screenshots, request_computer_control_permissions,
+    resolve_coordinates, split_text_for_typing,
 };
 pub use core_tools::CoreToolsExtension;
 pub use project_context::{

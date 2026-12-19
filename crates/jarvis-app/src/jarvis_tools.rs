@@ -504,10 +504,15 @@ impl Tool for JarvisSpacesTool {
                         })
                     })
                     .collect();
+                let perms = jarvis_extensions::check_computer_control_permissions();
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
-                    serde_json::to_string_pretty(&json!({ "spaces": items })).unwrap_or_default(),
+                    serde_json::to_string_pretty(&json!({
+                        "spaces": items,
+                        "computer_control_permissions": perms,
+                    }))
+                    .unwrap_or_default(),
                 ))
             }
             "create" => {

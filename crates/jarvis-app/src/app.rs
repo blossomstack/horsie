@@ -73,7 +73,11 @@ use jarvis_core::{
     SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall,
     ToolResult, generate_title, is_image_path,
 };
-use jarvis_extensions::{ScheduledTask, SessionStore};
+use jarvis_extensions::{
+    ComputerControlPermissions, EnableComputerControlOutcome, MACOS_ACCESSIBILITY_SETTINGS_URL,
+    MACOS_SCREEN_RECORDING_SETTINGS_URL, ScheduledTask, SessionStore,
+    check_computer_control_permissions, enable_space_computer_control, open_macos_privacy_settings,
+};
 use jarvis_providers::{
     AnthropicProvider, OpenAiCompatibleProvider, OpenAiConfig, VertexProvider, detect_adc_status,
 };
@@ -979,6 +983,8 @@ pub struct JarvisApp {
     space_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     space_default_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
     space_computer_control_apps_input: Entity<InputState>,
+    computer_control_permissions: ComputerControlPermissions,
+    computer_control_permission_prompt_open: bool,
 
     // Per-session live run & interactive question state (supports background runs)
     session_runs: HashMap<String, SessionRunState>,
@@ -2098,6 +2104,8 @@ impl JarvisApp {
             space_default_model_select,
             space_default_thinking_select,
             space_computer_control_apps_input,
+            computer_control_permissions: check_computer_control_permissions(),
+            computer_control_permission_prompt_open: false,
             session_runs: initial_session_runs,
             question_input,
             expanded_groups: HashSet::new(),
@@ -2593,6 +2601,8 @@ impl JarvisApp {
             .update(cx, |input, cx| {
                 input.set_value(allowed_apps_text, window, cx);
             });
+        self.computer_control_permissions = check_computer_control_permissions();
+        self.computer_control_permission_prompt_open = false;
     }
 
     fn save_active_space_defaults(&mut self, cx: &mut Context<Self>) {
@@ -2628,22 +2638,60 @@ impl JarvisApp {
         cx.notify();
     }
 
+    fn refresh_computer_control_permissions(&mut self, cx: &mut Context<Self>) {
+        self.computer_control_permissions = check_computer_control_permissions();
+        if self.computer_control_permissions.all_granted() {
+            self.computer_control_permission_prompt_open = false;
+        }
+        cx.notify();
+    }
+
     fn toggle_active_space_computer_control(&mut self, cx: &mut Context<Self>) {
         let current = self
             .active_space()
             .map(|s| s.computer_control_enabled)
             .unwrap_or(false);
-        let next = !current;
-        match self
-            .store
-            .set_space_computer_control(&self.active_space_id, next)
-        {
-            Ok(_) => {
+        if current {
+            match self
+                .store
+                .set_space_computer_control(&self.active_space_id, false)
+            {
+                Ok(_) => {
+                    self.spaces = self.store.list_spaces().unwrap_or_default();
+                    self.computer_control_permission_prompt_open = false;
+                    self.settings_feedback =
+                        Some("Disabled Computer Control for this space".to_string());
+                }
+                Err(err) => {
+                    self.settings_feedback =
+                        Some(format!("Failed to update Computer Control setting: {err}"));
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // Enabling Computer Control: verify live macOS permissions first.
+        // Never leave the space enabled unless both Screen Recording & Accessibility pass.
+        match enable_space_computer_control(&self.store, &self.active_space_id, true) {
+            Ok(EnableComputerControlOutcome::Enabled { permissions }) => {
+                self.computer_control_permissions = permissions;
+                self.computer_control_permission_prompt_open = false;
                 self.spaces = self.store.list_spaces().unwrap_or_default();
-                self.settings_feedback = Some(if next {
-                    "Enabled Computer Control for this space".to_string()
+                self.settings_feedback =
+                    Some("Enabled Computer Control for this space".to_string());
+            }
+            Ok(EnableComputerControlOutcome::DeniedMissingPermissions { permissions, .. }) => {
+                self.computer_control_permissions = permissions;
+                self.computer_control_permission_prompt_open = true;
+                self.spaces = self.store.list_spaces().unwrap_or_default();
+                self.settings_feedback = Some(if !permissions.supported {
+                    "Computer Control is currently supported only on macOS.".to_string()
                 } else {
-                    "Disabled Computer Control for this space".to_string()
+                    format!(
+                        "Computer Control kept disabled: missing macOS {} permission.",
+                        permissions.missing_labels().join(" & ")
+                    )
                 });
             }
             Err(err) => {
@@ -2652,6 +2700,72 @@ impl JarvisApp {
             }
         }
         cx.notify();
+    }
+
+    fn recheck_and_enable_active_space_computer_control(&mut self, cx: &mut Context<Self>) {
+        match enable_space_computer_control(&self.store, &self.active_space_id, false) {
+            Ok(EnableComputerControlOutcome::Enabled { permissions }) => {
+                self.computer_control_permissions = permissions;
+                self.computer_control_permission_prompt_open = false;
+                self.spaces = self.store.list_spaces().unwrap_or_default();
+                self.settings_feedback = Some(
+                    "Permissions verified — enabled Computer Control for this space".to_string(),
+                );
+            }
+            Ok(EnableComputerControlOutcome::DeniedMissingPermissions { permissions, .. }) => {
+                self.computer_control_permissions = permissions;
+                self.computer_control_permission_prompt_open = true;
+                self.spaces = self.store.list_spaces().unwrap_or_default();
+                self.settings_feedback = Some(if !permissions.supported {
+                    "Computer Control is currently supported only on macOS.".to_string()
+                } else {
+                    format!(
+                        "Still missing macOS {} permission. Grant access in System Settings (and restart Jarvis if you just enabled Screen Recording).",
+                        permissions.missing_labels().join(" & ")
+                    )
+                });
+            }
+            Err(err) => {
+                self.settings_feedback =
+                    Some(format!("Failed to verify Computer Control permissions: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn dismiss_computer_control_permission_prompt(&mut self, cx: &mut Context<Self>) {
+        self.computer_control_permission_prompt_open = false;
+        cx.notify();
+    }
+
+    fn restart_jarvis(&mut self, cx: &mut Context<Self>) {
+        if let Ok(exe) = std::env::current_exe() {
+            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            #[cfg(target_os = "macos")]
+            {
+                // If running inside a macOS .app bundle with no custom CLI args, relaunch via
+                // LaunchServices (`open -n`) so macOS refreshes TCC permission tokens cleanly.
+                let bundle_path = exe
+                    .parent()
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("MacOS"))
+                    .and_then(|p| p.parent())
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+                    .and_then(|p| p.parent())
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"));
+                if let Some(bundle) = bundle_path
+                    && args.is_empty()
+                {
+                    let _ = std::process::Command::new("open")
+                        .arg("-n")
+                        .arg(bundle)
+                        .spawn();
+                    cx.quit();
+                    return;
+                }
+            }
+            let _ = std::process::Command::new(&exe).args(&args).spawn();
+        }
+        cx.quit();
     }
 
     fn save_active_space_computer_control_apps(&mut self, cx: &mut Context<Self>) {
@@ -6442,6 +6556,10 @@ impl JarvisApp {
                                     1 => SettingsTab::SpacesAndProjects,
                                     _ => SettingsTab::General,
                                 };
+                                if this.settings_tab == SettingsTab::SpacesAndProjects {
+                                    this.computer_control_permissions =
+                                        check_computer_control_permissions();
+                                }
                                 cx.notify();
                             }))
                             .child(Tab::new().label("Models"))
@@ -7511,6 +7629,14 @@ impl JarvisApp {
             .active_space()
             .map(|s| s.computer_control_enabled)
             .unwrap_or(false);
+        let cc_perms = self.computer_control_permissions;
+        let cc_prompt_open = self.computer_control_permission_prompt_open;
+        let cc_missing_while_enabled =
+            active_space_computer_control_enabled && !cc_perms.all_granted();
+        let show_cc_permission_banner = cc_prompt_open || cc_missing_while_enabled;
+        let cc_granted_color = gpui::Hsla::from(rgb(0x3fb950));
+        let cc_missing_color = gpui::Hsla::from(rgb(0xf85149));
+        let cc_warn_color = gpui::Hsla::from(rgb(0xd29922));
         let active_space_memory_dir = self.store.space_memory_dir(&self.active_space_id);
         let active_space_memory_index = self.store.space_memory_index_path(&self.active_space_id);
         let active_space_memory_index_display = active_space_memory_index.display().to_string();
@@ -7709,6 +7835,311 @@ impl JarvisApp {
                                 }),
                             ),
                     )
+                    .child(
+                        // Live macOS permission status strip
+                        div()
+                            .w_full()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .child("macOS Permission Status"),
+                                    )
+                                    .child(
+                                        Button::new("refresh-cc-permissions")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Refresh")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_computer_control_permissions(cx);
+                                            })),
+                                    ),
+                            )
+                            .when(!cc_perms.supported, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Computer Control is currently supported on macOS only."),
+                                )
+                            })
+                            .when(cc_perms.supported, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .size(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(if cc_perms.screen_recording {
+                                                            cc_granted_color
+                                                        } else {
+                                                            cc_missing_color
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child("Screen Recording"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .text_xs()
+                                                        .bg(if cc_perms.screen_recording {
+                                                            cc_granted_color.opacity(0.14)
+                                                        } else {
+                                                            cc_missing_color.opacity(0.14)
+                                                        })
+                                                        .text_color(if cc_perms.screen_recording {
+                                                            cc_granted_color
+                                                        } else {
+                                                            cc_missing_color
+                                                        })
+                                                        .child(if cc_perms.screen_recording {
+                                                            "Granted"
+                                                        } else {
+                                                            "Not Granted"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("open-cc-screen-recording-settings")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Open Settings")
+                                                .on_click(cx.listener(|_, _, _, _| {
+                                                    open_macos_privacy_settings(
+                                                        MACOS_SCREEN_RECORDING_SETTINGS_URL,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .size(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(if cc_perms.accessibility {
+                                                            cc_granted_color
+                                                        } else {
+                                                            cc_missing_color
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child("Accessibility"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .text_xs()
+                                                        .bg(if cc_perms.accessibility {
+                                                            cc_granted_color.opacity(0.14)
+                                                        } else {
+                                                            cc_missing_color.opacity(0.14)
+                                                        })
+                                                        .text_color(if cc_perms.accessibility {
+                                                            cc_granted_color
+                                                        } else {
+                                                            cc_missing_color
+                                                        })
+                                                        .child(if cc_perms.accessibility {
+                                                            "Granted"
+                                                        } else {
+                                                            "Not Granted"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("open-cc-accessibility-settings")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Open Settings")
+                                                .on_click(cx.listener(|_, _, _, _| {
+                                                    open_macos_privacy_settings(
+                                                        MACOS_ACCESSIBILITY_SETTINGS_URL,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                    .when(show_cc_permission_banner, |el| {
+                        let missing = cc_perms.missing_labels();
+                        let banner_title = if cc_prompt_open {
+                            "macOS Permissions Required to Enable Computer Control"
+                        } else {
+                            "Computer Control Permissions Missing or Revoked"
+                        };
+                        let banner_desc = if !cc_perms.supported {
+                            "Computer Control is only available on macOS and remains disabled on this platform.".to_string()
+                        } else if cc_prompt_open {
+                            format!(
+                                "Computer Control remains disabled until both permissions are granted. Missing: {}.",
+                                missing.join(" and ")
+                            )
+                        } else {
+                            format!(
+                                "Computer Control is enabled for this space, but macOS {} permission is not currently granted. Desktop actions will fail until granted.",
+                                missing.join(" and ")
+                            )
+                        };
+                        el.child(
+                            div()
+                                .w_full()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(cc_warn_color.opacity(0.10))
+                                .border_1()
+                                .border_color(cc_warn_color.opacity(0.45))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(cc_warn_color)
+                                        .child(banner_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(banner_desc),
+                                )
+                                .when(cc_perms.supported && !cc_perms.screen_recording, |b| {
+                                    b.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Note: macOS requires restarting Jarvis after enabling Screen Recording for the permission to take effect."),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(cc_perms.supported && !cc_perms.screen_recording, |row| {
+                                            row.child(
+                                                Button::new("prompt-open-screen-recording")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Open Screen Recording Settings")
+                                                    .on_click(cx.listener(|_, _, _, _| {
+                                                        open_macos_privacy_settings(
+                                                            MACOS_SCREEN_RECORDING_SETTINGS_URL,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .when(cc_perms.supported && !cc_perms.accessibility, |row| {
+                                            row.child(
+                                                Button::new("prompt-open-accessibility")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Open Accessibility Settings")
+                                                    .on_click(cx.listener(|_, _, _, _| {
+                                                        open_macos_privacy_settings(
+                                                            MACOS_ACCESSIBILITY_SETTINGS_URL,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .when(cc_perms.supported, |row| {
+                                            row.child(
+                                                Button::new("prompt-recheck-enable-cc")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label(if active_space_computer_control_enabled {
+                                                        "Re-check"
+                                                    } else {
+                                                        "Re-check & Enable"
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this
+                                                            .active_space()
+                                                            .is_some_and(|s| s.computer_control_enabled)
+                                                        {
+                                                            this.refresh_computer_control_permissions(cx);
+                                                        } else {
+                                                            this.recheck_and_enable_active_space_computer_control(cx);
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("prompt-restart-jarvis")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Restart Jarvis")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.restart_jarvis(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .when(cc_prompt_open, |row| {
+                                            row.child(
+                                                Button::new("prompt-dismiss-cc")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Dismiss")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.dismiss_computer_control_permission_prompt(cx);
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
                     .when(active_space_computer_control_enabled, |el| {
                         el.child(
                             div()
@@ -11850,6 +12281,8 @@ impl JarvisApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.active_view = ActiveView::Settings;
                                     this.settings_tab = SettingsTab::SpacesAndProjects;
+                                    this.computer_control_permissions =
+                                        check_computer_control_permissions();
                                     this.sync_space_select(window, cx);
                                     cx.notify();
                                 }))
@@ -13521,7 +13954,10 @@ impl JarvisApp {
                 self.active_view = ActiveView::Settings;
                 self.settings_tab = match tab {
                     QuickSettingsTab::Models => SettingsTab::Models,
-                    QuickSettingsTab::SpacesAndProjects => SettingsTab::SpacesAndProjects,
+                    QuickSettingsTab::SpacesAndProjects => {
+                        self.computer_control_permissions = check_computer_control_permissions();
+                        SettingsTab::SpacesAndProjects
+                    }
                     QuickSettingsTab::General => SettingsTab::General,
                 };
             }

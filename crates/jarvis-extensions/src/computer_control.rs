@@ -25,6 +25,160 @@ pub const MAX_BATCH_ACTIONS: usize = 20;
 /// Maximum repeat count for a single `key_press` call.
 pub const MAX_KEY_REPEAT: u32 = 50;
 
+/// macOS System Settings deep link for Screen & System Audio Recording permission.
+pub const MACOS_SCREEN_RECORDING_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+
+/// macOS System Settings deep link for Accessibility permission.
+pub const MACOS_ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+// ============================================================================
+// Permission verification & enable-gate helpers (cross-platform)
+// ============================================================================
+
+/// Live OS permission status required for Computer Control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerControlPermissions {
+    /// True on macOS, false on unsupported operating systems.
+    pub supported: bool,
+    /// True when macOS Screen Recording permission is granted (`CGPreflightScreenCaptureAccess`).
+    pub screen_recording: bool,
+    /// True when macOS Accessibility permission is granted (`AXIsProcessTrusted`).
+    pub accessibility: bool,
+}
+
+impl ComputerControlPermissions {
+    /// Returns `true` only when the OS is supported and both required permissions are granted.
+    pub fn all_granted(self) -> bool {
+        self.supported && self.screen_recording && self.accessibility
+    }
+
+    /// Human-readable labels for each missing permission.
+    pub fn missing_labels(self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.screen_recording {
+            missing.push("Screen Recording");
+        }
+        if !self.accessibility {
+            missing.push("Accessibility");
+        }
+        missing
+    }
+}
+
+/// Which native macOS permission prompts should be triggered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PermissionPromptRequest {
+    pub request_screen_recording: bool,
+    pub request_accessibility: bool,
+}
+
+impl PermissionPromptRequest {
+    pub fn any(self) -> bool {
+        self.request_screen_recording || self.request_accessibility
+    }
+}
+
+/// Outcome of attempting to enable Computer Control for a space through the permission gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnableComputerControlOutcome {
+    /// Both permissions passed verification and the space was persisted as enabled.
+    Enabled {
+        permissions: ComputerControlPermissions,
+    },
+    /// One or more permissions were missing (or OS unsupported); the space was kept/reverted
+    /// to Disabled in `SessionStore` and native prompts were requested if enabled.
+    DeniedMissingPermissions {
+        permissions: ComputerControlPermissions,
+        prompted: PermissionPromptRequest,
+    },
+}
+
+/// Performs a live, non-prompting check of macOS Screen Recording & Accessibility permissions.
+/// On non-macOS platforms, returns `supported: false` with both permissions `false`.
+pub fn check_computer_control_permissions() -> ComputerControlPermissions {
+    platform::check_permissions()
+}
+
+/// Triggers native macOS permission requests for whichever permissions are flagged in `request`.
+/// No-op on non-macOS platforms.
+pub fn request_computer_control_permissions(request: PermissionPromptRequest) {
+    platform::request_permissions(request);
+}
+
+/// Opens a macOS System Settings Privacy & Security pane URL (no-op on non-macOS).
+pub fn open_macos_privacy_settings(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+    }
+}
+
+/// Permission-gated enable helper with injectable check & prompt callbacks for deterministic testing.
+///
+/// Guarantees that `space_id` is NEVER left enabled in `SessionStore` unless `check_permissions()`
+/// reports `all_granted() == true`.
+pub fn enable_space_computer_control_with_checker<FCheck, FPrompt>(
+    store: &SessionStore,
+    space_id: &str,
+    trigger_prompts: bool,
+    mut check_permissions: FCheck,
+    mut request_permissions: FPrompt,
+) -> Result<EnableComputerControlOutcome>
+where
+    FCheck: FnMut() -> ComputerControlPermissions,
+    FPrompt: FnMut(PermissionPromptRequest),
+{
+    let permissions = check_permissions();
+    if permissions.all_granted() {
+        store.set_space_computer_control(space_id, true)?;
+        return Ok(EnableComputerControlOutcome::Enabled { permissions });
+    }
+
+    // Explicitly keep/revert the space to Disabled in SQLite (also validates space_id).
+    store.set_space_computer_control(space_id, false)?;
+
+    let prompted = if trigger_prompts && permissions.supported {
+        let req = PermissionPromptRequest {
+            request_screen_recording: !permissions.screen_recording,
+            request_accessibility: !permissions.accessibility,
+        };
+        if req.any() {
+            request_permissions(req);
+        }
+        req
+    } else {
+        PermissionPromptRequest::default()
+    };
+
+    Ok(EnableComputerControlOutcome::DeniedMissingPermissions {
+        permissions,
+        prompted,
+    })
+}
+
+/// Verifies live macOS permissions and enables Computer Control for `space_id` only if both
+/// Screen Recording and Accessibility are granted. Otherwise keeps/reverts it to Disabled
+/// and optionally triggers native macOS permission prompts for missing permissions.
+pub fn enable_space_computer_control(
+    store: &SessionStore,
+    space_id: &str,
+    trigger_prompts: bool,
+) -> Result<EnableComputerControlOutcome> {
+    enable_space_computer_control_with_checker(
+        store,
+        space_id,
+        trigger_prompts,
+        check_computer_control_permissions,
+        request_computer_control_permissions,
+    )
+}
+
 // ============================================================================
 // Data types & argument parsing (cross-platform, unit-tested)
 // ============================================================================
@@ -1393,8 +1547,19 @@ mod platform {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
         fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
         fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: CFTypeRef,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
         fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
         fn CFStringCreateWithCString(
             alloc: CFTypeRef,
@@ -1432,6 +1597,7 @@ mod platform {
             rect: *mut CGRect,
         ) -> bool;
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
         fn CGMainDisplayID() -> u32;
         fn CGGetActiveDisplayList(
             max_displays: u32,
@@ -1513,7 +1679,9 @@ mod platform {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
         fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
         fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
         fn AXUIElementCopyAttributeValue(
             element: AXUIElementRef,
@@ -1548,6 +1716,48 @@ mod platform {
             remaining -= slice;
         }
         check_cancelled(cancel)
+    }
+
+    pub fn check_permissions() -> ComputerControlPermissions {
+        let screen_recording = unsafe { CGPreflightScreenCaptureAccess() };
+        let accessibility = unsafe { AXIsProcessTrusted() };
+        ComputerControlPermissions {
+            supported: true,
+            screen_recording,
+            accessibility,
+        }
+    }
+
+    pub fn request_permissions(request: PermissionPromptRequest) {
+        if request.request_screen_recording {
+            unsafe {
+                let _ = CGRequestScreenCaptureAccess();
+            }
+        }
+        if request.request_accessibility {
+            let key = unsafe { kAXTrustedCheckOptionPrompt } as *const c_void;
+            let val = unsafe { kCFBooleanTrue } as *const c_void;
+            if !key.is_null() && !val.is_null() {
+                let keys = [key];
+                let values = [val];
+                let options = unsafe {
+                    CFDictionaryCreate(
+                        std::ptr::null(),
+                        keys.as_ptr(),
+                        values.as_ptr(),
+                        1,
+                        &raw const kCFTypeDictionaryKeyCallBacks as *const c_void,
+                        &raw const kCFTypeDictionaryValueCallBacks as *const c_void,
+                    )
+                };
+                if !options.is_null() {
+                    unsafe {
+                        let _ = AXIsProcessTrustedWithOptions(options);
+                        CFRelease(options);
+                    }
+                }
+            }
+        }
     }
 
     fn require_accessibility_permission() -> std::result::Result<(), String> {
@@ -3323,6 +3533,16 @@ mod platform {
 mod platform {
     use super::*;
 
+    pub fn check_permissions() -> ComputerControlPermissions {
+        ComputerControlPermissions {
+            supported: false,
+            screen_recording: false,
+            accessibility: false,
+        }
+    }
+
+    pub fn request_permissions(_request: PermissionPromptRequest) {}
+
     pub fn execute_action(
         _action: ComputerControlAction,
         _allowed_apps: &[String],
@@ -3764,6 +3984,287 @@ mod tests {
                 .unwrap(),
             HookAction::Block(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_gate_enables_only_when_both_permissions_granted() {
+        let dir = temp_dir("perm_gate_ok");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Perm Gate OK").unwrap();
+        assert!(!space.computer_control_enabled);
+
+        let mut prompt_calls = Vec::new();
+        let outcome = enable_space_computer_control_with_checker(
+            &store,
+            &space.id,
+            true,
+            || ComputerControlPermissions {
+                supported: true,
+                screen_recording: true,
+                accessibility: true,
+            },
+            |req| prompt_calls.push(req),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            EnableComputerControlOutcome::Enabled {
+                permissions: ComputerControlPermissions {
+                    supported: true,
+                    screen_recording: true,
+                    accessibility: true,
+                }
+            }
+        );
+        assert!(prompt_calls.is_empty());
+        assert!(
+            store
+                .get_space(&space.id)
+                .unwrap()
+                .unwrap()
+                .computer_control_enabled
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_gate_denies_and_prompts_when_screen_recording_missing() {
+        let dir = temp_dir("perm_gate_sr_missing");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("SR Missing").unwrap();
+        // Even if previously enabled in SQLite, gate must revert it to disabled.
+        store.set_space_computer_control(&space.id, true).unwrap();
+
+        let mut prompt_calls = Vec::new();
+        let outcome = enable_space_computer_control_with_checker(
+            &store,
+            &space.id,
+            true,
+            || ComputerControlPermissions {
+                supported: true,
+                screen_recording: false,
+                accessibility: true,
+            },
+            |req| prompt_calls.push(req),
+        )
+        .unwrap();
+
+        let expected_prompt = PermissionPromptRequest {
+            request_screen_recording: true,
+            request_accessibility: false,
+        };
+        assert_eq!(
+            outcome,
+            EnableComputerControlOutcome::DeniedMissingPermissions {
+                permissions: ComputerControlPermissions {
+                    supported: true,
+                    screen_recording: false,
+                    accessibility: true,
+                },
+                prompted: expected_prompt,
+            }
+        );
+        assert_eq!(prompt_calls, vec![expected_prompt]);
+        assert!(
+            !store
+                .get_space(&space.id)
+                .unwrap()
+                .unwrap()
+                .computer_control_enabled
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_gate_denies_and_prompts_when_accessibility_missing() {
+        let dir = temp_dir("perm_gate_ax_missing");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("AX Missing").unwrap();
+
+        let mut prompt_calls = Vec::new();
+        let outcome = enable_space_computer_control_with_checker(
+            &store,
+            &space.id,
+            true,
+            || ComputerControlPermissions {
+                supported: true,
+                screen_recording: true,
+                accessibility: false,
+            },
+            |req| prompt_calls.push(req),
+        )
+        .unwrap();
+
+        let expected_prompt = PermissionPromptRequest {
+            request_screen_recording: false,
+            request_accessibility: true,
+        };
+        assert_eq!(
+            outcome,
+            EnableComputerControlOutcome::DeniedMissingPermissions {
+                permissions: ComputerControlPermissions {
+                    supported: true,
+                    screen_recording: true,
+                    accessibility: false,
+                },
+                prompted: expected_prompt,
+            }
+        );
+        assert_eq!(prompt_calls, vec![expected_prompt]);
+        assert!(
+            !store
+                .get_space(&space.id)
+                .unwrap()
+                .unwrap()
+                .computer_control_enabled
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_gate_recheck_enables_after_permissions_are_granted() {
+        let dir = temp_dir("perm_gate_recheck");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Recheck Flow").unwrap();
+
+        let mut perms = ComputerControlPermissions {
+            supported: true,
+            screen_recording: false,
+            accessibility: false,
+        };
+        let mut prompt_calls = Vec::new();
+
+        // Step 1: Initial click with both missing -> stays disabled, prompts both.
+        let first = enable_space_computer_control_with_checker(
+            &store,
+            &space.id,
+            true,
+            || perms,
+            |req| prompt_calls.push(req),
+        )
+        .unwrap();
+        assert_eq!(
+            first,
+            EnableComputerControlOutcome::DeniedMissingPermissions {
+                permissions: perms,
+                prompted: PermissionPromptRequest {
+                    request_screen_recording: true,
+                    request_accessibility: true,
+                },
+            }
+        );
+        assert_eq!(prompt_calls.len(), 1);
+        assert!(
+            !store
+                .get_space(&space.id)
+                .unwrap()
+                .unwrap()
+                .computer_control_enabled
+        );
+
+        // Step 2: User grants Accessibility only, clicks "Re-check & Enable" (trigger_prompts = false).
+        perms.accessibility = true;
+        let second = enable_space_computer_control_with_checker(
+            &store,
+            &space.id,
+            false,
+            || perms,
+            |req| prompt_calls.push(req),
+        )
+        .unwrap();
+        assert_eq!(
+            second,
+            EnableComputerControlOutcome::DeniedMissingPermissions {
+                permissions: perms,
+                prompted: PermissionPromptRequest::default(),
+            }
+        );
+        assert_eq!(prompt_calls.len(), 1);
+        assert!(
+            !store
+                .get_space(&space.id)
+                .unwrap()
+                .unwrap()
+                .computer_control_enabled
+        );
+
+        // Step 3: User grants Screen Recording too, clicks "Re-check & Enable" -> enables!
+        perms.screen_recording = true;
+        let third = enable_space_computer_control_with_checker(
+            &store,
+            &space.id,
+            false,
+            || perms,
+            |req| prompt_calls.push(req),
+        )
+        .unwrap();
+        assert_eq!(
+            third,
+            EnableComputerControlOutcome::Enabled { permissions: perms }
+        );
+        assert_eq!(prompt_calls.len(), 1);
+        assert!(
+            store
+                .get_space(&space.id)
+                .unwrap()
+                .unwrap()
+                .computer_control_enabled
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_gate_denies_unsupported_os_and_root_space_without_prompting() {
+        let dir = temp_dir("perm_gate_edge");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Unsupported OS").unwrap();
+
+        let mut prompted = false;
+        let outcome = enable_space_computer_control_with_checker(
+            &store,
+            &space.id,
+            true,
+            || ComputerControlPermissions {
+                supported: false,
+                screen_recording: false,
+                accessibility: false,
+            },
+            |_| prompted = true,
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            EnableComputerControlOutcome::DeniedMissingPermissions {
+                prompted: PermissionPromptRequest {
+                    request_screen_recording: false,
+                    request_accessibility: false,
+                },
+                ..
+            }
+        ));
+        assert!(!prompted);
+
+        // Root space must error out without prompting.
+        let err = enable_space_computer_control_with_checker(
+            &store,
+            crate::ROOT_SPACE_ID,
+            true,
+            || ComputerControlPermissions {
+                supported: true,
+                screen_recording: false,
+                accessibility: false,
+            },
+            |_| prompted = true,
+        );
+        assert!(err.is_err());
+        assert!(!prompted);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
