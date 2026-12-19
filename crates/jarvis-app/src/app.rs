@@ -13366,6 +13366,73 @@ impl JarvisApp {
                                                             theme.muted_foreground,
                                                         ),
                                                     };
+                                                let author_link = resolve_comment_author_link(
+                                                    &c.author_type,
+                                                    c.author_id.as_deref(),
+                                                    |sid| {
+                                                        self.store
+                                                            .get_session(sid)
+                                                            .ok()
+                                                            .flatten()
+                                                            .is_some()
+                                                    },
+                                                    |bid| {
+                                                        bid == self.jarvis_bot.id
+                                                            || self
+                                                                .store
+                                                                .get_bot(bid)
+                                                                .ok()
+                                                                .flatten()
+                                                                .is_some()
+                                                    },
+                                                );
+                                                let author_name_el =
+                                                    if let Some(link) = author_link {
+                                                        let link_id = SharedString::from(format!(
+                                                            "issue-comment-author-{}",
+                                                            c.id
+                                                        ));
+                                                        div()
+                                                            .id(link_id)
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(theme.link)
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.underline())
+                                                            .truncate()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.close_issue_overlay(
+                                                                        window, cx,
+                                                                    );
+                                                                    this.navigate_jarvis_link(
+                                                                        link.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(c.author_name)
+                                                            .into_any_element()
+                                                    } else {
+                                                        let text_color =
+                                                            if c.author_type == "user" {
+                                                                theme.foreground
+                                                            } else {
+                                                                theme.muted_foreground
+                                                            };
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(text_color)
+                                                            .truncate()
+                                                            .child(c.author_name)
+                                                            .into_any_element()
+                                                    };
                                                 let ts = format_issue_datetime(
                                                     c.created_at.with_timezone(&Local),
                                                     now_local,
@@ -13419,18 +13486,7 @@ impl JarvisApp {
                                                                             .flex_shrink_0()
                                                                             .child(badge_label),
                                                                     )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_xs()
-                                                                            .font_weight(
-                                                                                gpui::FontWeight::SEMIBOLD,
-                                                                            )
-                                                                            .text_color(
-                                                                                theme.foreground,
-                                                                            )
-                                                                            .truncate()
-                                                                            .child(c.author_name),
-                                                                    ),
+                                                                    .child(author_name_el),
                                                             )
                                                             .child(
                                                                 div()
@@ -18005,6 +18061,27 @@ fn escape_markdown_inline(text: &str) -> String {
     out
 }
 
+/// Resolves a comment author to a navigable `JarvisLink` when the comment was posted
+/// by a live coding session or bot. Returns `None` for `"user"` comments, missing IDs,
+/// or targets that have since been deleted.
+fn resolve_comment_author_link<FS, FB>(
+    author_type: &str,
+    author_id: Option<&str>,
+    session_exists: FS,
+    bot_exists: FB,
+) -> Option<JarvisLink>
+where
+    FS: FnOnce(&str) -> bool,
+    FB: FnOnce(&str) -> bool,
+{
+    let id = author_id.map(str::trim).filter(|s| !s.is_empty())?;
+    match author_type.trim() {
+        "session" => session_exists(id).then(|| JarvisLink::Session(id.to_string())),
+        "bot" => bot_exists(id).then(|| JarvisLink::Bot(id.to_string())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -18016,12 +18093,14 @@ mod tests {
         format_issue_timestamps, format_schedule_cadence, format_schedule_datetime,
         format_schedule_run_count, format_session_finish_body, inbox_message_body_preview,
         issue_overlay_escape_outcome, markdown_to_plain_text, message_has_content,
-        preview_one_line, schedule_display_title, schedule_status, toggle_expanded_id,
+        preview_one_line, resolve_comment_author_link, schedule_display_title, schedule_status,
+        toggle_expanded_id,
     };
     use std::collections::HashSet;
     use chrono::{FixedOffset, TimeZone, Utc};
     use jarvis_core::{
-        BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, Message, Role,
+        BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, JarvisLink,
+        Message, Role,
         ToolCall,
     };
     use jarvis_extensions::{ScheduleKind, ScheduledTask};
@@ -18606,5 +18685,43 @@ fn main() {
         assert!(!bot_agent_md_has_content(""));
         assert!(!bot_agent_md_has_content("   \n\t\r\n  "));
         assert!(bot_agent_md_has_content("# Role\n\nManage the space."));
+    }
+
+    #[test]
+    fn resolve_comment_author_link_handles_live_deleted_and_user_authors() {
+        // Live session -> JarvisLink::Session
+        assert_eq!(
+            resolve_comment_author_link("session", Some("sess-1"), |id| id == "sess-1", |_| false),
+            Some(JarvisLink::Session("sess-1".to_string()))
+        );
+        // Deleted session -> None
+        assert_eq!(
+            resolve_comment_author_link("session", Some("sess-gone"), |_| false, |_| true),
+            None
+        );
+        // Live bot -> JarvisLink::Bot
+        assert_eq!(
+            resolve_comment_author_link("bot", Some("bot-1"), |_| false, |id| id == "bot-1"),
+            Some(JarvisLink::Bot("bot-1".to_string()))
+        );
+        // Deleted bot -> None
+        assert_eq!(
+            resolve_comment_author_link("bot", Some("bot-gone"), |_| true, |_| false),
+            None
+        );
+        // User comment -> always None even with an ID
+        assert_eq!(
+            resolve_comment_author_link("user", Some("user-1"), |_| true, |_| true),
+            None
+        );
+        // Missing or blank author_id -> None
+        assert_eq!(
+            resolve_comment_author_link("session", None, |_| true, |_| true),
+            None
+        );
+        assert_eq!(
+            resolve_comment_author_link("bot", Some("   "), |_| true, |_| true),
+            None
+        );
     }
 }
