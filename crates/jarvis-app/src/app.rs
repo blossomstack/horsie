@@ -10,6 +10,7 @@ use crate::quick_switcher::{
     register_keybindings as register_quick_switcher_keybindings,
 };
 use crate::settings::AppSettings;
+use crate::stats_view::{StatsViewCallbacks, render_stats_view};
 use crate::system_tray::{
     GlobalHotkeyPreset, TrayCommand, activate_app_only, allow_quit, hide_main_windows,
     mark_allow_quit, show_main_windows, update_global_hotkey, update_running_sessions,
@@ -622,6 +623,7 @@ enum ActiveView {
     Chat,
     Bot,
     Issues,
+    Stats,
     Settings,
 }
 
@@ -941,6 +943,7 @@ impl Render for DraggedIssuePreview {
 pub struct JarvisApp {
     agent: Arc<Agent>,
     store: Arc<SessionStore>,
+    metrics: Arc<dyn jarvis_core::MetricsStore>,
     data_dir: PathBuf,
     window_title: String,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -952,6 +955,9 @@ pub struct JarvisApp {
 
     // Navigation & Appearance
     active_view: ActiveView,
+    stats_time_range: jarvis_core::MetricsTimeRange,
+    stats_space_id: Option<String>,
+    stats_summary: jarvis_core::MetricsSummary,
     settings_tab: SettingsTab,
     revealed_providers: HashSet<&'static str>,
     theme_mode: String, // "dark" | "light"
@@ -1187,6 +1193,7 @@ impl JarvisApp {
     pub fn new(
         agent: Arc<Agent>,
         store: Arc<SessionStore>,
+        metrics: Arc<dyn jarvis_core::MetricsStore>,
         data_dir: PathBuf,
         window_title: String,
         runtime: Arc<tokio::runtime::Runtime>,
@@ -2111,6 +2118,7 @@ impl JarvisApp {
         let mut app = Self {
             agent,
             store,
+            metrics,
             data_dir,
             window_title,
             runtime,
@@ -2120,6 +2128,9 @@ impl JarvisApp {
             custom_openai,
             anthropic_provider,
             active_view: initial_view,
+            stats_time_range: jarvis_core::MetricsTimeRange::Last7d,
+            stats_space_id: None,
+            stats_summary: jarvis_core::MetricsSummary::default(),
             settings_tab: SettingsTab::Models,
             revealed_providers: HashSet::new(),
             theme_mode: initial_theme,
@@ -4084,6 +4095,75 @@ impl JarvisApp {
         self.refresh_issues();
         self.active_view = ActiveView::Issues;
         cx.notify();
+    }
+
+    // ---- Stats & Analytics Methods ----
+
+    fn open_stats_view(&mut self, cx: &mut Context<Self>) {
+        self.refresh_stats_summary();
+        self.active_view = ActiveView::Stats;
+        cx.notify();
+    }
+
+    fn refresh_stats_summary(&mut self) {
+        let query = jarvis_core::MetricsQuery::new(
+            self.stats_time_range,
+            self.stats_space_id.clone(),
+        );
+        match self.metrics.query_summary(&query) {
+            Ok(summary) => {
+                self.stats_summary = summary;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to query metrics summary");
+            }
+        }
+    }
+
+    fn render_stats_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        let on_select_range = {
+            let view = view.clone();
+            std::rc::Rc::new(move |range: jarvis_core::MetricsTimeRange, cx: &mut App| {
+                let _ = view.update(cx, |this, cx| {
+                    this.stats_time_range = range;
+                    this.refresh_stats_summary();
+                    cx.notify();
+                });
+            })
+        };
+        let on_select_space = {
+            let view = view.clone();
+            std::rc::Rc::new(move |space_id: Option<String>, cx: &mut App| {
+                let _ = view.update(cx, |this, cx| {
+                    this.stats_space_id = space_id;
+                    this.refresh_stats_summary();
+                    cx.notify();
+                });
+            })
+        };
+        let on_refresh = {
+            let view = view.clone();
+            std::rc::Rc::new(move |cx: &mut App| {
+                let _ = view.update(cx, |this, cx| {
+                    this.refresh_stats_summary();
+                    cx.notify();
+                });
+            })
+        };
+
+        render_stats_view(
+            &self.stats_summary,
+            self.stats_time_range,
+            self.stats_space_id.as_deref(),
+            &self.spaces,
+            StatsViewCallbacks {
+                on_select_range,
+                on_select_space,
+                on_refresh,
+            },
+            cx,
+        )
     }
 
     fn create_issue_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6670,6 +6750,9 @@ impl JarvisApp {
                     self.refresh_active_bot_inbox();
                 }
                 self.refresh_sessions();
+                if self.active_view == ActiveView::Stats {
+                    self.refresh_stats_summary();
+                }
                 if !matches!(
                     stop_reason,
                     StopReason::Interrupted
@@ -6720,6 +6803,7 @@ impl JarvisApp {
         let active_bot_id = self.active_bot.as_ref().map(|b| b.id.clone());
         let in_settings = self.active_view == ActiveView::Settings;
         let in_issues = self.active_view == ActiveView::Issues;
+        let in_stats = self.active_view == ActiveView::Stats;
         let in_bot = self.active_view == ActiveView::Bot;
         let open_issues_count = self
             .issues
@@ -6898,6 +6982,43 @@ impl JarvisApp {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(format!("{open_issues_count}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-stats-entry")
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if in_stats {
+                                theme.secondary
+                            } else {
+                                theme.sidebar
+                            })
+                            .border_1()
+                            .border_color(if in_stats {
+                                theme.border
+                            } else {
+                                theme.sidebar
+                            })
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_stats_view(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("📊")
+                                    .child("Stats"),
                             ),
                     ),
             )
@@ -15401,6 +15522,22 @@ impl JarvisApp {
         );
         recency += 1;
 
+        // Stats & Analytics
+        items.push(
+            QuickSwitchItem::new(
+                "stats:analytics",
+                QuickSwitchKind::Action,
+                "Stats & Analytics",
+                "Token usage, estimated cost, and session/issue productivity metrics",
+                false,
+                self.active_view == ActiveView::Stats,
+                recency,
+                QuickSwitchTarget::Stats,
+            )
+            .with_keywords("stats analytics usage tokens cost metrics productivity"),
+        );
+        recency += 1;
+
         // Settings & quick actions
         items.push(QuickSwitchItem::new(
             "settings:models",
@@ -15880,6 +16017,9 @@ impl JarvisApp {
                 }
                 self.open_issues_view(cx);
             }
+            QuickSwitchTarget::Stats => {
+                self.open_stats_view(cx);
+            }
             QuickSwitchTarget::Settings { tab } => {
                 self.active_view = ActiveView::Settings;
                 self.settings_tab = match tab {
@@ -16139,6 +16279,7 @@ impl Render for JarvisApp {
                         ActiveView::Chat => self.render_chat_view(window, cx).into_any_element(),
                         ActiveView::Bot => self.render_bot_view(window, cx).into_any_element(),
                         ActiveView::Issues => self.render_issues_view(cx).into_any_element(),
+                        ActiveView::Stats => self.render_stats_page(cx),
                         ActiveView::Settings => self.render_settings_page(cx).into_any_element(),
                     })
                     .when_some(

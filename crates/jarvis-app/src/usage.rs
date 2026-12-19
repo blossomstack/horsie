@@ -79,21 +79,37 @@ pub fn summarize_session_usage(
     }
 
     if summary.turns_with_usage > 0 {
-        if let Some(p) = lookup_model_pricing(provider_id, model_id) {
-            let cached_total = summary
-                .total_cache_read_tokens
-                .saturating_add(summary.total_cache_write_tokens);
-            let uncached_input = summary.total_input_tokens.saturating_sub(cached_total);
-
-            let cost = (uncached_input as f64 / 1_000_000.0) * p.input_per_m
-                + (summary.total_cache_read_tokens as f64 / 1_000_000.0) * p.cache_read_per_m
-                + (summary.total_cache_write_tokens as f64 / 1_000_000.0) * p.cache_write_per_m
-                + (summary.total_output_tokens as f64 / 1_000_000.0) * p.output_per_m;
-            summary.estimated_cost_usd = Some(cost);
-        }
+        summary.estimated_cost_usd = estimate_turn_cost_usd(
+            provider_id,
+            model_id,
+            summary.total_input_tokens,
+            summary.total_output_tokens,
+            summary.total_cache_read_tokens,
+            summary.total_cache_write_tokens,
+        );
     }
 
     summary
+}
+
+/// Estimate USD cost for a single LLM turn (or aggregated token totals) using `lookup_model_pricing`.
+pub fn estimate_turn_cost_usd(
+    provider_id: &str,
+    model_id: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+) -> Option<f64> {
+    let p = lookup_model_pricing(provider_id, model_id)?;
+    let cached_total = cache_read_tokens.saturating_add(cache_write_tokens);
+    let uncached_input = input_tokens.saturating_sub(cached_total);
+
+    let cost = (uncached_input as f64 / 1_000_000.0) * p.input_per_m
+        + (cache_read_tokens as f64 / 1_000_000.0) * p.cache_read_per_m
+        + (cache_write_tokens as f64 / 1_000_000.0) * p.cache_write_per_m
+        + (output_tokens as f64 / 1_000_000.0) * p.output_per_m;
+    Some(cost)
 }
 
 /// Returns approximate per-1M-token USD pricing for known cloud models.

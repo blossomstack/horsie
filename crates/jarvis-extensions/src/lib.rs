@@ -1,6 +1,7 @@
 pub mod background_jobs;
 pub mod computer_control;
 pub mod core_tools;
+pub mod metrics_store;
 pub mod project_context;
 pub mod scheduler;
 pub mod session_store;
@@ -19,6 +20,10 @@ pub use computer_control::{
     resolve_coordinates, split_text_for_typing,
 };
 pub use core_tools::CoreToolsExtension;
+pub use metrics_store::{
+    BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
+    backfill_metrics_from_session_store,
+};
 pub use project_context::{
     ProjectContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,
 };

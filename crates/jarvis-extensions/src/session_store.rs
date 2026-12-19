@@ -2,16 +2,16 @@ use crate::scheduler::{ScheduleKind, ScheduledTask, format_utc_sortable};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use jarvis_core::{
-    AgentError, AgentEvent, BotInboxSettings, BotMeta, ContentBlock, Extension, ExtensionContext,
-    Hook, InboxMessage, InboxSeverity, IssueMeta, IssueStatus, Message, ProjectMeta, Result, Role,
-    SessionEntry, SessionId, SessionMeta, SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel,
-    new_id,
+    ActivityEvent, ActivityKind, AgentError, AgentEvent, BotInboxSettings, BotMeta, ContentBlock,
+    Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity, IssueMeta, IssueStatus,
+    Message, MetricsStore, ProjectMeta, Result, Role, SessionEntry, SessionId, SessionMeta,
+    SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel, new_id,
 };
 use rusqlite::{Connection, params};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub const DEFAULT_SPACE_ID: &str = "default";
 pub const ROOT_SPACE_ID: &str = "__jarvis_root__";
@@ -40,6 +40,7 @@ pub struct SessionStore {
     sessions_dir: PathBuf,
     bots_dir: PathBuf,
     spaces_dir: PathBuf,
+    metrics: RwLock<Option<Arc<dyn MetricsStore>>>,
 }
 
 impl SessionStore {
@@ -56,8 +57,13 @@ impl SessionStore {
         let conn = Connection::open(&db_path)
             .map_err(|e| AgentError::Storage(format!("failed to open sqlite db: {e}")))?;
 
-        conn.execute_batch("PRAGMA foreign_keys = ON;")
-            .map_err(|e| AgentError::Storage(format!("failed to enable sqlite foreign keys: {e}")))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to configure sqlite pragmas: {e}")))?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS spaces (
@@ -476,6 +482,7 @@ impl SessionStore {
             sessions_dir,
             bots_dir,
             spaces_dir,
+            metrics: RwLock::new(None),
         });
 
         // Ensure every visible space has its local memory directory and root index.md initialized
@@ -494,6 +501,22 @@ impl SessionStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Attach a pluggable `MetricsStore` to record session and issue lifecycle activity events.
+    pub fn set_metrics_store(&self, metrics: Arc<dyn MetricsStore>) {
+        if let Ok(mut guard) = self.metrics.write() {
+            *guard = Some(metrics);
+        }
+    }
+
+    fn emit_activity(&self, event: ActivityEvent) {
+        let store = self.metrics.read().ok().and_then(|g| g.clone());
+        if let Some(metrics) = store {
+            if let Err(err) = metrics.record_activity(event) {
+                tracing::warn!(error = %err, "failed to record activity metric");
+            }
+        }
     }
 
     pub fn bots_dir(&self) -> &Path {
@@ -1078,24 +1101,35 @@ impl SessionStore {
             },
         )?;
 
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "INSERT INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
-            params![
-                meta.id,
-                meta.space_id,
-                meta.project_id,
-                meta.title,
-                meta.created_at.to_rfc3339(),
-                meta.updated_at.to_rfc3339(),
-                meta.provider_id,
-                meta.model_id,
-                meta.working_dir.to_string_lossy().as_ref(),
-                meta.jsonl_path.to_string_lossy().as_ref(),
-            ],
-        )
-        .map_err(|e| AgentError::Storage(format!("failed to insert session: {e}")))?;
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "INSERT INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+                params![
+                    meta.id,
+                    meta.space_id,
+                    meta.project_id,
+                    meta.title,
+                    meta.created_at.to_rfc3339(),
+                    meta.updated_at.to_rfc3339(),
+                    meta.provider_id,
+                    meta.model_id,
+                    meta.working_dir.to_string_lossy().as_ref(),
+                    meta.jsonl_path.to_string_lossy().as_ref(),
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to insert session: {e}")))?;
+        }
+
+        self.emit_activity(ActivityEvent {
+            id: format!("session_created:{}", meta.id),
+            timestamp: meta.created_at,
+            space_id: meta.space_id.clone(),
+            kind: ActivityKind::SessionCreated,
+            entity_id: Some(meta.id.clone()),
+            cycle_time_secs: None,
+        });
 
         Ok(meta)
     }
@@ -1234,6 +1268,54 @@ impl SessionStore {
             .query_map([], Self::row_to_session_meta)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
 
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Look up a session along with its `is_bot` flag (for metrics attribution).
+    pub fn get_session_with_is_bot(&self, session_id: &str) -> Result<Option<(SessionMeta, bool)>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, is_bot
+                 FROM sessions
+                 WHERE id = ?1",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![session_id], |row| {
+                let meta = Self::row_to_session_meta(row)?;
+                let is_bot: bool = row.get::<_, i64>(14)? != 0;
+                Ok((meta, is_bot))
+            })
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        match rows.next() {
+            Some(Ok(pair)) => Ok(Some(pair)),
+            Some(Err(e)) => Err(AgentError::Storage(e.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    /// List all sessions (active, archived, bots, and subagents) along with `is_bot` for metrics backfill.
+    pub fn list_all_sessions_with_is_bot(&self) -> Result<Vec<(SessionMeta, bool)>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, is_bot
+                 FROM sessions
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let meta = Self::row_to_session_meta(row)?;
+                let is_bot: bool = row.get::<_, i64>(14)? != 0;
+                Ok((meta, is_bot))
+            })
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
@@ -1653,12 +1735,39 @@ impl SessionStore {
 
     /// Soft-delete a session with an explicit timestamp (useful for deterministic testing).
     pub fn archive_session_at(&self, session_id: &SessionId, at: DateTime<Utc>) -> Result<()> {
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE sessions SET archived_at = ?1 WHERE id = ?2",
-            params![at.to_rfc3339(), session_id],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let completed_space: Option<String> = {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            let info: Option<(String, bool, Option<String>)> = conn
+                .query_row(
+                    "SELECT space_id, is_bot, parent_session_id FROM sessions WHERE id = ?1",
+                    params![session_id],
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
+                )
+                .ok();
+            conn.execute(
+                "UPDATE sessions SET archived_at = ?1 WHERE id = ?2",
+                params![at.to_rfc3339(), session_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            info.and_then(|(space_id, is_bot, parent)| {
+                if !is_bot && parent.is_none() {
+                    Some(space_id)
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some(space_id) = completed_space {
+            self.emit_activity(ActivityEvent {
+                id: format!("session_completed:{session_id}"),
+                timestamp: at,
+                space_id,
+                kind: ActivityKind::SessionCompleted,
+                entity_id: Some(session_id.clone()),
+                cycle_time_secs: None,
+            });
+        }
         Ok(())
     }
 
@@ -3463,6 +3572,25 @@ impl SessionStore {
         }
     }
 
+    pub fn list_all_issues(&self) -> Result<Vec<IssueMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at
+                 FROM issues
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::row_to_issue_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub fn list_issues_in_space(&self, space_id: &str) -> Result<Vec<IssueMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
@@ -3586,68 +3714,113 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(format!("failed to insert issue: {e}")))?;
         tx.commit()
             .map_err(|e| AgentError::Storage(format!("failed to commit issue transaction: {e}")))?;
+        drop(conn);
+
+        self.emit_activity(ActivityEvent {
+            id: format!("issue_created:{}", meta.id),
+            timestamp: meta.created_at,
+            space_id: meta.space_id.clone(),
+            kind: ActivityKind::IssueCreated,
+            entity_id: Some(meta.id.clone()),
+            cycle_time_secs: None,
+        });
+        if meta.status == IssueStatus::Done {
+            self.emit_activity(ActivityEvent {
+                id: format!("issue_completed:{}", meta.id),
+                timestamp: meta.created_at,
+                space_id: meta.space_id.clone(),
+                kind: ActivityKind::IssueCompleted,
+                entity_id: Some(meta.id.clone()),
+                cycle_time_secs: Some(0),
+            });
+        }
         Ok(meta)
     }
 
     pub fn update_issue(&self, issue: &IssueMeta) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
         let image_paths_json =
             serde_json::to_string(&issue.image_paths).unwrap_or_else(|_| "[]".to_string());
-        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = conn
-            .transaction()
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let completed_activity: Option<ActivityEvent>;
+        {
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = conn
+                .transaction()
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
 
-        let prev: Option<(String, String)> = tx
-            .query_row(
-                "SELECT space_id, status FROM issues WHERE id = ?1",
-                params![issue.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+            let prev: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT space_id, status, created_at FROM issues WHERE id = ?1",
+                    params![issue.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+
+            tx.execute(
+                "UPDATE issues
+                 SET title = ?1, description = ?2, status = ?3, assigned_bot_id = ?4, image_paths = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    issue.title,
+                    issue.description,
+                    issue.status.as_str(),
+                    issue.assigned_bot_id,
+                    image_paths_json,
+                    now,
+                    issue.id,
+                ],
             )
-            .ok();
-
-        tx.execute(
-            "UPDATE issues
-             SET title = ?1, description = ?2, status = ?3, assigned_bot_id = ?4, image_paths = ?5, updated_at = ?6
-             WHERE id = ?7",
-            params![
-                issue.title,
-                issue.description,
-                issue.status.as_str(),
-                issue.assigned_bot_id,
-                image_paths_json,
-                now,
-                issue.id,
-            ],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-
-        if let Some((space_id, prev_status_str)) = prev {
-            let prev_status = IssueStatus::from_str_lossy(&prev_status_str);
-            if prev_status != issue.status {
-                let remaining = Self::column_issue_ids_tx(&tx, &space_id, prev_status)?;
-                for (idx, id) in remaining.iter().enumerate() {
-                    tx.execute(
-                        "UPDATE issues SET position = ?1 WHERE id = ?2",
-                        params![idx as i64, id],
-                    )
-                    .map_err(|e| AgentError::Storage(e.to_string()))?;
-                }
-                let mut target_ids = Self::column_issue_ids_tx(&tx, &space_id, issue.status)?;
-                target_ids.retain(|id| id != &issue.id);
-                target_ids.push(issue.id.clone());
-                for (idx, id) in target_ids.iter().enumerate() {
-                    tx.execute(
-                        "UPDATE issues SET position = ?1 WHERE id = ?2",
-                        params![idx as i64, id],
-                    )
-                    .map_err(|e| AgentError::Storage(e.to_string()))?;
-                }
-            }
-        }
-
-        tx.commit()
             .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+            completed_activity = if let Some((space_id, prev_status_str, created_at_str)) = prev {
+                let prev_status = IssueStatus::from_str_lossy(&prev_status_str);
+                if prev_status != issue.status {
+                    let remaining = Self::column_issue_ids_tx(&tx, &space_id, prev_status)?;
+                    for (idx, id) in remaining.iter().enumerate() {
+                        tx.execute(
+                            "UPDATE issues SET position = ?1 WHERE id = ?2",
+                            params![idx as i64, id],
+                        )
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                    }
+                    let mut target_ids = Self::column_issue_ids_tx(&tx, &space_id, issue.status)?;
+                    target_ids.retain(|id| id != &issue.id);
+                    target_ids.push(issue.id.clone());
+                    for (idx, id) in target_ids.iter().enumerate() {
+                        tx.execute(
+                            "UPDATE issues SET position = ?1 WHERE id = ?2",
+                            params![idx as i64, id],
+                        )
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                    }
+                }
+                if prev_status != IssueStatus::Done && issue.status == IssueStatus::Done {
+                    let created_dt = DateTime::parse_from_rfc3339(&created_at_str)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or(issue.created_at);
+                    let cycle_secs = (now_dt - created_dt).num_seconds().max(0);
+                    Some(ActivityEvent {
+                        id: format!("issue_completed:{}", issue.id),
+                        timestamp: now_dt,
+                        space_id,
+                        kind: ActivityKind::IssueCompleted,
+                        entity_id: Some(issue.id.clone()),
+                        cycle_time_secs: Some(cycle_secs),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            tx.commit()
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        if let Some(ev) = completed_activity {
+            self.emit_activity(ev);
+        }
         Ok(())
     }
 
@@ -3746,10 +3919,23 @@ impl SessionStore {
 
         tx.commit()
             .map_err(|e| AgentError::Storage(format!("failed to commit reorder transaction: {e}")))?;
+        drop(conn);
 
         current.status = target_status;
         current.position = final_pos as i64;
         current.updated_at = now;
+
+        if source_status != IssueStatus::Done && target_status == IssueStatus::Done {
+            let cycle_secs = (now - current.created_at).num_seconds().max(0);
+            self.emit_activity(ActivityEvent {
+                id: format!("issue_completed:{}", current.id),
+                timestamp: now,
+                space_id: current.space_id.clone(),
+                kind: ActivityKind::IssueCompleted,
+                entity_id: Some(current.id.clone()),
+                cycle_time_secs: Some(cycle_secs),
+            });
+        }
         Ok(current)
     }
 

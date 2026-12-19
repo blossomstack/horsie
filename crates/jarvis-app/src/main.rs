@@ -6,6 +6,7 @@ mod jarvis_tools;
 mod quick_switcher;
 mod settings;
 mod space_bot_tools;
+mod stats_view;
 mod system_tray;
 mod timeline;
 mod usage;
@@ -19,10 +20,11 @@ use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use space_bot_tools::SpaceBotExtension;
-use jarvis_core::{Agent, ExtensionHost, ProviderRegistry, ToolRegistry};
+use jarvis_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
 use jarvis_extensions::{
-    ComputerControlExtension, CoreToolsExtension, ProjectContextExtension, ScheduleExtension,
-    SessionStore, SessionStoreExtension,
+    ComputerControlExtension, CoreToolsExtension, MetricsExtension, ProjectContextExtension,
+    ScheduleExtension, SessionStore, SessionStoreExtension, SqliteMetricsStore,
+    backfill_metrics_from_session_store,
 };
 use jarvis_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
 use settings::AppSettings;
@@ -94,6 +96,22 @@ fn main() {
     );
 
     let store = SessionStore::open(&data_dir).expect("failed to initialize session store");
+    let metrics: Arc<dyn MetricsStore> =
+        SqliteMetricsStore::open_in_data_dir(&data_dir).expect("failed to initialize metrics store");
+    store.set_metrics_store(metrics.clone());
+    {
+        let backfill_store = store.clone();
+        let backfill_metrics = metrics.clone();
+        runtime.spawn_blocking(move || {
+            if let Err(err) = backfill_metrics_from_session_store(
+                &backfill_store,
+                backfill_metrics.as_ref(),
+                usage::estimate_turn_cost_usd,
+            ) {
+                tracing::warn!(error = %err, "failed to backfill baseline metrics");
+            }
+        });
+    }
     let _pid_guard = match jarvis_core::InstancePidGuard::acquire(&data_dir) {
         Ok(guard) => {
             tracing::debug!(
@@ -177,6 +195,13 @@ fn main() {
     extensions
         .register_extension(Arc::new(ComputerControlExtension::new(store.clone())))
         .expect("failed to register ComputerControlExtension");
+    extensions
+        .register_extension(Arc::new(MetricsExtension::new(
+            store.clone(),
+            metrics.clone(),
+            Arc::new(usage::estimate_turn_cost_usd),
+        )))
+        .expect("failed to register MetricsExtension");
 
     let agent = Agent::new(extensions);
     let policy_store = store.clone();
@@ -209,6 +234,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let agent = agent.clone();
         let store = store.clone();
+        let metrics = metrics.clone();
         let data_dir = data_dir.clone();
         let window_title = window_title.clone();
         let runtime = runtime.clone();
@@ -250,6 +276,7 @@ fn main() {
                     JarvisApp::new(
                         agent,
                         store,
+                        metrics,
                         data_dir,
                         window_title,
                         runtime,

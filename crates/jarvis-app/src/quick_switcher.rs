@@ -106,6 +106,7 @@ pub enum QuickSwitchTarget {
     Issue { space_id: String, issue_id: String },
     Bot { space_id: String, bot_id: String },
     Issues { space_id: String },
+    Stats,
     Settings { tab: QuickSettingsTab },
     NewSession,
     NewBot,

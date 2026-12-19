@@ -5,6 +5,7 @@ pub mod deep_link;
 pub mod error;
 pub mod event;
 pub mod extension;
+pub mod metrics;
 pub mod paths;
 pub mod policy;
 pub mod provider;
@@ -21,6 +22,11 @@ pub use deep_link::{IssueRef, JARVIS_LINK_SCHEME, JarvisLink, JarvisLinkError};
 pub use error::{AgentError, Result};
 pub use event::AgentEvent;
 pub use extension::{Extension, ExtensionContext, ExtensionHost, Hook, HookAction};
+pub use metrics::{
+    ActivityEvent, ActivityKind, MetricsQuery, MetricsStore, MetricsSummary, MetricsTimeRange,
+    ModelUsageBreakdown, SourceUsageBreakdown, SpaceUsageBreakdown, UsageEvent,
+    format_duration_secs,
+};
 pub use paths::{
     CliOverrides, DATA_DIR_ENV, DEFAULT_WINDOW_TITLE, InstanceConfig, InstancePidGuard,
     PID_FILENAME, SHUTDOWN_REQUEST_FILENAME, WINDOW_TITLE_ENV, clear_graceful_shutdown_request,
