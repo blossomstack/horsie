@@ -72,11 +72,6 @@ impl EventNotificationKind {
     }
 }
 
-/// Default character budget for collapsed Bot Inbox notification previews in the chat UI.
-pub const BOT_INBOX_PREVIEW_MAX_CHARS: usize = 500;
-/// Default line budget for collapsed Bot Inbox notification previews in the chat UI.
-pub const BOT_INBOX_PREVIEW_MAX_LINES: usize = 6;
-
 /// Result of computing a collapsible preview for a notification body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationPreview {
@@ -192,11 +187,157 @@ pub fn build_notification_preview(
     }
 }
 
+/// Compact 1-line summary row extracted from a numbered Bot Inbox notification entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotInboxSummaryItem {
+    /// Uppercase severity label (e.g. `"URGENT"`, `"WARNING"`, `"INFO"`, `"LOW"`).
+    pub severity: String,
+    /// Event type identifier (e.g. `"session_finished"`, `"issue_moved"`, `"schedule_fired"`).
+    pub event_type: String,
+    /// Concise, human-readable context extracted from the item title.
+    pub key_param: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedEventNotification {
     pub kind: EventNotificationKind,
     pub title: String,
     pub body: String,
+    /// Structured 1-line summary rows for Bot Inbox notifications (empty for scheduled wake-ups
+    /// or unstructured Bot Inbox alerts).
+    pub bot_inbox_items: Vec<BotInboxSummaryItem>,
+}
+
+fn strip_trailing_id_at_metadata(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.ends_with(')') {
+        if let Some((prefix, meta)) = trimmed.rsplit_once(" (id: ") {
+            if meta.contains(", at: ") {
+                return prefix.trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_len = prefix.len();
+    if s.len() >= prefix_len
+        && s.is_char_boundary(prefix_len)
+        && s[..prefix_len].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix_len..])
+    } else {
+        None
+    }
+}
+
+fn extract_issue_number_and_rest(clean: &str) -> Option<(&str, &str)> {
+    let after_issue = strip_prefix_ignore_ascii_case(clean, "Issue #")?;
+    let digits_len = after_issue
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return None;
+    }
+    Some((&after_issue[..digits_len], &after_issue[digits_len..]))
+}
+
+fn extract_bot_inbox_key_param(event_type: &str, clean_title: &str) -> Option<String> {
+    let clean = clean_title.trim();
+    if clean.is_empty() {
+        return None;
+    }
+
+    let extracted = match event_type.to_ascii_lowercase().as_str() {
+        "session_finished" => strip_prefix_ignore_ascii_case(clean, "Session finished:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        "session_created" => strip_prefix_ignore_ascii_case(clean, "Session created:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        "session_failed" => strip_prefix_ignore_ascii_case(clean, "Session failed:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        "issue_created" | "issue_updated" | "issue_deleted" | "issue_reordered" => {
+            extract_issue_number_and_rest(clean).and_then(|(num, rest)| {
+                let (_, title_part) = rest.split_once(": ")?;
+                let title_part = title_part.trim();
+                if title_part.is_empty() {
+                    Some(format!("#{num}"))
+                } else {
+                    Some(format!("#{num} {title_part}"))
+                }
+            })
+        }
+        "issue_moved" => extract_issue_number_and_rest(clean).and_then(|(num, rest)| {
+            let after_moved = strip_prefix_ignore_ascii_case(rest, " moved to ")?;
+            let (status_part, title_part) = after_moved.split_once(": ")?;
+            let status_part = status_part.trim();
+            let title_part = title_part.trim();
+            if status_part.is_empty() {
+                None
+            } else if title_part.is_empty() {
+                Some(format!("#{num} → {status_part}"))
+            } else {
+                Some(format!("#{num} → {status_part}: {title_part}"))
+            }
+        }),
+        "schedule_fired" => strip_prefix_ignore_ascii_case(clean, "Schedule fired:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        "app_started" => strip_prefix_ignore_ascii_case(clean, "Jarvis started (")
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ver| format!("Jarvis {ver}")),
+        _ => None,
+    };
+
+    Some(extracted.unwrap_or_else(|| clean.to_string()))
+}
+
+/// Parses numbered Bot Inbox notification lines of the form
+/// `1. [SEVERITY][event_type] Title (id: ..., at: ...)` into structured 1-line summary items.
+pub fn parse_bot_inbox_summary_items(body: &str) -> Vec<BotInboxSummaryItem> {
+    let mut items = Vec::new();
+    for line in body.lines() {
+        // Item headers in `format_coalesced_wakeup` start at column 0; body lines are indented.
+        if line.is_empty() || line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let digits_len = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            continue;
+        }
+        let Some(after_dot) = line[digits_len..].strip_prefix(". [") else {
+            continue;
+        };
+        let Some((sev_raw, after_sev)) = after_dot.split_once("][") else {
+            continue;
+        };
+        let Some((event_raw, after_event)) = after_sev.split_once(']') else {
+            continue;
+        };
+        let severity = sev_raw.trim().to_uppercase();
+        let event_type = event_raw.trim().to_string();
+        if severity.is_empty() || event_type.is_empty() {
+            continue;
+        }
+        let clean_title = strip_trailing_id_at_metadata(after_event);
+        let key_param = extract_bot_inbox_key_param(&event_type, clean_title);
+        items.push(BotInboxSummaryItem {
+            severity,
+            event_type,
+            key_param,
+        });
+    }
+    items
 }
 
 fn looks_like_uuid(s: &str) -> bool {
@@ -261,6 +402,7 @@ pub fn parse_event_notification(text: &str) -> Option<ParsedEventNotification> {
             kind: EventNotificationKind::ScheduledWakeup,
             title,
             body,
+            bot_inbox_items: Vec::new(),
         });
     }
 
@@ -271,10 +413,12 @@ pub fn parse_event_notification(text: &str) -> Option<ParsedEventNotification> {
         } else {
             format!("📬 Bot Inbox Digest: {detail}")
         };
+        let bot_inbox_items = parse_bot_inbox_summary_items(&body);
         return Some(ParsedEventNotification {
             kind: EventNotificationKind::BotInboxDigest,
             title,
             body,
+            bot_inbox_items,
         });
     }
 
@@ -285,10 +429,12 @@ pub fn parse_event_notification(text: &str) -> Option<ParsedEventNotification> {
         } else {
             format!("📬 Bot Inbox Urgent Wake-Up: {detail}")
         };
+        let bot_inbox_items = parse_bot_inbox_summary_items(&body);
         return Some(ParsedEventNotification {
             kind: EventNotificationKind::BotInboxUrgent,
             title,
             body,
+            bot_inbox_items,
         });
     }
 
@@ -298,10 +444,12 @@ pub fn parse_event_notification(text: &str) -> Option<ParsedEventNotification> {
         if (after_prefix.starts_with(':') || after_prefix.starts_with(' '))
             && after_prefix.contains(':')
         {
+            let bot_inbox_items = parse_bot_inbox_summary_items(&body);
             return Some(ParsedEventNotification {
                 kind: EventNotificationKind::BotInboxOther,
                 title: format!("📬 {}", bracket_inner.trim()),
                 body,
+                bot_inbox_items,
             });
         }
     }
@@ -1431,7 +1579,7 @@ mod tests {
     }
 
     #[test]
-    fn bot_inbox_long_digest_parses_full_body_and_builds_collapsible_preview() {
+    fn bot_inbox_long_digest_parses_summary_and_preserves_full_body() {
         use crate::bot_inbox_tool::format_coalesced_wakeup;
         use chrono::Utc;
         use jarvis_core::{InboxMessage, InboxSeverity};
@@ -1459,19 +1607,204 @@ mod tests {
         let prompt = format_coalesced_wakeup(&[msg], true);
         let parsed = parse_event_notification(&prompt).expect("should parse long digest");
         assert!(parsed.kind.is_bot_inbox());
-        // Full content (>300 chars) is preserved in parsed.body
+        // Full content (>600 chars) is preserved in parsed.body
         assert!(parsed.body.contains("Completed subtask 10"));
         assert!(parsed.body.chars().count() > 600);
 
-        // Preview collapses it cleanly
-        let preview = build_notification_preview(
-            &parsed.body,
-            BOT_INBOX_PREVIEW_MAX_CHARS,
-            BOT_INBOX_PREVIEW_MAX_LINES,
+        // Compact 1-line summary row extracted cleanly
+        assert_eq!(
+            parsed.bot_inbox_items,
+            vec![BotInboxSummaryItem {
+                severity: "INFO".to_string(),
+                event_type: "session_finished".to_string(),
+                key_param: Some("Big Refactor".to_string()),
+            }]
         );
-        assert!(preview.is_truncated);
-        assert!(preview.hidden_lines > 0);
-        assert!(!preview.text.contains("Completed subtask 10"));
+    }
+
+    #[test]
+    fn bot_inbox_summary_items_cover_all_event_types_and_multi_event_digests() {
+        use crate::bot_inbox_tool::format_coalesced_wakeup;
+        use chrono::Utc;
+        use jarvis_core::{InboxMessage, InboxSeverity};
+
+        let make_msg = |id: &str, event_type: &str, severity: InboxSeverity, title: &str, body: &str| {
+            InboxMessage {
+                id: id.to_string(),
+                bot_id: "bot-1".to_string(),
+                source: "test".to_string(),
+                event_type: event_type.to_string(),
+                severity,
+                title: title.to_string(),
+                body: body.to_string(),
+                metadata_json: "{}".to_string(),
+                created_at: Utc::now(),
+                notified_at: None,
+                acked_at: None,
+            }
+        };
+
+        let messages = vec![
+            make_msg(
+                "m1",
+                "session_finished",
+                InboxSeverity::Info,
+                "Session finished: Fix login race",
+                "1. [FAKE][ignored] indented numbered line inside body\nDone.",
+            ),
+            make_msg(
+                "m2",
+                "session_created",
+                InboxSeverity::Low,
+                "Session created: Implement dark mode",
+                "New coding session.",
+            ),
+            make_msg(
+                "m3",
+                "issue_created",
+                InboxSeverity::Info,
+                "Issue #44 created: Simplify Bot Inbox notifications",
+                "Created in Todo.",
+            ),
+            make_msg(
+                "m4",
+                "issue_updated",
+                InboxSeverity::Info,
+                "Issue #44 updated: Simplify Bot Inbox notifications",
+                "Updated description.",
+            ),
+            make_msg(
+                "m5",
+                "issue_moved",
+                InboxSeverity::Warning,
+                "Issue #44 moved to In Progress: Simplify Bot Inbox notifications",
+                "Moved from Todo to In Progress.",
+            ),
+            make_msg(
+                "m6",
+                "issue_reordered",
+                InboxSeverity::Info,
+                "Issue #44 reordered in Todo: Simplify Bot Inbox notifications",
+                "Moved from position 2 to 0.",
+            ),
+            make_msg(
+                "m7",
+                "issue_deleted",
+                InboxSeverity::Info,
+                "Issue #12 deleted: Obsolete task",
+                "Deleted from Todo.",
+            ),
+            make_msg(
+                "m8",
+                "schedule_fired",
+                InboxSeverity::Urgent,
+                "Backlog Watcher",
+                "Check Todo column for high-priority issues.",
+            ),
+            make_msg(
+                "m9",
+                "app_started",
+                InboxSeverity::Urgent,
+                "Jarvis started (v0.1.0)",
+                "Jarvis v0.1.0 started.",
+            ),
+            make_msg(
+                "m10",
+                "app_started",
+                InboxSeverity::Urgent,
+                "Jarvis started (v0.1.0 (abc1234))",
+                "Jarvis v0.1.0 (abc1234) started.",
+            ),
+            make_msg(
+                "m11",
+                "custom_webhook",
+                InboxSeverity::Warning,
+                "Deploy succeeded on staging (eu-west-1)",
+                "All health checks passed.",
+            ),
+        ];
+
+        let digest_prompt = format_coalesced_wakeup(&messages, true);
+        let parsed_digest =
+            parse_event_notification(&digest_prompt).expect("should parse multi-event digest");
+        assert_eq!(parsed_digest.kind, EventNotificationKind::BotInboxDigest);
+        assert_eq!(
+            parsed_digest.bot_inbox_items,
+            vec![
+                BotInboxSummaryItem {
+                    severity: "INFO".to_string(),
+                    event_type: "session_finished".to_string(),
+                    key_param: Some("Fix login race".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "LOW".to_string(),
+                    event_type: "session_created".to_string(),
+                    key_param: Some("Implement dark mode".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "INFO".to_string(),
+                    event_type: "issue_created".to_string(),
+                    key_param: Some("#44 Simplify Bot Inbox notifications".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "INFO".to_string(),
+                    event_type: "issue_updated".to_string(),
+                    key_param: Some("#44 Simplify Bot Inbox notifications".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "WARNING".to_string(),
+                    event_type: "issue_moved".to_string(),
+                    key_param: Some("#44 → In Progress: Simplify Bot Inbox notifications".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "INFO".to_string(),
+                    event_type: "issue_reordered".to_string(),
+                    key_param: Some("#44 Simplify Bot Inbox notifications".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "INFO".to_string(),
+                    event_type: "issue_deleted".to_string(),
+                    key_param: Some("#12 Obsolete task".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "URGENT".to_string(),
+                    event_type: "schedule_fired".to_string(),
+                    key_param: Some("Backlog Watcher".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "URGENT".to_string(),
+                    event_type: "app_started".to_string(),
+                    key_param: Some("Jarvis v0.1.0".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "URGENT".to_string(),
+                    event_type: "app_started".to_string(),
+                    key_param: Some("Jarvis v0.1.0 (abc1234)".to_string()),
+                },
+                BotInboxSummaryItem {
+                    severity: "WARNING".to_string(),
+                    event_type: "custom_webhook".to_string(),
+                    key_param: Some("Deploy succeeded on staging (eu-west-1)".to_string()),
+                },
+            ]
+        );
+
+        // Urgent wake-up format parses identically
+        let urgent_prompt = format_coalesced_wakeup(&messages[7..9], false);
+        let parsed_urgent =
+            parse_event_notification(&urgent_prompt).expect("should parse urgent wake-up");
+        assert_eq!(parsed_urgent.kind, EventNotificationKind::BotInboxUrgent);
+        assert_eq!(parsed_urgent.bot_inbox_items.len(), 2);
+        assert_eq!(parsed_urgent.bot_inbox_items[0].event_type, "schedule_fired");
+        assert_eq!(
+            parsed_urgent.bot_inbox_items[0].key_param.as_deref(),
+            Some("Backlog Watcher")
+        );
+        assert_eq!(parsed_urgent.bot_inbox_items[1].event_type, "app_started");
+        assert_eq!(
+            parsed_urgent.bot_inbox_items[1].key_param.as_deref(),
+            Some("Jarvis v0.1.0")
+        );
     }
 
     #[test]

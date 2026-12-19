@@ -16,9 +16,9 @@ use crate::system_tray::{
     mark_allow_quit, show_main_windows, update_global_hotkey, update_running_sessions,
 };
 use crate::timeline::{
-    ActivityEntry, AskUserStatus, BOT_INBOX_PREVIEW_MAX_CHARS, BOT_INBOX_PREVIEW_MAX_LINES,
-    ParsedEventNotification, TimelineItem, build_notification_preview, build_timeline,
-    format_message_local_timestamp, parse_event_notification, tool_call_brief,
+    ActivityEntry, AskUserStatus, ParsedEventNotification, TimelineItem,
+    build_notification_preview, build_timeline, format_message_local_timestamp,
+    parse_event_notification, tool_call_brief,
 };
 use crate::usage::{
     BOT_AUTOCOMPACT_KEEP_RECENT, BotAutoCompactInput, BotAutoCompactReason,
@@ -6587,28 +6587,108 @@ impl JarvisApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let is_bot_inbox = parsed.kind.is_bot_inbox();
-        let bot_inbox_preview = if is_bot_inbox {
-            Some(build_notification_preview(
-                &parsed.body,
-                BOT_INBOX_PREVIEW_MAX_CHARS,
-                BOT_INBOX_PREVIEW_MAX_LINES,
-            ))
-        } else {
-            None
-        };
-
-        // Bot Inbox notifications are collapsible only when their body exceeds the preview
-        // thresholds; short Bot Inbox notifications render uncollapsed with no toggle.
-        // Scheduled wake-ups remain compact/collapsible whenever they have a body.
-        let is_collapsible = match &bot_inbox_preview {
-            Some(preview) => preview.is_truncated,
-            None => !parsed.body.is_empty(),
-        };
+        let is_structured_bot_inbox =
+            parsed.kind.is_bot_inbox() && !parsed.bot_inbox_items.is_empty();
+        let is_collapsible = !parsed.body.is_empty();
         let expanded = is_collapsible && self.expanded_event_notifications.contains(message_id);
         let toggle_key = message_id.to_string();
 
-        let title_el = if is_collapsible {
+        let header_content = if is_structured_bot_inbox {
+            let mut rows = div()
+                .id(SharedString::from(format!("{dom_id_prefix}-evt-{id}")))
+                .flex_1()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .when(is_collapsible, |el| {
+                    let header_toggle_key = toggle_key.clone();
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme.secondary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_event_notification(header_toggle_key.clone(), cx);
+                        }))
+                })
+                .flex()
+                .flex_col()
+                .gap_1();
+
+            for (idx, item) in parsed.bot_inbox_items.iter().enumerate() {
+                let severity_color = match item.severity.as_str() {
+                    "URGENT" => gpui::Hsla::from(rgb(0xf85149)),
+                    "WARNING" => gpui::Hsla::from(rgb(0xd29922)),
+                    "INFO" => gpui::Hsla::from(rgb(0x58a6ff)),
+                    _ => theme.muted_foreground,
+                };
+                let mut row = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(severity_color.opacity(0.35))
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(severity_color)
+                            .child(item.severity.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.background)
+                            .text_size(px(10.0))
+                            .text_color(theme.muted_foreground)
+                            .child(item.event_type.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(item.key_param.clone().unwrap_or_default()),
+                    );
+
+                if idx == 0 && is_collapsible {
+                    let toggle_icon = if expanded {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    };
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .ml_1()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child(if expanded { "Hide" } else { "Details" })
+                            .child(
+                                Icon::new(toggle_icon)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            ),
+                    );
+                }
+
+                rows = rows.child(row);
+            }
+
+            rows.into_any_element()
+        } else if is_collapsible {
             let chevron = if expanded {
                 IconName::ChevronDown
             } else {
@@ -6668,13 +6748,15 @@ impl JarvisApp {
 
         let mut header_row = div()
             .w_full()
+            .min_w_0()
             .flex()
             .items_center()
-            .child(title_el);
+            .child(header_content);
 
         if pending {
             let mut pending_controls = div()
                 .pr_2()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -6734,74 +6816,7 @@ impl JarvisApp {
             .flex_col()
             .child(header_row);
 
-        if let Some(preview) = bot_inbox_preview {
-            if !parsed.body.is_empty() {
-                let (md_id, md_text) = if preview.is_truncated && !expanded {
-                    (
-                        format!("{dom_id_prefix}-evt-md-preview-{id}"),
-                        preview.text,
-                    )
-                } else {
-                    (format!("{dom_id_prefix}-evt-md-full-{id}"), parsed.body)
-                };
-
-                let mut body_container = div()
-                    .w_full()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_left()
-                    .text_color(theme.foreground)
-                    .child(
-                        self.markdown_view(SharedString::from(md_id), md_text, cx)
-                            .w_full()
-                            .text_left()
-                            .selectable(true),
-                    );
-
-                if preview.is_truncated {
-                    let toggle_label = if expanded {
-                        "Show less".to_string()
-                    } else if preview.hidden_lines > 0 {
-                        format!(
-                            "Show more ({} more line{})",
-                            preview.hidden_lines,
-                            if preview.hidden_lines == 1 { "" } else { "s" }
-                        )
-                    } else {
-                        "Show more".to_string()
-                    };
-                    let toggle_icon = if expanded {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    };
-                    let btn_toggle_key = toggle_key;
-                    body_container = body_container.child(
-                        div().w_full().flex().justify_start().child(
-                            Button::new(SharedString::from(format!(
-                                "{dom_id_prefix}-evt-toggle-{id}"
-                            )))
-                            .ghost()
-                            .xsmall()
-                            .icon(toggle_icon)
-                            .label(toggle_label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_event_notification(btn_toggle_key.clone(), cx);
-                            })),
-                        ),
-                    );
-                }
-
-                card = card.child(body_container);
-            }
-        } else if expanded && !parsed.body.is_empty() {
+        if expanded && !parsed.body.is_empty() {
             card = card.child(
                 div()
                     .w_full()
