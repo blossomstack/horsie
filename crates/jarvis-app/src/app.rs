@@ -74,12 +74,12 @@ use gpui_kit::component::{
     TitleBar, WindowExt as _,
 };
 use jarvis_core::{
-    Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotMeta,
-    ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, IssueMeta, IssueRef,
-    IssueStatus, JarvisLink, Message, PermissionMode, PolicyDecisionSource, PolicyVerdict,
-    ProjectMeta, ProviderRegistry, QuestionAnswer, QuestionOption, QuestionRequest, Role,
-    SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall,
-    ToolResult, generate_title, is_image_path,
+    Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotInboxSettings,
+    BotMeta, ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, InboxMessage,
+    InboxSeverity, IssueMeta, IssueRef, IssueStatus, JarvisLink, Message, PermissionMode,
+    PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry, QuestionAnswer,
+    QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
+    ThinkingLevel, TitleKind, ToolCall, ToolResult, generate_title, is_image_path,
 };
 use jarvis_extensions::{
     ComputerControlPermissions, EnableComputerControlOutcome, MACOS_ACCESSIBILITY_SETTINGS_URL,
@@ -987,6 +987,11 @@ pub struct JarvisApp {
     bot_edit_agent_md_input: Entity<TextareaState>,
     bot_settings_feedback: Option<String>,
     bot_schedules: Vec<ScheduledTask>,
+    bot_inbox_messages: Vec<InboxMessage>,
+    bot_inbox_unread_count: usize,
+    bot_inbox_settings: Option<BotInboxSettings>,
+    bot_inbox_show_acked: bool,
+    bot_inbox_expanded_ids: HashSet<String>,
 
     // Built-in floating Jarvis root bot (lives in hidden root space)
     jarvis_bot: BotMeta,
@@ -2144,6 +2149,11 @@ impl JarvisApp {
             bot_edit_agent_md_input,
             bot_settings_feedback: None,
             bot_schedules: Vec::new(),
+            bot_inbox_messages: Vec::new(),
+            bot_inbox_unread_count: 0,
+            bot_inbox_settings: None,
+            bot_inbox_show_acked: false,
+            bot_inbox_expanded_ids: HashSet::new(),
             jarvis_bot,
             jarvis_panel_open: false,
             jarvis_messages,
@@ -2254,6 +2264,8 @@ impl JarvisApp {
         app.maybe_start_openai_discovery(window, cx);
         app.maybe_start_custom_openai_discovery(window, cx);
         app.emit_app_started_events(cx);
+        app.refresh_active_bot_schedules();
+        app.refresh_active_bot_inbox();
         app
     }
 
@@ -3248,6 +3260,7 @@ impl JarvisApp {
             .unwrap_or_default();
         self.bot_settings_open = false;
         self.bot_schedules.clear();
+        self.clear_active_bot_inbox();
         self.selected_issue_id = None;
         self.issue_editing = false;
 
@@ -3281,6 +3294,8 @@ impl JarvisApp {
         if let Some((bot, sess)) = restored_bot {
             self.active_bot = Some(bot);
             self.active_session = Some(sess);
+            self.refresh_active_bot_schedules();
+            self.refresh_active_bot_inbox();
             if self.active_view == ActiveView::Chat {
                 self.active_view = ActiveView::Bot;
             }
@@ -3550,6 +3565,7 @@ impl JarvisApp {
             self.active_bot = None;
             self.bot_settings_open = false;
             self.bot_schedules.clear();
+            self.clear_active_bot_inbox();
             if self
                 .active_subagent_session
                 .as_ref()
@@ -3665,6 +3681,90 @@ impl JarvisApp {
             .unwrap_or_default();
     }
 
+    fn clear_active_bot_inbox(&mut self) {
+        self.bot_inbox_messages.clear();
+        self.bot_inbox_unread_count = 0;
+        self.bot_inbox_settings = None;
+        self.bot_inbox_show_acked = false;
+        self.bot_inbox_expanded_ids.clear();
+    }
+
+    fn refresh_active_bot_inbox(&mut self) {
+        let Some(bot_id) = self.active_bot.as_ref().map(|b| b.id.clone()) else {
+            self.clear_active_bot_inbox();
+            return;
+        };
+        self.bot_inbox_settings = self.store.get_bot_inbox_settings(&bot_id).ok();
+        let unread = self
+            .store
+            .list_bot_inbox_messages(&bot_id, true, 100)
+            .unwrap_or_default();
+        self.bot_inbox_unread_count = unread.len();
+        self.bot_inbox_messages = if self.bot_inbox_show_acked {
+            self.store
+                .list_bot_inbox_messages(&bot_id, false, 100)
+                .unwrap_or_default()
+        } else {
+            unread
+        };
+        let valid_ids: HashSet<&str> = self
+            .bot_inbox_messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        self.bot_inbox_expanded_ids
+            .retain(|id| valid_ids.contains(id.as_str()));
+    }
+
+    fn refresh_bot_inbox_if_active(&mut self, bot_id: &str) -> bool {
+        if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot_id) {
+            self.refresh_active_bot_inbox();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ack_bot_inbox_message_ui(&mut self, message_id: String, cx: &mut Context<Self>) {
+        let Some(bot_id) = self.active_bot.as_ref().map(|b| b.id.clone()) else {
+            return;
+        };
+        let _ = self.store.ack_bot_inbox_message(&bot_id, &message_id);
+        self.refresh_active_bot_inbox();
+        cx.notify();
+    }
+
+    fn ack_all_bot_inbox_messages_ui(&mut self, cx: &mut Context<Self>) {
+        let Some(bot_id) = self.active_bot.as_ref().map(|b| b.id.clone()) else {
+            return;
+        };
+        let _ = self.store.ack_all_bot_inbox_messages(&bot_id);
+        self.refresh_active_bot_inbox();
+        cx.notify();
+    }
+
+    fn toggle_bot_inbox_show_acked(&mut self, cx: &mut Context<Self>) {
+        self.bot_inbox_show_acked = !self.bot_inbox_show_acked;
+        self.refresh_active_bot_inbox();
+        cx.notify();
+    }
+
+    fn toggle_bot_inbox_message_expanded(&mut self, message_id: String, cx: &mut Context<Self>) {
+        if !self.bot_inbox_expanded_ids.remove(&message_id) {
+            self.bot_inbox_expanded_ids.insert(message_id);
+        }
+        cx.notify();
+    }
+
+    fn open_bot_settings_for_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.bot_settings_open {
+            self.toggle_bot_settings(window, cx);
+        } else {
+            self.refresh_active_bot_inbox();
+            cx.notify();
+        }
+    }
+
     fn select_bot(&mut self, bot_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
             return;
@@ -3703,7 +3803,10 @@ impl JarvisApp {
         self.active_session = Some(sess);
         self.bot_settings_open = false;
         self.bot_settings_feedback = None;
+        self.bot_inbox_show_acked = false;
+        self.bot_inbox_expanded_ids.clear();
         self.refresh_active_bot_schedules();
+        self.refresh_active_bot_inbox();
         self.active_view = ActiveView::Bot;
         self.expanded_groups.clear();
         self.expanded_items.clear();
@@ -3739,6 +3842,7 @@ impl JarvisApp {
             }
             self.refresh_bots();
             self.refresh_active_bot_schedules();
+            self.refresh_active_bot_inbox();
             if self.bot_settings_open
                 && self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str())
             {
@@ -3941,6 +4045,7 @@ impl JarvisApp {
             .update(cx, |s, cx| s.set_value(agent_md, window, cx));
         self.bot_settings_feedback = None;
         self.refresh_active_bot_schedules();
+        self.refresh_active_bot_inbox();
         self.bot_settings_open = true;
         cx.notify();
     }
@@ -5402,6 +5507,9 @@ impl JarvisApp {
                 cx,
             );
         }
+        if self.refresh_bot_inbox_if_active(&wakeup.bot.id) {
+            cx.notify();
+        }
     }
 
     fn emit_app_started_events(&mut self, cx: &mut Context<Self>) {
@@ -5467,6 +5575,8 @@ impl JarvisApp {
             chrono::Utc::now(),
         ) {
             self.deliver_bot_inbox_wakeup(wakeup, cx);
+        } else if self.refresh_bot_inbox_if_active(bot_id) {
+            cx.notify();
         }
     }
 
@@ -6416,7 +6526,7 @@ impl JarvisApp {
                 let run = self.session_runs.entry(session_id).or_default();
                 run.live_running_tool = Some(call);
             }
-            AgentEvent::ToolCallFinished { session_id, .. } => {
+            AgentEvent::ToolCallFinished { session_id, result } => {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
                 }
@@ -6425,6 +6535,15 @@ impl JarvisApp {
                 }
                 if let Some(run) = self.session_runs.get_mut(&session_id) {
                     run.live_running_tool = None;
+                }
+                if result.tool_name == crate::bot_inbox_tool::BOT_INBOX_TOOL_NAME
+                    && self
+                        .active_bot
+                        .as_ref()
+                        .map(|b| b.session_id.as_str())
+                        == Some(session_id.as_str())
+                {
+                    self.refresh_active_bot_inbox();
                 }
             }
             AgentEvent::SubagentStarted { session_id, .. }
@@ -6548,6 +6667,7 @@ impl JarvisApp {
                     == Some(session_id.as_str())
                 {
                     self.refresh_active_bot_schedules();
+                    self.refresh_active_bot_inbox();
                 }
                 self.refresh_sessions();
                 if !matches!(
@@ -10084,20 +10204,60 @@ impl JarvisApp {
                             ),
                     )
                     .child(
-                        div().flex_shrink_0().flex().items_center().child(
-                            Button::new("bot-settings-btn")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Settings2)
-                                .label(if self.bot_settings_open {
-                                    "Back to Chat"
-                                } else {
-                                    "Settings"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_bot_settings(window, cx);
-                                })),
-                        ),
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(self.bot_inbox_unread_count > 0, |el| {
+                                let highest_unread_severity = self
+                                    .bot_inbox_messages
+                                    .iter()
+                                    .filter(|m| m.acked_at.is_none())
+                                    .map(|m| m.severity)
+                                    .max();
+                                let badge_color = match highest_unread_severity {
+                                    Some(InboxSeverity::Urgent) => gpui::Hsla::from(rgb(0xf85149)),
+                                    Some(InboxSeverity::Warning) => gpui::Hsla::from(rgb(0xd29922)),
+                                    _ => gpui::Hsla::from(rgb(0x58a6ff)),
+                                };
+                                el.child(
+                                    div()
+                                        .id("bot-header-inbox-badge")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .hover(|s| s.border_color(badge_color))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(badge_color)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_bot_settings_for_inbox(window, cx);
+                                        }))
+                                        .child(format!(
+                                            "Inbox ({})",
+                                            self.bot_inbox_unread_count
+                                        )),
+                                )
+                            })
+                            .child(
+                                Button::new("bot-settings-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Settings2)
+                                    .label(if self.bot_settings_open {
+                                        "Back to Chat"
+                                    } else {
+                                        "Settings"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_bot_settings(window, cx);
+                                    })),
+                            ),
                     ),
             )
             // Either Bot Settings panel OR the reused Chat View
@@ -10247,6 +10407,8 @@ impl JarvisApp {
                                     ),
                             ),
                     )
+                    // Inbox Queue & Notification Settings section
+                    .child(self.render_bot_inbox_section(bot, cx))
                     // Schedules section
                     .child(
                         div()
@@ -10455,6 +10617,449 @@ impl JarvisApp {
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_bot_inbox_section(&self, bot: &BotMeta, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let settings = self
+            .bot_inbox_settings
+            .clone()
+            .unwrap_or_else(|| BotInboxSettings::default_for(&bot.id));
+        let bot_is_busy = !self.is_bot_idle(&bot.session_id);
+        let unread_count = self.bot_inbox_unread_count;
+        let heading = if unread_count > 0 {
+            format!("Inbox Queue & Notification Settings ({unread_count} unread)")
+        } else {
+            "Inbox Queue & Notification Settings".to_string()
+        };
+
+        let immediate_label = format!(">= {}", settings.immediate_min_severity.as_str());
+        let digest_label = format_inbox_digest_interval(settings.digest_interval_secs);
+        let muted_label = format_inbox_muted_events(&settings.muted_event_types);
+        let bot_state_color = if bot.paused {
+            gpui::Hsla::from(rgb(0xd29922))
+        } else {
+            gpui::Hsla::from(rgb(0x3fb950))
+        };
+        let bot_state_label = if bot.paused { "Paused" } else { "Active" };
+
+        let show_acked_btn = {
+            let btn = Button::new("bot-inbox-show-acked-btn")
+                .xsmall()
+                .label(if self.bot_inbox_show_acked {
+                    "Hide Acknowledged"
+                } else {
+                    "Show Acknowledged"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_bot_inbox_show_acked(cx);
+                }));
+            if self.bot_inbox_show_acked {
+                btn.outline()
+            } else {
+                btn.ghost()
+            }
+        };
+
+        div()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            // Section header + quick actions
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(show_acked_btn)
+                            .when(unread_count > 0, |el| {
+                                el.child(
+                                    Button::new("bot-inbox-ack-all-btn")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Ack All")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ack_all_bot_inbox_messages_ui(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("bot-inbox-refresh-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Refresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_active_bot_inbox();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            // Delivery Policy Summary card
+            .child(
+                div()
+                    .min_w_0()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Delivery Policy"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x_4()
+                            .gap_y_1()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Immediate:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(immediate_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Digest:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(digest_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Muted:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(muted_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Bot:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(bot_state_color)
+                                            .child(bot_state_label),
+                                    ),
+                            ),
+                    ),
+            )
+            // Message queue list (or empty state)
+            .child(if self.bot_inbox_messages.is_empty() {
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if self.bot_inbox_show_acked {
+                        "No inbox messages recorded for this bot."
+                    } else {
+                        "No pending (unread) inbox messages."
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(self.bot_inbox_messages.iter().map(|msg| {
+                        self.render_bot_inbox_message_card(
+                            msg,
+                            &settings,
+                            bot.paused,
+                            bot_is_busy,
+                            cx,
+                        )
+                    }))
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_bot_inbox_message_card(
+        &self,
+        msg: &InboxMessage,
+        settings: &BotInboxSettings,
+        bot_paused: bool,
+        bot_is_busy: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let severity_color = match msg.severity {
+            InboxSeverity::Urgent => gpui::Hsla::from(rgb(0xf85149)),
+            InboxSeverity::Warning => gpui::Hsla::from(rgb(0xd29922)),
+            InboxSeverity::Info => gpui::Hsla::from(rgb(0x58a6ff)),
+            InboxSeverity::Low => theme.muted_foreground,
+        };
+        let reason = classify_inbox_waiting_reason(msg, settings, bot_paused, bot_is_busy);
+        let reason_color = match reason {
+            InboxWaitingReason::BotPaused | InboxWaitingReason::QueuedBotBusy => {
+                gpui::Hsla::from(rgb(0xd29922))
+            }
+            InboxWaitingReason::DeliveredAwaitingAck | InboxWaitingReason::ReadyImmediate => {
+                gpui::Hsla::from(rgb(0x3fb950))
+            }
+            InboxWaitingReason::QueuedForDigest => gpui::Hsla::from(rgb(0x58a6ff)),
+            InboxWaitingReason::EventMuted
+            | InboxWaitingReason::PullOnlyManualCheck
+            | InboxWaitingReason::Acknowledged => theme.muted_foreground,
+        };
+        let timestamp = format_schedule_timestamp(Some(msg.created_at), "—");
+        let is_unread = msg.acked_at.is_none();
+        let msg_id_for_ack = msg.id.clone();
+
+        let trimmed_body = msg.body.trim();
+        let preview = inbox_message_body_preview(trimmed_body);
+        let is_expanded = self.bot_inbox_expanded_ids.contains(&msg.id);
+        let display_body = if is_expanded || !preview.is_truncated {
+            trimmed_body.to_string()
+        } else {
+            preview.text.clone()
+        };
+        let msg_id_for_expand = msg.id.clone();
+        let msg_id_for_toggle_btn = msg.id.clone();
+
+        div()
+            .min_w_0()
+            .flex_shrink_0()
+            .p_3()
+            .rounded_md()
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            // Top row: severity badge, event_type, waiting-reason tag, timestamp, Ack button
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(severity_color)
+                                    .child(msg.severity.as_str()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .text_size(px(10.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(msg.event_type.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(reason_color)
+                                    .child(reason.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(timestamp),
+                            )
+                            .when(is_unread, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "bot-inbox-ack-{}",
+                                        msg.id
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .label("Ack")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.ack_bot_inbox_message_ui(msg_id_for_ack.clone(), cx);
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+            // Title
+            .child(
+                div()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if is_unread {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(msg.title.clone()),
+            )
+            // Body preview / full content (expandable when truncated)
+            .when(!display_body.is_empty(), |el| {
+                let body_box = div()
+                    .id(SharedString::from(format!("bot-inbox-body-{}", msg.id)))
+                    .min_w_0()
+                    .p_2()
+                    .rounded_sm()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .when(preview.is_truncated, |box_el| {
+                        box_el
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(theme.primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_bot_inbox_message_expanded(
+                                    msg_id_for_expand.clone(),
+                                    cx,
+                                );
+                            }))
+                    })
+                    .child(display_body);
+
+                el.child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(body_box)
+                        .when(preview.is_truncated, |wrap| {
+                            wrap.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "bot-inbox-expand-{}",
+                                            msg.id
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if is_expanded {
+                                            "Show less"
+                                        } else {
+                                            "Show more"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_bot_inbox_message_expanded(
+                                                msg_id_for_toggle_btn.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                    ),
+                            )
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -15027,6 +15632,7 @@ impl JarvisApp {
             self.active_bot = None;
             self.bot_settings_open = false;
             self.bot_schedules.clear();
+            self.clear_active_bot_inbox();
             self.active_session = Some(meta);
             self.active_view = ActiveView::Chat;
             self.messages.clear();
@@ -15710,6 +16316,96 @@ fn format_schedule_timestamp(dt: Option<DateTime<Utc>>, none_label: &str) -> Str
     format_schedule_datetime(dt.map(|ts| ts.with_timezone(&Local)), none_label)
 }
 
+const INBOX_BODY_PREVIEW_MAX_CHARS: usize = 180;
+const INBOX_BODY_PREVIEW_MAX_LINES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboxWaitingReason {
+    Acknowledged,
+    DeliveredAwaitingAck,
+    BotPaused,
+    EventMuted,
+    QueuedBotBusy,
+    ReadyImmediate,
+    QueuedForDigest,
+    PullOnlyManualCheck,
+}
+
+impl InboxWaitingReason {
+    fn label(self) -> &'static str {
+        match self {
+            InboxWaitingReason::Acknowledged => "Acknowledged",
+            InboxWaitingReason::DeliveredAwaitingAck => "Delivered — awaiting ack",
+            InboxWaitingReason::BotPaused => "Bot paused",
+            InboxWaitingReason::EventMuted => "Event type muted",
+            InboxWaitingReason::QueuedBotBusy => "Queued (bot busy)",
+            InboxWaitingReason::ReadyImmediate => "Immediate wake-up",
+            InboxWaitingReason::QueuedForDigest => "Queued for next digest",
+            InboxWaitingReason::PullOnlyManualCheck => "Pull-only (manual check)",
+        }
+    }
+}
+
+fn format_inbox_digest_interval(secs: u64) -> String {
+    if secs == 0 {
+        "Pull-only".to_string()
+    } else {
+        format!("Every {}", format_interval_duration(secs))
+    }
+}
+
+fn format_inbox_muted_events(muted: &[String]) -> String {
+    let entries: Vec<&str> = muted
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
+        "None".to_string()
+    } else {
+        entries.join(", ")
+    }
+}
+
+fn classify_inbox_waiting_reason(
+    msg: &InboxMessage,
+    settings: &BotInboxSettings,
+    bot_paused: bool,
+    bot_is_busy: bool,
+) -> InboxWaitingReason {
+    if msg.acked_at.is_some() {
+        return InboxWaitingReason::Acknowledged;
+    }
+    if msg.notified_at.is_some() {
+        return InboxWaitingReason::DeliveredAwaitingAck;
+    }
+    if bot_paused {
+        return InboxWaitingReason::BotPaused;
+    }
+    if settings.is_event_muted(&msg.event_type) {
+        return InboxWaitingReason::EventMuted;
+    }
+    if settings.should_wake_immediately(&msg.event_type, msg.severity) {
+        if bot_is_busy {
+            InboxWaitingReason::QueuedBotBusy
+        } else {
+            InboxWaitingReason::ReadyImmediate
+        }
+    } else if settings.digest_interval_secs == 0 {
+        InboxWaitingReason::PullOnlyManualCheck
+    } else {
+        InboxWaitingReason::QueuedForDigest
+    }
+}
+
+fn inbox_message_body_preview(body: &str) -> crate::timeline::NotificationPreview {
+    build_notification_preview(
+        body,
+        INBOX_BODY_PREVIEW_MAX_CHARS,
+        INBOX_BODY_PREVIEW_MAX_LINES,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IssueOverlayEscapeOutcome {
     None,
@@ -15805,15 +16501,20 @@ fn escape_markdown_inline(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        IssueOverlayEscapeOutcome, ScheduleDisplayStatus, escape_markdown_inline,
-        extract_session_finish_snippet_from_messages, format_interval_duration,
-        format_issue_datetime, format_issue_timestamps, format_schedule_cadence,
-        format_schedule_datetime, format_schedule_run_count, format_session_finish_body,
+        INBOX_BODY_PREVIEW_MAX_CHARS, InboxWaitingReason, IssueOverlayEscapeOutcome,
+        ScheduleDisplayStatus, classify_inbox_waiting_reason, escape_markdown_inline,
+        extract_session_finish_snippet_from_messages, format_inbox_digest_interval,
+        format_inbox_muted_events, format_interval_duration, format_issue_datetime,
+        format_issue_timestamps, format_schedule_cadence, format_schedule_datetime,
+        format_schedule_run_count, format_session_finish_body, inbox_message_body_preview,
         issue_overlay_escape_outcome, markdown_to_plain_text, message_has_content,
         preview_one_line, schedule_display_title, schedule_status,
     };
     use chrono::{FixedOffset, TimeZone, Utc};
-    use jarvis_core::{ContentBlock, FileAttachment, Message, Role, ToolCall};
+    use jarvis_core::{
+        BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, Message, Role,
+        ToolCall,
+    };
     use jarvis_extensions::{ScheduleKind, ScheduledTask};
 
     #[test]
@@ -16178,5 +16879,150 @@ fn main() {
             escape_markdown_inline("Fix #6: foo_bar & *bold* `code`"),
             r"Fix \#6: foo\_bar & \*bold\* \`code\`"
         );
+    }
+
+    fn make_test_inbox_message(
+        event_type: &str,
+        severity: InboxSeverity,
+        notified: bool,
+        acked: bool,
+    ) -> InboxMessage {
+        let now = Utc.with_ymd_and_hms(2026, 4, 15, 10, 0, 0).unwrap();
+        InboxMessage {
+            id: "msg-1".to_string(),
+            bot_id: "bot-1".to_string(),
+            source: "session_event".to_string(),
+            event_type: event_type.to_string(),
+            severity,
+            title: "Test event".to_string(),
+            body: "Event body".to_string(),
+            metadata_json: "{}".to_string(),
+            created_at: now,
+            notified_at: notified.then_some(now),
+            acked_at: acked.then_some(now),
+        }
+    }
+
+    #[test]
+    fn format_inbox_policy_helpers_handle_pull_only_durations_and_muted_lists() {
+        assert_eq!(format_inbox_digest_interval(0), "Pull-only");
+        assert_eq!(format_inbox_digest_interval(30), "Every 30s");
+        assert_eq!(format_inbox_digest_interval(60), "Every 1m");
+        assert_eq!(format_inbox_digest_interval(5400), "Every 1h 30m");
+
+        assert_eq!(format_inbox_muted_events(&[]), "None");
+        assert_eq!(
+            format_inbox_muted_events(&["  ".to_string(), "".to_string()]),
+            "None"
+        );
+        assert_eq!(
+            format_inbox_muted_events(&[
+                "session_created".to_string(),
+                "issue_reordered".to_string()
+            ]),
+            "session_created, issue_reordered"
+        );
+    }
+
+    #[test]
+    fn classify_inbox_waiting_reason_covers_all_delivery_states() {
+        let mut settings = BotInboxSettings::default_for("bot-1");
+        settings.immediate_min_severity = InboxSeverity::Urgent;
+        settings.digest_interval_secs = 60;
+        settings.muted_event_types = vec!["session_created".to_string()];
+
+        // Acknowledged always wins
+        let acked = make_test_inbox_message("session_failed", InboxSeverity::Urgent, true, true);
+        assert_eq!(
+            classify_inbox_waiting_reason(&acked, &settings, true, true),
+            InboxWaitingReason::Acknowledged
+        );
+        assert_eq!(InboxWaitingReason::Acknowledged.label(), "Acknowledged");
+
+        // Delivered & awaiting ack wins even if bot is currently paused
+        let delivered =
+            make_test_inbox_message("session_failed", InboxSeverity::Urgent, true, false);
+        assert_eq!(
+            classify_inbox_waiting_reason(&delivered, &settings, true, false),
+            InboxWaitingReason::DeliveredAwaitingAck
+        );
+        assert_eq!(
+            InboxWaitingReason::DeliveredAwaitingAck.label(),
+            "Delivered — awaiting ack"
+        );
+
+        // Unnotified while bot is paused
+        let unread_urgent =
+            make_test_inbox_message("session_failed", InboxSeverity::Urgent, false, false);
+        assert_eq!(
+            classify_inbox_waiting_reason(&unread_urgent, &settings, true, false),
+            InboxWaitingReason::BotPaused
+        );
+        assert_eq!(InboxWaitingReason::BotPaused.label(), "Bot paused");
+
+        // Muted event type
+        let muted_msg =
+            make_test_inbox_message("session_created", InboxSeverity::Urgent, false, false);
+        assert_eq!(
+            classify_inbox_waiting_reason(&muted_msg, &settings, false, false),
+            InboxWaitingReason::EventMuted
+        );
+        assert_eq!(InboxWaitingReason::EventMuted.label(), "Event type muted");
+
+        // Immediate severity when bot is busy vs idle
+        assert_eq!(
+            classify_inbox_waiting_reason(&unread_urgent, &settings, false, true),
+            InboxWaitingReason::QueuedBotBusy
+        );
+        assert_eq!(
+            InboxWaitingReason::QueuedBotBusy.label(),
+            "Queued (bot busy)"
+        );
+        assert_eq!(
+            classify_inbox_waiting_reason(&unread_urgent, &settings, false, false),
+            InboxWaitingReason::ReadyImmediate
+        );
+
+        // Below immediate threshold with digest interval > 0
+        let digest_msg =
+            make_test_inbox_message("session_finished", InboxSeverity::Info, false, false);
+        assert_eq!(
+            classify_inbox_waiting_reason(&digest_msg, &settings, false, false),
+            InboxWaitingReason::QueuedForDigest
+        );
+        assert_eq!(
+            InboxWaitingReason::QueuedForDigest.label(),
+            "Queued for next digest"
+        );
+
+        // Below immediate threshold with digest_interval_secs == 0 (pull-only)
+        settings.digest_interval_secs = 0;
+        assert_eq!(
+            classify_inbox_waiting_reason(&digest_msg, &settings, false, false),
+            InboxWaitingReason::PullOnlyManualCheck
+        );
+        assert_eq!(
+            InboxWaitingReason::PullOnlyManualCheck.label(),
+            "Pull-only (manual check)"
+        );
+    }
+
+    #[test]
+    fn inbox_message_body_preview_keeps_short_bodies_and_truncates_long_ones() {
+        let short = "Session finished cleanly.\nAll tests passed.";
+        let short_preview = inbox_message_body_preview(short);
+        assert!(!short_preview.is_truncated);
+        assert_eq!(short_preview.text, short);
+
+        let multiline = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5";
+        let multi_preview = inbox_message_body_preview(multiline);
+        assert!(multi_preview.is_truncated);
+        assert!(multi_preview.text.contains("Line 1"));
+        assert!(!multi_preview.text.contains("Line 5"));
+
+        let long_single = "x".repeat(300);
+        let long_preview = inbox_message_body_preview(&long_single);
+        assert!(long_preview.is_truncated);
+        assert!(long_preview.text.chars().count() <= INBOX_BODY_PREVIEW_MAX_CHARS + 5);
     }
 }
