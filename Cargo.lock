@@ -3643,6 +3643,7 @@ dependencies = [
  "futures",
  "jarvis-core",
  "jarvis-providers",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

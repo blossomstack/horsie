@@ -226,33 +226,48 @@ fn assign_scalar_field(
     }
 }
 
-fn extract_frontmatter(content: &str) -> std::result::Result<String, String> {
+pub(crate) fn extract_frontmatter_and_body(content: &str) -> std::result::Result<(String, String), String> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines = content.lines();
     let Some(first) = lines.next() else {
-        return Err("empty SKILL.md file".to_string());
+        return Err("empty markdown file".to_string());
     };
     if first.trim_end() != "---" {
         return Err("missing opening YAML frontmatter delimiter (`---`)".to_string());
     }
 
-    let mut body = Vec::new();
+    let mut fm_lines = Vec::new();
+    let mut found_closing = false;
+    let mut body_lines = Vec::new();
     for line in lines {
-        let trimmed_end = line.trim_end();
-        if trimmed_end == "---" || trimmed_end == "..." {
-            return Ok(body.join("\n"));
+        if !found_closing {
+            let trimmed_end = line.trim_end();
+            if trimmed_end == "---" || trimmed_end == "..." {
+                found_closing = true;
+                continue;
+            }
+            fm_lines.push(line.trim_end_matches('\r'));
+        } else {
+            body_lines.push(line.trim_end_matches('\r'));
         }
-        body.push(line.trim_end_matches('\r'));
     }
 
-    Err("missing closing YAML frontmatter delimiter (`---`)".to_string())
+    if !found_closing {
+        return Err("missing closing YAML frontmatter delimiter (`---`)".to_string());
+    }
+
+    Ok((fm_lines.join("\n"), body_lines.join("\n")))
 }
 
-fn leading_indent(line: &str) -> usize {
+fn extract_frontmatter(content: &str) -> std::result::Result<String, String> {
+    extract_frontmatter_and_body(content).map(|(fm, _)| fm)
+}
+
+pub(crate) fn leading_indent(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ' || b == b'\t').count()
 }
 
-fn split_key_value(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_key_value(line: &str) -> Option<(&str, &str)> {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
@@ -278,7 +293,7 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn unquote_key(raw: &str) -> String {
+pub(crate) fn unquote_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
@@ -291,19 +306,19 @@ fn unquote_key(raw: &str) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BlockStyle {
+pub(crate) enum BlockStyle {
     Literal,
     Folded,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BlockChomp {
+pub(crate) enum BlockChomp {
     Clip,
     Strip,
     Keep,
 }
 
-fn parse_block_scalar_header(val: &str) -> Option<(BlockStyle, BlockChomp)> {
+pub(crate) fn parse_block_scalar_header(val: &str) -> Option<(BlockStyle, BlockChomp)> {
     let header = val.split('#').next().unwrap_or("").trim();
     match header {
         "|" => Some((BlockStyle::Literal, BlockChomp::Clip)),
@@ -316,7 +331,7 @@ fn parse_block_scalar_header(val: &str) -> Option<(BlockStyle, BlockChomp)> {
     }
 }
 
-fn consume_block_scalar(
+pub(crate) fn consume_block_scalar(
     lines: &[&str],
     start: usize,
     style: BlockStyle,
@@ -374,7 +389,7 @@ fn consume_block_scalar(
     (result, next_i)
 }
 
-fn consume_indented_block<'a>(lines: &[&'a str], start: usize) -> (Vec<&'a str>, usize) {
+pub(crate) fn consume_indented_block<'a>(lines: &[&'a str], start: usize) -> (Vec<&'a str>, usize) {
     let mut collected = Vec::new();
     let mut i = start;
     while i < lines.len() {
@@ -392,7 +407,7 @@ fn consume_indented_block<'a>(lines: &[&'a str], start: usize) -> (Vec<&'a str>,
     (collected, i)
 }
 
-fn parse_inline_scalar(raw: &str) -> std::result::Result<String, String> {
+pub(crate) fn parse_inline_scalar(raw: &str) -> std::result::Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.starts_with('"') {
         parse_double_quoted(trimmed)
@@ -521,7 +536,7 @@ fn parse_inline_flow_map(raw: &str, out: &mut BTreeMap<String, String>) {
     }
 }
 
-fn parse_sequence_block(lines: &[&str]) -> Vec<String> {
+pub(crate) fn parse_sequence_block(lines: &[&str]) -> Vec<String> {
     let mut items = Vec::new();
     for &line in lines {
         let trimmed = line.trim();
@@ -559,7 +574,7 @@ fn parse_allowed_tools_inline(raw: &str) -> std::result::Result<Vec<String>, Str
     }
 }
 
-fn split_flow_items(inner: &str) -> Vec<String> {
+pub(crate) fn split_flow_items(inner: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -605,7 +620,7 @@ fn split_flow_items(inner: &str) -> Vec<String> {
 // Skill Discovery
 // ============================================================================
 
-fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -680,10 +695,19 @@ fn scan_skills_container(
     }
 }
 
+pub(crate) fn scan_skills_in_dir(skills_dir: &Path, source: SkillSource) -> Vec<DiscoveredSkill> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    scan_skills_container(skills_dir, &|| source.clone(), &mut seen, &mut out);
+    out.sort_by(|a, b| a.frontmatter.name.cmp(&b.frontmatter.name));
+    out
+}
+
 /// Discovers skills inside a plugin root directory (`<plugins_dir>`), supporting both:
 /// - Direct skills: `<plugins_dir>/skills/<name>/SKILL.md`
 /// - Claude Code plugin bundles: `<plugins_dir>/<bundle>/skills/<name>/SKILL.md`
 ///
+/// Respects `plugins_state.json` enable/disable state for both direct items and bundles.
 /// Within the same plugin root, direct `skills/` take precedence over bundles, and
 /// bundles are scanned in deterministic lexicographical order.
 pub fn discover_skills_in_plugins_dir(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredSkill> {
@@ -691,30 +715,36 @@ pub fn discover_skills_in_plugins_dir(plugins_dir: &Path, is_bot: bool) -> Vec<D
         return Vec::new();
     }
 
+    let state = crate::plugins::load_plugin_state(plugins_dir);
     let mut skills = Vec::new();
     let mut seen_names = HashSet::new();
 
     // 1. Direct skills: <plugins_dir>/skills/<name>/SKILL.md
-    let direct_skills_dir = plugins_dir.join("skills");
-    scan_skills_container(
-        &direct_skills_dir,
-        &|| {
-            if is_bot {
-                SkillSource::BotPlugin { bundle: None }
-            } else {
-                SkillSource::SpacePlugin { bundle: None }
-            }
-        },
-        &mut seen_names,
-        &mut skills,
-    );
+    if state.is_enabled(crate::plugins::DIRECT_PLUGIN_ID) {
+        let direct_skills_dir = plugins_dir.join("skills");
+        scan_skills_container(
+            &direct_skills_dir,
+            &|| {
+                if is_bot {
+                    SkillSource::BotPlugin { bundle: None }
+                } else {
+                    SkillSource::SpacePlugin { bundle: None }
+                }
+            },
+            &mut seen_names,
+            &mut skills,
+        );
+    }
 
     // 2. Plugin bundles: <plugins_dir>/<bundle>/skills/<name>/SKILL.md
     for entry in sorted_subdirs(plugins_dir) {
         let Some(bundle_name) = entry.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if bundle_name == "skills" || bundle_name.starts_with('.') {
+        if crate::plugins::is_reserved_plugin_entry(bundle_name) {
+            continue;
+        }
+        if !state.is_enabled(bundle_name) {
             continue;
         }
         let bundle_skills_dir = entry.join("skills");

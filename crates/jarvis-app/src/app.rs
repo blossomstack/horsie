@@ -83,9 +83,11 @@ use jarvis_core::{
     ThinkingLevel, TitleKind, ToolCall, ToolResult, generate_title, is_image_path,
 };
 use jarvis_extensions::{
-    ComputerControlPermissions, EnableComputerControlOutcome, MACOS_ACCESSIBILITY_SETTINGS_URL,
-    MACOS_SCREEN_RECORDING_SETTINGS_URL, ScheduleKind, ScheduledTask, SessionStore,
-    check_computer_control_permissions, enable_space_computer_control, open_macos_privacy_settings,
+    ComputerControlPermissions, DiscoveredPlugin, EnableComputerControlOutcome,
+    MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL, ScheduleKind,
+    ScheduledTask, SessionStore, check_computer_control_permissions, discover_plugins,
+    enable_space_computer_control, install_plugin_from_source, open_macos_privacy_settings,
+    set_plugin_enabled,
 };
 use jarvis_providers::{
     AnthropicProvider, OpenAiCompatibleProvider, OpenAiConfig, VertexProvider, detect_adc_status,
@@ -641,6 +643,7 @@ enum BotSettingsTab {
     Inbox,
     Schedules,
     InstructionsAndMemory,
+    Plugins,
 }
 
 impl BotSettingsTab {
@@ -650,6 +653,7 @@ impl BotSettingsTab {
             Self::Inbox => 1,
             Self::Schedules => 2,
             Self::InstructionsAndMemory => 3,
+            Self::Plugins => 4,
         }
     }
 
@@ -658,7 +662,8 @@ impl BotSettingsTab {
             0 => Self::General,
             1 => Self::Inbox,
             2 => Self::Schedules,
-            _ => Self::InstructionsAndMemory,
+            3 => Self::InstructionsAndMemory,
+            _ => Self::Plugins,
         }
     }
 }
@@ -685,6 +690,7 @@ fn bot_settings_tab_label(
             }
         }
         BotSettingsTab::InstructionsAndMemory => "Instructions & Memory".to_string(),
+        BotSettingsTab::Plugins => "Plugins".to_string(),
     }
 }
 
@@ -1070,6 +1076,13 @@ pub struct JarvisApp {
     bot_inbox_settings: Option<BotInboxSettings>,
     bot_inbox_show_acked: bool,
     bot_inbox_expanded_ids: HashSet<String>,
+    bot_plugins: Vec<DiscoveredPlugin>,
+    bot_plugin_install_input: Entity<InputState>,
+
+    // Space-scoped plugins (strictly isolated per space)
+    space_plugins: Vec<DiscoveredPlugin>,
+    space_plugin_install_input: Entity<InputState>,
+    space_plugin_feedback: Option<String>,
 
     // Built-in floating Jarvis root bot (lives in hidden root space)
     jarvis_bot: BotMeta,
@@ -1366,6 +1379,14 @@ impl JarvisApp {
         });
         let rename_space_input = cx.new(|cx| InputState::new(window, cx).placeholder("Space name"));
         let bot_edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
+        let bot_plugin_install_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Local folder path or Git URL...")
+        });
+        let space_plugin_install_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Local folder path or Git URL...")
+        });
+        let initial_space_plugins =
+            discover_plugins(&store.space_plugins_dir(&active_space_id), false);
         let bot_edit_agent_md_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 18)
@@ -2242,6 +2263,11 @@ impl JarvisApp {
             bot_inbox_settings: None,
             bot_inbox_show_acked: false,
             bot_inbox_expanded_ids: HashSet::new(),
+            bot_plugins: Vec::new(),
+            bot_plugin_install_input,
+            space_plugins: initial_space_plugins,
+            space_plugin_install_input,
+            space_plugin_feedback: None,
             jarvis_bot,
             jarvis_panel_open: false,
             jarvis_messages,
@@ -3333,6 +3359,8 @@ impl JarvisApp {
 
         self.active_space_id = space_id;
         self.persist_last_space();
+        self.space_plugin_feedback = None;
+        self.refresh_active_space_plugins();
         let _ = self.ensure_space_bot_for(&self.active_space_id);
         self.sessions = self
             .store
@@ -3866,6 +3894,96 @@ impl JarvisApp {
             .collect();
     }
 
+    fn refresh_active_bot_plugins(&mut self) {
+        let Some(bot) = self.active_bot.as_ref() else {
+            self.bot_plugins.clear();
+            return;
+        };
+        let dir = self.store.bot_plugins_dir(&bot.id);
+        self.bot_plugins = discover_plugins(&dir, true);
+    }
+
+    fn refresh_active_space_plugins(&mut self) {
+        let dir = self.store.space_plugins_dir(&self.active_space_id);
+        self.space_plugins = discover_plugins(&dir, false);
+    }
+
+    fn toggle_bot_plugin(&mut self, plugin_id: String, enabled: bool, cx: &mut Context<Self>) {
+        let Some(bot) = self.active_bot.as_ref() else {
+            return;
+        };
+        let dir = self.store.bot_plugins_dir(&bot.id);
+        match set_plugin_enabled(&dir, &plugin_id, enabled) {
+            Ok(_) => {
+                self.refresh_active_bot_plugins();
+                self.bot_settings_feedback = Some(format!(
+                    "{} plugin '{}'.",
+                    if enabled { "Enabled" } else { "Disabled" },
+                    plugin_id
+                ));
+            }
+            Err(err) => {
+                self.bot_settings_feedback = Some(format!("Failed to update plugin state: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_space_plugin(&mut self, plugin_id: String, enabled: bool, cx: &mut Context<Self>) {
+        let dir = self.store.space_plugins_dir(&self.active_space_id);
+        match set_plugin_enabled(&dir, &plugin_id, enabled) {
+            Ok(_) => {
+                self.refresh_active_space_plugins();
+                self.space_plugin_feedback = Some(format!(
+                    "{} plugin '{}'.",
+                    if enabled { "Enabled" } else { "Disabled" },
+                    plugin_id
+                ));
+            }
+            Err(err) => {
+                self.space_plugin_feedback = Some(format!("Failed to update plugin state: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn install_bot_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.active_bot.as_ref() else {
+            return;
+        };
+        let source = self.bot_plugin_install_input.read(cx).value().to_string();
+        let dir = self.store.bot_plugins_dir(&bot.id);
+        match install_plugin_from_source(&dir, &source) {
+            Ok(name) => {
+                self.bot_plugin_install_input
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                self.refresh_active_bot_plugins();
+                self.bot_settings_feedback = Some(format!("Installed plugin '{name}'."));
+            }
+            Err(err) => {
+                self.bot_settings_feedback = Some(format!("Failed to install plugin: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn install_space_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.space_plugin_install_input.read(cx).value().to_string();
+        let dir = self.store.space_plugins_dir(&self.active_space_id);
+        match install_plugin_from_source(&dir, &source) {
+            Ok(name) => {
+                self.space_plugin_install_input
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                self.refresh_active_space_plugins();
+                self.space_plugin_feedback = Some(format!("Installed plugin '{name}'."));
+            }
+            Err(err) => {
+                self.space_plugin_feedback = Some(format!("Failed to install plugin: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn toggle_bot_schedule_prompt_expanded(&mut self, schedule_id: String, cx: &mut Context<Self>) {
         toggle_expanded_id(&mut self.bot_schedule_expanded_ids, &schedule_id);
         cx.notify();
@@ -3894,6 +4012,7 @@ impl JarvisApp {
         self.refresh_active_bot_schedules();
         self.refresh_active_bot_inbox();
         self.refresh_active_bot_memory_files();
+        self.refresh_active_bot_plugins();
         self.bot_settings_open = true;
         cx.notify();
     }
@@ -5597,6 +5716,7 @@ impl JarvisApp {
             permission_mode: self.effective_permission_mode(),
             unattended,
             classifier: self.classifier.clone(),
+            allowed_tools: None,
         };
 
         let agent = self.agent.clone();
@@ -7532,6 +7652,7 @@ impl JarvisApp {
                                 if this.settings_tab == SettingsTab::SpacesAndProjects {
                                     this.computer_control_permissions =
                                         check_computer_control_permissions();
+                                    this.refresh_active_space_plugins();
                                 }
                                 cx.notify();
                             }))
@@ -9152,6 +9273,19 @@ impl JarvisApp {
                     }),
             )
             .child(
+                // Plugins for the active space (isolated per space)
+                self.render_plugins_card(
+                    &format!("Plugins for Space \"{active_space_name}\""),
+                    "Skills, custom subagents (agents/*.md), and lifecycle hooks (hooks/hooks.json) scoped to coding sessions in this space.",
+                    &self.store.space_plugins_dir(&self.active_space_id),
+                    &self.space_plugins,
+                    &self.space_plugin_install_input,
+                    self.space_plugin_feedback.as_deref(),
+                    false,
+                    cx,
+                ),
+            )
+            .child(
                 // Spaces management
                 div()
                     .p_3()
@@ -10577,6 +10711,7 @@ impl JarvisApp {
             BotSettingsTab::InstructionsAndMemory => {
                 self.render_bot_settings_instructions_tab(bot, cx)
             }
+            BotSettingsTab::Plugins => self.render_bot_settings_plugins_tab(bot, cx),
         };
 
         let theme = cx.theme();
@@ -10620,6 +10755,9 @@ impl JarvisApp {
                                             }
                                             this.refresh_active_bot_memory_files();
                                         }
+                                        BotSettingsTab::Plugins => {
+                                            this.refresh_active_bot_plugins();
+                                        }
                                         BotSettingsTab::General => {}
                                     }
                                     cx.notify();
@@ -10642,6 +10780,11 @@ impl JarvisApp {
                             )))
                             .child(Tab::new().label(bot_settings_tab_label(
                                 BotSettingsTab::InstructionsAndMemory,
+                                inbox_unread,
+                                schedule_count,
+                            )))
+                            .child(Tab::new().label(bot_settings_tab_label(
+                                BotSettingsTab::Plugins,
                                 inbox_unread,
                                 schedule_count,
                             ))),
@@ -10698,6 +10841,387 @@ impl JarvisApp {
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_bot_settings_plugins_tab(
+        &self,
+        bot: &BotMeta,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let plugins_dir = self.store.bot_plugins_dir(&bot.id);
+        self.render_plugins_card(
+            &format!("Plugins for Bot \"{}\"", bot.name),
+            "Isolated to this bot only — bot plugins never leak into coding sessions or other bots.",
+            &plugins_dir,
+            &self.bot_plugins,
+            &self.bot_plugin_install_input,
+            None,
+            true,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_plugins_card(
+        &self,
+        title: &str,
+        subtitle: &str,
+        plugins_dir: &PathBuf,
+        plugins: &[DiscoveredPlugin],
+        install_input: &Entity<InputState>,
+        feedback: Option<&str>,
+        is_bot: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let scope_key = if is_bot { "bot" } else { "space" };
+        let plugins_dir_open = plugins_dir.clone();
+        let plugins_dir_display = plugins_dir.display().to_string();
+        let enabled_color = gpui::Hsla::from(rgb(0x3fb950));
+        let disabled_color = theme.muted_foreground;
+        let err_color = gpui::Hsla::from(rgb(0xf85149));
+
+        div()
+            .p_3()
+            .rounded_md()
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_3()
+            // Header row: title + Open Folder + Refresh
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(title.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(subtitle.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "{scope_key}-plugins-open-folder"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .label("Open Folder")
+                                .on_click(cx.listener(move |_, _, _, _| {
+                                    let _ = std::fs::create_dir_all(&plugins_dir_open);
+                                    open_folder_in_os(&plugins_dir_open);
+                                })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "{scope_key}-plugins-refresh"
+                                )))
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::Redo2)
+                                .label("Refresh")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_bot {
+                                        this.refresh_active_bot_plugins();
+                                    } else {
+                                        this.refresh_active_space_plugins();
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            // Plugins directory path
+            .child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(plugins_dir_display),
+            )
+            // Install from Local Folder / Git URL
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(install_input).xsmall()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "{scope_key}-plugins-install"
+                        )))
+                        .primary()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .label("Install")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if is_bot {
+                                this.install_bot_plugin(window, cx);
+                            } else {
+                                this.install_space_plugin(window, cx);
+                            }
+                        })),
+                    ),
+            )
+            // Optional inline feedback banner (used by Space Settings; Bot Settings has top banner)
+            .when_some(feedback.map(ToString::to_string), |el, fb| {
+                let is_err = fb.starts_with("Failed");
+                let accent = if is_err { err_color } else { enabled_color };
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_sm()
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(accent)
+                        .text_xs()
+                        .text_color(accent)
+                        .child(fb),
+                )
+            })
+            // Discovered plugins list or empty state
+            .child(if plugins.is_empty() {
+                div()
+                    .p_3()
+                    .rounded_sm()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "No plugins installed yet. Install a Claude Code-compatible bundle from a local folder or Git URL above, or place skills/, agents/*.md, or hooks/hooks.json in the plugins folder.",
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(plugins.iter().map(|plugin| {
+                        let plugin_id = plugin.id.clone();
+                        let next_enabled = !plugin.enabled;
+                        let status_color = if plugin.enabled {
+                            enabled_color
+                        } else {
+                            disabled_color
+                        };
+                        let skills_label = if plugin.skill_count == 1 {
+                            "1 skill".to_string()
+                        } else {
+                            format!("{} skills", plugin.skill_count)
+                        };
+                        let agents_label = if plugin.subagent_count == 1 {
+                            "1 subagent".to_string()
+                        } else {
+                            format!("{} subagents", plugin.subagent_count)
+                        };
+                        let hooks_label = if plugin.hook_count == 1 {
+                            "1 hook".to_string()
+                        } else {
+                            format!("{} hooks", plugin.hook_count)
+                        };
+
+                        div()
+                            .p_2p5()
+                            .rounded_sm()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .size(px(7.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(status_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if plugin.enabled {
+                                                        theme.foreground
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    })
+                                                    .truncate()
+                                                    .child(plugin.name.clone()),
+                                            )
+                                            .when_some(plugin.version.clone(), |row, ver| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(theme.secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!("v{ver}")),
+                                                )
+                                            })
+                                            .when(!plugin.enabled, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(theme.secondary)
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Disabled"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div().flex_shrink_0().child(
+                                            Button::new(SharedString::from(format!(
+                                                "{scope_key}-plugin-toggle-{}",
+                                                plugin.id
+                                            )))
+                                            .outline()
+                                            .xsmall()
+                                            .label(if plugin.enabled {
+                                                "Disable"
+                                            } else {
+                                                "Enable"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if is_bot {
+                                                    this.toggle_bot_plugin(
+                                                        plugin_id.clone(),
+                                                        next_enabled,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.toggle_space_plugin(
+                                                        plugin_id.clone(),
+                                                        next_enabled,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                        ),
+                                    ),
+                            )
+                            .when_some(plugin.description.clone(), |card, desc| {
+                                card.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(desc),
+                                )
+                            })
+                            // Component counts + optional author
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(skills_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(agents_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(hooks_label),
+                                    )
+                                    .when_some(plugin.author.clone(), |row, author| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("by {author}")),
+                                        )
+                                    }),
+                            )
+                    }))
+                    .into_any_element()
+            })
     }
 
     fn render_bot_settings_general_tab(
@@ -17793,15 +18317,13 @@ fn main() {
             BotSettingsTab::Inbox,
             BotSettingsTab::Schedules,
             BotSettingsTab::InstructionsAndMemory,
+            BotSettingsTab::Plugins,
         ];
         for (expected_ix, tab) in tabs.iter().enumerate() {
             assert_eq!(tab.index(), expected_ix);
             assert_eq!(BotSettingsTab::from_index(expected_ix), *tab);
         }
-        assert_eq!(
-            BotSettingsTab::from_index(99),
-            BotSettingsTab::InstructionsAndMemory
-        );
+        assert_eq!(BotSettingsTab::from_index(99), BotSettingsTab::Plugins);
         assert_eq!(BotSettingsTab::default(), BotSettingsTab::General);
     }
 

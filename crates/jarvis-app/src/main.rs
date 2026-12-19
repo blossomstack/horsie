@@ -22,9 +22,9 @@ use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use space_bot_tools::SpaceBotExtension;
 use jarvis_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
 use jarvis_extensions::{
-    ComputerControlExtension, CoreToolsExtension, MetricsExtension, ProjectContextExtension,
-    ScheduleExtension, SessionStore, SessionStoreExtension, SqliteMetricsStore,
-    backfill_metrics_from_session_store,
+    ComputerControlExtension, CoreToolsExtension, MetricsExtension, PluginHooksExtension,
+    ProjectContextExtension, ScheduleExtension, SessionStore, SessionStoreExtension,
+    SqliteMetricsStore, backfill_metrics_from_session_store, resolve_session_subagent_profile,
 };
 use jarvis_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
 use settings::AppSettings;
@@ -202,11 +202,20 @@ fn main() {
             Arc::new(usage::estimate_turn_cost_usd),
         )))
         .expect("failed to register MetricsExtension");
+    // Register PluginHooksExtension AFTER SpaceBotExtension / ComputerControlExtension
+    // so built-in security gates always run first and can never be weakened by plugin hooks.
+    extensions
+        .register_extension(Arc::new(PluginHooksExtension::new(store.clone())))
+        .expect("failed to register PluginHooksExtension");
 
     let agent = Agent::new(extensions);
     let policy_store = store.clone();
     agent.set_space_policy_resolver(Arc::new(move |session_id| {
         Some(policy_store.space_policy_for_session(session_id))
+    }));
+    let subagent_store = store.clone();
+    agent.set_subagent_profile_resolver(Arc::new(move |session_id, agent_name| {
+        resolve_session_subagent_profile(&subagent_store, session_id, agent_name)
     }));
 
     let app = gpui_kit::application().with_assets(JarvisAssets);

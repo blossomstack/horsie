@@ -676,6 +676,10 @@ impl Tool for SubagentTool {
                         "type": "string",
                         "description": "Clear description of the subtask for the subagent to complete."
                     },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional name of a custom subagent profile from `<available_subagents>` (loads its system prompt, optional tool allowlist, and optional model override)."
+                    },
                     "system_prompt": {
                         "type": "string",
                         "description": "Optional custom instructions or role for the subagent."
@@ -725,6 +729,14 @@ impl Tool for SubagentTool {
             ));
         };
 
+        let agent = call
+            .arguments
+            .get("agent")
+            .or_else(|| call.arguments.get("profile"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let system_prompt = call
             .arguments
             .get("system_prompt")
@@ -753,11 +765,13 @@ impl Tool for SubagentTool {
 
         let req = SubagentRequest {
             task: task.to_string(),
+            agent,
             system_prompt,
             provider_id,
             model_id,
             working_dir,
             max_steps,
+            allowed_tools: None,
         };
 
         match executor.run_subagent(&call.id, req).await {

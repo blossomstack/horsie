@@ -51,6 +51,7 @@ async fn test_session_store_sqlite_index_and_jsonl_persistence() {
         permission_mode: PermissionMode::Auto,
         unattended: false,
         classifier: ClassifierConfig::default(),
+        allowed_tools: None,
     };
 
     let mut history = Vec::new();
@@ -136,6 +137,7 @@ async fn test_interactive_question_flow() {
         permission_mode: PermissionMode::Auto,
         unattended: false,
         classifier: ClassifierConfig::default(),
+        allowed_tools: None,
     };
 
     let mut history = Vec::new();
@@ -198,6 +200,7 @@ async fn test_interrupt_session() {
         permission_mode: PermissionMode::Auto,
         unattended: false,
         classifier: ClassifierConfig::default(),
+        allowed_tools: None,
     };
 
     let mut history = Vec::new();
@@ -818,6 +821,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
         permission_mode: PermissionMode::Auto,
         unattended: false,
         classifier: ClassifierConfig::default(),
+        allowed_tools: None,
     };
 
     // Turn 1: spawn 2 subagents (hits limit of 2)
@@ -2514,3 +2518,228 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist() {
+    use jarvis_core::{
+        ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest,
+        ModelStreamEvent, SUBAGENT_TOOL_NAME,
+    };
+    use jarvis_extensions::{
+        PluginHooksExtension, ProjectContextExtension, resolve_session_subagent_profile,
+    };
+    use std::sync::Mutex;
+
+    struct InspectingProvider {
+        captured: Arc<Mutex<Vec<(String, String, Vec<String>)>>>, // (model, system_prompt, tool_names)
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for InspectingProvider {
+        fn id(&self) -> &str {
+            "inspect-mock"
+        }
+        fn name(&self) -> &str {
+            "Inspect Mock"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![ModelInfo {
+                id: "parent-model".to_string(),
+                name: "Parent Model".to_string(),
+                provider_id: "inspect-mock".to_string(),
+                context_window: Some(128_000),
+                capabilities: ModelCapabilities::default(),
+            }]
+        }
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> jarvis_core::Result<ModelEventStream> {
+            let sys = request.system_prompt.clone().unwrap_or_default();
+            let tool_names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
+            self.captured
+                .lock()
+                .unwrap()
+                .push((request.model.clone(), sys.clone(), tool_names.clone()));
+
+            let has_tool_result = request.messages.iter().any(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult(_)))
+            });
+
+            let events = if tool_names.iter().any(|t| t == SUBAGENT_TOOL_NAME) && !has_tool_result {
+                // Parent turn: invoke named subagent `auditor`
+                vec![
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: "tc-sub-1".to_string(),
+                        name: SUBAGENT_TOOL_NAME.to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta {
+                        id: "tc-sub-1".to_string(),
+                        delta: serde_json::json!({
+                            "agent": "auditor",
+                            "task": "Audit the repo"
+                        })
+                        .to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallEnd {
+                        id: "tc-sub-1".to_string(),
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ]
+            } else if !tool_names.iter().any(|t| t == SUBAGENT_TOOL_NAME) && !has_tool_result {
+                // Subagent turn: attempt a disallowed tool (`bash`) to verify execution-time allowlist enforcement
+                vec![
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: "tc-disallowed".to_string(),
+                        name: "bash".to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta {
+                        id: "tc-disallowed".to_string(),
+                        delta: serde_json::json!({ "command": "echo nope" }).to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallEnd {
+                        id: "tc-disallowed".to_string(),
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ]
+            } else {
+                // Summarize tool results
+                let last_result = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .flat_map(|m| m.content.iter())
+                    .find_map(|b| match b {
+                        ContentBlock::ToolResult(tr) => Some(tr.text_summary()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                vec![
+                    Ok(ModelStreamEvent::TextDelta(format!("DONE: {last_result}"))),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]
+            };
+
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    let dir = temp_dir("custom-subagent-exec");
+    let store = SessionStore::open(&dir).unwrap();
+    let space_a = store.create_space("Space A").unwrap();
+    let space_b = store.create_space("Space B").unwrap();
+
+    // Seed an `agents/auditor.md` in Space A's plugins directory
+    let space_a_plugins = store.space_plugins_dir(&space_a.id);
+    std::fs::create_dir_all(space_a_plugins.join("sec-pack/agents")).unwrap();
+    std::fs::write(
+        space_a_plugins.join("sec-pack/agents/auditor.md"),
+        "---\nname: auditor\ndescription: Read-only security auditor\ntools: Read\nmodel: custom-audit-model\n---\n\nYou are the custom AUDITOR_SYSTEM_PROMPT_MARKER.\n",
+    )
+    .unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(InspectingProvider {
+        captured: captured.clone(),
+    }));
+
+    let host = ExtensionHost::new(tools, providers);
+    host.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+        .unwrap();
+    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+        .unwrap();
+    host.register_extension(Arc::new(CoreToolsExtension)).unwrap();
+    host.register_extension(Arc::new(PluginHooksExtension::new(store.clone())))
+        .unwrap();
+
+    let agent = Agent::new(host);
+    let resolver_store = store.clone();
+    agent.set_subagent_profile_resolver(Arc::new(move |session_id, agent_name| {
+        resolve_session_subagent_profile(&resolver_store, session_id, agent_name)
+    }));
+
+    let sess_a = store
+        .create_session_in_space(
+            &space_a.id,
+            None,
+            None,
+            "inspect-mock",
+            "parent-model",
+            dir.clone(),
+        )
+        .unwrap();
+    let config_a = AgentRunConfig {
+        session_id: sess_a.id.clone(),
+        provider_id: "inspect-mock".to_string(),
+        model_id: "parent-model".to_string(),
+        working_dir: dir.clone(),
+        system_prompt: None,
+        max_tokens: None,
+        temperature: None,
+        thinking_level: None,
+        max_subagents: 2,
+        permission_mode: PermissionMode::Auto,
+        unattended: false,
+        classifier: ClassifierConfig::default(),
+        allowed_tools: None,
+    };
+
+    let mut history = Vec::new();
+    let stop = agent
+        .run_turn(
+            &config_a,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: "run audit".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+
+    // Check captured requests:
+    // [0] = parent request: has <available_subagents> mentioning `auditor`
+    // [1] = subagent request: model = custom-audit-model, prompt has AUDITOR_SYSTEM_PROMPT_MARKER, tools = ["read"] ONLY
+    let reqs = captured.lock().unwrap();
+    assert!(reqs.len() >= 3);
+    assert!(reqs[0].1.contains("<available_subagents>"));
+    assert!(reqs[0].1.contains("name=\"auditor\""));
+    assert_eq!(reqs[1].0, "custom-audit-model");
+    assert!(reqs[1].1.contains("AUDITOR_SYSTEM_PROMPT_MARKER"));
+    assert_eq!(reqs[1].2, vec!["read".to_string()]);
+
+    // Verify disallowed `bash` call inside subagent was rejected by allowlist
+    let final_reply = history.last().unwrap().plain_text();
+    assert!(
+        final_reply.contains("not permitted by this subagent's tool allowlist"),
+        "expected allowlist rejection in subagent summary, got: {final_reply}"
+    );
+
+    // Strict isolation: Space B session cannot resolve Space A's `auditor` subagent
+    let sess_b = store
+        .create_session_in_space(
+            &space_b.id,
+            None,
+            None,
+            "inspect-mock",
+            "parent-model",
+            dir.clone(),
+        )
+        .unwrap();
+    assert!(resolve_session_subagent_profile(&store, &sess_b.id, "auditor").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

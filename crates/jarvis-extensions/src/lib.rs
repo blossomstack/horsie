@@ -2,6 +2,7 @@ pub mod background_jobs;
 pub mod computer_control;
 pub mod core_tools;
 pub mod metrics_store;
+pub mod plugins;
 pub mod project_context;
 pub mod scheduler;
 pub mod session_store;
@@ -24,6 +25,17 @@ pub use core_tools::CoreToolsExtension;
 pub use metrics_store::{
     BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
     backfill_metrics_from_session_store,
+};
+pub use plugins::{
+    DEFAULT_HOOK_TIMEOUT_SECS, DIRECT_PLUGIN_ID, DiscoveredHook, DiscoveredPlugin,
+    DiscoveredSubagent, HookCommandDef, HookEventKind, HookExecutionOutcome, HookMatcherEntry,
+    HooksConfig, MAX_HOOK_TIMEOUT_SECS, PLUGIN_STATE_FILENAME, PluginAuthor, PluginHooksExtension,
+    PluginManifest, PluginState, SubagentFrontmatter, build_available_subagents_prompt,
+    discover_bot_session_subagents, discover_coding_session_subagents,
+    discover_hooks_in_plugins_dir, discover_plugins, discover_subagents_in_plugins_dir,
+    execute_command_hook, hook_matcher_matches, install_plugin_from_source, load_plugin_manifest,
+    load_plugin_state, parse_hooks_json, parse_subagent_markdown,
+    resolve_session_subagent_profile, save_plugin_state, set_plugin_enabled,
 };
 pub use project_context::{
     ProjectContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,

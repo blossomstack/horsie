@@ -11,7 +11,8 @@ use crate::provider::{ModelRequest, ModelStreamEvent};
 use crate::question::QuestionBroker;
 use crate::subagent::{
     DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT, SUBAGENT_TOOL_NAME,
-    SubagentExecutor, SubagentOutcome, SubagentRequest, SubagentTracker,
+    SubagentExecutor, SubagentOutcome, SubagentProfile, SubagentProfileResolver, SubagentRequest,
+    SubagentTracker,
 };
 use crate::tool::{ToolContext, ToolRisk};
 use crate::types::{
@@ -53,6 +54,9 @@ pub struct AgentRunConfig {
     /// True for unattended/scheduled runs where interactive approval prompts cannot be shown.
     pub unattended: bool,
     pub classifier: ClassifierConfig,
+    /// Optional case-insensitive tool allowlist (used by custom subagent profiles).
+    /// Restricts available tools strictly within whatever hooks already permit.
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 pub type SpacePolicyResolver = Arc<dyn Fn(&str) -> Option<SpacePolicyContext> + Send + Sync>;
@@ -66,6 +70,7 @@ pub struct Agent {
     events: broadcast::Sender<AgentEvent>,
     policy_allow_cache: Arc<Mutex<HashMap<SessionId, HashSet<String>>>>,
     space_policy_resolver: Arc<RwLock<Option<SpacePolicyResolver>>>,
+    subagent_profile_resolver: Arc<RwLock<Option<SubagentProfileResolver>>>,
     max_steps: usize,
 }
 
@@ -80,6 +85,7 @@ impl Agent {
             events,
             policy_allow_cache: Arc::new(Mutex::new(HashMap::new())),
             space_policy_resolver: Arc::new(RwLock::new(None)),
+            subagent_profile_resolver: Arc::new(RwLock::new(None)),
             max_steps: 100,
         })
     }
@@ -91,6 +97,29 @@ impl Agent {
             .write()
             .expect("space policy resolver poisoned");
         *guard = Some(resolver);
+    }
+
+    /// Registers a dynamic resolver that looks up named custom subagent profiles
+    /// (`agents/*.md`) for a parent session ID.
+    pub fn set_subagent_profile_resolver(&self, resolver: SubagentProfileResolver) {
+        let mut guard = self
+            .subagent_profile_resolver
+            .write()
+            .expect("subagent profile resolver poisoned");
+        *guard = Some(resolver);
+    }
+
+    fn resolve_subagent_profile(
+        &self,
+        parent_session_id: &str,
+        agent_name: &str,
+    ) -> Option<SubagentProfile> {
+        let resolver = self
+            .subagent_profile_resolver
+            .read()
+            .expect("subagent profile resolver poisoned")
+            .clone()?;
+        resolver(parent_session_id, agent_name)
     }
 
     fn resolve_space_policy(&self, session_id: &str) -> Option<SpacePolicyContext> {
@@ -237,6 +266,9 @@ impl Agent {
                 tools.retain(|t| t.name != SUBAGENT_TOOL_NAME && t.name != "ask_user");
             } else if config.max_subagents == 0 {
                 tools.retain(|t| t.name != SUBAGENT_TOOL_NAME);
+            }
+            if let Some(ref allowlist) = config.allowed_tools {
+                tools.retain(|t| tool_matches_allowlist(&t.name, allowlist));
             }
 
             let mut request = ModelRequest {
@@ -458,6 +490,17 @@ impl Agent {
                         &call.id,
                         &call.name,
                         format!("Tool '{}' is not available inside a subagent.", call.name),
+                    )
+                } else if let Some(ref allowlist) = config.allowed_tools
+                    && !tool_matches_allowlist(&call.name, allowlist)
+                {
+                    ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!(
+                            "Tool '{}' is not permitted by this subagent's tool allowlist.",
+                            call.name
+                        ),
                     )
                 } else if let Some(reason) = blocked_reason {
                     ToolResult::error(&call.id, &call.name, format!("Blocked by hook: {reason}"))
@@ -834,6 +877,25 @@ impl Agent {
         req: SubagentRequest,
         cancel: CancellationToken,
     ) -> Result<SubagentOutcome> {
+        // Resolve optional named custom subagent profile (`agents/*.md`) before acquiring a slot.
+        let resolved_profile = if let Some(ref agent_name) = req.agent {
+            let trimmed = agent_name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let profile = self
+                    .resolve_subagent_profile(&parent_config.session_id, trimmed)
+                    .ok_or_else(|| {
+                        AgentError::Other(format!(
+                            "Unknown subagent profile '{trimmed}'. Check `<available_subagents>` for available profiles."
+                        ))
+                    })?;
+                Some(profile)
+            }
+        } else {
+            None
+        };
+
         let limit = parent_config.max_subagents;
         let used = self
             .subagents
@@ -846,13 +908,36 @@ impl Agent {
             .unwrap_or_else(|| parent_config.provider_id.clone());
         let model_id = req
             .model_id
+            .or_else(|| {
+                resolved_profile
+                    .as_ref()
+                    .and_then(|p| p.model_id.clone())
+            })
             .unwrap_or_else(|| parent_config.model_id.clone());
         let working_dir = req
             .working_dir
             .unwrap_or_else(|| parent_config.working_dir.clone());
-        let system_prompt = req
-            .system_prompt
-            .unwrap_or_else(|| DEFAULT_SUBAGENT_SYSTEM_PROMPT.to_string());
+        let system_prompt = match (resolved_profile.as_ref(), req.system_prompt) {
+            (Some(profile), Some(extra)) if !extra.trim().is_empty() => {
+                if profile.system_prompt.trim().is_empty() {
+                    extra
+                } else {
+                    format!("{}\n\n{}", profile.system_prompt.trim(), extra.trim())
+                }
+            }
+            (Some(profile), _) => {
+                if profile.system_prompt.trim().is_empty() {
+                    DEFAULT_SUBAGENT_SYSTEM_PROMPT.to_string()
+                } else {
+                    profile.system_prompt.clone()
+                }
+            }
+            (None, Some(custom)) => custom,
+            (None, None) => DEFAULT_SUBAGENT_SYSTEM_PROMPT.to_string(),
+        };
+        let allowed_tools = req
+            .allowed_tools
+            .or_else(|| resolved_profile.and_then(|p| p.allowed_tools));
         let max_steps = req
             .max_steps
             .unwrap_or(DEFAULT_SUBAGENT_MAX_STEPS)
@@ -917,6 +1002,7 @@ impl Agent {
             permission_mode: parent_config.permission_mode,
             unattended: parent_config.unattended,
             classifier: parent_config.classifier.clone(),
+            allowed_tools,
         };
 
         let mut history = Vec::new();
@@ -988,6 +1074,12 @@ impl Agent {
             }
         }
     }
+}
+
+fn tool_matches_allowlist(tool_name: &str, allowlist: &[String]) -> bool {
+    allowlist
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(tool_name))
 }
 
 struct SessionSubagentExecutor {
@@ -1177,6 +1269,7 @@ mod tests {
                 model_id: Some("fast-m".to_string()),
                 timeout_secs: 5,
             },
+            allowed_tools: None,
         };
 
         let mut history = Vec::new();
@@ -1258,6 +1351,7 @@ mod tests {
                 model_id: Some("fast-m".to_string()),
                 timeout_secs: 5,
             },
+            allowed_tools: None,
         };
 
         let mut history = Vec::new();
@@ -1357,6 +1451,7 @@ mod tests {
             permission_mode: PermissionMode::Ask,
             unattended: false,
             classifier: ClassifierConfig::default(),
+            allowed_tools: None,
         };
 
         let m1 = Message::user_text("[Scheduled wake-up: Daily Check (s1)]\nCheck status");

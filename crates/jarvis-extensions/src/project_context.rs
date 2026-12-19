@@ -1,3 +1,7 @@
+use crate::plugins::{
+    build_available_subagents_prompt, discover_bot_session_subagents,
+    discover_coding_session_subagents,
+};
 use crate::skills::{
     build_available_skills_prompt, discover_bot_session_skills, discover_coding_session_skills,
 };
@@ -279,13 +283,18 @@ impl Hook for ProjectContextHook {
             prompt.push_str("\n\n");
             prompt.push_str(&bot_memory_section);
 
-            // Inject bot-scoped Agent Skills ONLY (strictly isolated from space plugins
-            // and repo `.agents/skills/`).
+            // Inject bot-scoped Agent Skills & custom subagents ONLY (strictly isolated
+            // from space plugins and repo `.agents/skills/`).
             let bot_plugins_dir = self.store.bot_plugins_dir(&bot.id);
             let bot_skills = discover_bot_session_skills(&bot_plugins_dir);
             if let Some(skills_section) = build_available_skills_prompt(&bot_skills) {
                 prompt.push_str("\n\n");
                 prompt.push_str(&skills_section);
+            }
+            let bot_subagents = discover_bot_session_subagents(&bot_plugins_dir);
+            if let Some(subagents_section) = build_available_subagents_prompt(&bot_subagents) {
+                prompt.push_str("\n\n");
+                prompt.push_str(&subagents_section);
             }
         }
 
@@ -321,11 +330,15 @@ impl Hook for ProjectContextHook {
             }
         }
 
+        let is_subagent_session = session_meta
+            .as_ref()
+            .is_some_and(|m| m.parent_session_id.is_some());
         let working_dir = session_meta
             .map(|m| m.working_dir)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        // Inject coding-session Agent Skills (space plugins + repo `.agents/skills/`).
+        // Inject coding-session Agent Skills (space plugins + repo `.agents/skills/`)
+        // and custom subagents (space plugins only; omitted inside subagents themselves).
         if !is_bot_session {
             let skills =
                 discover_coding_session_skills(space_plugins_dir.as_deref(), &working_dir);
@@ -334,6 +347,15 @@ impl Hook for ProjectContextHook {
                     prompt.push_str("\n\n");
                 }
                 prompt.push_str(&skills_section);
+            }
+            if !is_subagent_session {
+                let subagents = discover_coding_session_subagents(space_plugins_dir.as_deref());
+                if let Some(subagents_section) = build_available_subagents_prompt(&subagents) {
+                    if !prompt.is_empty() {
+                        prompt.push_str("\n\n");
+                    }
+                    prompt.push_str(&subagents_section);
+                }
             }
         }
 

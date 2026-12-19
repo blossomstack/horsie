@@ -15,14 +15,29 @@ You are a focused Jarvis subagent. \
 Complete the delegated task accurately using the available tools, \
 and return a concise, actionable summary of your findings or changes for the parent agent.";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentProfile {
+    pub name: String,
+    pub description: String,
+    pub system_prompt: String,
+    pub allowed_tools: Option<Vec<String>>,
+    pub model_id: Option<String>,
+}
+
+/// Resolves a named custom subagent profile (`agent_name`) for a parent `session_id`.
+pub type SubagentProfileResolver =
+    Arc<dyn Fn(&str, &str) -> Option<SubagentProfile> + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct SubagentRequest {
     pub task: String,
+    pub agent: Option<String>,
     pub system_prompt: Option<String>,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub working_dir: Option<PathBuf>,
     pub max_steps: Option<usize>,
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
