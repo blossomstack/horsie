@@ -139,7 +139,30 @@ impl Agent {
         user_content: Vec<ContentBlock>,
         cancel: CancellationToken,
     ) -> Result<StopReason> {
-        self.run_turn_internal(config, history, user_content, cancel, false, None)
+        self.run_turn_internal(
+            config,
+            history,
+            vec![Message::new(Role::User, user_content)],
+            cancel,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// Runs a full pi-style agent turn with one or more pre-constructed user messages.
+    ///
+    /// Each message is appended individually to `history` (persisted and emitted via
+    /// `AgentEvent::MessageAdded` as its own `Role::User` message), and all of them
+    /// are sent together in a single agent turn.
+    pub async fn run_turn_with_messages(
+        &self,
+        config: &AgentRunConfig,
+        history: &mut Vec<Message>,
+        user_messages: Vec<Message>,
+        cancel: CancellationToken,
+    ) -> Result<StopReason> {
+        self.run_turn_internal(config, history, user_messages, cancel, false, None)
             .await
     }
 
@@ -147,7 +170,7 @@ impl Agent {
         &self,
         config: &AgentRunConfig,
         history: &mut Vec<Message>,
-        user_content: Vec<ContentBlock>,
+        user_messages: Vec<Message>,
         cancel: CancellationToken,
         is_subagent: bool,
         max_steps_override: Option<usize>,
@@ -161,9 +184,11 @@ impl Agent {
         })
         .await;
 
-        let user_msg = Message::new(Role::User, user_content);
-        self.append_message(&config.session_id, history, user_msg)
-            .await?;
+        for mut user_msg in user_messages {
+            user_msg.role = Role::User;
+            self.append_message(&config.session_id, history, user_msg)
+                .await?;
+        }
 
         let provider = match self.extensions.providers.get(&config.provider_id) {
             Ok(p) => p,
@@ -899,7 +924,7 @@ impl Agent {
             .run_turn_internal(
                 &sub_config,
                 &mut history,
-                vec![ContentBlock::Text { text: req.task }],
+                vec![Message::user_text(req.task)],
                 cancel,
                 true,
                 Some(max_steps),
@@ -1252,5 +1277,131 @@ mod tests {
         assert_eq!(saw_circuit_breaker.load(Ordering::SeqCst), 1);
         // Only the 3rd call (approved by user via circuit breaker) executed.
         assert_eq!(execs.load(Ordering::SeqCst), 1);
+    }
+
+    struct RecordingProvider {
+        id: String,
+        seen_requests: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for RecordingProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            "Recording"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![]
+        }
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ModelEventStream> {
+            self.seen_requests
+                .lock()
+                .expect("mutex poisoned")
+                .push(request.messages);
+            let events = vec![
+                Ok(ModelStreamEvent::TextDelta("Got all three!".to_string())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn run_turn_with_messages_persists_separate_user_messages_in_single_turn() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(RecordingProvider {
+            id: "rec".to_string(),
+            seen_requests: seen.clone(),
+        }));
+
+        let host = ExtensionHost::new(ToolRegistry::new(), providers);
+        let agent = Agent::new(host);
+
+        let mut rx = agent.subscribe();
+        let added_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let added_ids_clone = added_ids.clone();
+        let event_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::MessageAdded { message, .. } if message.role == Role::User => {
+                        added_ids_clone
+                            .lock()
+                            .expect("mutex poisoned")
+                            .push(message.id);
+                    }
+                    AgentEvent::TurnEnd { .. } => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let cfg = AgentRunConfig {
+            session_id: "sess-multi".to_string(),
+            provider_id: "rec".to_string(),
+            model_id: "m1".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Ask,
+            unattended: false,
+            classifier: ClassifierConfig::default(),
+        };
+
+        let m1 = Message::user_text("[Scheduled wake-up: Daily Check (s1)]\nCheck status");
+        let m2 = Message::user_text("Hey, also check the build");
+        let m3 = Message::user_text("[Bot Inbox Digest: 1 new notification]\nCI failed");
+        let expected_ids = vec![m1.id.clone(), m2.id.clone(), m3.id.clone()];
+
+        let mut history = Vec::new();
+        let stop = agent
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![m1, m2, m3],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let _ = event_task.await;
+        assert_eq!(stop, StopReason::EndTurn);
+
+        // History contains 3 separate Role::User messages followed by 1 Role::Assistant message.
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(history[1].role, Role::User);
+        assert_eq!(history[2].role, Role::User);
+        assert_eq!(history[3].role, Role::Assistant);
+        assert_eq!(
+            vec![
+                history[0].id.clone(),
+                history[1].id.clone(),
+                history[2].id.clone(),
+            ],
+            expected_ids
+        );
+
+        // Separate MessageAdded events were emitted for each queued message.
+        assert_eq!(*added_ids.lock().expect("mutex poisoned"), expected_ids);
+
+        // Provider was invoked exactly once with all 3 user messages in that single turn.
+        let requests = seen.lock().expect("mutex poisoned");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].len(), 3);
+        assert_eq!(requests[0][0].plain_text(), "[Scheduled wake-up: Daily Check (s1)]\nCheck status");
+        assert_eq!(requests[0][1].plain_text(), "Hey, also check the build");
+        assert_eq!(requests[0][2].plain_text(), "[Bot Inbox Digest: 1 new notification]\nCI failed");
     }
 }

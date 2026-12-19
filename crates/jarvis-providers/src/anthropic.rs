@@ -395,7 +395,9 @@ fn encode_anthropic_messages(messages: &[Message]) -> Vec<Value> {
                         _ => {}
                     }
                 }
-                push_or_merge(&mut out, "user", blocks);
+                if !blocks.is_empty() {
+                    push_or_merge(&mut out, "user", blocks);
+                }
             }
             Role::Assistant => {
                 let mut blocks = Vec::new();
@@ -563,5 +565,61 @@ mod tests {
             json!({ "type": "ephemeral" })
         );
         assert!(msgs[1]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn coalesces_consecutive_user_messages_with_text_and_attachments() {
+        let messages = vec![
+            Message::user_text("[Scheduled wake-up: Check (s1)]\nRun checks"),
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::Text {
+                        text: "Also look at this screenshot and log".to_string(),
+                    },
+                    ContentBlock::Image(jarvis_core::ImageAttachment {
+                        id: "img1".to_string(),
+                        media_type: "image/png".to_string(),
+                        data_base64: "AAAA".to_string(),
+                        filename: Some("shot.png".to_string()),
+                        source_path: None,
+                    }),
+                    ContentBlock::File(jarvis_core::FileAttachment {
+                        id: "f1".to_string(),
+                        filename: "app.log".to_string(),
+                        media_type: "text/plain".to_string(),
+                        size_bytes: 5,
+                        text_content: Some("error".to_string()),
+                        data_base64: None,
+                        source_path: None,
+                    }),
+                ],
+            ),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "On it.".to_string(),
+            }]),
+            Message::user_text("Thanks"),
+        ];
+
+        let encoded = encode_anthropic_messages(&messages);
+        assert_eq!(encoded.len(), 3);
+        assert_eq!(encoded[0]["role"], "user");
+        assert_eq!(encoded[1]["role"], "assistant");
+        assert_eq!(encoded[2]["role"], "user");
+
+        let blocks = encoded[0]["content"].as_array().expect("content array");
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "[Scheduled wake-up: Check (s1)]\nRun checks");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "Also look at this screenshot and log");
+        assert_eq!(blocks[2]["type"], "image");
+        assert_eq!(blocks[2]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[2]["source"]["data"], "AAAA");
+        assert_eq!(blocks[3]["type"], "text");
+        assert!(blocks[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<attachment name=\"app.log\">"));
     }
 }

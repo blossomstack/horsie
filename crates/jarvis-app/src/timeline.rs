@@ -1518,4 +1518,89 @@ mod tests {
             other => panic!("expected live AssistantText, got {other:?}"),
         }
     }
+
+    #[test]
+    fn consecutive_user_messages_render_as_separate_timeline_items() {
+        let wakeup = Message::user_text(
+            "[Scheduled wake-up: Backlog Watcher (550e8400-e29b-41d4-a716-446655440000)]\nReview open issues.",
+        );
+        let user_msg = Message::user_text("Can you also check issue #30?");
+        let inbox = Message::user_text(
+            "[Bot Inbox Digest: 1 new notification]\nSession finished successfully.",
+        );
+        let assistant = Message::assistant(vec![ContentBlock::Text {
+            text: "Sure, checking all three now.".to_string(),
+        }]);
+
+        let wakeup_id = wakeup.id.clone();
+        let user_id = user_msg.id.clone();
+        let inbox_id = inbox.id.clone();
+
+        let items = build_timeline(
+            &[wakeup, user_msg, inbox, assistant],
+            "",
+            "",
+            None,
+            None,
+            &[],
+            &[],
+        );
+
+        assert_eq!(items.len(), 4);
+
+        // 1. Scheduled wake-up card
+        match &items[0] {
+            TimelineItem::UserMessage {
+                message_id,
+                text,
+                pending,
+                ..
+            } => {
+                assert_eq!(message_id, &wakeup_id);
+                assert!(!pending);
+                let parsed =
+                    parse_event_notification(text).expect("wakeup should parse as event card");
+                assert_eq!(parsed.kind, EventNotificationKind::ScheduledWakeup);
+                assert_eq!(parsed.title, "⏰ Scheduled wake-up: Backlog Watcher");
+            }
+            other => panic!("expected scheduled wake-up UserMessage, got {other:?}"),
+        }
+
+        // 2. Normal user message bubble
+        match &items[1] {
+            TimelineItem::UserMessage {
+                message_id,
+                text,
+                pending,
+                ..
+            } => {
+                assert_eq!(message_id, &user_id);
+                assert!(!pending);
+                assert_eq!(text, "Can you also check issue #30?");
+                assert_eq!(parse_event_notification(text), None);
+            }
+            other => panic!("expected regular UserMessage, got {other:?}"),
+        }
+
+        // 3. Bot Inbox Digest card
+        match &items[2] {
+            TimelineItem::UserMessage {
+                message_id,
+                text,
+                pending,
+                ..
+            } => {
+                assert_eq!(message_id, &inbox_id);
+                assert!(!pending);
+                let parsed =
+                    parse_event_notification(text).expect("inbox digest should parse as event card");
+                assert_eq!(parsed.kind, EventNotificationKind::BotInboxDigest);
+                assert_eq!(parsed.title, "📬 Bot Inbox Digest: 1 new notification");
+            }
+            other => panic!("expected inbox digest UserMessage, got {other:?}"),
+        }
+
+        // 4. Single assistant response
+        assert!(matches!(items[3], TimelineItem::AssistantText { .. }));
+    }
 }

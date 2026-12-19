@@ -187,19 +187,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
         let cfg = self.config.read().expect("openai config lock poisoned").clone();
         let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
 
-        let mut messages = Vec::new();
-        if let Some(system) = &request.system_prompt {
-            if !system.trim().is_empty() {
-                messages.push(json!({
-                    "role": "system",
-                    "content": system,
-                }));
-            }
-        }
-
-        for msg in &request.messages {
-            messages.extend(encode_message(msg));
-        }
+        let messages = encode_openai_messages(request.system_prompt.as_deref(), &request.messages);
 
         let mut body = json!({
             "model": request.model,
@@ -384,114 +372,155 @@ impl ModelProvider for OpenAiCompatibleProvider {
     }
 }
 
-fn encode_message(msg: &Message) -> Vec<Value> {
-    match msg.role {
-        Role::System => vec![json!({
-            "role": "system",
-            "content": msg.plain_text(),
-        })],
-        Role::User => {
-            let mut parts = Vec::new();
-            for block in &msg.content {
-                match block {
-                    ContentBlock::Text { text } => {
-                        parts.push(json!({ "type": "text", "text": text }));
-                    }
-                    ContentBlock::Image(img) => {
-                        let data_uri = format!("data:{};base64,{}", img.media_type, img.data_base64);
-                        parts.push(json!({
-                            "type": "image_url",
-                            "image_url": { "url": data_uri }
-                        }));
-                    }
-                    ContentBlock::File(file) => {
-                        let body = file
-                            .text_content
-                            .clone()
-                            .unwrap_or_else(|| format!("[Binary file: {} ({} bytes)]", file.filename, file.size_bytes));
-                        parts.push(json!({
-                            "type": "text",
-                            "text": format!("<attachment name=\"{}\">\n{}\n</attachment>", file.filename, body)
-                        }));
-                    }
-                    _ => {}
-                }
-            }
-            if parts.len() == 1 && parts[0].get("type").and_then(|v| v.as_str()) == Some("text") {
-                vec![json!({
-                    "role": "user",
-                    "content": parts[0]["text"],
-                })]
-            } else {
-                vec![json!({
-                    "role": "user",
-                    "content": parts,
-                })]
-            }
+fn encode_openai_messages(system_prompt: Option<&str>, messages: &[Message]) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(system) = system_prompt {
+        if !system.trim().is_empty() {
+            out.push(json!({
+                "role": "system",
+                "content": system,
+            }));
         }
-        Role::Assistant => {
-            let mut text_parts = Vec::new();
-            let mut tool_calls = Vec::new();
-            for block in &msg.content {
-                match block {
-                    ContentBlock::Text { text } => text_parts.push(text.as_str()),
-                    ContentBlock::ToolCall(tc) => {
-                        tool_calls.push(json!({
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": tc.arguments.to_string(),
+    }
+
+    for msg in messages {
+        match msg.role {
+            Role::System => out.push(json!({
+                "role": "system",
+                "content": msg.plain_text(),
+            })),
+            Role::User => {
+                let mut parts = Vec::new();
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } => {
+                            if !text.is_empty() {
+                                parts.push(json!({ "type": "text", "text": text }));
                             }
-                        }));
-                    }
-                    _ => {}
-                }
-            }
-            let mut obj = json!({
-                "role": "assistant",
-                "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts.join("\n")) },
-            });
-            if !tool_calls.is_empty() {
-                obj["tool_calls"] = Value::Array(tool_calls);
-            }
-            vec![obj]
-        }
-        Role::Tool => {
-            let mut out = Vec::new();
-            let mut image_parts = Vec::new();
-            for block in &msg.content {
-                if let ContentBlock::ToolResult(res) = block {
-                    out.push(json!({
-                        "role": "tool",
-                        "tool_call_id": res.tool_call_id,
-                        "content": res.text_summary(),
-                    }));
-                    for item in &res.content {
-                        if let ContentBlock::Image(img) = item {
+                        }
+                        ContentBlock::Image(img) => {
                             let data_uri =
                                 format!("data:{};base64,{}", img.media_type, img.data_base64);
-                            image_parts.push(json!({
+                            parts.push(json!({
                                 "type": "image_url",
                                 "image_url": { "url": data_uri }
                             }));
                         }
+                        ContentBlock::File(file) => {
+                            let body = file.text_content.clone().unwrap_or_else(|| {
+                                format!(
+                                    "[Binary file: {} ({} bytes)]",
+                                    file.filename, file.size_bytes
+                                )
+                            });
+                            parts.push(json!({
+                                "type": "text",
+                                "text": format!("<attachment name=\"{}\">\n{}\n</attachment>", file.filename, body)
+                            }));
+                        }
+                        _ => {}
                     }
                 }
+                if !parts.is_empty() {
+                    push_or_merge_openai_user(&mut out, parts);
+                }
             }
-            if !image_parts.is_empty() {
-                let mut user_parts = vec![json!({
-                    "type": "text",
-                    "text": "Image attachment(s) returned by the preceding tool call:"
-                })];
-                user_parts.extend(image_parts);
-                out.push(json!({
-                    "role": "user",
-                    "content": user_parts,
-                }));
+            Role::Assistant => {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } => text_parts.push(text.as_str()),
+                        ContentBlock::ToolCall(tc) => {
+                            tool_calls.push(json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments.to_string(),
+                                }
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                let mut obj = json!({
+                    "role": "assistant",
+                    "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts.join("\n")) },
+                });
+                if !tool_calls.is_empty() {
+                    obj["tool_calls"] = Value::Array(tool_calls);
+                }
+                out.push(obj);
             }
-            out
+            Role::Tool => {
+                let mut image_parts = Vec::new();
+                for block in &msg.content {
+                    if let ContentBlock::ToolResult(res) = block {
+                        out.push(json!({
+                            "role": "tool",
+                            "tool_call_id": res.tool_call_id,
+                            "content": res.text_summary(),
+                        }));
+                        for item in &res.content {
+                            if let ContentBlock::Image(img) = item {
+                                let data_uri =
+                                    format!("data:{};base64,{}", img.media_type, img.data_base64);
+                                image_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": data_uri }
+                                }));
+                            }
+                        }
+                    }
+                }
+                if !image_parts.is_empty() {
+                    let mut user_parts = vec![json!({
+                        "type": "text",
+                        "text": "Image attachment(s) returned by the preceding tool call:"
+                    })];
+                    user_parts.extend(image_parts);
+                    push_or_merge_openai_user(&mut out, user_parts);
+                }
+            }
         }
+    }
+
+    out
+}
+
+fn push_or_merge_openai_user(out: &mut Vec<Value>, mut parts: Vec<Value>) {
+    if let Some(last) = out.last_mut() {
+        if last.get("role").and_then(|v| v.as_str()) == Some("user") {
+            if let Some(content) = last.get_mut("content") {
+                match content {
+                    Value::Array(arr) => {
+                        arr.append(&mut parts);
+                        return;
+                    }
+                    Value::String(existing) => {
+                        let mut merged = Vec::with_capacity(1 + parts.len());
+                        merged.push(json!({ "type": "text", "text": existing.clone() }));
+                        merged.append(&mut parts);
+                        *content = Value::Array(merged);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if parts.len() == 1 && parts[0].get("type").and_then(|v| v.as_str()) == Some("text") {
+        out.push(json!({
+            "role": "user",
+            "content": parts[0]["text"],
+        }));
+    } else {
+        out.push(json!({
+            "role": "user",
+            "content": parts,
+        }));
     }
 }
 
@@ -616,5 +645,71 @@ mod tests {
     fn extracts_json_error_message() {
         let err = r#"{"error":{"message":"Invalid API key provided","type":"invalid_request_error"}}"#;
         assert_eq!(extract_error_detail(err), "Invalid API key provided");
+    }
+
+    #[test]
+    fn single_plain_text_user_message_uses_string_content() {
+        let messages = vec![Message::user_text("Hello world")];
+        let encoded = encode_openai_messages(Some("Be helpful."), &messages);
+        assert_eq!(encoded.len(), 2);
+        assert_eq!(encoded[0]["role"], "system");
+        assert_eq!(encoded[1]["role"], "user");
+        assert_eq!(encoded[1]["content"], json!("Hello world"));
+    }
+
+    #[test]
+    fn coalesces_consecutive_user_messages_preserving_attachments() {
+        let messages = vec![
+            Message::user_text("[Scheduled wake-up: Check (s1)]\nRun checks"),
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::Text {
+                        text: "Also look at this screenshot and log".to_string(),
+                    },
+                    ContentBlock::Image(jarvis_core::ImageAttachment {
+                        id: "img1".to_string(),
+                        media_type: "image/png".to_string(),
+                        data_base64: "AAAA".to_string(),
+                        filename: Some("shot.png".to_string()),
+                        source_path: None,
+                    }),
+                    ContentBlock::File(jarvis_core::FileAttachment {
+                        id: "f1".to_string(),
+                        filename: "app.log".to_string(),
+                        media_type: "text/plain".to_string(),
+                        size_bytes: 5,
+                        text_content: Some("error".to_string()),
+                        data_base64: None,
+                        source_path: None,
+                    }),
+                ],
+            ),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "On it.".to_string(),
+            }]),
+            Message::user_text("Thanks"),
+        ];
+
+        let encoded = encode_openai_messages(None, &messages);
+        assert_eq!(encoded.len(), 3);
+        assert_eq!(encoded[0]["role"], "user");
+        assert_eq!(encoded[1]["role"], "assistant");
+        assert_eq!(encoded[2]["role"], "user");
+        assert_eq!(encoded[2]["content"], json!("Thanks"));
+
+        let parts = encoded[0]["content"].as_array().expect("content array");
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], json!({ "type": "text", "text": "[Scheduled wake-up: Check (s1)]\nRun checks" }));
+        assert_eq!(parts[1], json!({ "type": "text", "text": "Also look at this screenshot and log" }));
+        assert_eq!(
+            parts[2],
+            json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } })
+        );
+        assert_eq!(parts[3]["type"], "text");
+        assert!(parts[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<attachment name=\"app.log\">"));
     }
 }

@@ -111,34 +111,12 @@ fn brain_icon() -> Icon {
     Icon::default().path("icons/brain.svg")
 }
 
-/// Combines all queued pending user messages into a single turn's content blocks so
-/// the model reads them together rather than one at a time.
-fn combine_pending_messages(messages: Vec<Message>) -> Vec<ContentBlock> {
-    let mut texts: Vec<String> = Vec::new();
-    let mut attachments: Vec<ContentBlock> = Vec::new();
-
-    for msg in messages {
-        for block in msg.content {
-            match block {
-                ContentBlock::Text { text } => {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        texts.push(trimmed.to_string());
-                    }
-                }
-                other => attachments.push(other),
-            }
-        }
-    }
-
-    let mut combined = Vec::new();
-    if !texts.is_empty() {
-        combined.push(ContentBlock::Text {
-            text: texts.join("\n\n"),
-        });
-    }
-    combined.extend(attachments);
-    combined
+/// Returns true if a user message contains any non-empty text or attachment blocks.
+fn message_has_content(msg: &Message) -> bool {
+    msg.content.iter().any(|block| match block {
+        ContentBlock::Text { text } => !text.trim().is_empty(),
+        _ => true,
+    })
 }
 
 fn model_supports_thinking(provider_id: &str, model_id: &str) -> bool {
@@ -4955,16 +4933,33 @@ impl JarvisApp {
         content: Vec<ContentBlock>,
         cx: &mut Context<Self>,
     ) {
-        self.start_turn_for_session_inner(session_id, content, false, cx);
+        self.start_turn_for_session_inner(
+            session_id,
+            vec![Message::new(Role::User, content)],
+            false,
+            cx,
+        );
+    }
+
+    fn start_turn_for_session_messages(
+        &mut self,
+        session_id: &str,
+        user_messages: Vec<Message>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_turn_for_session_inner(session_id, user_messages, false, cx);
     }
 
     fn start_turn_for_session_inner(
         &mut self,
         session_id: &str,
-        content: Vec<ContentBlock>,
+        user_messages: Vec<Message>,
         unattended: bool,
         cx: &mut Context<Self>,
     ) {
+        if user_messages.is_empty() {
+            return;
+        }
         let Some(session) = self
             .store
             .get_session(session_id)
@@ -5044,7 +5039,9 @@ impl JarvisApp {
             }
         });
         self.runtime.spawn(async move {
-            let _ = agent.run_turn(&config, &mut history, content, cancel).await;
+            let _ = agent
+                .run_turn_with_messages(&config, &mut history, user_messages, cancel)
+                .await;
         });
 
         if self
@@ -5067,7 +5064,7 @@ impl JarvisApp {
                 return;
             }
         }
-        let pending = self
+        let mut pending = self
             .store
             .drain_pending_messages(session_id)
             .unwrap_or_default();
@@ -5079,9 +5076,9 @@ impl JarvisApp {
             .or_default()
             .pending_messages
             .clear();
-        let combined = combine_pending_messages(pending);
-        if !combined.is_empty() {
-            self.start_turn_for_session(session_id, combined, cx);
+        pending.retain(message_has_content);
+        if !pending.is_empty() {
+            self.start_turn_for_session_messages(session_id, pending, cx);
         }
     }
 
@@ -5120,7 +5117,12 @@ impl JarvisApp {
                 cx.notify();
             }
         } else {
-            self.start_turn_for_session_inner(&session.id, blocks, true, cx);
+            self.start_turn_for_session_inner(
+                &session.id,
+                vec![Message::new(Role::User, blocks)],
+                true,
+                cx,
+            );
         }
     }
 
@@ -5155,7 +5157,12 @@ impl JarvisApp {
                 cx.notify();
             }
         } else {
-            self.start_turn_for_session_inner(&session.id, blocks, true, cx);
+            self.start_turn_for_session_inner(
+                &session.id,
+                vec![Message::new(Role::User, blocks)],
+                true,
+                cx,
+            );
         }
     }
 
@@ -5392,13 +5399,9 @@ impl JarvisApp {
             if let Some(run) = self.session_runs.get_mut(&session.id) {
                 run.pending_messages.clear();
             }
-            let turn_content = if queued.is_empty() {
-                content
-            } else {
-                queued.push(Message::new(Role::User, content));
-                combine_pending_messages(queued)
-            };
-            self.start_turn_for_session(&session.id, turn_content, cx);
+            queued.retain(message_has_content);
+            queued.push(Message::new(Role::User, content));
+            self.start_turn_for_session_messages(&session.id, queued, cx);
             return;
         }
 
@@ -14554,44 +14557,28 @@ fn open_folder_in_os(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        combine_pending_messages, extract_session_finish_snippet_from_messages,
-        format_session_finish_body, markdown_to_plain_text, preview_one_line,
+        extract_session_finish_snippet_from_messages, format_session_finish_body,
+        markdown_to_plain_text, message_has_content, preview_one_line,
     };
     use jarvis_core::{ContentBlock, FileAttachment, Message, Role, ToolCall};
 
     #[test]
-    fn combine_pending_messages_merges_text_and_preserves_attachments() {
-        let m1 = Message::user_text("First instruction");
-        let mut m2 = Message::new(
+    fn message_has_content_checks_text_and_attachments() {
+        assert!(!message_has_content(&Message::new(Role::User, vec![])));
+        assert!(!message_has_content(&Message::user_text("   \n\t  ")));
+        assert!(message_has_content(&Message::user_text("Hello")));
+        assert!(message_has_content(&Message::new(
             Role::User,
-            vec![
-                ContentBlock::Text {
-                    text: "Second instruction".to_string(),
-                },
-                ContentBlock::File(FileAttachment {
-                    id: "f1".to_string(),
-                    filename: "notes.txt".to_string(),
-                    media_type: "text/plain".to_string(),
-                    size_bytes: 10,
-                    text_content: Some("hello".to_string()),
-                    data_base64: None,
-                    source_path: None,
-                }),
-            ],
-        );
-        m2.content.push(ContentBlock::Text {
-            text: "Third note".to_string(),
-        });
-
-        let combined = combine_pending_messages(vec![m1, m2]);
-        assert_eq!(combined.len(), 2);
-        match &combined[0] {
-            ContentBlock::Text { text } => {
-                assert_eq!(text, "First instruction\n\nSecond instruction\n\nThird note");
-            }
-            other => panic!("expected Text block, got {other:?}"),
-        }
-        assert!(matches!(&combined[1], ContentBlock::File(f) if f.filename == "notes.txt"));
+            vec![ContentBlock::File(FileAttachment {
+                id: "f1".to_string(),
+                filename: "notes.txt".to_string(),
+                media_type: "text/plain".to_string(),
+                size_bytes: 10,
+                text_content: Some("hello".to_string()),
+                data_base64: None,
+                source_path: None,
+            })],
+        )));
     }
 
     #[test]

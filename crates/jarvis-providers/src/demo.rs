@@ -56,39 +56,40 @@ impl ModelProvider for DemoProvider {
             .map(|m| m.role == Role::Tool)
             .unwrap_or(false);
 
-        let last_user_msg = request
-            .messages
+        // Collect the trailing run of consecutive user messages (if any) so batched
+        // queued user messages are all visible in a single turn.
+        let mut trailing_user_msgs = Vec::new();
+        for msg in request.messages.iter().rev() {
+            if msg.role == Role::User {
+                trailing_user_msgs.push(msg.clone());
+            } else if !trailing_user_msgs.is_empty() {
+                break;
+            }
+        }
+        trailing_user_msgs.reverse();
+
+        let prompt_lower = trailing_user_msgs
             .iter()
-            .rev()
-            .find(|m| m.role == Role::User)
-            .cloned();
-
-        let prompt_lower = last_user_msg
-            .as_ref()
             .map(|m| m.plain_text().to_lowercase())
-            .unwrap_or_default();
+            .collect::<Vec<_>>()
+            .join("\n");
 
-        let attachment_summary = last_user_msg
-            .as_ref()
-            .map(|m| {
-                let mut items = Vec::new();
-                for block in &m.content {
-                    match block {
-                        ContentBlock::Image(img) => items.push(format!(
-                            "image `{}` ({})",
-                            img.filename.as_deref().unwrap_or("unnamed"),
-                            img.media_type
-                        )),
-                        ContentBlock::File(f) => items.push(format!(
-                            "file `{}` ({} bytes)",
-                            f.filename, f.size_bytes
-                        )),
-                        _ => {}
-                    }
-                }
-                items
+        let attachment_summary: Vec<String> = trailing_user_msgs
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Image(img) => Some(format!(
+                    "image `{}` ({})",
+                    img.filename.as_deref().unwrap_or("unnamed"),
+                    img.media_type
+                )),
+                ContentBlock::File(f) => Some(format!(
+                    "file `{}` ({} bytes)",
+                    f.filename, f.size_bytes
+                )),
+                _ => None,
             })
-            .unwrap_or_default();
+            .collect();
 
         tokio::spawn(async move {
             let send = |ev: ModelStreamEvent| {

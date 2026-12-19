@@ -1333,6 +1333,58 @@ mod tests {
         assert!(uses_thinking_level_api("gemini-hydrogen"));
         assert!(!uses_thinking_level_api("claude-sonnet-4"));
     }
+
+    #[test]
+    fn coalesces_consecutive_user_messages_with_text_and_attachments() {
+        let messages = vec![
+            Message::user_text("[Scheduled wake-up: Check (s1)]\nRun checks"),
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::Text {
+                        text: "Also look at this screenshot and log".to_string(),
+                    },
+                    ContentBlock::Image(jarvis_core::ImageAttachment {
+                        id: "img1".to_string(),
+                        media_type: "image/png".to_string(),
+                        data_base64: "AAAA".to_string(),
+                        filename: Some("shot.png".to_string()),
+                        source_path: None,
+                    }),
+                    ContentBlock::File(jarvis_core::FileAttachment {
+                        id: "f1".to_string(),
+                        filename: "app.log".to_string(),
+                        media_type: "text/plain".to_string(),
+                        size_bytes: 5,
+                        text_content: Some("error".to_string()),
+                        data_base64: None,
+                        source_path: None,
+                    }),
+                ],
+            ),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "On it.".to_string(),
+            }]),
+            Message::user_text("Thanks"),
+        ];
+
+        let encoded = encode_vertex_contents(&messages);
+        assert_eq!(encoded.len(), 3);
+        assert_eq!(encoded[0]["role"], "user");
+        assert_eq!(encoded[1]["role"], "model");
+        assert_eq!(encoded[2]["role"], "user");
+
+        let parts = encoded[0]["parts"].as_array().expect("parts array");
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0]["text"], "[Scheduled wake-up: Check (s1)]\nRun checks");
+        assert_eq!(parts[1]["text"], "Also look at this screenshot and log");
+        assert_eq!(parts[2]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[2]["inlineData"]["data"], "AAAA");
+        assert!(parts[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<attachment name=\"app.log\">"));
+    }
 }
 
 fn uses_thinking_level_api(model_lower: &str) -> bool {
