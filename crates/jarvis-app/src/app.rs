@@ -634,6 +634,73 @@ enum SettingsTab {
     General,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BotSettingsTab {
+    #[default]
+    General,
+    Inbox,
+    Schedules,
+    InstructionsAndMemory,
+}
+
+impl BotSettingsTab {
+    fn index(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::Inbox => 1,
+            Self::Schedules => 2,
+            Self::InstructionsAndMemory => 3,
+        }
+    }
+
+    fn from_index(ix: usize) -> Self {
+        match ix {
+            0 => Self::General,
+            1 => Self::Inbox,
+            2 => Self::Schedules,
+            _ => Self::InstructionsAndMemory,
+        }
+    }
+}
+
+fn bot_settings_tab_label(
+    tab: BotSettingsTab,
+    inbox_unread_count: usize,
+    schedule_count: usize,
+) -> String {
+    match tab {
+        BotSettingsTab::General => "General".to_string(),
+        BotSettingsTab::Inbox => {
+            if inbox_unread_count > 0 {
+                format!("Inbox ({inbox_unread_count})")
+            } else {
+                "Inbox".to_string()
+            }
+        }
+        BotSettingsTab::Schedules => {
+            if schedule_count > 0 {
+                format!("Schedules ({schedule_count})")
+            } else {
+                "Schedules".to_string()
+            }
+        }
+        BotSettingsTab::InstructionsAndMemory => "Instructions & Memory".to_string(),
+    }
+}
+
+fn toggle_expanded_id(expanded: &mut HashSet<String>, id: &str) -> bool {
+    if expanded.remove(id) {
+        false
+    } else {
+        expanded.insert(id.to_string());
+        true
+    }
+}
+
+fn bot_agent_md_has_content(content: &str) -> bool {
+    !content.trim().is_empty()
+}
+
 #[derive(Debug, Clone)]
 enum PendingAttachment {
     Image(ImageAttachment),
@@ -988,11 +1055,16 @@ pub struct JarvisApp {
     active_bot: Option<BotMeta>,
     sessions_section_collapsed: bool,
     bot_settings_open: bool,
+    bot_settings_tab: BotSettingsTab,
     bot_edit_name_input: Entity<InputState>,
     bot_edit_icon: String,
     bot_edit_agent_md_input: Entity<TextareaState>,
+    bot_agent_md_content: String,
+    bot_agent_md_editing: bool,
+    bot_memory_files: Vec<String>,
     bot_settings_feedback: Option<String>,
     bot_schedules: Vec<ScheduledTask>,
+    bot_schedule_expanded_ids: HashSet<String>,
     bot_inbox_messages: Vec<InboxMessage>,
     bot_inbox_unread_count: usize,
     bot_inbox_settings: Option<BotInboxSettings>,
@@ -1296,8 +1368,8 @@ impl JarvisApp {
         let bot_edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
         let bot_edit_agent_md_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(6, 14)
-                .placeholder("Bot instructions (agent.md)")
+                .auto_grow(6, 18)
+                .placeholder("Write bot instructions in Markdown (agent.md)…")
         });
         let new_issue_title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Add a new issue title and press Enter…")
@@ -2155,11 +2227,16 @@ impl JarvisApp {
             active_bot,
             sessions_section_collapsed: false,
             bot_settings_open: false,
+            bot_settings_tab: BotSettingsTab::General,
             bot_edit_name_input,
             bot_edit_icon: "🤖".to_string(),
             bot_edit_agent_md_input,
+            bot_agent_md_content: String::new(),
+            bot_agent_md_editing: false,
+            bot_memory_files: Vec::new(),
             bot_settings_feedback: None,
             bot_schedules: Vec::new(),
+            bot_schedule_expanded_ids: HashSet::new(),
             bot_inbox_messages: Vec::new(),
             bot_inbox_unread_count: 0,
             bot_inbox_settings: None,
@@ -3269,7 +3346,7 @@ impl JarvisApp {
             .store
             .list_issues_in_space(&self.active_space_id)
             .unwrap_or_default();
-        self.bot_settings_open = false;
+        self.reset_bot_settings_state();
         self.bot_schedules.clear();
         self.clear_active_bot_inbox();
         self.selected_issue_id = None;
@@ -3574,7 +3651,7 @@ impl JarvisApp {
                 }
             }
             self.active_bot = None;
-            self.bot_settings_open = false;
+            self.reset_bot_settings_state();
             self.bot_schedules.clear();
             self.clear_active_bot_inbox();
             if self
@@ -3767,10 +3844,66 @@ impl JarvisApp {
         cx.notify();
     }
 
+    fn reset_bot_settings_state(&mut self) {
+        self.bot_settings_open = false;
+        self.bot_settings_tab = BotSettingsTab::General;
+        self.bot_agent_md_editing = false;
+        self.bot_schedule_expanded_ids.clear();
+        self.bot_settings_feedback = None;
+    }
+
+    fn refresh_active_bot_memory_files(&mut self) {
+        let Some(bot) = self.active_bot.as_ref() else {
+            self.bot_memory_files.clear();
+            return;
+        };
+        self.bot_memory_files = self
+            .store
+            .list_bot_memory_files(&bot.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+    }
+
+    fn toggle_bot_schedule_prompt_expanded(&mut self, schedule_id: String, cx: &mut Context<Self>) {
+        toggle_expanded_id(&mut self.bot_schedule_expanded_ids, &schedule_id);
+        cx.notify();
+    }
+
+    fn open_bot_settings(
+        &mut self,
+        tab: BotSettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.active_bot.clone() else {
+            return;
+        };
+        let agent_md = self.store.read_bot_agent_md(&bot);
+        self.bot_edit_name_input
+            .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
+        self.bot_edit_icon = bot.icon.clone();
+        self.bot_agent_md_content = agent_md.clone();
+        self.bot_edit_agent_md_input
+            .update(cx, |s, cx| s.set_value(agent_md, window, cx));
+        self.bot_agent_md_editing = false;
+        self.bot_schedule_expanded_ids.clear();
+        self.bot_settings_feedback = None;
+        self.bot_settings_tab = tab;
+        self.refresh_active_bot_schedules();
+        self.refresh_active_bot_inbox();
+        self.refresh_active_bot_memory_files();
+        self.bot_settings_open = true;
+        cx.notify();
+    }
+
     fn open_bot_settings_for_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.bot_settings_open {
-            self.toggle_bot_settings(window, cx);
+            self.open_bot_settings(BotSettingsTab::Inbox, window, cx);
         } else {
+            self.bot_settings_tab = BotSettingsTab::Inbox;
+            self.bot_settings_feedback = None;
             self.refresh_active_bot_inbox();
             cx.notify();
         }
@@ -3812,12 +3945,12 @@ impl JarvisApp {
         }
         self.active_bot = Some(bot);
         self.active_session = Some(sess);
-        self.bot_settings_open = false;
-        self.bot_settings_feedback = None;
+        self.reset_bot_settings_state();
         self.bot_inbox_show_acked = false;
         self.bot_inbox_expanded_ids.clear();
         self.refresh_active_bot_schedules();
         self.refresh_active_bot_inbox();
+        self.refresh_active_bot_memory_files();
         self.active_view = ActiveView::Bot;
         self.expanded_groups.clear();
         self.expanded_items.clear();
@@ -4040,25 +4173,11 @@ impl JarvisApp {
 
     fn toggle_bot_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.bot_settings_open {
-            self.bot_settings_open = false;
-            self.bot_settings_feedback = None;
+            self.reset_bot_settings_state();
             cx.notify();
             return;
         }
-        let Some(bot) = self.active_bot.clone() else {
-            return;
-        };
-        let agent_md = self.store.read_bot_agent_md(&bot);
-        self.bot_edit_name_input
-            .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
-        self.bot_edit_icon = bot.icon.clone();
-        self.bot_edit_agent_md_input
-            .update(cx, |s, cx| s.set_value(agent_md, window, cx));
-        self.bot_settings_feedback = None;
-        self.refresh_active_bot_schedules();
-        self.refresh_active_bot_inbox();
-        self.bot_settings_open = true;
-        cx.notify();
+        self.open_bot_settings(BotSettingsTab::General, window, cx);
     }
 
     fn save_bot_settings(&mut self, cx: &mut Context<Self>) {
@@ -4073,19 +4192,60 @@ impl JarvisApp {
             bot.name = new_name;
         }
         bot.icon = self.bot_edit_icon.clone();
-        let agent_md = self.bot_edit_agent_md_input.read(cx).value().to_string();
 
         if let Err(err) = self.store.update_bot(&bot) {
             self.bot_settings_feedback = Some(format!("Failed to save bot: {err}"));
             cx.notify();
             return;
         }
-        let _ = self.store.write_bot_agent_md(&bot, &agent_md);
         self.refresh_bots();
         if let Ok(Some(sess)) = self.store.get_session(&bot.session_id) {
             self.active_session = Some(sess);
         }
-        self.bot_settings_feedback = Some("Saved bot settings & agent.md.".to_string());
+        self.bot_settings_feedback = Some("Saved bot identity.".to_string());
+        cx.notify();
+    }
+
+    fn start_editing_bot_agent_md(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.active_bot.clone() else {
+            return;
+        };
+        let agent_md = self.store.read_bot_agent_md(&bot);
+        self.bot_agent_md_content = agent_md.clone();
+        self.bot_edit_agent_md_input.update(cx, |s, cx| {
+            s.set_value(agent_md, window, cx);
+            s.focus(window, cx);
+        });
+        self.bot_agent_md_editing = true;
+        self.bot_settings_feedback = None;
+        cx.notify();
+    }
+
+    fn save_bot_agent_md(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.active_bot.as_ref() else {
+            return;
+        };
+        let Ok(Some(bot)) = self.store.get_bot(&active.id) else {
+            return;
+        };
+        let agent_md = self.bot_edit_agent_md_input.read(cx).value().to_string();
+        if let Err(err) = self.store.write_bot_agent_md(&bot, &agent_md) {
+            self.bot_settings_feedback = Some(format!("Failed to save agent.md: {err}"));
+            cx.notify();
+            return;
+        }
+        self.bot_agent_md_content = agent_md;
+        self.bot_agent_md_editing = false;
+        self.bot_settings_feedback = Some("Saved agent.md.".to_string());
+        cx.notify();
+    }
+
+    fn cancel_editing_bot_agent_md(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let restored = self.bot_agent_md_content.clone();
+        self.bot_edit_agent_md_input
+            .update(cx, |s, cx| s.set_value(restored, window, cx));
+        self.bot_agent_md_editing = false;
+        self.bot_settings_feedback = None;
         cx.notify();
     }
 
@@ -10395,25 +10555,155 @@ impl JarvisApp {
         bot: &BotMeta,
         status_color: gpui::Hsla,
         status_text: &str,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let inbox_unread = self.bot_inbox_unread_count;
+        let schedule_count = self.bot_schedules.len();
+        let selected_tab_ix = self.bot_settings_tab.index();
+
+        let tab_content = match self.bot_settings_tab {
+            BotSettingsTab::General => {
+                self.render_bot_settings_general_tab(bot, status_color, status_text, cx)
+            }
+            BotSettingsTab::Inbox => self.render_bot_inbox_section(bot, cx),
+            BotSettingsTab::Schedules => self.render_bot_settings_schedules_tab(cx),
+            BotSettingsTab::InstructionsAndMemory => {
+                self.render_bot_settings_instructions_tab(bot, cx)
+            }
+        };
+
+        let theme = cx.theme();
+
+        div()
+            .id("bot-settings-panel")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // Horizontal tab bar
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        TabBar::new("bot-settings-tab-bar")
+                            .underline()
+                            .selected_index(selected_tab_ix)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                let next_tab = BotSettingsTab::from_index(*ix);
+                                if this.bot_settings_tab != next_tab {
+                                    this.bot_settings_tab = next_tab;
+                                    this.bot_settings_feedback = None;
+                                    match next_tab {
+                                        BotSettingsTab::Inbox => {
+                                            this.refresh_active_bot_inbox();
+                                        }
+                                        BotSettingsTab::Schedules => {
+                                            this.refresh_active_bot_schedules();
+                                        }
+                                        BotSettingsTab::InstructionsAndMemory => {
+                                            if !this.bot_agent_md_editing {
+                                                if let Some(active) = this.active_bot.as_ref() {
+                                                    this.bot_agent_md_content =
+                                                        this.store.read_bot_agent_md(active);
+                                                }
+                                            }
+                                            this.refresh_active_bot_memory_files();
+                                        }
+                                        BotSettingsTab::General => {}
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Tab::new().label(bot_settings_tab_label(
+                                BotSettingsTab::General,
+                                inbox_unread,
+                                schedule_count,
+                            )))
+                            .child(Tab::new().label(bot_settings_tab_label(
+                                BotSettingsTab::Inbox,
+                                inbox_unread,
+                                schedule_count,
+                            )))
+                            .child(Tab::new().label(bot_settings_tab_label(
+                                BotSettingsTab::Schedules,
+                                inbox_unread,
+                                schedule_count,
+                            )))
+                            .child(Tab::new().label(bot_settings_tab_label(
+                                BotSettingsTab::InstructionsAndMemory,
+                                inbox_unread,
+                                schedule_count,
+                            ))),
+                    ),
+            )
+            // Optional feedback banner
+            .when_some(self.bot_settings_feedback.clone(), |el, fb| {
+                let is_err = fb.starts_with("Failed");
+                let accent = if is_err {
+                    gpui::Hsla::from(rgb(0xf85149))
+                } else {
+                    gpui::Hsla::from(rgb(0x3fb950))
+                };
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .mx_5()
+                        .mt_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(accent)
+                        .text_xs()
+                        .text_color(accent)
+                        .child(fb),
+                )
+            })
+            // Per-tab scrollable content
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "bot-settings-tab-scroll-{selected_tab_ix}"
+                    )))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .max_w(px(760.0))
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap_5()
+                            .child(tab_content),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_bot_settings_general_tab(
+        &self,
+        bot: &BotMeta,
+        status_color: gpui::Hsla,
+        status_text: &str,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let bid_pause = bot.id.clone();
         let bid_compact = bot.id.clone();
         let icon_choices = ["🤖", "🔍", "🛠️", "📝", "⚡", "🧠", "🚀", "🛡️"];
-
-        let bot_memory_dir = self.store.bot_memory_dir(&bot.id);
-        let bot_memory_dir_display = bot_memory_dir.display().to_string();
-        let bot_memory_dir_open = bot_memory_dir.clone();
-        let bot_id_for_mem = bot.id.clone();
-        let bot_name_for_mem = bot.name.clone();
-
-        let schedule_count = self.bot_schedules.len();
-        let schedules_heading = if schedule_count > 0 {
-            format!("Schedules ({schedule_count})")
-        } else {
-            "Schedules".to_string()
-        };
 
         let pause_btn = {
             let btn = Button::new("bot-pause-btn")
@@ -10430,258 +10720,476 @@ impl JarvisApp {
         };
 
         div()
-            .id("bot-settings-panel")
-            .flex_1()
             .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_5()
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_5()
+            // Actions / Lifecycle section
             .child(
                 div()
-                    .max_w(px(760.0))
-                    .w_full()
                     .min_w_0()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_5()
-                    // Actions / Lifecycle section
+                    .gap_1p5()
                     .child(
                         div()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Actions / Lifecycle"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(theme.secondary)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2p5()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(status_color)
-                                                            .child(format!("Status: {status_text}")),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(if bot.paused {
-                                                                "Paused bots ignore inbox wake-ups and suspend scheduled tasks until resumed."
-                                                            } else {
-                                                                "Pause to suspend background runs, inbox wake-ups, and schedules, or compact older context now."
-                                                            }),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .child(pause_btn)
-                                            .child(
-                                                Button::new("bot-compact-btn")
-                                                    .outline()
-                                                    .small()
-                                                    .label("Compact")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.compact_bot_now(
-                                                            bid_compact.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                            ),
-                                    ),
-                            ),
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Actions / Lifecycle"),
                     )
-                    // Inbox Queue & Notification Settings section
-                    .child(self.render_bot_inbox_section(bot, cx))
-                    // Schedules section
                     .child(
                         div()
                             .min_w_0()
-                            .flex_shrink_0()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
                             .flex()
                             .flex_col()
-                            .gap_1p5()
+                            .gap_2p5()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(status_color)
+                                                    .child(format!("Status: {status_text}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if bot.paused {
+                                                        "Paused bots ignore inbox wake-ups and suspend scheduled tasks until resumed."
+                                                    } else {
+                                                        "Pause to suspend background runs, inbox wake-ups, and schedules, or compact older context now."
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(pause_btn)
+                                    .child(
+                                        Button::new("bot-compact-btn")
+                                            .outline()
+                                            .small()
+                                            .label("Compact")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.compact_bot_now(bid_compact.clone(), cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            // Bot Identity (Name & Icon) section
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Bot Identity"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .child("Name"),
+                                    )
+                                    .child(Input::new(&self.bot_edit_name_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .child("Icon"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(icon_choices.iter().map(|ic| {
+                                                let ic_str = (*ic).to_string();
+                                                let is_sel = self.bot_edit_icon == ic_str;
+                                                let ic_click = ic_str.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "edit-bot-icon-{ic_str}"
+                                                    )))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .bg(if is_sel {
+                                                        theme.background
+                                                    } else {
+                                                        theme.secondary
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.border
+                                                    })
+                                                    .text_sm()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.bot_edit_icon = ic_click.clone();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(ic_str)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(
+                                        Button::new("save-bot-settings-btn")
+                                            .primary()
+                                            .small()
+                                            .label("Save Changes")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_bot_settings(cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_bot_settings_schedules_tab(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let schedule_count = self.bot_schedules.len();
+        let schedules_heading = if schedule_count > 0 {
+            format!("Scheduled Tasks ({schedule_count})")
+        } else {
+            "Scheduled Tasks".to_string()
+        };
+
+        div()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(schedules_heading),
+                    )
+                    .child(
+                        Button::new("refresh-bot-schedules-btn")
+                            .ghost()
+                            .xsmall()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_active_bot_schedules();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(if self.bot_schedules.is_empty() {
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("No scheduled tasks configured for this bot.")
+                    .into_any_element()
+            } else {
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .children(
+                        self.bot_schedules
+                            .iter()
+                            .map(|task| self.render_bot_schedule_card(task, cx)),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_bot_settings_instructions_tab(
+        &self,
+        bot: &BotMeta,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let is_editing = self.bot_agent_md_editing;
+        let has_content = bot_agent_md_has_content(&self.bot_agent_md_content);
+        let agent_md_path = bot.bot_dir.join("agent.md").display().to_string();
+
+        let bot_memory_dir = self.store.bot_memory_dir(&bot.id);
+        let bot_memory_dir_display = bot_memory_dir.display().to_string();
+        let bot_memory_dir_open = bot_memory_dir.clone();
+        let bot_id_for_mem = bot.id.clone();
+        let bot_name_for_mem = bot.name.clone();
+
+        div()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_5()
+            // agent.md section (Markdown by default, Edit / Save / Cancel toggle)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child(schedules_heading),
+                                            .child("Instructions (agent.md)"),
                                     )
                                     .child(
-                                        Button::new("refresh-bot-schedules-btn")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Refresh")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.refresh_active_bot_schedules();
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(agent_md_path),
                                     ),
                             )
-                            .child(if self.bot_schedules.is_empty() {
+                            .child(
                                 div()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(theme.secondary)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("No scheduled tasks configured for this bot.")
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .min_w_0()
+                                    .flex_shrink_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap_2p5()
-                                    .children(
-                                        self.bot_schedules
-                                            .iter()
-                                            .map(|task| self.render_bot_schedule_card(task, cx)),
-                                    )
-                                    .into_any_element()
-                            }),
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(!is_editing, |el| {
+                                        el.child(
+                                            Button::new("edit-bot-agent-md-btn")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Edit")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.start_editing_bot_agent_md(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(is_editing, |el| {
+                                        el.child(
+                                            Button::new("cancel-bot-agent-md-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cancel_editing_bot_agent_md(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("save-bot-agent-md-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .icon(IconName::Check)
+                                                .label("Save")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_bot_agent_md(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
                     )
-                    // Bot Name & Icon section
-                    .child(
+                    .child(if is_editing {
                         div()
                             .min_w_0()
-                            .flex_shrink_0()
+                            .w_full()
+                            .child(Textarea::new(&self.bot_edit_agent_md_input).small())
+                            .into_any_element()
+                    } else if has_content {
+                        div()
+                            .min_w_0()
+                            .w_full()
+                            .p_4()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(
+                                self.markdown_view(
+                                    SharedString::from(format!("bot-agent-md-preview-{}", bot.id)),
+                                    self.bot_agent_md_content.clone(),
+                                    cx,
+                                )
+                                .h_auto()
+                                .w_full()
+                                .text_sm()
+                                .text_left()
+                                .selectable(true),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .min_w_0()
+                            .w_full()
+                            .px_4()
+                            .py_5()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No instructions in agent.md yet."),
+                            )
+                            .child(
+                                Button::new("add-bot-agent-md-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("Add instructions")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_editing_bot_agent_md(window, cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    }),
+            )
+            // Bot Memory section (memory/ directory & files)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("Bot Name & Icon"),
+                                    .child(if self.bot_memory_files.is_empty() {
+                                        "Bot Memory".to_string()
+                                    } else {
+                                        format!("Bot Memory ({})", self.bot_memory_files.len())
+                                    }),
                             )
-                            .child(Input::new(&self.bot_edit_name_input).small())
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .children(icon_choices.iter().map(|ic| {
-                                        let ic_str = (*ic).to_string();
-                                        let is_sel = self.bot_edit_icon == ic_str;
-                                        let ic_click = ic_str.clone();
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "edit-bot-icon-{ic_str}"
-                                            )))
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(if is_sel {
-                                                theme.secondary
-                                            } else {
-                                                theme.background
-                                            })
-                                            .border_1()
-                                            .border_color(if is_sel {
-                                                theme.primary
-                                            } else {
-                                                theme.border
-                                            })
-                                            .text_sm()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.bot_edit_icon = ic_click.clone();
-                                                cx.notify();
-                                            }))
-                                            .child(ic_str)
+                                Button::new("refresh-bot-memory-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Refresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_active_bot_memory_files();
+                                        cx.notify();
                                     })),
                             ),
                     )
-                    // agent.md editor section
                     .child(
                         div()
                             .min_w_0()
-                            .flex_shrink_0()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_2p5()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(format!(
-                                        "agent.md ({})",
-                                        bot.bot_dir.join("agent.md").display()
-                                    )),
-                            )
-                            .child(Textarea::new(&self.bot_edit_agent_md_input).small()),
-                    )
-                    // Memory section
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Memory"),
-                            )
-                            .child(
-                                div()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(theme.secondary)
-                                    .border_1()
-                                    .border_color(theme.border)
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -10711,31 +11219,48 @@ impl JarvisApp {
                                                 })),
                                         ),
                                     ),
-                            ),
-                    )
-                    .when_some(self.bot_settings_feedback.clone(), |el, fb| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(gpui::Hsla::from(rgb(0x3fb950)))
-                                .child(fb),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .child(
-                                Button::new("save-bot-settings-btn")
-                                    .primary()
-                                    .small()
-                                    .label("Save Changes")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_bot_settings(cx);
-                                    })),
-                            ),
+                            )
+                            .child(if self.bot_memory_files.is_empty() {
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No memory files created yet.")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .children(self.bot_memory_files.iter().map(|rel| {
+                                        div()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Icon::new(IconName::File)
+                                                    .xsmall()
+                                                    .text_color(theme.muted_foreground),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(rel.clone()),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
                     ),
             )
             .into_any_element()
@@ -11202,6 +11727,8 @@ impl JarvisApp {
         let next_run = format_schedule_timestamp(task.next_run_at, "—");
         let last_run = format_schedule_timestamp(task.last_run_at, "Never");
         let runs = format_schedule_run_count(task.run_count, task.max_runs);
+        let is_prompt_expanded = self.bot_schedule_expanded_ids.contains(&task.id);
+        let task_id_for_toggle = task.id.clone();
 
         div()
             .min_w_0()
@@ -11305,44 +11832,99 @@ impl JarvisApp {
                             .child(div().text_color(theme.foreground).child(last_run)),
                     ),
             )
-            // Wake-up prompt content (selectable / clean wrapping)
+            // Wake-up prompt content (collapsed by default; expandable per schedule ID)
             .child(
                 div()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_1p5()
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child("Wake-up Prompt"),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .w_full()
-                            .p_2()
+                            .id(SharedString::from(format!(
+                                "bot-sched-prompt-toggle-{}",
+                                task.id
+                            )))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
                             .rounded_sm()
                             .bg(theme.background)
                             .border_1()
                             .border_color(theme.border)
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(
-                                self.markdown_view(
-                                    SharedString::from(format!("bot-sched-prompt-{}", task.id)),
-                                    task.prompt.clone(),
+                            .hover(|s| s.border_color(theme.primary))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_bot_schedule_prompt_expanded(
+                                    task_id_for_toggle.clone(),
                                     cx,
-                                )
-                                .w_full()
-                                .h_auto()
-                                .text_xs()
-                                .text_left()
-                                .selectable(true),
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::new(if is_prompt_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("Wake-up Prompt"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(if is_prompt_expanded {
+                                        "Hide prompt"
+                                    } else {
+                                        "Show prompt"
+                                    }),
                             ),
-                    ),
+                    )
+                    .when(is_prompt_expanded, |el| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .w_full()
+                                .p_2p5()
+                                .rounded_sm()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(
+                                    self.markdown_view(
+                                        SharedString::from(format!(
+                                            "bot-sched-prompt-{}",
+                                            task.id
+                                        )),
+                                        task.prompt.clone(),
+                                        cx,
+                                    )
+                                    .w_full()
+                                    .h_auto()
+                                    .text_xs()
+                                    .text_left()
+                                    .selectable(true),
+                                ),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -15767,7 +16349,7 @@ impl JarvisApp {
             self.notify_space_session_created(&meta, cx);
             self.save_active_session_draft(cx);
             self.active_bot = None;
-            self.bot_settings_open = false;
+            self.reset_bot_settings_state();
             self.bot_schedules.clear();
             self.clear_active_bot_inbox();
             self.active_session = Some(meta);
@@ -16642,15 +17224,17 @@ fn escape_markdown_inline(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        INBOX_BODY_PREVIEW_MAX_CHARS, InboxWaitingReason, IssueOverlayEscapeOutcome,
-        ScheduleDisplayStatus, classify_inbox_waiting_reason, escape_markdown_inline,
+        BotSettingsTab, INBOX_BODY_PREVIEW_MAX_CHARS, InboxWaitingReason,
+        IssueOverlayEscapeOutcome, ScheduleDisplayStatus, bot_agent_md_has_content,
+        bot_settings_tab_label, classify_inbox_waiting_reason, escape_markdown_inline,
         extract_session_finish_snippet_from_messages, format_inbox_digest_interval,
         format_inbox_muted_events, format_interval_duration, format_issue_datetime,
         format_issue_timestamps, format_schedule_cadence, format_schedule_datetime,
         format_schedule_run_count, format_session_finish_body, inbox_message_body_preview,
         issue_overlay_escape_outcome, markdown_to_plain_text, message_has_content,
-        preview_one_line, schedule_display_title, schedule_status,
+        preview_one_line, schedule_display_title, schedule_status, toggle_expanded_id,
     };
+    use std::collections::HashSet;
     use chrono::{FixedOffset, TimeZone, Utc};
     use jarvis_core::{
         BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, Message, Role,
@@ -17165,5 +17749,79 @@ fn main() {
         let long_preview = inbox_message_body_preview(&long_single);
         assert!(long_preview.is_truncated);
         assert!(long_preview.text.chars().count() <= INBOX_BODY_PREVIEW_MAX_CHARS + 5);
+    }
+
+    #[test]
+    fn bot_settings_tab_index_round_trips() {
+        let tabs = [
+            BotSettingsTab::General,
+            BotSettingsTab::Inbox,
+            BotSettingsTab::Schedules,
+            BotSettingsTab::InstructionsAndMemory,
+        ];
+        for (expected_ix, tab) in tabs.iter().enumerate() {
+            assert_eq!(tab.index(), expected_ix);
+            assert_eq!(BotSettingsTab::from_index(expected_ix), *tab);
+        }
+        assert_eq!(
+            BotSettingsTab::from_index(99),
+            BotSettingsTab::InstructionsAndMemory
+        );
+        assert_eq!(BotSettingsTab::default(), BotSettingsTab::General);
+    }
+
+    #[test]
+    fn bot_settings_tab_labels_include_counts_only_when_nonzero() {
+        assert_eq!(
+            bot_settings_tab_label(BotSettingsTab::General, 3, 2),
+            "General"
+        );
+        assert_eq!(bot_settings_tab_label(BotSettingsTab::Inbox, 0, 2), "Inbox");
+        assert_eq!(
+            bot_settings_tab_label(BotSettingsTab::Inbox, 3, 2),
+            "Inbox (3)"
+        );
+        assert_eq!(
+            bot_settings_tab_label(BotSettingsTab::Schedules, 3, 0),
+            "Schedules"
+        );
+        assert_eq!(
+            bot_settings_tab_label(BotSettingsTab::Schedules, 3, 2),
+            "Schedules (2)"
+        );
+        assert_eq!(
+            bot_settings_tab_label(BotSettingsTab::InstructionsAndMemory, 3, 2),
+            "Instructions & Memory"
+        );
+    }
+
+    #[test]
+    fn toggle_expanded_id_tracks_schedule_prompts_independently() {
+        let mut expanded = HashSet::new();
+        // Collapsed by default
+        assert!(!expanded.contains("sched-1"));
+        assert!(!expanded.contains("sched-2"));
+
+        // Expand sched-1
+        assert!(toggle_expanded_id(&mut expanded, "sched-1"));
+        assert!(expanded.contains("sched-1"));
+        assert!(!expanded.contains("sched-2"));
+
+        // Expand sched-2 while sched-1 stays expanded
+        assert!(toggle_expanded_id(&mut expanded, "sched-2"));
+        assert!(expanded.contains("sched-1"));
+        assert!(expanded.contains("sched-2"));
+
+        // Collapse sched-1 only
+        assert!(!toggle_expanded_id(&mut expanded, "sched-1"));
+        assert!(!expanded.contains("sched-1"));
+        assert!(expanded.contains("sched-2"));
+    }
+
+    #[test]
+    fn bot_agent_md_has_content_distinguishes_blank_and_markdown() {
+        assert!(!bot_agent_md_has_content(""));
+        assert!(!bot_agent_md_has_content("   \n\t\r\n  "));
+        assert!(bot_agent_md_has_content("# Role\n\nManage the space."));
     }
 }
