@@ -27,6 +27,131 @@ pub enum AskUserStatus {
     Declined,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventNotificationKind {
+    ScheduledWakeup,
+    BotInboxDigest,
+    BotInboxUrgent,
+    BotInboxOther,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedEventNotification {
+    pub kind: EventNotificationKind,
+    pub title: String,
+    pub body: String,
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+/// Detects system/event notification user messages (scheduled wake-ups, Bot Inbox digests/alerts)
+/// and extracts a concise human-readable title plus the full body below the header line.
+///
+/// Returns `None` for regular user messages (including ones starting with arbitrary `[...]`).
+pub fn parse_event_notification(text: &str) -> Option<ParsedEventNotification> {
+    let (first_line_raw, rest) = match text.split_once('\n') {
+        Some((first, remainder)) => (first, remainder),
+        None => (text, ""),
+    };
+    let first_line = first_line_raw.trim();
+    if !first_line.starts_with('[') || !first_line.ends_with(']') {
+        return None;
+    }
+    let bracket_inner = &first_line[1..first_line.len() - 1];
+    let body = rest
+        .trim_start_matches(['\r', '\n'])
+        .trim_end()
+        .to_string();
+
+    if let Some(after_prefix) = bracket_inner.strip_prefix("Scheduled wake-up:") {
+        let inner = after_prefix.trim();
+        let title = if inner.is_empty() {
+            "⏰ Scheduled wake-up".to_string()
+        } else if let Some(stripped_end) = inner.strip_suffix(')') {
+            if let Some((label_part, id_part)) = stripped_end.rsplit_once(" (") {
+                let label = label_part.trim();
+                let id_part = id_part.trim();
+                if !label.is_empty()
+                    && !id_part.is_empty()
+                    && !id_part.chars().any(char::is_whitespace)
+                {
+                    format!("⏰ Scheduled wake-up: {label}")
+                } else if looks_like_uuid(inner) {
+                    "⏰ Scheduled wake-up".to_string()
+                } else {
+                    format!("⏰ Scheduled wake-up: {inner}")
+                }
+            } else if looks_like_uuid(inner) {
+                "⏰ Scheduled wake-up".to_string()
+            } else {
+                format!("⏰ Scheduled wake-up: {inner}")
+            }
+        } else if looks_like_uuid(inner) {
+            "⏰ Scheduled wake-up".to_string()
+        } else {
+            format!("⏰ Scheduled wake-up: {inner}")
+        };
+        return Some(ParsedEventNotification {
+            kind: EventNotificationKind::ScheduledWakeup,
+            title,
+            body,
+        });
+    }
+
+    if let Some(after_prefix) = bracket_inner.strip_prefix("Bot Inbox Digest:") {
+        let detail = after_prefix.trim();
+        let title = if detail.is_empty() {
+            "📬 Bot Inbox Digest".to_string()
+        } else {
+            format!("📬 Bot Inbox Digest: {detail}")
+        };
+        return Some(ParsedEventNotification {
+            kind: EventNotificationKind::BotInboxDigest,
+            title,
+            body,
+        });
+    }
+
+    if let Some(after_prefix) = bracket_inner.strip_prefix("Bot Inbox Urgent Wake-Up:") {
+        let detail = after_prefix.trim();
+        let title = if detail.is_empty() {
+            "📬 Bot Inbox Urgent Wake-Up".to_string()
+        } else {
+            format!("📬 Bot Inbox Urgent Wake-Up: {detail}")
+        };
+        return Some(ParsedEventNotification {
+            kind: EventNotificationKind::BotInboxUrgent,
+            title,
+            body,
+        });
+    }
+
+    if let Some(after_prefix) = bracket_inner.strip_prefix("Bot Inbox") {
+        // Match other structured Bot Inbox headers like `[Bot Inbox: ...]` or `[Bot Inbox Alert: ...]`,
+        // while avoiding false positives on bare `[Bot Inbox]`.
+        if (after_prefix.starts_with(':') || after_prefix.starts_with(' '))
+            && after_prefix.contains(':')
+        {
+            return Some(ParsedEventNotification {
+                kind: EventNotificationKind::BotInboxOther,
+                title: format!("📬 {}", bracket_inner.trim()),
+                body,
+            });
+        }
+    }
+
+    None
+}
+
 #[derive(Debug, Clone)]
 pub enum TimelineItem {
     UserMessage {
@@ -911,6 +1036,122 @@ mod tests {
                 assert!(live_status.is_some());
             }
             other => panic!("expected ActivityGroup at index 2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_scheduled_wakeup_labeled_and_unlabeled() {
+        let labeled = "[Scheduled wake-up: Backlog Watcher (550e8400-e29b-41d4-a716-446655440000)]\nReview open backlog issues and summarize blockers.";
+        let parsed = parse_event_notification(labeled).expect("should parse labeled wake-up");
+        assert_eq!(parsed.kind, EventNotificationKind::ScheduledWakeup);
+        assert_eq!(parsed.title, "⏰ Scheduled wake-up: Backlog Watcher");
+        assert_eq!(
+            parsed.body,
+            "Review open backlog issues and summarize blockers."
+        );
+
+        let labeled_with_parens =
+            "[Scheduled wake-up: Daily (Morning) Check (sched-42)]\nLine 1\nLine 2";
+        let parsed = parse_event_notification(labeled_with_parens)
+            .expect("should parse labeled wake-up with parens in label");
+        assert_eq!(parsed.kind, EventNotificationKind::ScheduledWakeup);
+        assert_eq!(parsed.title, "⏰ Scheduled wake-up: Daily (Morning) Check");
+        assert_eq!(parsed.body, "Line 1\nLine 2");
+
+        let unlabeled_uuid =
+            "[Scheduled wake-up: 550e8400-e29b-41d4-a716-446655440000]\nRun periodic check";
+        let parsed =
+            parse_event_notification(unlabeled_uuid).expect("should parse unlabeled UUID wake-up");
+        assert_eq!(parsed.kind, EventNotificationKind::ScheduledWakeup);
+        assert_eq!(parsed.title, "⏰ Scheduled wake-up");
+        assert_eq!(parsed.body, "Run periodic check");
+
+        let unlabeled_short = "[Scheduled wake-up: sched-1]\nPing";
+        let parsed = parse_event_notification(unlabeled_short)
+            .expect("should parse unlabeled short-id wake-up");
+        assert_eq!(parsed.kind, EventNotificationKind::ScheduledWakeup);
+        assert_eq!(parsed.title, "⏰ Scheduled wake-up: sched-1");
+        assert_eq!(parsed.body, "Ping");
+    }
+
+    #[test]
+    fn parse_bot_inbox_digest_and_urgent_wakeups() {
+        use crate::bot_inbox_tool::format_coalesced_wakeup;
+        use chrono::Utc;
+        use jarvis_core::{InboxMessage, InboxSeverity};
+
+        let msg1 = InboxMessage {
+            id: "msg-1".to_string(),
+            bot_id: "bot-1".to_string(),
+            source: "system".to_string(),
+            event_type: "app_started".to_string(),
+            severity: InboxSeverity::Info,
+            title: "Jarvis started".to_string(),
+            body: "PID 1234, v0.1.0".to_string(),
+            metadata_json: "{}".to_string(),
+            created_at: Utc::now(),
+            notified_at: None,
+            acked_at: None,
+        };
+        let msg2 = InboxMessage {
+            id: "msg-2".to_string(),
+            bot_id: "bot-1".to_string(),
+            source: "ci".to_string(),
+            event_type: "build_failed".to_string(),
+            severity: InboxSeverity::Urgent,
+            title: "Main build red".to_string(),
+            body: "Tests failed on main".to_string(),
+            metadata_json: "{}".to_string(),
+            created_at: Utc::now(),
+            notified_at: None,
+            acked_at: None,
+        };
+
+        let digest_single = format_coalesced_wakeup(&[msg1.clone()], true);
+        let parsed = parse_event_notification(&digest_single).expect("should parse single digest");
+        assert_eq!(parsed.kind, EventNotificationKind::BotInboxDigest);
+        assert_eq!(parsed.title, "📬 Bot Inbox Digest: 1 new notification");
+        assert!(parsed.body.contains("Jarvis started"));
+        assert!(parsed.body.contains("Use `bot_inbox`"));
+        assert!(!parsed.body.starts_with('\n'));
+
+        let urgent_plural = format_coalesced_wakeup(&[msg1, msg2], false);
+        let parsed =
+            parse_event_notification(&urgent_plural).expect("should parse urgent wake-up");
+        assert_eq!(parsed.kind, EventNotificationKind::BotInboxUrgent);
+        assert_eq!(parsed.title, "📬 Bot Inbox Urgent Wake-Up: 2 notifications");
+        assert!(parsed.body.contains("Main build red"));
+
+        let generic_inbox = "[Bot Inbox Alert: Disk space low]\nOnly 2 GB remaining.";
+        let parsed =
+            parse_event_notification(generic_inbox).expect("should parse generic Bot Inbox alert");
+        assert_eq!(parsed.kind, EventNotificationKind::BotInboxOther);
+        assert_eq!(parsed.title, "📬 Bot Inbox Alert: Disk space low");
+        assert_eq!(parsed.body, "Only 2 GB remaining.");
+    }
+
+    #[test]
+    fn regular_user_messages_are_not_falsely_matched() {
+        let non_events = [
+            "",
+            "   ",
+            "Hello Jarvis, can you help?",
+            "[TODO] Fix the flaky test",
+            "[Bug]: Crash on startup\nSteps to reproduce...",
+            "[feature request] Add dark mode",
+            "[Bot Inbox]",
+            "[Bot Inbox] what does this do?",
+            "Look at [Scheduled wake-up: foo] in the logs",
+            "[Scheduled wake-up: foo] extra text on header line\nbody",
+            "[Bot Inbox Digest: 1 new notification] trailing text\nbody",
+        ];
+
+        for text in non_events {
+            assert_eq!(
+                parse_event_notification(text),
+                None,
+                "unexpectedly matched regular user message: {text:?}"
+            );
         }
     }
 }

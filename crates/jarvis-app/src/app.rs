@@ -13,7 +13,8 @@ use crate::system_tray::{
     mark_allow_quit, show_main_windows, update_global_hotkey, update_running_sessions,
 };
 use crate::timeline::{
-    ActivityEntry, AskUserStatus, TimelineItem, build_timeline, tool_call_brief,
+    ActivityEntry, AskUserStatus, ParsedEventNotification, TimelineItem, build_timeline,
+    parse_event_notification, tool_call_brief,
 };
 use crate::usage::{format_token_count, format_usd, summarize_session_usage};
 use base64::Engine as _;
@@ -979,6 +980,8 @@ pub struct JarvisApp {
     // Collapsible activity groups AND nested thought/tool panels (collapsed by default)
     expanded_groups: HashSet<String>,
     expanded_items: HashSet<String>,
+    // Event notification messages (scheduled wake-ups, Bot Inbox digests/alerts) expanded by message_id
+    expanded_event_notifications: HashSet<String>,
     // Focus + timeline caching + copy feedback
     app_menu_bar: Entity<AppMenuBar>,
     app_focus_handle: FocusHandle,
@@ -2091,6 +2094,7 @@ impl JarvisApp {
             question_input,
             expanded_groups: HashSet::new(),
             expanded_items: HashSet::new(),
+            expanded_event_notifications: HashSet::new(),
             app_menu_bar,
             app_focus_handle: cx.focus_handle(),
             chat_list_state: ListState::new(0, ListAlignment::Top, px(300.0)),
@@ -5144,6 +5148,158 @@ impl JarvisApp {
             self.expanded_items.insert(item_id);
         }
         cx.notify();
+    }
+
+    fn toggle_event_notification(&mut self, message_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_event_notifications.remove(&message_id) {
+            self.expanded_event_notifications.insert(message_id);
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_event_notification(
+        &self,
+        dom_id_prefix: &str,
+        id: &str,
+        message_id: &str,
+        parsed: ParsedEventNotification,
+        pending: bool,
+        pending_session_id: Option<String>,
+        is_running: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.expanded_event_notifications.contains(message_id);
+        let toggle_key = message_id.to_string();
+        let theme = cx.theme().clone();
+        let chevron = if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+
+        let clickable_title = div()
+            .id(SharedString::from(format!("{dom_id_prefix}-evt-{id}")))
+            .flex_1()
+            .min_w_0()
+            .px_2p5()
+            .py_1p5()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.secondary))
+            .flex()
+            .items_center()
+            .gap_2()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_event_notification(toggle_key.clone(), cx);
+            }))
+            .child(
+                Icon::new(chevron)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(parsed.title),
+            );
+
+        let mut header_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .child(clickable_title);
+
+        if pending {
+            let mut pending_controls = div()
+                .pr_2()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui::Hsla::from(rgb(0xd29922)))
+                        .child("◌ Pending"),
+                );
+
+            if let Some(sid) = pending_session_id {
+                if !is_running {
+                    let sid_send = sid.clone();
+                    pending_controls = pending_controls.child(
+                        Button::new(SharedString::from(format!(
+                            "{dom_id_prefix}-send-pending-{id}"
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label("Send now")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch_pending_messages(&sid_send, cx);
+                        })),
+                    );
+                }
+                let mid_rm = message_id.to_string();
+                pending_controls = pending_controls.child(
+                    Button::new(SharedString::from(format!(
+                        "{dom_id_prefix}-rm-pending-{id}"
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remove_pending_message(&sid, &mid_rm, cx);
+                    })),
+                );
+            }
+
+            header_row = header_row.child(pending_controls);
+        }
+
+        let mut card = div()
+            .w_full()
+            .flex_shrink_0()
+            .rounded_md()
+            .overflow_hidden()
+            .bg(theme.secondary.opacity(0.55))
+            .border_1()
+            .border_color(if pending {
+                gpui::Hsla::from(rgb(0xd29922))
+            } else {
+                theme.border
+            })
+            .flex()
+            .flex_col()
+            .child(header_row);
+
+        if expanded && !parsed.body.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_left()
+                    .text_color(theme.foreground)
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!("{dom_id_prefix}-evt-md-{id}")),
+                            parsed.body,
+                        )
+                        .w_full()
+                        .text_left()
+                        .selectable(true),
+                    ),
+            );
+        }
+
+        card.into_any_element()
     }
 
     fn open_subagent_panel_for_tool_call(&mut self, tool_call_id: &str, cx: &mut Context<Self>) {
@@ -9366,6 +9522,26 @@ impl JarvisApp {
                 pending,
             } => {
                 let pending = *pending;
+                if images.is_empty() && files.is_empty() {
+                    if let Some(parsed) = parse_event_notification(text) {
+                        return div()
+                            .w_full()
+                            .px(timeline_side_padding)
+                            .when(is_first, |el| el.pt_4())
+                            .pb(if is_last { px(16.0) } else { px(12.0) })
+                            .child(self.render_event_notification(
+                                "main",
+                                id,
+                                message_id,
+                                parsed,
+                                pending,
+                                active_session_id,
+                                is_running,
+                                cx,
+                            ))
+                            .into_any_element();
+                    }
+                }
                 let has_text = !text.trim().is_empty();
                 let group_name = SharedString::from(format!("msg-group-{id}"));
                 let sid_for_pending = active_session_id.clone();
@@ -11030,35 +11206,58 @@ impl JarvisApp {
                         )
                     })
                     .children(timeline.into_iter().map(|item| match item {
-                        TimelineItem::UserMessage { id, text, .. } => div()
-                            .id(SharedString::from(format!("sub-user-{id}")))
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .max_w_full()
-                                    .min_w_0()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .bg(theme.secondary)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .text_sm()
-                                    .text_left()
-                                    .text_color(theme.foreground)
-                                    .child(
-                                        TextView::markdown(
-                                            SharedString::from(format!("sub-user-md-{id}")),
-                                            text,
-                                        )
-                                        .w_full()
+                        TimelineItem::UserMessage {
+                            id,
+                            message_id,
+                            text,
+                            images,
+                            files,
+                            pending,
+                        } => {
+                            if images.is_empty() && files.is_empty() {
+                                if let Some(parsed) = parse_event_notification(&text) {
+                                    return self.render_event_notification(
+                                        "sub",
+                                        &id,
+                                        &message_id,
+                                        parsed,
+                                        pending,
+                                        None,
+                                        false,
+                                        cx,
+                                    );
+                                }
+                            }
+                            div()
+                                .id(SharedString::from(format!("sub-user-{id}")))
+                                .w_full()
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_sm()
                                         .text_left()
-                                        .selectable(true),
-                                    ),
-                            )
-                            .into_any_element(),
+                                        .text_color(theme.foreground)
+                                        .child(
+                                            TextView::markdown(
+                                                SharedString::from(format!("sub-user-md-{id}")),
+                                                text,
+                                            )
+                                            .w_full()
+                                            .text_left()
+                                            .selectable(true),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
 
                         TimelineItem::ActivityGroup {
                             id,
@@ -11884,54 +12083,72 @@ impl JarvisApp {
                                 .children(timeline.into_iter().map(|item| match item {
                                     TimelineItem::UserMessage {
                                         id,
+                                        message_id,
                                         text,
+                                        images,
+                                        files,
                                         pending,
-                                        ..
-                                    } => div()
-                                        .id(SharedString::from(format!("jarvis-user-{id}")))
-                                        .w_full()
-                                        .flex()
-                                        .justify_end()
-                                        .child(
-                                            div()
-                                                .max_w(px(350.0))
-                                                .min_w_0()
-                                                .px_3()
-                                                .py_2()
-                                                .rounded_lg()
-                                                .bg(theme.secondary)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .text_sm()
-                                                .text_color(if pending {
-                                                    theme.muted_foreground
-                                                } else {
-                                                    theme.foreground
-                                                })
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .when(pending, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child("Queued"),
-                                                    )
-                                                })
-                                                .child(
-                                                    TextView::markdown(
-                                                        SharedString::from(format!(
-                                                            "jarvis-user-md-{id}"
-                                                        )),
-                                                        text,
-                                                    )
-                                                    .w_full()
-                                                    .text_left()
-                                                    .selectable(true),
-                                                ),
-                                        )
-                                        .into_any_element(),
+                                    } => {
+                                        if images.is_empty() && files.is_empty() {
+                                            if let Some(parsed) = parse_event_notification(&text) {
+                                                return self.render_event_notification(
+                                                    "jarvis",
+                                                    &id,
+                                                    &message_id,
+                                                    parsed,
+                                                    pending,
+                                                    None,
+                                                    false,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                        div()
+                                            .id(SharedString::from(format!("jarvis-user-{id}")))
+                                            .w_full()
+                                            .flex()
+                                            .justify_end()
+                                            .child(
+                                                div()
+                                                    .max_w(px(350.0))
+                                                    .min_w_0()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded_lg()
+                                                    .bg(theme.secondary)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .text_sm()
+                                                    .text_color(if pending {
+                                                        theme.muted_foreground
+                                                    } else {
+                                                        theme.foreground
+                                                    })
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .when(pending, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child("Queued"),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        TextView::markdown(
+                                                            SharedString::from(format!(
+                                                                "jarvis-user-md-{id}"
+                                                            )),
+                                                            text,
+                                                        )
+                                                        .w_full()
+                                                        .text_left()
+                                                        .selectable(true),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    }
                                     TimelineItem::ActivityGroup {
                                         id,
                                         entries,
