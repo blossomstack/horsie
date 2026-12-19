@@ -817,7 +817,16 @@ fn encode_vertex_contents(messages: &[Message]) -> Vec<Value> {
                     }
                 }
                 if !parts.is_empty() {
-                    pending_tool_names = new_tool_names;
+                    let merged_into_model = out
+                        .last()
+                        .and_then(|v| v.get("role"))
+                        .and_then(|v| v.as_str())
+                        == Some("model");
+                    if merged_into_model {
+                        pending_tool_names.extend(new_tool_names);
+                    } else {
+                        pending_tool_names = new_tool_names;
+                    }
                     last_was_tool_response = false;
                     push_or_merge_vertex(&mut out, "model", parts);
                 }
@@ -831,25 +840,35 @@ fn encode_vertex_contents(messages: &[Message]) -> Vec<Value> {
                         {
                             pending_tool_names.remove(pos);
                         }
-                        parts.push(json!({
-                            "functionResponse": {
-                                "name": res.tool_name,
-                                "response": {
-                                    "result": res.text_summary(),
-                                    "is_error": res.is_error,
-                                }
-                            }
-                        }));
-                        for item in &res.content {
-                            if let ContentBlock::Image(img) = item {
-                                parts.push(json!({
+                        // Vertex AI v1beta1 requires multimodal tool attachments to live inside
+                        // `functionResponse.parts` (FunctionResponsePart with `inlineData`), NOT
+                        // as sibling `inlineData` parts alongside `functionResponse` in `Content.parts`.
+                        let media_parts: Vec<Value> = res
+                            .content
+                            .iter()
+                            .filter_map(|item| match item {
+                                ContentBlock::Image(img) => Some(json!({
                                     "inlineData": {
                                         "mimeType": img.media_type,
                                         "data": img.data_base64,
                                     }
-                                }));
+                                })),
+                                _ => None,
+                            })
+                            .collect();
+                        let mut fn_response = json!({
+                            "name": res.tool_name,
+                            "response": {
+                                "result": res.text_summary(),
+                                "is_error": res.is_error,
                             }
+                        });
+                        if !media_parts.is_empty() {
+                            fn_response["parts"] = Value::Array(media_parts);
                         }
+                        parts.push(json!({
+                            "functionResponse": fn_response,
+                        }));
                     }
                 }
                 if !parts.is_empty() {
@@ -1126,6 +1145,178 @@ mod tests {
 
         assert_eq!(sanitized["properties"]["items_list"]["items"]["type"], "integer");
         assert_eq!(sanitized["properties"]["items_list"]["items"]["nullable"], true);
+    }
+
+    #[test]
+    fn multimodal_tool_result_embeds_images_inside_function_response_parts() {
+        let messages = vec![
+            Message::user_text("take a screenshot"),
+            Message::assistant(vec![
+                ContentBlock::Thinking {
+                    text: "Taking screenshot".to_string(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Capturing window.".to_string(),
+                },
+                ContentBlock::ToolCall(ToolCall {
+                    id: "call_ss".to_string(),
+                    name: "computer_control".to_string(),
+                    arguments: json!({ "action": "screenshot", "format": "jpeg" }),
+                    provider_meta: BTreeMap::new(),
+                }),
+            ]),
+            Message::tool_result(ToolResult {
+                tool_call_id: "call_ss".to_string(),
+                tool_name: "computer_control".to_string(),
+                content: vec![
+                    ContentBlock::Text {
+                        text: r#"{"ok":true,"width":1920,"height":1080}"#.to_string(),
+                    },
+                    ContentBlock::Image(jarvis_core::ImageAttachment {
+                        id: "img_1".to_string(),
+                        filename: Some("screenshot.jpg".to_string()),
+                        media_type: "image/jpeg".to_string(),
+                        data_base64: "AQIDBA==".to_string(),
+                        source_path: None,
+                    }),
+                ],
+                is_error: false,
+            }),
+        ];
+
+        let encoded = encode_vertex_contents(&messages);
+        let roles: Vec<&str> = encoded
+            .iter()
+            .filter_map(|v| v.get("role").and_then(|r| r.as_str()))
+            .collect();
+        assert_eq!(roles, vec!["user", "model", "user"]);
+        assert_ne!(roles.last().copied(), Some("model"));
+
+        let tool_turn_parts = encoded[2]["parts"].as_array().unwrap();
+        // Must contain ONLY the functionResponse part — never a sibling inlineData part.
+        assert_eq!(tool_turn_parts.len(), 1);
+        assert!(tool_turn_parts[0].get("inlineData").is_none());
+
+        let fn_resp = tool_turn_parts[0].get("functionResponse").unwrap();
+        assert_eq!(fn_resp["name"], "computer_control");
+        assert_eq!(fn_resp["response"]["is_error"], false);
+        assert_eq!(
+            fn_resp["parts"],
+            json!([{
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": "AQIDBA==",
+                }
+            }])
+        );
+    }
+
+    #[test]
+    fn multiple_tool_calls_with_mixed_text_and_image_results_followed_by_next_turn() {
+        let messages = vec![
+            Message::user_text("inspect and screenshot"),
+            Message::assistant(vec![
+                ContentBlock::ToolCall(ToolCall {
+                    id: "call_1".to_string(),
+                    name: "computer_control".to_string(),
+                    arguments: json!({ "action": "screen_info" }),
+                    provider_meta: BTreeMap::new(),
+                }),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "call_2".to_string(),
+                    name: "computer_control".to_string(),
+                    arguments: json!({ "action": "screenshot" }),
+                    provider_meta: BTreeMap::new(),
+                }),
+            ]),
+            Message::tool_result(ToolResult::text(
+                "call_1",
+                "computer_control",
+                r#"{"displays":1}"#,
+            )),
+            Message::tool_result(ToolResult {
+                tool_call_id: "call_2".to_string(),
+                tool_name: "computer_control".to_string(),
+                content: vec![
+                    ContentBlock::Text {
+                        text: r#"{"ok":true}"#.to_string(),
+                    },
+                    ContentBlock::Image(jarvis_core::ImageAttachment {
+                        id: "img_2".to_string(),
+                        filename: Some("screenshot.png".to_string()),
+                        media_type: "image/png".to_string(),
+                        data_base64: "iVBORw0KGgo=".to_string(),
+                        source_path: None,
+                    }),
+                ],
+                is_error: false,
+            }),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "I see the desktop.".to_string(),
+            }]),
+            Message::user_text("click the button"),
+        ];
+
+        let encoded = encode_vertex_contents(&messages);
+        let roles: Vec<&str> = encoded
+            .iter()
+            .filter_map(|v| v.get("role").and_then(|r| r.as_str()))
+            .collect();
+        assert_eq!(roles, vec!["user", "model", "user", "model", "user"]);
+        assert_ne!(roles.last().copied(), Some("model"));
+
+        let tool_parts = encoded[2]["parts"].as_array().unwrap();
+        assert_eq!(tool_parts.len(), 2);
+        // First tool result (text-only) has no `parts` field on functionResponse.
+        assert!(tool_parts[0]["functionResponse"].get("parts").is_none());
+        // Second tool result embeds its image in `functionResponse.parts`.
+        assert_eq!(
+            tool_parts[1]["functionResponse"]["parts"],
+            json!([{
+                "inlineData": {
+                    "mimeType": "image/png",
+                    "data": "iVBORw0KGgo=",
+                }
+            }])
+        );
+        // Neither part has a sibling `inlineData`.
+        assert!(tool_parts.iter().all(|p| p.get("inlineData").is_none()));
+    }
+
+    #[test]
+    fn trailing_model_turn_is_always_closed_with_user_turn() {
+        let messages = vec![
+            Message::user_text("hi"),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "hello".to_string(),
+            }]),
+        ];
+        let encoded = encode_vertex_contents(&messages);
+        assert_eq!(
+            encoded.last().and_then(|v| v.get("role")).and_then(|v| v.as_str()),
+            Some("user")
+        );
+
+        let unanswered_tool = vec![
+            Message::user_text("screenshot"),
+            Message::assistant(vec![ContentBlock::ToolCall(ToolCall {
+                id: "call_1".to_string(),
+                name: "computer_control".to_string(),
+                arguments: json!({ "action": "screenshot" }),
+                provider_meta: BTreeMap::new(),
+            })]),
+        ];
+        let encoded_tool = encode_vertex_contents(&unanswered_tool);
+        assert_eq!(
+            encoded_tool.last().and_then(|v| v.get("role")).and_then(|v| v.as_str()),
+            Some("user")
+        );
+        assert!(
+            encoded_tool.last().unwrap()["parts"][0]
+                .get("functionResponse")
+                .is_some()
+        );
     }
 
     #[test]

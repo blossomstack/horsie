@@ -1211,11 +1211,21 @@ impl Hook for ComputerControlGateHook {
         if call.name == COMPUTER_CONTROL_TOOL_NAME
             && !self.store.is_computer_control_enabled_for_session(session_id)
         {
-            let ctx = self.store.space_policy_for_session(session_id);
-            let reason = if ctx.in_space {
-                "Computer Control is disabled for this space. Enable it in Space Settings to grant access."
+            let reason = if self
+                .store
+                .get_bot_by_session_id(session_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                "Space Manager Bots cannot use Computer Control. Delegate desktop/UI tasks to a coding session via `space_sessions`."
             } else {
-                "Computer Control is only available inside a space with Computer Control enabled."
+                let ctx = self.store.space_policy_for_session(session_id);
+                if ctx.in_space {
+                    "Computer Control is disabled for this space. Enable it in Space Settings to grant access."
+                } else {
+                    "Computer Control is only available inside a space with Computer Control enabled."
+                }
             };
             return Ok(HookAction::Block(reason.to_string()));
         }
@@ -1375,11 +1385,21 @@ impl Tool for ComputerControlTool {
             .store
             .is_computer_control_enabled_for_session(&ctx.session_id)
         {
-            let policy_ctx = self.store.space_policy_for_session(&ctx.session_id);
-            let msg = if policy_ctx.in_space {
-                "Computer Control is disabled for this space. Enable Computer Control in Space Settings to grant access."
+            let msg = if self
+                .store
+                .get_bot_by_session_id(&ctx.session_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                "Space Manager Bots cannot use Computer Control. Delegate desktop/UI tasks to a coding session via `space_sessions`."
             } else {
-                "Computer Control is unavailable outside a space."
+                let policy_ctx = self.store.space_policy_for_session(&ctx.session_id);
+                if policy_ctx.in_space {
+                    "Computer Control is disabled for this space. Enable Computer Control in Space Settings to grant access."
+                } else {
+                    "Computer Control is unavailable outside a space."
+                }
             };
             return Ok(ToolResult::error(&call.id, &call.name, msg));
         }
@@ -3984,6 +4004,116 @@ mod tests {
                 .unwrap(),
             HookAction::Block(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn space_manager_bot_is_blocked_even_when_space_has_computer_control_enabled() {
+        let dir = temp_dir("bot_blocked");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("CC Bot Test Space").unwrap();
+        store.set_space_computer_control(&space.id, true).unwrap();
+
+        let regular_session = store
+            .create_session_in_space(
+                &space.id,
+                None,
+                Some("Coding Session".to_string()),
+                "demo",
+                "demo-model",
+                dir.clone(),
+            )
+            .unwrap();
+        let space_bot = store
+            .ensure_space_bot(
+                &space.id,
+                "demo",
+                "demo-model",
+                jarvis_core::ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        let tools = ToolRegistry::new();
+        let providers = ProviderRegistry::new();
+        let host = ExtensionHost::new(tools, providers);
+        host.register_extension(Arc::new(ComputerControlExtension::new(store.clone())))
+            .unwrap();
+
+        let hook = &host.hooks()[0];
+        let tool = host.tools.get(COMPUTER_CONTROL_TOOL_NAME).unwrap();
+
+        let make_req = || ModelRequest {
+            model: "demo".to_string(),
+            system_prompt: None,
+            messages: vec![],
+            tools: host.tools.definitions(),
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            provider_options: Default::default(),
+        };
+
+        let mut call = ToolCall {
+            id: "c_bot".to_string(),
+            name: COMPUTER_CONTROL_TOOL_NAME.to_string(),
+            arguments: json!({"action": "list_windows"}),
+            provider_meta: Default::default(),
+        };
+
+        // Regular coding session in the same space HAS computer_control enabled.
+        let mut regular_req = make_req();
+        hook.before_model_request(&regular_session.id, &mut regular_req)
+            .await
+            .unwrap();
+        assert!(regular_req
+            .tools
+            .iter()
+            .any(|t| t.name == COMPUTER_CONTROL_TOOL_NAME));
+        assert!(matches!(
+            hook.before_tool_call(&regular_session.id, &mut call)
+                .await
+                .unwrap(),
+            HookAction::Continue
+        ));
+
+        // Space Manager Bot session in the same space MUST NOT have computer_control in tools
+        // and MUST be blocked on before_tool_call and execute.
+        let mut bot_req = make_req();
+        hook.before_model_request(&space_bot.session_id, &mut bot_req)
+            .await
+            .unwrap();
+        assert!(!bot_req
+            .tools
+            .iter()
+            .any(|t| t.name == COMPUTER_CONTROL_TOOL_NAME));
+
+        match hook
+            .before_tool_call(&space_bot.session_id, &mut call)
+            .await
+            .unwrap()
+        {
+            HookAction::Block(reason) => {
+                assert!(reason.contains("Space Manager Bot"));
+                assert!(reason.contains("coding session"));
+            }
+            other => panic!("expected HookAction::Block for space bot, got {other:?}"),
+        }
+
+        let (tx, _) = broadcast::channel(8);
+        let bot_ctx = ToolContext {
+            session_id: space_bot.session_id.clone(),
+            working_dir: dir.clone(),
+            cancel: CancellationToken::new(),
+            question_broker: QuestionBroker::new(),
+            events: tx,
+            subagent_executor: None,
+        };
+        let res = tool.execute(&call, &bot_ctx).await.unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("Space Manager Bot"));
+        assert!(res.text_summary().contains("coding session"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

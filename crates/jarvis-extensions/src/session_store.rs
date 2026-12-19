@@ -580,10 +580,17 @@ impl SessionStore {
                 computer_control_enabled: false,
             };
         }
+        // Space Manager Bots (and any other bot sessions) must never receive Computer Control
+        // access even when enabled for their space.
+        let is_bot_session = self
+            .get_bot_by_session_id(session_id)
+            .ok()
+            .flatten()
+            .is_some();
         match self.get_space(&session.space_id) {
             Ok(Some(space)) => SpacePolicyContext {
                 in_space: true,
-                computer_control_enabled: space.computer_control_enabled,
+                computer_control_enabled: space.computer_control_enabled && !is_bot_session,
             },
             _ => SpacePolicyContext {
                 in_space: false,
@@ -593,6 +600,14 @@ impl SessionStore {
     }
 
     pub fn is_computer_control_enabled_for_session(&self, session_id: &str) -> bool {
+        if self
+            .get_bot_by_session_id(session_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
         let ctx = self.space_policy_for_session(session_id);
         ctx.in_space && ctx.computer_control_enabled
     }
@@ -3699,13 +3714,17 @@ mod tests {
                 computer_control_enabled: true,
             }
         );
+        assert!(reopened.is_computer_control_enabled_for_session(&session.id));
+        // Space Manager Bot sessions must NEVER have Computer Control enabled, even when the
+        // space has computer_control_enabled = true.
         assert_eq!(
             reopened.space_policy_for_session(&bot.session_id),
             SpacePolicyContext {
                 in_space: true,
-                computer_control_enabled: true,
+                computer_control_enabled: false,
             }
         );
+        assert!(!reopened.is_computer_control_enabled_for_session(&bot.session_id));
         assert_eq!(
             reopened.space_policy_for_session(BUILTIN_JARVIS_SESSION_ID),
             SpacePolicyContext {
@@ -3713,6 +3732,7 @@ mod tests {
                 computer_control_enabled: false,
             }
         );
+        assert!(!reopened.is_computer_control_enabled_for_session(BUILTIN_JARVIS_SESSION_ID));
         assert_eq!(
             reopened.space_policy_for_session("nonexistent-session"),
             SpacePolicyContext {

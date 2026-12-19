@@ -2,8 +2,9 @@ use crate::jarvis_tools::{JarvisAdminContext, JarvisStateChange};
 use async_trait::async_trait;
 use jarvis_core::policy::{is_read_only_bash_command, resolve_path};
 use jarvis_core::{
-    BotMeta, Extension, ExtensionContext, Hook, HookAction, IssueStatus, ModelRequest, Result,
-    SUBAGENT_TOOL_NAME, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
+    BotMeta, COMPUTER_CONTROL_TOOL_NAME, Extension, ExtensionContext, Hook, HookAction,
+    IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, Tool, ToolCall, ToolContext,
+    ToolDefinition, ToolResult,
 };
 use jarvis_extensions::{ROOT_SPACE_ID, SessionStore};
 use serde_json::json;
@@ -74,10 +75,11 @@ impl Hook for SpaceBotGateHook {
         request: &mut ModelRequest,
     ) -> Result<HookAction> {
         if resolve_space_bot(&self.store, session_id).is_some() {
-            // Space bots delegate via `space_sessions` rather than spawning subagents or
-            // managing background bash jobs.
+            // Space bots delegate via `space_sessions` rather than spawning subagents,
+            // managing background bash jobs, or using Computer Control.
             request.tools.retain(|t| {
                 t.name != SUBAGENT_TOOL_NAME
+                    && t.name != COMPUTER_CONTROL_TOOL_NAME
                     && t.name != "bash_output"
                     && t.name != "bash_stop"
             });
@@ -107,6 +109,12 @@ impl Hook for SpaceBotGateHook {
             SUBAGENT_TOOL_NAME => {
                 return Ok(HookAction::Block(
                     "Space Manager Bot cannot spawn subagents. Delegate tasks to coding sessions using `space_sessions`."
+                        .to_string(),
+                ));
+            }
+            COMPUTER_CONTROL_TOOL_NAME => {
+                return Ok(HookAction::Block(
+                    "Space Manager Bots cannot use Computer Control. Delegate desktop/UI tasks to a coding session via `space_sessions`."
                         .to_string(),
                 ));
             }
