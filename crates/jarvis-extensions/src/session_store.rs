@@ -150,6 +150,7 @@ impl SessionStore {
                 run_count INTEGER NOT NULL DEFAULT 0,
                 max_runs INTEGER,
                 enabled INTEGER NOT NULL DEFAULT 1,
+                paused_by_bot INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
@@ -220,6 +221,14 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE issues ADD COLUMN number INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE bots ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE schedules ADD COLUMN paused_by_bot INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -1724,7 +1733,8 @@ impl SessionStore {
         let run_count: i64 = row.get(10)?;
         let max_runs: Option<i64> = row.get(11)?;
         let enabled: i64 = row.get(12)?;
-        let created_raw: String = row.get(13)?;
+        let paused_by_bot: i64 = row.get(13)?;
+        let created_raw: String = row.get(14)?;
 
         let kind = match kind_str.as_str() {
             "interval" => ScheduleKind::Interval {
@@ -1754,6 +1764,7 @@ impl SessionStore {
             run_count: run_count.max(0) as u64,
             max_runs: max_runs.map(|v| v.max(0) as u64),
             enabled: enabled != 0,
+            paused_by_bot: paused_by_bot != 0,
             created_at: parse_dt(created_raw).unwrap_or_else(Utc::now),
         })
     }
@@ -1773,8 +1784,8 @@ impl SessionStore {
         conn.execute(
             "INSERT INTO schedules (
                 id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                next_run_at, last_run_at, run_count, max_runs, enabled, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 task.id,
                 task.session_id,
@@ -1789,6 +1800,7 @@ impl SessionStore {
                 task.run_count as i64,
                 task.max_runs.map(|m| m as i64),
                 if task.enabled { 1i64 } else { 0i64 },
+                if task.paused_by_bot { 1i64 } else { 0i64 },
                 format_utc_sortable(task.created_at),
             ],
         )
@@ -1804,13 +1816,13 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let sql = if include_disabled {
             "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                    next_run_at, last_run_at, run_count, max_runs, enabled, created_at
+                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
              FROM schedules
              WHERE session_id = ?1
              ORDER BY created_at DESC"
         } else {
             "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                    next_run_at, last_run_at, run_count, max_runs, enabled, created_at
+                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
              FROM schedules
              WHERE session_id = ?1 AND enabled = 1
              ORDER BY next_run_at ASC"
@@ -1836,7 +1848,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let res = conn.query_row(
             "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                    next_run_at, last_run_at, run_count, max_runs, enabled, created_at
+                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
              FROM schedules
              WHERE session_id = ?1 AND id = ?2",
             params![session_id, schedule_id],
@@ -1871,7 +1883,7 @@ impl SessionStore {
         let affected = conn
             .execute(
                 "UPDATE schedules
-                 SET enabled = ?3, next_run_at = ?4
+                 SET enabled = ?3, paused_by_bot = 0, next_run_at = ?4
                  WHERE session_id = ?1 AND id = ?2",
                 params![
                     session_id,
@@ -1886,16 +1898,24 @@ impl SessionStore {
 
     /// Atomically claims all enabled schedules whose `next_run_at <= now`, advancing `run_count`,
     /// `last_run_at`, and `next_run_at` (or disabling one-shot / exhausted schedules) before returning.
+    ///
+    /// Never claims schedules belonging to a paused bot's session.
     pub fn claim_due_schedules(&self, now: DateTime<Utc>) -> Result<Vec<ScheduledTask>> {
         let now_str = format_utc_sortable(now);
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                        next_run_at, last_run_at, run_count, max_runs, enabled, created_at
-                 FROM schedules
-                 WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1
-                 ORDER BY next_run_at ASC",
+                "SELECT s.id, s.session_id, s.label, s.prompt, s.kind, s.interval_secs, s.cron_expr, s.timezone,
+                        s.next_run_at, s.last_run_at, s.run_count, s.max_runs, s.enabled, s.paused_by_bot, s.created_at
+                 FROM schedules s
+                 WHERE s.enabled = 1
+                   AND s.next_run_at IS NOT NULL
+                   AND s.next_run_at <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM bots b
+                       WHERE b.session_id = s.session_id AND b.paused = 1
+                   )
+                 ORDER BY s.next_run_at ASC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
@@ -2209,6 +2229,94 @@ impl SessionStore {
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Atomically sets a bot's paused state and pauses/resumes its session schedules cleanly:
+    /// - When pausing (`paused == true`): disables all currently enabled schedules for the bot's
+    ///   session and marks them `paused_by_bot = 1`, leaving manually-paused schedules untouched.
+    /// - When resuming (`paused == false`): re-enables only schedules with `paused_by_bot = 1`
+    ///   and recomputes their `next_run_at` cleanly from `now`.
+    pub fn set_bot_paused(
+        &self,
+        bot_id: &str,
+        paused: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<BotMeta>> {
+        let Some(mut bot) = self.get_bot(bot_id)? else {
+            return Ok(None);
+        };
+        let now_str = now.to_rfc3339();
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE bots SET paused = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if paused { 1i64 } else { 0i64 }, now_str, bot.id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        if paused {
+            conn.execute(
+                "UPDATE schedules
+                 SET enabled = 0, paused_by_bot = 1
+                 WHERE session_id = ?1 AND enabled = 1",
+                params![bot.session_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
+                            next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
+                     FROM schedules
+                     WHERE session_id = ?1 AND paused_by_bot = 1",
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![bot.session_id], Self::row_to_schedule)
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut to_resume = Vec::new();
+            for row in rows {
+                to_resume.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+            }
+            drop(stmt);
+
+            for task in to_resume {
+                let next_run = match &task.kind {
+                    ScheduleKind::Once => {
+                        if task
+                            .max_runs
+                            .map(|max| task.run_count >= max)
+                            .unwrap_or(false)
+                        {
+                            None
+                        } else {
+                            Some(match task.next_run_at {
+                                Some(dt) if dt > now => dt,
+                                _ => now,
+                            })
+                        }
+                    }
+                    ScheduleKind::Interval { .. } | ScheduleKind::Cron { .. } => {
+                        task.compute_next_run_after(now, task.run_count)
+                    }
+                };
+                let enable = next_run.is_some();
+                conn.execute(
+                    "UPDATE schedules
+                     SET enabled = ?2, paused_by_bot = 0, next_run_at = ?3
+                     WHERE id = ?1",
+                    params![
+                        task.id,
+                        if enable { 1i64 } else { 0i64 },
+                        next_run.map(format_utc_sortable),
+                    ],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            }
+        }
+
+        bot.paused = paused;
+        bot.updated_at = now;
+        Ok(Some(bot))
     }
 
     /// Ensure the built-in Jarvis bot exists inside the hidden root space.
@@ -2591,6 +2699,10 @@ impl SessionStore {
         })
     }
 
+    /// Enqueues a notification into `bot_inbox_messages`.
+    ///
+    /// Returns `Ok(None)` and drops the notification if the target bot is paused (`paused != 0`)
+    /// or does not exist.
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_bot_inbox_message(
         &self,
@@ -2601,11 +2713,25 @@ impl SessionStore {
         title: &str,
         body: &str,
         metadata_json: &str,
-    ) -> Result<InboxMessage> {
+    ) -> Result<Option<InboxMessage>> {
         let id = new_id();
         let now = Utc::now();
         let now_str = format_utc_sortable(now);
         let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let bot_paused: Option<i64> = match conn.query_row(
+            "SELECT paused FROM bots WHERE id = ?1",
+            params![bot_id],
+            |r| r.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(AgentError::Storage(e.to_string())),
+        };
+        match bot_paused {
+            None => return Ok(None),
+            Some(p) if p != 0 => return Ok(None),
+            Some(_) => {}
+        }
         conn.execute(
             "INSERT INTO bot_inbox_messages
              (id, bot_id, source, event_type, severity, title, body, metadata_json, created_at, notified_at, acked_at)
@@ -2624,7 +2750,7 @@ impl SessionStore {
         )
         .map_err(|e| AgentError::Storage(format!("failed to enqueue bot inbox message: {e}")))?;
 
-        Ok(InboxMessage {
+        Ok(Some(InboxMessage {
             id,
             bot_id: bot_id.to_string(),
             source: source.to_string(),
@@ -2636,7 +2762,7 @@ impl SessionStore {
             created_at: now,
             notified_at: None,
             acked_at: None,
-        })
+        }))
     }
 
     pub fn list_bot_inbox_messages(

@@ -3525,13 +3525,18 @@ impl JarvisApp {
     }
 
     fn toggle_bot_pause(&mut self, bot_id: String, cx: &mut Context<Self>) {
-        let Ok(Some(mut bot)) = self.store.get_bot(&bot_id) else {
+        let Ok(Some(current)) = self.store.get_bot(&bot_id) else {
             return;
         };
-        bot.paused = !bot.paused;
-        if self.store.update_bot(&bot).is_ok() {
+        let target_paused = !current.paused;
+        if let Ok(Some(bot)) = self
+            .store
+            .set_bot_paused(&bot_id, target_paused, chrono::Utc::now())
+        {
             if bot.paused {
-                if let Some(run) = self.session_runs.get(&bot.session_id) {
+                let _ = self.store.clear_pending_messages(&bot.session_id);
+                if let Some(run) = self.session_runs.get_mut(&bot.session_id) {
+                    run.pending_messages.clear();
                     if let Some(token) = &run.cancel_token {
                         token.cancel();
                     }
@@ -3644,7 +3649,10 @@ impl JarvisApp {
     }
 
     fn save_bot_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(mut bot) = self.active_bot.clone() else {
+        let Some(active) = self.active_bot.as_ref() else {
+            return;
+        };
+        let Ok(Some(mut bot)) = self.store.get_bot(&active.id) else {
             return;
         };
         let new_name = self.bot_edit_name_input.read(cx).value().trim().to_string();
@@ -4099,7 +4107,9 @@ impl JarvisApp {
                 content.push(ContentBlock::Image(img_att));
             }
         }
-        if self.is_session_running(&bot.session_id) {
+        if bot.paused {
+            self.start_turn_for_session(&bot.session_id, content, cx);
+        } else if self.is_session_running(&bot.session_id) {
             let msg = Message::new(Role::User, content);
             if self.store.enqueue_pending_message(&bot.session_id, &msg).is_ok() {
                 self.session_runs
@@ -4827,6 +4837,11 @@ impl JarvisApp {
         if self.is_session_running(session_id) {
             return;
         }
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            if bot.paused {
+                return;
+            }
+        }
         let pending = self
             .store
             .drain_pending_messages(session_id)
@@ -5149,6 +5164,18 @@ impl JarvisApp {
                 combine_pending_messages(queued)
             };
             self.start_turn_for_session(&session.id, turn_content, cx);
+            return;
+        }
+
+        let is_paused_bot = self
+            .store
+            .get_bot_by_session_id(&session.id)
+            .ok()
+            .flatten()
+            .map(|b| b.paused)
+            .unwrap_or(false);
+        if is_paused_bot {
+            self.start_turn_for_session(&session.id, content, cx);
             return;
         }
 
@@ -11996,6 +12023,17 @@ impl JarvisApp {
             }
             JarvisStateChange::BotsUpdated => {
                 self.refresh_bots();
+                for bot in &self.bots {
+                    if bot.paused {
+                        let _ = self.store.clear_pending_messages(&bot.session_id);
+                        if let Some(run) = self.session_runs.get_mut(&bot.session_id) {
+                            run.pending_messages.clear();
+                            if let Some(token) = &run.cancel_token {
+                                token.cancel();
+                            }
+                        }
+                    }
+                }
                 cx.notify();
             }
             JarvisStateChange::OpenBot { space_id, bot_id } => {
@@ -12035,6 +12073,19 @@ impl JarvisApp {
                 let title_prompt =
                     (session.title == "New Session" && !prompt.trim().is_empty()).then(|| prompt.clone());
                 let content = vec![ContentBlock::Text { text: prompt }];
+                let is_paused_bot = self
+                    .store
+                    .get_bot_by_session_id(&session.id)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.paused)
+                    .unwrap_or(false);
+                if is_paused_bot {
+                    self.start_turn_for_session(&session.id, content, cx);
+                    cx.notify();
+                    return;
+                }
+
                 let is_running = self.is_session_running(&session.id);
                 let has_pending = !self
                     .session_runs

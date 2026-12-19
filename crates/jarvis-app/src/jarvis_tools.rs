@@ -1662,11 +1662,55 @@ impl Tool for JarvisBotsTool {
                     ));
                 }
 
-                if action == "pause" {
-                    bot.paused = true;
-                } else if action == "resume" {
-                    bot.paused = false;
-                } else {
+                if action == "pause" || action == "resume" {
+                    let target_paused = action == "pause";
+                    match self
+                        .admin
+                        .store
+                        .set_bot_paused(&bot.id, target_paused, chrono::Utc::now())
+                    {
+                        Ok(Some(updated)) => {
+                            bot = updated;
+                        }
+                        Ok(None) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Bot '{}' not found.", bot.id),
+                            ));
+                        }
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to update bot pause state: {e}"),
+                            ));
+                        }
+                    }
+                    if target_paused {
+                        let _ = self.admin.store.clear_pending_messages(&bot.session_id);
+                    }
+                    self.admin.emit(JarvisStateChange::BotsUpdated);
+                    return Ok(ToolResult::text(
+                        &call.id,
+                        &call.name,
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "bot": {
+                                "id": bot.id,
+                                "space_id": bot.space_id,
+                                "name": bot.name,
+                                "icon": bot.icon,
+                                "provider_id": bot.provider_id,
+                                "model_id": bot.model_id,
+                                "paused": bot.paused,
+                            }
+                        }))
+                        .unwrap_or_default(),
+                    ));
+                }
+
+                {
                     if let Some(n) = call.arguments.get("name").and_then(|v| v.as_str()) {
                         if !n.trim().is_empty() {
                             bot.name = n.trim().to_string();

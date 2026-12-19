@@ -1658,7 +1658,8 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
             "Body 1",
             r#"{"session_id":"s1"}"#,
         )
-        .unwrap();
+        .unwrap()
+        .expect("unpaused bot should accept inbox message");
     let m2 = store
         .enqueue_bot_inbox_message(
             &bot.id,
@@ -1669,7 +1670,8 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
             "Body 2",
             r#"{"session_id":"s2"}"#,
         )
-        .unwrap();
+        .unwrap()
+        .expect("unpaused bot should accept inbox message");
 
     let unread = store.list_bot_inbox_messages(&bot.id, true, 10).unwrap();
     assert_eq!(unread.len(), 2);
@@ -1716,6 +1718,317 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
     let after_delete = store.get_bot_inbox_settings(&bot.id).unwrap();
     assert_eq!(after_delete.immediate_min_severity, InboxSeverity::Urgent);
     assert_eq!(after_delete.digest_interval_secs, 60);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bot_pause_persists_across_store_reload_and_reconciliation() {
+    use chrono::Utc;
+    use jarvis_core::ThinkingLevel;
+
+    let dir = temp_dir("bot_pause_persists_reload");
+    let space_id;
+    let bot_id;
+    {
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("PersistPause").unwrap();
+        space_id = space.id.clone();
+        let bot = store
+            .ensure_space_bot(
+                &space_id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+        bot_id = bot.id.clone();
+        assert!(!bot.paused);
+
+        let paused_bot = store
+            .set_bot_paused(&bot_id, true, Utc::now())
+            .unwrap()
+            .expect("bot should exist");
+        assert!(paused_bot.paused);
+    }
+
+    // Reopen SessionStore from disk and run startup reconciliation (`ensure_space_bot`)
+    let reopened = SessionStore::open(&dir).unwrap();
+    let loaded = reopened.get_bot(&bot_id).unwrap().expect("bot should persist");
+    assert!(loaded.paused, "paused state must survive SessionStore reload");
+
+    let reconciled = reopened
+        .ensure_space_bot(
+            &space_id,
+            "openai",
+            "gpt-4o",
+            ThinkingLevel::Medium,
+            dir.clone(),
+        )
+        .unwrap();
+    assert!(
+        reconciled.paused,
+        "ensure_space_bot must never reset paused state on startup"
+    );
+
+    // Resume and verify persistence across another reload
+    let resumed = reopened
+        .set_bot_paused(&bot_id, false, Utc::now())
+        .unwrap()
+        .expect("bot should exist");
+    assert!(!resumed.paused);
+    drop(reopened);
+
+    let reopened2 = SessionStore::open(&dir).unwrap();
+    assert!(
+        !reopened2.get_bot(&bot_id).unwrap().unwrap().paused,
+        "resumed state must persist across reload"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
+    use chrono::{Duration, Utc};
+    use jarvis_core::{InboxSeverity, ThinkingLevel};
+    use jarvis_extensions::{ScheduleKind, ScheduledTask};
+
+    let dir = temp_dir("bot_pause_schedules_and_inbox");
+    let t0 = chrono::DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+    let bot_id;
+    let bot_session_id;
+    let interval_id = "sched_interval_1".to_string();
+    let cron_id = "sched_cron_1".to_string();
+    let once_id = "sched_once_1".to_string();
+    let manual_paused_id = "sched_manual_1".to_string();
+    let other_session_sched_id = "sched_other_1".to_string();
+
+    {
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("SchedSpace").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+        bot_id = bot.id.clone();
+        bot_session_id = bot.session_id.clone();
+
+        // Create an unrelated normal session with a schedule to ensure bot pause only affects the bot's session
+        let other_sess = store
+            .create_session_in_space(
+                &space.id,
+                None,
+                Some("Normal".to_string()),
+                "openai",
+                "gpt-4o",
+                dir.clone(),
+            )
+            .unwrap();
+
+        // 1. Active interval schedule (with max_runs = 3)
+        store
+            .create_schedule(&ScheduledTask {
+                id: interval_id.clone(),
+                session_id: bot_session_id.clone(),
+                label: Some("Interval".to_string()),
+                prompt: "tick interval".to_string(),
+                kind: ScheduleKind::Interval { interval_secs: 30 },
+                next_run_at: Some(t0 + Duration::seconds(10)),
+                last_run_at: None,
+                run_count: 0,
+                max_runs: Some(3),
+                enabled: true,
+                paused_by_bot: false,
+                created_at: t0,
+            })
+            .unwrap();
+
+        // 2. Active cron schedule
+        store
+            .create_schedule(&ScheduledTask {
+                id: cron_id.clone(),
+                session_id: bot_session_id.clone(),
+                label: Some("Cron".to_string()),
+                prompt: "tick cron".to_string(),
+                kind: ScheduleKind::Cron {
+                    expr: "*/5 * * * *".to_string(),
+                    timezone: "utc".to_string(),
+                },
+                next_run_at: Some(t0 + Duration::seconds(20)),
+                last_run_at: None,
+                run_count: 0,
+                max_runs: None,
+                enabled: true,
+                paused_by_bot: false,
+                created_at: t0,
+            })
+            .unwrap();
+
+        // 3. Active one-shot schedule
+        store
+            .create_schedule(&ScheduledTask {
+                id: once_id.clone(),
+                session_id: bot_session_id.clone(),
+                label: Some("Once".to_string()),
+                prompt: "tick once".to_string(),
+                kind: ScheduleKind::Once,
+                next_run_at: Some(t0 + Duration::seconds(15)),
+                last_run_at: None,
+                run_count: 0,
+                max_runs: Some(1),
+                enabled: true,
+                paused_by_bot: false,
+                created_at: t0,
+            })
+            .unwrap();
+
+        // 4. Manually-paused schedule BEFORE bot pause (must remain disabled on resume!)
+        store
+            .create_schedule(&ScheduledTask {
+                id: manual_paused_id.clone(),
+                session_id: bot_session_id.clone(),
+                label: Some("ManualPaused".to_string()),
+                prompt: "should stay paused".to_string(),
+                kind: ScheduleKind::Interval { interval_secs: 60 },
+                next_run_at: Some(t0 + Duration::seconds(5)),
+                last_run_at: None,
+                run_count: 0,
+                max_runs: None,
+                enabled: false,
+                paused_by_bot: false,
+                created_at: t0,
+            })
+            .unwrap();
+
+        // 5. Schedule belonging to a non-bot session
+        store
+            .create_schedule(&ScheduledTask {
+                id: other_session_sched_id.clone(),
+                session_id: other_sess.id.clone(),
+                label: Some("Other".to_string()),
+                prompt: "other tick".to_string(),
+                kind: ScheduleKind::Interval { interval_secs: 60 },
+                next_run_at: Some(t0 + Duration::seconds(10)),
+                last_run_at: None,
+                run_count: 0,
+                max_runs: None,
+                enabled: true,
+                paused_by_bot: false,
+                created_at: t0,
+            })
+            .unwrap();
+
+        // Pause the bot at t0 + 1s
+        store
+            .set_bot_paused(&bot_id, true, t0 + Duration::seconds(1))
+            .unwrap()
+            .unwrap();
+
+        // Active schedules on bot session are now disabled with paused_by_bot = true
+        for sid in [&interval_id, &cron_id, &once_id] {
+            let s = store.get_schedule(&bot_session_id, sid).unwrap().unwrap();
+            assert!(!s.enabled, "schedule {sid} must be disabled while bot is paused");
+            assert!(s.paused_by_bot, "schedule {sid} must be marked paused_by_bot");
+            assert_eq!(s.run_count, 0);
+        }
+        // Manually-paused schedule must NOT be marked paused_by_bot
+        let manual = store
+            .get_schedule(&bot_session_id, &manual_paused_id)
+            .unwrap()
+            .unwrap();
+        assert!(!manual.enabled);
+        assert!(!manual.paused_by_bot);
+
+        // Incoming inbox messages while paused are dropped (not stored)
+        let dropped = store
+            .enqueue_bot_inbox_message(
+                &bot_id,
+                "session_event",
+                "session_failed",
+                InboxSeverity::Urgent,
+                "Dropped while paused",
+                "Should not be stored",
+                "{}",
+            )
+            .unwrap();
+        assert!(dropped.is_none(), "notifications must be dropped while bot is paused");
+        assert!(store.list_bot_inbox_messages(&bot_id, false, 10).unwrap().is_empty());
+    }
+
+    // Reopen SessionStore (simulating app restart while bot is paused)
+    let store = SessionStore::open(&dir).unwrap();
+
+    // Advance time well past all scheduled times (t0 + 10 minutes)
+    let t_while_paused = t0 + Duration::minutes(10);
+    let due = store.claim_due_schedules(t_while_paused).unwrap();
+    // Only the non-bot session's schedule should fire; none of the paused bot's schedules fire
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, other_session_sched_id);
+
+    // None of the bot's schedules incremented run_count or consumed max_runs
+    for sid in [&interval_id, &cron_id, &once_id] {
+        let s = store.get_schedule(&bot_session_id, sid).unwrap().unwrap();
+        assert_eq!(s.run_count, 0);
+        assert!(!s.enabled);
+        assert!(s.paused_by_bot);
+    }
+
+    // Resume the bot at t_resume = t0 + 15 minutes
+    let t_resume = t0 + Duration::minutes(15);
+    let resumed_bot = store.set_bot_paused(&bot_id, false, t_resume).unwrap().unwrap();
+    assert!(!resumed_bot.paused);
+
+    // Inbox is still empty after resume (no flood of stale notifications)
+    assert!(store.list_bot_inbox_messages(&bot_id, false, 10).unwrap().is_empty());
+
+    // Interval schedule: re-enabled, paused_by_bot cleared, next_run_at recomputed cleanly from t_resume
+    let interval = store
+        .get_schedule(&bot_session_id, &interval_id)
+        .unwrap()
+        .unwrap();
+    assert!(interval.enabled);
+    assert!(!interval.paused_by_bot);
+    assert_eq!(interval.run_count, 0);
+    assert_eq!(interval.next_run_at, Some(t_resume + Duration::seconds(30)));
+
+    // Cron schedule: re-enabled, paused_by_bot cleared, next_run_at strictly after t_resume
+    let cron = store.get_schedule(&bot_session_id, &cron_id).unwrap().unwrap();
+    assert!(cron.enabled);
+    assert!(!cron.paused_by_bot);
+    assert!(cron.next_run_at.unwrap() > t_resume);
+
+    // One-shot schedule: re-enabled (was not consumed while paused), paused_by_bot cleared
+    let once = store.get_schedule(&bot_session_id, &once_id).unwrap().unwrap();
+    assert!(once.enabled);
+    assert!(!once.paused_by_bot);
+    assert_eq!(once.run_count, 0);
+    assert_eq!(once.next_run_at, Some(t_resume));
+
+    // Manually-paused schedule MUST still be disabled!
+    let manual = store
+        .get_schedule(&bot_session_id, &manual_paused_id)
+        .unwrap()
+        .unwrap();
+    assert!(!manual.enabled);
+    assert!(!manual.paused_by_bot);
+
+    // Immediately after resume (at t_resume), only the one-shot fires for the bot; interval & cron do NOT burst-fire
+    let due_at_resume: Vec<_> = store
+        .claim_due_schedules(t_resume)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.session_id == bot_session_id)
+        .collect();
+    assert_eq!(due_at_resume.len(), 1);
+    assert_eq!(due_at_resume[0].id, once_id);
+    assert_eq!(due_at_resume[0].run_count, 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

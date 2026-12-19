@@ -53,6 +53,8 @@ pub struct ScheduledTask {
     pub run_count: u64,
     pub max_runs: Option<u64>,
     pub enabled: bool,
+    #[serde(default)]
+    pub paused_by_bot: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -731,6 +733,7 @@ impl ScheduleTool {
             run_count: 0,
             max_runs,
             enabled: true,
+            paused_by_bot: false,
             created_at: now,
         };
 
@@ -774,7 +777,13 @@ impl ScheduleTool {
         let lines: Vec<String> = tasks
             .into_iter()
             .map(|t| {
-                let status = if t.enabled { "active" } else { "disabled" };
+                let status = if t.enabled {
+                    "active"
+                } else if t.paused_by_bot {
+                    "paused (bot paused)"
+                } else {
+                    "disabled"
+                };
                 let next = t
                     .next_run_at
                     .map(|dt| {

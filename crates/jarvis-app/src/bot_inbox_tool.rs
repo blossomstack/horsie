@@ -72,7 +72,7 @@ pub fn format_coalesced_wakeup(messages: &[InboxMessage], is_digest: bool) -> St
 /// Evaluates whether `bot_id` should wake up now under `mode`, and if so claims all pending
 /// un-notified, un-muted inbox messages by setting `notified_at` (and `last_digest_at` for digests).
 ///
-/// Never wakes a paused bot (`bot.paused == true`); messages remain queued in its inbox.
+/// Never wakes a paused bot (`bot.paused == true`).
 pub fn claim_bot_inbox_wakeup(
     store: &SessionStore,
     bot_id: &str,
@@ -176,6 +176,9 @@ pub fn enqueue_space_session_event(
         return None;
     }
     let bot = store.get_space_bot(&session.space_id).ok().flatten()?;
+    if bot.paused {
+        return None;
+    }
 
     let mut meta = match extra_metadata {
         Value::Object(map) => map,
@@ -197,6 +200,7 @@ pub fn enqueue_space_session_event(
             &metadata_json,
         )
         .ok()
+        .flatten()
 }
 
 /// Metadata included in the `app_started` bot inbox event emitted once on Jarvis startup.
@@ -231,8 +235,8 @@ impl AppStartedMetadata {
 /// hidden root space / built-in Jarvis bot).
 ///
 /// Uses `InboxSeverity::Urgent` so bots wake immediately under default `BotInboxSettings`
-/// (`immediate_min_severity = Urgent`), while still respecting each bot's `muted_event_types`
-/// (e.g., if `"app_started"` is muted) and `paused` state when wake-ups are claimed.
+/// (`immediate_min_severity = Urgent`), while respecting each bot's `muted_event_types`
+/// (e.g., if `"app_started"` is muted) and dropping events for paused bots (`bot.paused == true`).
 pub fn enqueue_app_started_events(
     store: &SessionStore,
     meta: &AppStartedMetadata,
@@ -256,6 +260,9 @@ pub fn enqueue_app_started_events(
         let Ok(Some(bot)) = store.get_space_bot(&space.id) else {
             continue;
         };
+        if bot.paused {
+            continue;
+        }
 
         let title = format!("Jarvis started ({version_display})");
         let body = format!(
@@ -275,7 +282,7 @@ pub fn enqueue_app_started_events(
         payload.insert("space_name".to_string(), json!(space.name));
         let metadata_json = Value::Object(payload).to_string();
 
-        if let Ok(msg) = store.enqueue_bot_inbox_message(
+        if let Ok(Some(msg)) = store.enqueue_bot_inbox_message(
             &bot.id,
             "system",
             APP_STARTED_EVENT_TYPE,
@@ -841,6 +848,7 @@ mod tests {
                 "Summary A",
                 "{}",
             )
+            .unwrap()
             .unwrap();
         let m2 = store
             .enqueue_bot_inbox_message(
@@ -852,6 +860,7 @@ mod tests {
                 "Error B",
                 "{}",
             )
+            .unwrap()
             .unwrap();
         let jarvis_msg = store
             .enqueue_bot_inbox_message(
@@ -863,6 +872,7 @@ mod tests {
                 "Body",
                 "{}",
             )
+            .unwrap()
             .unwrap();
 
         // List unread for space_bot should only show space_bot's 2 messages
@@ -965,6 +975,7 @@ mod tests {
                 "Body",
                 "{}",
             )
+            .unwrap()
             .unwrap();
         let now = created_msg.created_at + Duration::seconds(120);
         assert!(
@@ -995,6 +1006,7 @@ mod tests {
                 "Done",
                 "{}",
             )
+            .unwrap()
             .unwrap();
         assert!(
             claim_bot_inbox_wakeup(
@@ -1051,6 +1063,7 @@ mod tests {
                 "Summary 2",
                 "{}",
             )
+            .unwrap()
             .unwrap();
         let urgent_msg = store
             .enqueue_bot_inbox_message(
@@ -1062,11 +1075,26 @@ mod tests {
                 "Boom",
                 "{}",
             )
+            .unwrap()
             .unwrap();
 
-        // Pause bot first -> must NOT wake, messages stay un-notified
+        // Pause bot -> must NOT wake, and any new notifications arriving while paused are dropped
         bot.paused = true;
         store.update_bot(&bot).unwrap();
+        assert!(
+            store
+                .enqueue_bot_inbox_message(
+                    &bot.id,
+                    "session_event",
+                    "session_failed",
+                    InboxSeverity::Urgent,
+                    "Dropped While Paused",
+                    "Should never be queued",
+                    "{}",
+                )
+                .unwrap()
+                .is_none()
+        );
         assert!(
             claim_bot_inbox_wakeup(
                 &store,
@@ -1079,10 +1107,10 @@ mod tests {
         );
         assert_eq!(
             store.list_unnotified_bot_inbox_messages(&bot.id).unwrap().len(),
-            3 // muted created_msg + info_msg + urgent_msg
+            3 // muted created_msg + pre-pause info_msg + pre-pause urgent_msg (dropped msg excluded)
         );
 
-        // Resume bot -> immediate wake-up coalesces info_msg + urgent_msg (excluding muted created_msg)
+        // Resume bot -> immediate wake-up coalesces only pre-pause info_msg + urgent_msg
         bot.paused = false;
         store.update_bot(&bot).unwrap();
         let imm = claim_bot_inbox_wakeup(
@@ -1099,6 +1127,7 @@ mod tests {
         assert_eq!(imm.messages[1].id, urgent_msg.id);
         assert!(imm.prompt.contains("Finished 2"));
         assert!(imm.prompt.contains("Failed 2"));
+        assert!(!imm.prompt.contains("Dropped While Paused"));
 
         // 4. Pull-only mode (`digest_interval_secs = 0`) never fires digest
         store
@@ -1114,6 +1143,7 @@ mod tests {
                 "Wait",
                 "{}",
             )
+            .unwrap()
             .unwrap();
         assert!(
             claim_bot_inbox_wakeup(
@@ -1387,7 +1417,10 @@ mod tests {
         };
         let enqueued = enqueue_app_started_events(&store, &meta);
         assert!(enqueued.iter().any(|m| m.bot_id == muted_bot.id));
-        assert!(enqueued.iter().any(|m| m.bot_id == paused_bot.id));
+        assert!(
+            !enqueued.iter().any(|m| m.bot_id == paused_bot.id),
+            "paused bot must drop app_started event instead of queuing it"
+        );
 
         let now = Utc::now();
         // Muted bot: stored in inbox, but never wakes (neither immediate nor digest)
@@ -1414,18 +1447,70 @@ mod tests {
             .is_none()
         );
 
-        // Paused bot: stored in inbox, but never wakes while paused
-        assert_eq!(
+        // Paused bot: dropped completely (inbox empty), and resuming does NOT flood it
+        assert!(
             store
-                .list_bot_inbox_messages(&paused_bot.id, true, 10)
+                .list_bot_inbox_messages(&paused_bot.id, false, 10)
                 .unwrap()
-                .len(),
-            1
+                .is_empty()
         );
         assert!(
             claim_bot_inbox_wakeup(&store, &paused_bot.id, BotInboxWakeupMode::Immediate, now)
                 .unwrap()
                 .is_none()
+        );
+
+        // Also verify space session lifecycle events are dropped while paused
+        let coding_session = store
+            .create_session_in_space(
+                &paused_space.id,
+                None,
+                Some("Coding".to_string()),
+                "openai",
+                "gpt-4o",
+                dir.clone(),
+            )
+            .unwrap();
+        assert!(
+            enqueue_space_session_event(
+                &store,
+                &coding_session,
+                "session_failed",
+                InboxSeverity::Urgent,
+                "Build failed",
+                "Details",
+                json!({}),
+            )
+            .is_none()
+        );
+
+        // Resume paused_bot -> still no stale notifications or wake-ups!
+        store.set_bot_paused(&paused_bot.id, false, now).unwrap();
+        assert!(
+            store
+                .list_bot_inbox_messages(&paused_bot.id, false, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &paused_bot.id,
+                BotInboxWakeupMode::Immediate,
+                now + chrono::Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &paused_bot.id,
+                BotInboxWakeupMode::Digest,
+                now + chrono::Duration::seconds(120),
+            )
+            .unwrap()
+            .is_none()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
