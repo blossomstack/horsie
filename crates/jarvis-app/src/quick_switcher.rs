@@ -1,8 +1,8 @@
 use base64::Engine as _;
 use futures::channel::mpsc as futures_mpsc;
 use gpui::{
-    App, ClipboardEntry, Context, Entity, ImageFormat, KeyBinding, ScrollHandle, SharedString,
-    Subscription, Window, actions, div, img, prelude::*, px, rgb, rgba,
+    App, ClipboardEntry, Context, Entity, FocusHandle, ImageFormat, KeyBinding, KeyDownEvent,
+    ScrollHandle, SharedString, Subscription, Window, actions, div, img, prelude::*, px, rgb, rgba,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState, Paste};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
@@ -17,11 +17,18 @@ actions!(
         QuickSwitcherUp,
         QuickSwitcherDown,
         QuickSwitcherEscape,
+        QuickSwitcherConfirm,
+        QuickSwitcherInsertMode,
+        QuickSwitcherVimG,
+        QuickSwitcherJumpBottom,
+        QuickSwitcherHalfPageDown,
+        QuickSwitcherHalfPageUp,
     ]
 );
 
 pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
+        // Shared shortcuts (Insert & Normal modes)
         KeyBinding::new("tab", QuickSwitcherTab, Some("QuickSwitcher")),
         KeyBinding::new("tab", QuickSwitcherTab, Some("QuickSwitcher && Input")),
         KeyBinding::new("up", QuickSwitcherUp, Some("QuickSwitcher")),
@@ -34,6 +41,17 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-n", QuickSwitcherDown, Some("QuickSwitcher && Input")),
         KeyBinding::new("escape", QuickSwitcherEscape, Some("QuickSwitcher")),
         KeyBinding::new("escape", QuickSwitcherEscape, Some("QuickSwitcher && Input")),
+        // Vim Normal-mode shortcuts
+        KeyBinding::new("j", QuickSwitcherDown, Some("QuickSwitcherNormal")),
+        KeyBinding::new("k", QuickSwitcherUp, Some("QuickSwitcherNormal")),
+        KeyBinding::new("g", QuickSwitcherVimG, Some("QuickSwitcherNormal")),
+        KeyBinding::new("shift-g", QuickSwitcherJumpBottom, Some("QuickSwitcherNormal")),
+        KeyBinding::new("ctrl-d", QuickSwitcherHalfPageDown, Some("QuickSwitcherNormal")),
+        KeyBinding::new("ctrl-u", QuickSwitcherHalfPageUp, Some("QuickSwitcherNormal")),
+        KeyBinding::new("i", QuickSwitcherInsertMode, Some("QuickSwitcherNormal")),
+        KeyBinding::new("a", QuickSwitcherInsertMode, Some("QuickSwitcherNormal")),
+        KeyBinding::new("/", QuickSwitcherInsertMode, Some("QuickSwitcherNormal")),
+        KeyBinding::new("enter", QuickSwitcherConfirm, Some("QuickSwitcherNormal")),
     ]);
 }
 
@@ -347,6 +365,160 @@ pub fn render_keycap(label: &'static str, bg: gpui::Hsla, border: gpui::Hsla, fg
         .child(label)
 }
 
+/// Number of rows jumped by `Ctrl-d` / `Ctrl-u` half-page navigation in Vim Normal mode.
+pub const HALF_PAGE_STEP: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VimMode {
+    Insert,
+    Normal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VimNavOutcome {
+    None,
+    Select(usize),
+    EnterInsert,
+    EnterNormal,
+    Confirm,
+    Close,
+}
+
+/// Pure, testable Vim modal state and navigation logic for the Quick Switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuickSwitcherVimState {
+    mode: VimMode,
+    pending_g: bool,
+}
+
+impl Default for QuickSwitcherVimState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuickSwitcherVimState {
+    pub fn new() -> Self {
+        Self {
+            mode: VimMode::Insert,
+            pending_g: false,
+        }
+    }
+
+    pub fn mode(&self) -> VimMode {
+        self.mode
+    }
+
+    pub fn is_normal(&self) -> bool {
+        self.mode == VimMode::Normal
+    }
+
+    pub fn pending_g(&self) -> bool {
+        self.pending_g
+    }
+
+    pub fn clear_pending_g(&mut self) -> bool {
+        let was_pending = self.pending_g;
+        self.pending_g = false;
+        was_pending
+    }
+
+    pub fn enter_insert(&mut self) -> VimNavOutcome {
+        self.mode = VimMode::Insert;
+        self.pending_g = false;
+        VimNavOutcome::EnterInsert
+    }
+
+    pub fn enter_normal(&mut self) -> VimNavOutcome {
+        self.mode = VimMode::Normal;
+        self.pending_g = false;
+        VimNavOutcome::EnterNormal
+    }
+
+    /// Handle `Esc` when not in compose mode:
+    /// Insert -> Normal; Normal -> Close.
+    pub fn on_escape(&mut self) -> VimNavOutcome {
+        self.pending_g = false;
+        match self.mode {
+            VimMode::Insert => {
+                self.mode = VimMode::Normal;
+                VimNavOutcome::EnterNormal
+            }
+            VimMode::Normal => VimNavOutcome::Close,
+        }
+    }
+
+    /// Move selection up/down by `delta` with wrap-around (for `j`/`k`/`Up`/`Down`/`Ctrl-n`/`Ctrl-p`).
+    pub fn on_step(&mut self, selected: usize, item_count: usize, delta: isize) -> VimNavOutcome {
+        self.pending_g = false;
+        if item_count == 0 {
+            return VimNavOutcome::None;
+        }
+        let clamped = selected.min(item_count - 1) as isize;
+        let next = (clamped + delta).rem_euclid(item_count as isize) as usize;
+        VimNavOutcome::Select(next)
+    }
+
+    /// Handle `g` in Normal mode (`gg` jumps to top).
+    pub fn on_g(&mut self, item_count: usize) -> VimNavOutcome {
+        if self.mode != VimMode::Normal {
+            return VimNavOutcome::None;
+        }
+        if self.pending_g {
+            self.pending_g = false;
+            if item_count == 0 {
+                VimNavOutcome::None
+            } else {
+                VimNavOutcome::Select(0)
+            }
+        } else {
+            self.pending_g = true;
+            VimNavOutcome::None
+        }
+    }
+
+    /// Handle `G` (`shift-g`) in Normal mode (jumps to bottom).
+    pub fn on_jump_bottom(&mut self, item_count: usize) -> VimNavOutcome {
+        self.pending_g = false;
+        if self.mode != VimMode::Normal || item_count == 0 {
+            return VimNavOutcome::None;
+        }
+        VimNavOutcome::Select(item_count - 1)
+    }
+
+    /// Handle `Ctrl-d` in Normal mode (half-page down, clamped to bottom).
+    pub fn on_half_page_down(&mut self, selected: usize, item_count: usize) -> VimNavOutcome {
+        self.pending_g = false;
+        if self.mode != VimMode::Normal || item_count == 0 {
+            return VimNavOutcome::None;
+        }
+        let next = selected
+            .min(item_count - 1)
+            .saturating_add(HALF_PAGE_STEP)
+            .min(item_count - 1);
+        VimNavOutcome::Select(next)
+    }
+
+    /// Handle `Ctrl-u` in Normal mode (half-page up, clamped to top).
+    pub fn on_half_page_up(&mut self, selected: usize, item_count: usize) -> VimNavOutcome {
+        self.pending_g = false;
+        if self.mode != VimMode::Normal || item_count == 0 {
+            return VimNavOutcome::None;
+        }
+        let next = selected.min(item_count - 1).saturating_sub(HALF_PAGE_STEP);
+        VimNavOutcome::Select(next)
+    }
+
+    /// Handle `Enter` in Normal mode (confirm/open current selection).
+    pub fn on_confirm(&mut self, item_count: usize) -> VimNavOutcome {
+        self.pending_g = false;
+        if self.mode != VimMode::Normal || item_count == 0 {
+            return VimNavOutcome::None;
+        }
+        VimNavOutcome::Confirm
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ComposeMode {
     Space { space_id: String, space_name: String },
@@ -356,7 +528,9 @@ enum ComposeMode {
 /// Standalone floating Quick Switcher window (shown by global hotkey or menu bar
 /// without unhiding the main Jarvis window).
 pub struct QuickSwitcherWindow {
+    focus_handle: FocusHandle,
     input: Entity<InputState>,
+    vim: QuickSwitcherVimState,
     items: Vec<QuickSwitchItem>,
     filtered: Vec<usize>,
     selected: usize,
@@ -379,6 +553,7 @@ impl QuickSwitcherWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Type to search spaces, sessions, issues, bots, settings…")
@@ -391,6 +566,12 @@ impl QuickSwitcherWindow {
             &input,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    if this.vim.is_normal() {
+                        this.vim.enter_insert();
+                        cx.notify();
+                    }
+                }
                 InputEvent::Change => {
                     if this.compose_mode.is_none() {
                         let query = this.input.read(cx).value().to_string();
@@ -448,7 +629,9 @@ impl QuickSwitcherWindow {
         });
 
         Self {
+            focus_handle,
             input,
+            vim: QuickSwitcherVimState::new(),
             items,
             filtered,
             selected: 0,
@@ -554,6 +737,7 @@ impl QuickSwitcherWindow {
             }
         };
         self.compose_mode = Some(mode);
+        self.vim.enter_insert();
         self.pasted_images.clear();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -566,6 +750,7 @@ impl QuickSwitcherWindow {
 
     fn exit_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.compose_mode = None;
+        self.vim.enter_insert();
         self.pasted_images.clear();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -582,15 +767,57 @@ impl QuickSwitcherWindow {
         cx.notify();
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.filtered.len();
-        if len == 0 {
+    fn enter_insert_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vim.enter_insert();
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn enter_normal_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vim.enter_normal();
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn select_index(&mut self, next: usize, cx: &mut Context<Self>) {
+        if self.filtered.is_empty() {
             return;
         }
-        let next = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
-        self.selected = next;
-        self.scroll_handle.scroll_to_item(next);
+        let clamped = next.min(self.filtered.len() - 1);
+        self.selected = clamped;
+        self.scroll_handle.scroll_to_item(clamped);
         cx.notify();
+    }
+
+    fn apply_vim_outcome(
+        &mut self,
+        outcome: VimNavOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            VimNavOutcome::None => {
+                cx.notify();
+            }
+            VimNavOutcome::Select(next) => {
+                self.select_index(next, cx);
+            }
+            VimNavOutcome::EnterInsert => {
+                self.enter_insert_mode(window, cx);
+            }
+            VimNavOutcome::EnterNormal => {
+                self.enter_normal_mode(window, cx);
+            }
+            VimNavOutcome::Confirm => {
+                if !self.filtered.is_empty() {
+                    let sel = self.selected.min(self.filtered.len() - 1);
+                    self.activate_row(sel, window);
+                }
+            }
+            VimNavOutcome::Close => {
+                window.remove_window();
+            }
+        }
     }
 
     fn activate_row(&mut self, row_ix: usize, window: &mut Window) {
@@ -611,10 +838,18 @@ impl Render for QuickSwitcherWindow {
         let filtered_count = self.filtered.len();
         let selected_ix = self.selected.min(filtered_count.saturating_sub(1));
         let selected_compose = self.selected_compose_target();
+        let is_normal_mode = self.vim.is_normal() && self.compose_mode.is_none();
+        let pending_g = self.vim.pending_g();
+        let key_ctx = if is_normal_mode {
+            "QuickSwitcher QuickSwitcherNormal"
+        } else {
+            "QuickSwitcher"
+        };
 
         div()
             .id("floating-quick-switcher-root")
-            .key_context("QuickSwitcher")
+            .track_focus(&self.focus_handle)
+            .key_context(key_ctx)
             .size_full()
             .bg(theme.popover)
             .text_color(theme.foreground)
@@ -628,11 +863,17 @@ impl Render for QuickSwitcherWindow {
                     cx.stop_propagation();
                 }
             }))
+            .on_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {
+                if this.vim.is_normal() && this.vim.clear_pending_g() {
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &QuickSwitcherEscape, window, cx| {
                 if this.compose_mode.is_some() {
                     this.exit_compose_mode(window, cx);
                 } else {
-                    window.remove_window();
+                    let outcome = this.vim.on_escape();
+                    this.apply_vim_outcome(outcome, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &QuickSwitcherTab, window, cx| {
@@ -640,14 +881,52 @@ impl Render for QuickSwitcherWindow {
                     this.enter_compose_mode(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &QuickSwitcherDown, _, cx| {
+            .on_action(cx.listener(|this, _: &QuickSwitcherDown, window, cx| {
                 if this.compose_mode.is_none() {
-                    this.move_selection(1, cx);
+                    let outcome = this.vim.on_step(this.selected, this.filtered.len(), 1);
+                    this.apply_vim_outcome(outcome, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &QuickSwitcherUp, _, cx| {
+            .on_action(cx.listener(|this, _: &QuickSwitcherUp, window, cx| {
                 if this.compose_mode.is_none() {
-                    this.move_selection(-1, cx);
+                    let outcome = this.vim.on_step(this.selected, this.filtered.len(), -1);
+                    this.apply_vim_outcome(outcome, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherVimG, window, cx| {
+                if this.compose_mode.is_none() {
+                    let outcome = this.vim.on_g(this.filtered.len());
+                    this.apply_vim_outcome(outcome, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherJumpBottom, window, cx| {
+                if this.compose_mode.is_none() {
+                    let outcome = this.vim.on_jump_bottom(this.filtered.len());
+                    this.apply_vim_outcome(outcome, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherHalfPageDown, window, cx| {
+                if this.compose_mode.is_none() {
+                    let outcome = this.vim.on_half_page_down(this.selected, this.filtered.len());
+                    this.apply_vim_outcome(outcome, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherHalfPageUp, window, cx| {
+                if this.compose_mode.is_none() {
+                    let outcome = this.vim.on_half_page_up(this.selected, this.filtered.len());
+                    this.apply_vim_outcome(outcome, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherInsertMode, window, cx| {
+                if this.compose_mode.is_none() {
+                    let outcome = this.vim.enter_insert();
+                    this.apply_vim_outcome(outcome, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickSwitcherConfirm, window, cx| {
+                if this.compose_mode.is_none() {
+                    let outcome = this.vim.on_confirm(this.filtered.len());
+                    this.apply_vim_outcome(outcome, window, cx);
                 }
             }))
             .child(
@@ -703,7 +982,47 @@ impl Render for QuickSwitcherWindow {
                             .flex_1()
                             .min_w_0()
                             .child(Input::new(&self.input).appearance(false)),
-                    ),
+                    )
+                    .when(self.compose_mode.is_none(), |el| {
+                        let (bg, border, fg, label) = if is_normal_mode {
+                            (
+                                rgba(0x22c55e24),
+                                rgba(0x22c55e48),
+                                rgb(0x4ade80),
+                                if pending_g { "NORMAL · g" } else { "NORMAL" },
+                            )
+                        } else {
+                            (
+                                rgba(0x3b82f620),
+                                rgba(0x3b82f640),
+                                rgb(0x60a5fa),
+                                "INSERT",
+                            )
+                        };
+                        el.child(
+                            div()
+                                .id("fqs-vim-mode-badge")
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.vim.is_normal() {
+                                        this.enter_insert_mode(window, cx);
+                                    } else {
+                                        this.enter_normal_mode(window, cx);
+                                    }
+                                }))
+                                .child(label),
+                        )
+                    }),
             )
             .when_some(self.compose_mode.clone(), |el, mode| {
                 let (kind, heading, detail_1, detail_2) = match mode {
@@ -1135,12 +1454,40 @@ impl Render for QuickSwitcherWindow {
                                             )),
                                     )
                                 })
+                                .when(is_normal_mode, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child("Move")
+                                            .child(render_keycap(
+                                                "j/k",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child("Search")
+                                            .child(render_keycap(
+                                                "i",
+                                                theme.background,
+                                                theme.border,
+                                                theme.muted_foreground,
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .child("Close")
+                                        .child(if is_normal_mode { "Close" } else { "Normal" })
                                         .child(render_keycap(
                                             "Esc",
                                             theme.background,
@@ -1328,5 +1675,129 @@ mod tests {
         let wip_short = filter_and_rank_items(&items, "wip");
         assert_eq!(wip_short.len(), 1);
         assert_eq!(items[wip_short[0]].id, "issue-wip");
+    }
+
+    #[test]
+    fn vim_starts_in_insert_mode_and_esc_transitions_then_closes() {
+        let mut vim = QuickSwitcherVimState::new();
+        assert_eq!(vim.mode(), VimMode::Insert);
+        assert!(!vim.is_normal());
+        assert!(!vim.pending_g());
+
+        // Esc in Insert -> Normal
+        assert_eq!(vim.on_escape(), VimNavOutcome::EnterNormal);
+        assert_eq!(vim.mode(), VimMode::Normal);
+        assert!(vim.is_normal());
+
+        // Esc in Normal -> Close
+        assert_eq!(vim.on_escape(), VimNavOutcome::Close);
+    }
+
+    #[test]
+    fn vim_insert_and_normal_mode_switching_clears_pending_g() {
+        let mut vim = QuickSwitcherVimState::new();
+        vim.enter_normal();
+        assert_eq!(vim.on_g(10), VimNavOutcome::None);
+        assert!(vim.pending_g());
+
+        // Returning to Insert mode clears pending_g
+        assert_eq!(vim.enter_insert(), VimNavOutcome::EnterInsert);
+        assert_eq!(vim.mode(), VimMode::Insert);
+        assert!(!vim.pending_g());
+
+        // Re-entering Normal mode
+        assert_eq!(vim.enter_normal(), VimNavOutcome::EnterNormal);
+        assert_eq!(vim.mode(), VimMode::Normal);
+        assert!(!vim.pending_g());
+    }
+
+    #[test]
+    fn vim_step_wraps_and_handles_empty_list() {
+        let mut vim = QuickSwitcherVimState::new();
+        vim.enter_normal();
+
+        // Empty list
+        assert_eq!(vim.on_step(0, 0, 1), VimNavOutcome::None);
+        assert_eq!(vim.on_step(0, 0, -1), VimNavOutcome::None);
+
+        // Down / j wraps from last to 0
+        assert_eq!(vim.on_step(0, 5, 1), VimNavOutcome::Select(1));
+        assert_eq!(vim.on_step(4, 5, 1), VimNavOutcome::Select(0));
+
+        // Up / k wraps from 0 to last
+        assert_eq!(vim.on_step(0, 5, -1), VimNavOutcome::Select(4));
+        assert_eq!(vim.on_step(3, 5, -1), VimNavOutcome::Select(2));
+    }
+
+    #[test]
+    fn vim_gg_and_shift_g_jump_to_top_and_bottom() {
+        let mut vim = QuickSwitcherVimState::new();
+        vim.enter_normal();
+
+        // G jumps to bottom
+        assert_eq!(vim.on_jump_bottom(10), VimNavOutcome::Select(9));
+        assert_eq!(vim.on_jump_bottom(0), VimNavOutcome::None);
+
+        // First g sets pending_g, second g jumps to top
+        assert_eq!(vim.on_g(10), VimNavOutcome::None);
+        assert!(vim.pending_g());
+        assert_eq!(vim.on_g(10), VimNavOutcome::Select(0));
+        assert!(!vim.pending_g());
+
+        // Interrupted g sequence clears pending_g
+        assert_eq!(vim.on_g(10), VimNavOutcome::None);
+        assert!(vim.pending_g());
+        assert_eq!(vim.on_step(3, 10, 1), VimNavOutcome::Select(4));
+        assert!(!vim.pending_g());
+        // Next g starts a fresh sequence rather than jumping immediately
+        assert_eq!(vim.on_g(10), VimNavOutcome::None);
+        assert!(vim.pending_g());
+
+        // Unbound key clears pending_g
+        assert!(vim.clear_pending_g());
+        assert!(!vim.pending_g());
+        assert!(!vim.clear_pending_g());
+    }
+
+    #[test]
+    fn vim_half_page_navigation_clamps_to_bounds() {
+        let mut vim = QuickSwitcherVimState::new();
+        vim.enter_normal();
+
+        // Ctrl-d moves down by HALF_PAGE_STEP and clamps at bottom
+        assert_eq!(
+            vim.on_half_page_down(0, 12),
+            VimNavOutcome::Select(HALF_PAGE_STEP)
+        );
+        assert_eq!(
+            vim.on_half_page_down(9, 12),
+            VimNavOutcome::Select(11)
+        );
+        assert_eq!(vim.on_half_page_down(0, 0), VimNavOutcome::None);
+
+        // Ctrl-u moves up by HALF_PAGE_STEP and clamps at top
+        assert_eq!(
+            vim.on_half_page_up(11, 12),
+            VimNavOutcome::Select(11 - HALF_PAGE_STEP)
+        );
+        assert_eq!(vim.on_half_page_up(2, 12), VimNavOutcome::Select(0));
+        assert_eq!(vim.on_half_page_up(0, 0), VimNavOutcome::None);
+    }
+
+    #[test]
+    fn vim_normal_mode_actions_are_inert_in_insert_mode_and_confirm_checks_bounds() {
+        let mut vim = QuickSwitcherVimState::new();
+        assert_eq!(vim.mode(), VimMode::Insert);
+
+        assert_eq!(vim.on_g(10), VimNavOutcome::None);
+        assert!(!vim.pending_g());
+        assert_eq!(vim.on_jump_bottom(10), VimNavOutcome::None);
+        assert_eq!(vim.on_half_page_down(0, 10), VimNavOutcome::None);
+        assert_eq!(vim.on_half_page_up(5, 10), VimNavOutcome::None);
+        assert_eq!(vim.on_confirm(10), VimNavOutcome::None);
+
+        vim.enter_normal();
+        assert_eq!(vim.on_confirm(0), VimNavOutcome::None);
+        assert_eq!(vim.on_confirm(3), VimNavOutcome::Confirm);
     }
 }
