@@ -158,7 +158,8 @@ impl SessionStore {
                 max_runs INTEGER,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 paused_by_bot INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'urgent'
             );
             CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
             CREATE INDEX IF NOT EXISTS idx_schedules_session ON schedules(session_id, created_at DESC);
@@ -240,6 +241,10 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE schedules ADD COLUMN paused_by_bot INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE schedules ADD COLUMN severity TEXT NOT NULL DEFAULT 'urgent'",
             [],
         );
         // Upgrade existing bots still using the legacy 40-message default to the new 1000-message fallback default.
@@ -1956,6 +1961,7 @@ impl SessionStore {
         let enabled: i64 = row.get(12)?;
         let paused_by_bot: i64 = row.get(13)?;
         let created_raw: String = row.get(14)?;
+        let severity_raw: String = row.get(15)?;
 
         let kind = match kind_str.as_str() {
             "interval" => ScheduleKind::Interval {
@@ -1986,6 +1992,7 @@ impl SessionStore {
             max_runs: max_runs.map(|v| v.max(0) as u64),
             enabled: enabled != 0,
             paused_by_bot: paused_by_bot != 0,
+            severity: InboxSeverity::parse(&severity_raw).unwrap_or(InboxSeverity::Urgent),
             created_at: parse_dt(created_raw).unwrap_or_else(Utc::now),
         })
     }
@@ -2005,8 +2012,8 @@ impl SessionStore {
         conn.execute(
             "INSERT INTO schedules (
                 id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at, severity
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 task.id,
                 task.session_id,
@@ -2023,6 +2030,7 @@ impl SessionStore {
                 if task.enabled { 1i64 } else { 0i64 },
                 if task.paused_by_bot { 1i64 } else { 0i64 },
                 format_utc_sortable(task.created_at),
+                task.severity.as_str(),
             ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to create schedule: {e}")))?;
@@ -2037,13 +2045,13 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let sql = if include_disabled {
             "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
+                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at, severity
              FROM schedules
              WHERE session_id = ?1
              ORDER BY created_at DESC"
         } else {
             "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
+                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at, severity
              FROM schedules
              WHERE session_id = ?1 AND enabled = 1
              ORDER BY next_run_at ASC"
@@ -2069,7 +2077,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let res = conn.query_row(
             "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
+                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at, severity
              FROM schedules
              WHERE session_id = ?1 AND id = ?2",
             params![session_id, schedule_id],
@@ -2127,7 +2135,7 @@ impl SessionStore {
         let mut stmt = conn
             .prepare(
                 "SELECT s.id, s.session_id, s.label, s.prompt, s.kind, s.interval_secs, s.cron_expr, s.timezone,
-                        s.next_run_at, s.last_run_at, s.run_count, s.max_runs, s.enabled, s.paused_by_bot, s.created_at
+                        s.next_run_at, s.last_run_at, s.run_count, s.max_runs, s.enabled, s.paused_by_bot, s.created_at, s.severity
                  FROM schedules s
                  WHERE s.enabled = 1
                    AND s.next_run_at IS NOT NULL
@@ -2505,7 +2513,7 @@ impl SessionStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                            next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
+                            next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at, severity
                      FROM schedules
                      WHERE session_id = ?1 AND paused_by_bot = 1",
                 )

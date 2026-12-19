@@ -1852,6 +1852,7 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
                 max_runs: Some(3),
                 enabled: true,
                 paused_by_bot: false,
+                severity: InboxSeverity::Urgent,
                 created_at: t0,
             })
             .unwrap();
@@ -1873,6 +1874,7 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
                 max_runs: None,
                 enabled: true,
                 paused_by_bot: false,
+                severity: InboxSeverity::Urgent,
                 created_at: t0,
             })
             .unwrap();
@@ -1891,6 +1893,7 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
                 max_runs: Some(1),
                 enabled: true,
                 paused_by_bot: false,
+                severity: InboxSeverity::Urgent,
                 created_at: t0,
             })
             .unwrap();
@@ -1909,6 +1912,7 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
                 max_runs: None,
                 enabled: false,
                 paused_by_bot: false,
+                severity: InboxSeverity::Urgent,
                 created_at: t0,
             })
             .unwrap();
@@ -1927,6 +1931,7 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
                 max_runs: None,
                 enabled: true,
                 paused_by_bot: false,
+                severity: InboxSeverity::Urgent,
                 created_at: t0,
             })
             .unwrap();
@@ -2035,6 +2040,262 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
     assert_eq!(due_at_resume.len(), 1);
     assert_eq!(due_at_resume[0].id, once_id);
     assert_eq!(due_at_resume[0].run_count, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_schedule_severity_migration_persistence_and_tool_io() {
+    use chrono::{Duration, SecondsFormat, Utc};
+    use jarvis_core::{InboxSeverity, QuestionBroker, ToolCall, ToolContext};
+    use jarvis_extensions::{ScheduleExtension, ScheduleKind, ScheduledTask};
+    use serde_json::json;
+
+    let dir = temp_dir("schedule-severity");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("jarvis.db");
+
+    // 1. Seed a legacy SQLite database whose `schedules` table does NOT have the `severity` column
+    let legacy_id = "sched_legacy01".to_string();
+    let legacy_sess_id = "sess_legacy01".to_string();
+    let now = Utc::now();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schedules (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                label TEXT,
+                prompt TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                interval_secs INTEGER,
+                cron_expr TEXT,
+                timezone TEXT NOT NULL DEFAULT 'local',
+                next_run_at TEXT,
+                last_run_at TEXT,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                max_runs INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                paused_by_bot INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO schedules (
+                id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
+                next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at
+             ) VALUES (?1, ?2, ?3, ?4, 'once', NULL, NULL, 'local', ?5, NULL, 0, 1, 1, 0, ?6)",
+            rusqlite::params![
+                legacy_id,
+                legacy_sess_id,
+                "Legacy Check",
+                "Check legacy health",
+                (now + Duration::seconds(60)).to_rfc3339_opts(SecondsFormat::Millis, true),
+                now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            ],
+        )
+        .unwrap();
+    }
+
+    // 2. Open SessionStore -> idempotent migration adds `severity` defaulting legacy rows to 'urgent'
+    let store = SessionStore::open(&dir).unwrap();
+    let migrated = store
+        .get_schedule(&legacy_sess_id, &legacy_id)
+        .unwrap()
+        .expect("legacy schedule should survive migration");
+    assert_eq!(migrated.severity, InboxSeverity::Urgent);
+
+    // Re-opening is idempotent
+    drop(store);
+    let store = SessionStore::open(&dir).unwrap();
+    let migrated_again = store
+        .get_schedule(&legacy_sess_id, &legacy_id)
+        .unwrap()
+        .expect("legacy schedule still present on second open");
+    assert_eq!(migrated_again.severity, InboxSeverity::Urgent);
+
+    // 3. Test `schedule` tool `create` (default & explicit severities + invalid severity) and `list`
+    let session = store
+        .create_session(Some("Severity Tool Test".into()), "openai", "gpt-4o", dir.clone())
+        .unwrap();
+
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+    let host = ExtensionHost::new(tools.clone(), providers);
+    host.register_extension(Arc::new(ScheduleExtension::new(store.clone())))
+        .unwrap();
+    let sched = tools.get("schedule").unwrap();
+    let (events_tx, _) = tokio::sync::broadcast::channel(16);
+    let tool_ctx = ToolContext {
+        session_id: session.id.clone(),
+        working_dir: dir.clone(),
+        cancel: CancellationToken::new(),
+        question_broker: QuestionBroker::new(),
+        events: events_tx,
+        subagent_executor: None,
+    };
+
+    let call_sched = |id: &str, args: serde_json::Value| {
+        let sched = sched.clone();
+        let tool_ctx = tool_ctx.clone();
+        let id = id.to_string();
+        async move {
+            sched
+                .execute(
+                    &ToolCall {
+                        id,
+                        name: "schedule".to_string(),
+                        arguments: args,
+                        provider_meta: Default::default(),
+                    },
+                    &tool_ctx,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // Default severity -> urgent
+    let r_default = call_sched(
+        "sev1",
+        json!({
+            "action": "create",
+            "label": "Default Urgent",
+            "prompt": "urgent check",
+            "delay_secs": 30
+        }),
+    )
+    .await;
+    assert!(!r_default.is_error, "{}", r_default.text_summary());
+    assert!(r_default.text_summary().contains("severity: urgent"));
+    let default_id = r_default
+        .text_summary()
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("Created schedule ")
+        .trim()
+        .to_string();
+    assert_eq!(
+        store
+            .get_schedule(&session.id, &default_id)
+            .unwrap()
+            .unwrap()
+            .severity,
+        InboxSeverity::Urgent
+    );
+
+    // Explicit severity: info
+    let r_info = call_sched(
+        "sev2",
+        json!({
+            "action": "create",
+            "label": "Digest Check",
+            "prompt": "info check",
+            "interval_secs": 20,
+            "severity": "info"
+        }),
+    )
+    .await;
+    assert!(!r_info.is_error, "{}", r_info.text_summary());
+    assert!(r_info.text_summary().contains("severity: info"));
+    let info_id = r_info
+        .text_summary()
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("Created schedule ")
+        .trim()
+        .to_string();
+    assert_eq!(
+        store
+            .get_schedule(&session.id, &info_id)
+            .unwrap()
+            .unwrap()
+            .severity,
+        InboxSeverity::Info
+    );
+
+    // Explicit severity: low & warning
+    for (call_id, sev_str, expected) in [
+        ("sev3", "low", InboxSeverity::Low),
+        ("sev4", "warning", InboxSeverity::Warning),
+    ] {
+        let r = call_sched(
+            call_id,
+            json!({
+                "action": "create",
+                "label": format!("Sev {sev_str}"),
+                "prompt": format!("{sev_str} check"),
+                "delay_secs": 45,
+                "severity": sev_str
+            }),
+        )
+        .await;
+        assert!(!r.is_error, "{}", r.text_summary());
+        let sid = r
+            .text_summary()
+            .lines()
+            .next()
+            .unwrap()
+            .trim_start_matches("Created schedule ")
+            .trim()
+            .to_string();
+        assert_eq!(
+            store.get_schedule(&session.id, &sid).unwrap().unwrap().severity,
+            expected
+        );
+    }
+
+    // Invalid severity returns tool error
+    let r_bad = call_sched(
+        "sev5",
+        json!({
+            "action": "create",
+            "prompt": "bad sev",
+            "delay_secs": 30,
+            "severity": "critical"
+        }),
+    )
+    .await;
+    assert!(r_bad.is_error);
+    assert!(r_bad.text_summary().contains("Invalid severity"));
+
+    // `list` includes severity for each schedule
+    let r_list = call_sched("sev6", json!({ "action": "list" })).await;
+    assert!(!r_list.is_error);
+    let list_txt = r_list.text_summary();
+    assert!(list_txt.contains("severity: urgent"), "{list_txt}");
+    assert!(list_txt.contains("severity: info"), "{list_txt}");
+    assert!(list_txt.contains("severity: warning"), "{list_txt}");
+    assert!(list_txt.contains("severity: low"), "{list_txt}");
+
+    // `claim_due_schedules` preserves persisted severity
+    let due_id = "sched_due_low".to_string();
+    store
+        .create_schedule(&ScheduledTask {
+            id: due_id.clone(),
+            session_id: session.id.clone(),
+            label: Some("Due Low".to_string()),
+            prompt: "low priority ping".to_string(),
+            kind: ScheduleKind::Once,
+            next_run_at: Some(now - Duration::seconds(5)),
+            last_run_at: None,
+            run_count: 0,
+            max_runs: Some(1),
+            enabled: true,
+            paused_by_bot: false,
+            severity: InboxSeverity::Low,
+            created_at: now,
+        })
+        .unwrap();
+    let due = store.claim_due_schedules(now).unwrap();
+    let claimed = due
+        .into_iter()
+        .find(|t| t.id == due_id)
+        .expect("low-severity due schedule should be claimed");
+    assert_eq!(claimed.severity, InboxSeverity::Low);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -5,12 +5,13 @@ use jarvis_core::{
     IssueStatus, ModelRequest, Result, SessionMeta, Tool, ToolCall, ToolContext, ToolDefinition,
     ToolResult, ToolRisk,
 };
-use jarvis_extensions::{ROOT_SPACE_ID, SessionStore};
+use jarvis_extensions::{ROOT_SPACE_ID, ScheduledTask, SessionStore};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub const BOT_INBOX_TOOL_NAME: &str = "bot_inbox";
 pub const APP_STARTED_EVENT_TYPE: &str = "app_started";
+pub const SCHEDULE_FIRED_EVENT_TYPE: &str = "schedule_fired";
 pub const ISSUE_CREATED_EVENT_TYPE: &str = "issue_created";
 pub const ISSUE_UPDATED_EVENT_TYPE: &str = "issue_updated";
 pub const ISSUE_MOVED_EVENT_TYPE: &str = "issue_moved";
@@ -225,6 +226,47 @@ pub fn enqueue_space_session_event(
             severity,
             title,
             body,
+            &metadata_json,
+        )
+        .ok()
+        .flatten()
+}
+
+/// Enqueues a fired schedule notification into a bot's persistent inbox.
+///
+/// Returns `None` if `task.session_id` does not belong to a bot or if the bot is paused.
+pub fn enqueue_bot_schedule_fired(
+    store: &SessionStore,
+    task: &ScheduledTask,
+) -> Option<InboxMessage> {
+    let bot = store.get_bot_by_session_id(&task.session_id).ok().flatten()?;
+    if bot.paused {
+        return None;
+    }
+
+    let title = task
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or(&task.id)
+        .to_string();
+
+    let metadata_json = json!({
+        "schedule_id": task.id,
+        "label": task.label,
+        "run_count": task.run_count,
+    })
+    .to_string();
+
+    store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "schedule",
+            SCHEDULE_FIRED_EVENT_TYPE,
+            task.severity,
+            &title,
+            &task.prompt,
             &metadata_json,
         )
         .ok()
@@ -2461,6 +2503,228 @@ mod tests {
         let m3: Value = serde_json::from_str(&r3.metadata_json).unwrap();
         assert_eq!(m3["from_position"], 1);
         assert_eq!(m3["to_position"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_schedule_fired_routes_through_inbox_respecting_severity_muting_pause_and_non_bot_sessions() {
+        use chrono::Duration;
+        use jarvis_extensions::ScheduleKind;
+
+        let dir = temp_dir("schedule_fired_inbox_routing");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("SchedInboxSpace").unwrap();
+        let mut bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+        let regular_session = store
+            .create_session_in_space(
+                &space.id,
+                None,
+                Some("Regular Coding Session".into()),
+                "openai",
+                "gpt-4o",
+                dir.clone(),
+            )
+            .unwrap();
+
+        let t0 = Utc::now();
+
+        let make_task = |id: &str,
+                         session_id: &str,
+                         label: Option<&str>,
+                         prompt: &str,
+                         severity: InboxSeverity,
+                         run_count: u64| ScheduledTask {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            label: label.map(ToString::to_string),
+            prompt: prompt.to_string(),
+            kind: ScheduleKind::Interval { interval_secs: 60 },
+            next_run_at: Some(t0 + Duration::seconds(60)),
+            last_run_at: Some(t0),
+            run_count,
+            max_runs: None,
+            enabled: true,
+            paused_by_bot: false,
+            severity,
+            created_at: t0,
+        };
+
+        // 1. Regular (non-bot) session: enqueue_bot_schedule_fired returns None so direct wake-up stays intact
+        let regular_task = make_task(
+            "sched_reg1",
+            &regular_session.id,
+            Some("Regular Timer"),
+            "check build",
+            InboxSeverity::Urgent,
+            1,
+        );
+        assert!(
+            enqueue_bot_schedule_fired(&store, &regular_task).is_none(),
+            "non-bot session schedule must not route into bot inbox"
+        );
+        assert!(
+            store
+                .list_bot_inbox_messages(&bot.id, false, 20)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Urgent bot schedule -> enqueues with expected fields and wakes even a busy bot immediately
+        let urgent_task = make_task(
+            "sched_urg1",
+            &bot.session_id,
+            Some("Production Watchdog"),
+            "Verify deployment health now",
+            InboxSeverity::Urgent,
+            3,
+        );
+        let msg_urgent = enqueue_bot_schedule_fired(&store, &urgent_task)
+            .expect("bot schedule should enqueue into bot inbox");
+        assert_eq!(msg_urgent.bot_id, bot.id);
+        assert_eq!(msg_urgent.source, "schedule");
+        assert_eq!(msg_urgent.event_type, SCHEDULE_FIRED_EVENT_TYPE);
+        assert_eq!(msg_urgent.severity, InboxSeverity::Urgent);
+        assert_eq!(msg_urgent.title, "Production Watchdog");
+        assert_eq!(msg_urgent.body, "Verify deployment health now");
+        let meta: Value = serde_json::from_str(&msg_urgent.metadata_json).unwrap();
+        assert_eq!(meta["schedule_id"], "sched_urg1");
+        assert_eq!(meta["label"], "Production Watchdog");
+        assert_eq!(meta["run_count"], 3);
+
+        let urgent_wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            false, // bot is busy
+            t0,
+        )
+        .unwrap()
+        .expect("urgent schedule must wake even a busy bot immediately");
+        assert!(!urgent_wakeup.is_digest);
+        assert_eq!(urgent_wakeup.messages.len(), 1);
+        assert_eq!(urgent_wakeup.messages[0].id, msg_urgent.id);
+
+        // 3. Info / Low bot schedules when busy -> do NOT wake immediately; batch into next due digest
+        let info_task = make_task(
+            "sched_inf1",
+            &bot.session_id,
+            None, // verifies title falls back to task.id when label is None
+            "Review backlog triage",
+            InboxSeverity::Info,
+            1,
+        );
+        let low_task = make_task(
+            "sched_low1",
+            &bot.session_id,
+            Some("   "), // verifies whitespace-only label falls back to task.id
+            "Clean up old notes",
+            InboxSeverity::Low,
+            2,
+        );
+        let msg_info = enqueue_bot_schedule_fired(&store, &info_task).unwrap();
+        let msg_low = enqueue_bot_schedule_fired(&store, &low_task).unwrap();
+        assert_eq!(msg_info.title, "sched_inf1");
+        assert_eq!(msg_low.title, "sched_low1");
+
+        // Busy bot in Immediate mode -> waits for digest
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                false,
+                t0 + Duration::seconds(5),
+            )
+            .unwrap()
+            .is_none(),
+            "info/low schedules must not immediately wake a busy bot under default Urgent threshold"
+        );
+
+        // Digest tick after digest_interval_secs (default 60s) -> coalesces both into a single digest
+        let digest_wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Digest,
+            false,
+            t0 + Duration::seconds(120),
+        )
+        .unwrap()
+        .expect("info/low schedules should batch into due digest");
+        assert!(digest_wakeup.is_digest);
+        assert_eq!(digest_wakeup.messages.len(), 2);
+
+        // 4. Muting `schedule_fired` prevents automatic wake-ups while still storing the inbox item
+        store
+            .update_bot_inbox_settings(
+                &bot.id,
+                None,
+                None,
+                Some(vec![SCHEDULE_FIRED_EVENT_TYPE.to_string()]),
+                None,
+            )
+            .unwrap();
+        let muted_task = make_task(
+            "sched_mut1",
+            &bot.session_id,
+            Some("Muted Urgent"),
+            "Should stay silent",
+            InboxSeverity::Urgent,
+            1,
+        );
+        let msg_muted = enqueue_bot_schedule_fired(&store, &muted_task).unwrap();
+        assert_eq!(msg_muted.event_type, SCHEDULE_FIRED_EVENT_TYPE);
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                true, // even when idle
+                t0 + Duration::seconds(130),
+            )
+            .unwrap()
+            .is_none(),
+            "muted schedule_fired must not trigger immediate wake-up"
+        );
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Digest,
+                true,
+                t0 + Duration::seconds(300),
+            )
+            .unwrap()
+            .is_none(),
+            "muted schedule_fired must not trigger digest wake-up"
+        );
+
+        // 5. Paused bot -> enqueue_bot_schedule_fired returns None
+        store
+            .update_bot_inbox_settings(&bot.id, None, None, Some(vec![]), None)
+            .unwrap();
+        bot.paused = true;
+        store.update_bot(&bot).unwrap();
+        let paused_task = make_task(
+            "sched_pau1",
+            &bot.session_id,
+            Some("While Paused"),
+            "Should not enqueue",
+            InboxSeverity::Urgent,
+            1,
+        );
+        assert!(
+            enqueue_bot_schedule_fired(&store, &paused_task).is_none(),
+            "paused bot must not enqueue fired schedules"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

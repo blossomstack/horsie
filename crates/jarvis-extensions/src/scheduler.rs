@@ -5,8 +5,8 @@ use chrono::{
     TimeZone, Timelike, Utc,
 };
 use jarvis_core::{
-    Extension, ExtensionContext, Result, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
-    new_id,
+    Extension, ExtensionContext, InboxSeverity, Result, Tool, ToolCall, ToolContext,
+    ToolDefinition, ToolResult, new_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -41,6 +41,10 @@ impl ScheduleKind {
     }
 }
 
+fn default_schedule_severity() -> InboxSeverity {
+    InboxSeverity::Urgent
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledTask {
     pub id: String,
@@ -55,6 +59,8 @@ pub struct ScheduledTask {
     pub enabled: bool,
     #[serde(default)]
     pub paused_by_bot: bool,
+    #[serde(default = "default_schedule_severity")]
+    pub severity: InboxSeverity,
     pub created_at: DateTime<Utc>,
 }
 
@@ -531,6 +537,11 @@ impl Tool for ScheduleTool {
                         "type": "integer",
                         "description": "Optional maximum number of times a repeating/cron schedule will fire before auto-disabling"
                     },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["low", "info", "warning", "urgent"],
+                        "description": "Priority/severity for bot inbox routing when this schedule fires (default: 'urgent')"
+                    },
                     "schedule_id": {
                         "type": "string",
                         "description": "Target schedule ID (required for `cancel`, `pause`, `resume`)"
@@ -722,6 +733,31 @@ impl ScheduleTool {
             ));
         }
 
+        let severity = match call.arguments.get("severity") {
+            None | Some(serde_json::Value::Null) => InboxSeverity::Urgent,
+            Some(v) => {
+                let Some(raw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        "schedule",
+                        "Invalid severity: expected one of 'low', 'info', 'warning', 'urgent'",
+                    ));
+                };
+                match InboxSeverity::parse(raw) {
+                    Some(sev) => sev,
+                    None => {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            "schedule",
+                            format!(
+                                "Invalid severity '{raw}'. Expected one of: low, info, warning, urgent"
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+
         let task = ScheduledTask {
             id: format!("sched_{}", &new_id()[..8]),
             session_id: ctx.session_id.clone(),
@@ -734,6 +770,7 @@ impl ScheduleTool {
             max_runs,
             enabled: true,
             paused_by_bot: false,
+            severity,
             created_at: now,
         };
 
@@ -743,9 +780,10 @@ impl ScheduleTool {
             .with_timezone(&Local)
             .format("%Y-%m-%d %H:%M:%S %Z");
         let text = format!(
-            "Created schedule {}\nlabel: {}\nkind: {}\nnext_run_at: {} ({})\nmax_runs: {}\nprompt: {}",
+            "Created schedule {}\nlabel: {}\nseverity: {}\nkind: {}\nnext_run_at: {} ({})\nmax_runs: {}\nprompt: {}",
             task.id,
             task.label.as_deref().unwrap_or("(none)"),
+            task.severity.as_str(),
             task.kind.describe(),
             format_utc_sortable(next_run_at),
             local_next,
@@ -804,10 +842,11 @@ impl ScheduleTool {
                     None => t.run_count.to_string(),
                 };
                 format!(
-                    "- {}{} | {} | {} | next: {} | runs: {} | prompt: {}",
+                    "- {}{} | {} | severity: {} | {} | next: {} | runs: {} | prompt: {}",
                     t.id,
                     label,
                     status,
+                    t.severity.as_str(),
                     t.kind.describe(),
                     next,
                     runs,

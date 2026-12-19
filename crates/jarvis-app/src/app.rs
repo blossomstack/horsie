@@ -1,8 +1,8 @@
 use crate::bot_inbox_tool::{
     AppStartedMetadata, BotInboxWakeup, BotInboxWakeupMode, claim_bot_inbox_wakeup,
-    claim_due_digest_wakeups, enqueue_app_started_events, enqueue_issue_created,
-    enqueue_issue_deleted, enqueue_issue_moved, enqueue_issue_reordered, enqueue_issue_updated,
-    enqueue_space_session_event,
+    claim_due_digest_wakeups, enqueue_app_started_events, enqueue_bot_schedule_fired,
+    enqueue_issue_created, enqueue_issue_deleted, enqueue_issue_moved, enqueue_issue_reordered,
+    enqueue_issue_updated, enqueue_space_session_event,
 };
 use crate::jarvis_tools::JarvisStateChange;
 use crate::quick_switcher::{
@@ -5664,18 +5664,25 @@ impl JarvisApp {
             return;
         }
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session.id) {
+            if self
+                .active_bot
+                .as_ref()
+                .map(|b| b.session_id.as_str())
+                == Some(session.id.as_str())
+            {
+                self.refresh_active_bot_schedules();
+                cx.notify();
+            }
             if bot.paused {
                 return;
             }
-        }
-        if self
-            .active_bot
-            .as_ref()
-            .map(|b| b.session_id.as_str())
-            == Some(session.id.as_str())
-        {
-            self.refresh_active_bot_schedules();
-            cx.notify();
+            if let Some(msg) = enqueue_bot_schedule_fired(&self.store, &task) {
+                if self.refresh_bot_inbox_if_active(&msg.bot_id) {
+                    cx.notify();
+                }
+                self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+            }
+            return;
         }
 
         let header = match task.label.as_deref() {
@@ -11723,6 +11730,12 @@ impl JarvisApp {
             ScheduleDisplayStatus::Paused => gpui::Hsla::from(rgb(0xd29922)),
             ScheduleDisplayStatus::Completed => theme.muted_foreground,
         };
+        let severity_color = match task.severity {
+            InboxSeverity::Urgent => gpui::Hsla::from(rgb(0xf85149)),
+            InboxSeverity::Warning => gpui::Hsla::from(rgb(0xd29922)),
+            InboxSeverity::Info => gpui::Hsla::from(rgb(0x58a6ff)),
+            InboxSeverity::Low => theme.muted_foreground,
+        };
         let cadence = format_schedule_cadence(&task.kind);
         let next_run = format_schedule_timestamp(task.next_run_at, "—");
         let last_run = format_schedule_timestamp(task.last_run_at, "Never");
@@ -11778,16 +11791,37 @@ impl JarvisApp {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_size(px(10.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(status_color)
-                            .child(status.label()),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(severity_color)
+                                    .child(task.severity.as_str()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(status_color)
+                                    .child(status.label()),
+                            ),
                     ),
             )
             // Metadata rows: Cadence, Runs, Next run, Last run
@@ -17405,6 +17439,7 @@ fn main() {
             max_runs,
             enabled,
             paused_by_bot,
+            severity: InboxSeverity::Urgent,
             created_at: now,
         }
     }
