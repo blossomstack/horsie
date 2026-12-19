@@ -2162,4 +2162,157 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);
     }
+
+    #[tokio::test]
+    async fn space_bot_gate_allows_own_plugins_and_isolates_other_plugins() {
+        let (data_dir, project_dir, store, _host, _rx) = make_test_env("plugins_gate");
+        let space_a = store.create_space("Alpha").unwrap();
+        let space_b = store.create_space("Beta").unwrap();
+
+        let bot_a = store
+            .ensure_space_bot(
+                &space_a.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let bot_b = store
+            .ensure_space_bot(
+                &space_b.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+
+        // Populate bot A's own plugins/ (SKILL.md + references/)
+        let bot_a_skill_dir = store.bot_plugins_dir(&bot_a.id).join("skills").join("triage");
+        let bot_a_ref_dir = bot_a_skill_dir.join("references");
+        std::fs::create_dir_all(&bot_a_ref_dir).unwrap();
+        let bot_a_skill_md = bot_a_skill_dir.join("SKILL.md");
+        let bot_a_ref_md = bot_a_ref_dir.join("guide.md");
+        std::fs::write(&bot_a_skill_md, "---\nname: triage\ndescription: Triage.\n---\n").unwrap();
+        std::fs::write(&bot_a_ref_md, "# Triage Guide\n").unwrap();
+
+        // Populate bot B's plugins/ and space B's plugins/
+        let bot_b_skill_md = store
+            .bot_plugins_dir(&bot_b.id)
+            .join("skills")
+            .join("secret")
+            .join("SKILL.md");
+        std::fs::create_dir_all(bot_b_skill_md.parent().unwrap()).unwrap();
+        std::fs::write(&bot_b_skill_md, "---\nname: secret\ndescription: Secret.\n---\n").unwrap();
+
+        let space_b_skill_md = store
+            .space_plugins_dir(&space_b.id)
+            .join("skills")
+            .join("beta-skill")
+            .join("SKILL.md");
+        std::fs::create_dir_all(space_b_skill_md.parent().unwrap()).unwrap();
+        std::fs::write(
+            &space_b_skill_md,
+            "---\nname: beta-skill\ndescription: Beta.\n---\n",
+        )
+        .unwrap();
+
+        let space_a_skill_md = store
+            .space_plugins_dir(&space_a.id)
+            .join("skills")
+            .join("alpha-skill")
+            .join("SKILL.md");
+        std::fs::create_dir_all(space_a_skill_md.parent().unwrap()).unwrap();
+        std::fs::write(
+            &space_a_skill_md,
+            "---\nname: alpha-skill\ndescription: Alpha.\n---\n",
+        )
+        .unwrap();
+
+        let hook = SpaceBotGateHook {
+            store: store.clone(),
+        };
+        let mk_call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args,
+            provider_meta: Default::default(),
+        };
+
+        // 1. Bot A CAN read SKILL.md and references/ inside its own plugins/ directory
+        let mut read_own_skill = mk_call(
+            "p1",
+            "read",
+            json!({ "path": bot_a_skill_md.display().to_string() }),
+        );
+        assert_eq!(
+            hook.before_tool_call(&bot_a.session_id, &mut read_own_skill)
+                .await
+                .unwrap(),
+            HookAction::Continue
+        );
+        let mut read_own_ref = mk_call(
+            "p2",
+            "read",
+            json!({ "path": bot_a_ref_md.display().to_string() }),
+        );
+        assert_eq!(
+            hook.before_tool_call(&bot_a.session_id, &mut read_own_ref)
+                .await
+                .unwrap(),
+            HookAction::Continue
+        );
+
+        // 2. Bot A CANNOT read another bot's plugins/ or another space's plugins/
+        let mut read_other_bot_skill = mk_call(
+            "p3",
+            "read",
+            json!({ "path": bot_b_skill_md.display().to_string() }),
+        );
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut read_other_bot_skill)
+                .await
+                .unwrap(),
+            HookAction::Block(_)
+        ));
+        let mut read_other_space_skill = mk_call(
+            "p4",
+            "read",
+            json!({ "path": space_b_skill_md.display().to_string() }),
+        );
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut read_other_space_skill)
+                .await
+                .unwrap(),
+            HookAction::Block(_)
+        ));
+
+        // 3. Bot A CANNOT write to its own space's plugins/ or another bot's plugins/
+        let mut write_own_space_plugin = mk_call(
+            "p5",
+            "write",
+            json!({ "path": space_a_skill_md.display().to_string(), "content": "hack" }),
+        );
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut write_own_space_plugin)
+                .await
+                .unwrap(),
+            HookAction::Block(_)
+        ));
+        let mut write_other_bot_plugin = mk_call(
+            "p6",
+            "write",
+            json!({ "path": bot_b_skill_md.display().to_string(), "content": "hack" }),
+        );
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut write_other_bot_plugin)
+                .await
+                .unwrap(),
+            HookAction::Block(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
 }

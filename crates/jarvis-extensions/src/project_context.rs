@@ -1,3 +1,6 @@
+use crate::skills::{
+    build_available_skills_prompt, discover_bot_session_skills, discover_coding_session_skills,
+};
 use crate::{ROOT_SPACE_ID, SessionStore};
 use async_trait::async_trait;
 use jarvis_core::{Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result};
@@ -275,15 +278,26 @@ impl Hook for ProjectContextHook {
             );
             prompt.push_str("\n\n");
             prompt.push_str(&bot_memory_section);
+
+            // Inject bot-scoped Agent Skills ONLY (strictly isolated from space plugins
+            // and repo `.agents/skills/`).
+            let bot_plugins_dir = self.store.bot_plugins_dir(&bot.id);
+            let bot_skills = discover_bot_session_skills(&bot_plugins_dir);
+            if let Some(skills_section) = build_available_skills_prompt(&bot_skills) {
+                prompt.push_str("\n\n");
+                prompt.push_str(&skills_section);
+            }
         }
 
         let session_meta = self.store.get_session(session_id).ok().flatten();
+        let mut space_plugins_dir: Option<PathBuf> = None;
 
         // Inject space-level hierarchical markdown memory instructions and root index
         // (skipped for bot sessions, which have their own hierarchical bot memory).
         if !is_bot_session {
             if let Some(ref session) = session_meta {
                 if session.space_id != ROOT_SPACE_ID {
+                    space_plugins_dir = Some(self.store.space_plugins_dir(&session.space_id));
                     if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
                         if let Ok(index_path) =
                             self.store.ensure_space_memory(&space.id, &space.name)
@@ -310,6 +324,18 @@ impl Hook for ProjectContextHook {
         let working_dir = session_meta
             .map(|m| m.working_dir)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        // Inject coding-session Agent Skills (space plugins + repo `.agents/skills/`).
+        if !is_bot_session {
+            let skills =
+                discover_coding_session_skills(space_plugins_dir.as_deref(), &working_dir);
+            if let Some(skills_section) = build_available_skills_prompt(&skills) {
+                if !prompt.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str(&skills_section);
+            }
+        }
 
         let docs = load_agent_markdown_with_data_dir(&working_dir, self.store.data_dir());
         for (path, content) in docs {

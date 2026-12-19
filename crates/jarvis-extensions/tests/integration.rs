@@ -2299,3 +2299,218 @@ async fn test_schedule_severity_migration_persistence_and_tool_io() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_agent_skills_injection_precedence_and_strict_isolation() {
+    use jarvis_core::ThinkingLevel;
+
+    let dir = temp_dir("agent_skills_isolation");
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let store = SessionStore::open(&dir).unwrap();
+    let alpha = store.create_space("Alpha").unwrap();
+    let beta = store.create_space("Beta").unwrap();
+
+    let bot_a = store
+        .ensure_space_bot(
+            &alpha.id,
+            "demo",
+            "jarvis-demo-v1",
+            ThinkingLevel::Medium,
+            repo_dir.clone(),
+        )
+        .unwrap();
+    let bot_b = store
+        .ensure_space_bot(
+            &beta.id,
+            "demo",
+            "jarvis-demo-v1",
+            ThinkingLevel::Medium,
+            repo_dir.clone(),
+        )
+        .unwrap();
+    let root_bot = store
+        .ensure_builtin_jarvis_bot("demo", "jarvis-demo-v1", ThinkingLevel::Medium, repo_dir.clone())
+        .unwrap();
+    let coding_session = store
+        .create_session_in_space(
+            &alpha.id,
+            None,
+            None,
+            "demo",
+            "jarvis-demo-v1",
+            repo_dir.clone(),
+        )
+        .unwrap();
+
+    let write_skill = |skill_dir: std::path::PathBuf, name: &str, desc: &str, body: &str| {
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n\n{body}\n"),
+        )
+        .unwrap();
+    };
+
+    // 1. Alpha space plugins: direct `deploy` + Claude Code bundle `claude-pack/skills/space-bundle-skill`
+    let alpha_plugins = store.space_plugins_dir(&alpha.id);
+    write_skill(
+        alpha_plugins.join("skills").join("deploy"),
+        "deploy",
+        "Alpha space deploy workflow.",
+        "ALPHA_SPACE_DEPLOY_BODY_SECRET",
+    );
+    write_skill(
+        alpha_plugins
+            .join("claude-pack")
+            .join("skills")
+            .join("space-bundle-skill"),
+        "space-bundle-skill",
+        "Bundled space skill from Claude Code plugin.",
+        "BUNDLE_BODY_SECRET",
+    );
+
+    // 2. Beta space plugins: must NOT leak to Alpha coding session or any bot
+    let beta_plugins = store.space_plugins_dir(&beta.id);
+    write_skill(
+        beta_plugins.join("skills").join("beta-only"),
+        "beta-only",
+        "Beta space secret skill.",
+        "BETA_BODY_SECRET",
+    );
+
+    // 3. Project repo `.agents/skills/`: colliding `deploy` + repo-only `repo-lint`
+    let repo_skills = repo_dir.join(".agents").join("skills");
+    write_skill(
+        repo_skills.join("deploy"),
+        "deploy",
+        "Repo deploy workflow (overridden by space).",
+        "REPO_DEPLOY_BODY_SECRET",
+    );
+    write_skill(
+        repo_skills.join("repo-lint"),
+        "repo-lint",
+        "Run project lint checks.",
+        "REPO_LINT_BODY_SECRET",
+    );
+
+    // 4. Bot A plugins (direct + bundle)
+    let bot_a_plugins = store.bot_plugins_dir(&bot_a.id);
+    write_skill(
+        bot_a_plugins.join("skills").join("bot-a-triage"),
+        "bot-a-triage",
+        "Triage Alpha backlog issues.",
+        "BOT_A_TRIAGE_BODY_SECRET",
+    );
+    write_skill(
+        bot_a_plugins
+            .join("ops-pack")
+            .join("skills")
+            .join("bot-a-audit"),
+        "bot-a-audit",
+        "Audit Alpha space health.",
+        "BOT_A_AUDIT_BODY_SECRET",
+    );
+
+    // 5. Bot B plugins: must NOT leak to Bot A, Root Bot, or Coding Session
+    let bot_b_plugins = store.bot_plugins_dir(&bot_b.id);
+    write_skill(
+        bot_b_plugins.join("skills").join("bot-b-secret"),
+        "bot-b-secret",
+        "Beta bot private skill.",
+        "BOT_B_BODY_SECRET",
+    );
+
+    // 6. Root Jarvis Bot plugins: only visible to root Jarvis bot
+    let root_bot_plugins = store.bot_plugins_dir(&root_bot.id);
+    write_skill(
+        root_bot_plugins.join("skills").join("root-orchestrator"),
+        "root-orchestrator",
+        "Coordinate cross-space operations.",
+        "ROOT_BOT_BODY_SECRET",
+    );
+
+    let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+        .unwrap();
+
+    let run_hook = |session_id: String| {
+        let hooks = host.hooks();
+        async move {
+            let mut req = ModelRequest {
+                model: "jarvis-demo-v1".to_string(),
+                system_prompt: Some("Base prompt.".to_string()),
+                messages: Vec::new(),
+                tools: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+                thinking_level: None,
+                provider_options: Default::default(),
+            };
+            for hook in hooks {
+                hook.before_model_request(&session_id, &mut req)
+                    .await
+                    .unwrap();
+            }
+            req.system_prompt.unwrap()
+        }
+    };
+
+    // --- Verify Alpha coding session ---
+    let coding_prompt = run_hook(coding_session.id.clone()).await;
+    assert!(coding_prompt.contains("<available_skills>"));
+    assert!(coding_prompt.contains("**deploy** (`space`) — Alpha space deploy workflow."));
+    assert!(!coding_prompt.contains("Repo deploy workflow (overridden by space)."));
+    assert!(coding_prompt.contains("**repo-lint** (`project`) — Run project lint checks."));
+    assert!(coding_prompt.contains(
+        "**space-bundle-skill** (`space:claude-pack`) — Bundled space skill from Claude Code plugin."
+    ));
+    // Deterministic ordering: deploy < repo-lint < space-bundle-skill
+    let idx_deploy = coding_prompt.find("**deploy**").unwrap();
+    let idx_lint = coding_prompt.find("**repo-lint**").unwrap();
+    let idx_bundle = coding_prompt.find("**space-bundle-skill**").unwrap();
+    assert!(idx_deploy < idx_lint && idx_lint < idx_bundle);
+    // Progressive disclosure: no SKILL.md bodies inlined
+    assert!(!coding_prompt.contains("ALPHA_SPACE_DEPLOY_BODY_SECRET"));
+    assert!(!coding_prompt.contains("REPO_LINT_BODY_SECRET"));
+    assert!(!coding_prompt.contains("BUNDLE_BODY_SECRET"));
+    // Isolation: no other space's plugins or any bot's plugins
+    assert!(!coding_prompt.contains("beta-only"));
+    assert!(!coding_prompt.contains("bot-a-triage"));
+    assert!(!coding_prompt.contains("bot-b-secret"));
+    assert!(!coding_prompt.contains("root-orchestrator"));
+
+    // --- Verify Alpha Space Manager Bot (strictly isolated to bot_a's plugins) ---
+    let bot_a_prompt = run_hook(bot_a.session_id.clone()).await;
+    assert!(bot_a_prompt.contains("<available_skills>"));
+    assert!(bot_a_prompt.contains("**bot-a-audit** (`bot:ops-pack`) — Audit Alpha space health."));
+    assert!(bot_a_prompt.contains("**bot-a-triage** (`bot`) — Triage Alpha backlog issues."));
+    let idx_audit = bot_a_prompt.find("**bot-a-audit**").unwrap();
+    let idx_triage = bot_a_prompt.find("**bot-a-triage**").unwrap();
+    assert!(idx_audit < idx_triage);
+    // No body leaked
+    assert!(!bot_a_prompt.contains("BOT_A_TRIAGE_BODY_SECRET"));
+    assert!(!bot_a_prompt.contains("BOT_A_AUDIT_BODY_SECRET"));
+    // Strict isolation: NO space plugins, NO repo skills, NO other bot's plugins
+    assert!(!bot_a_prompt.contains("deploy"));
+    assert!(!bot_a_prompt.contains("space-bundle-skill"));
+    assert!(!bot_a_prompt.contains("repo-lint"));
+    assert!(!bot_a_prompt.contains("beta-only"));
+    assert!(!bot_a_prompt.contains("bot-b-secret"));
+    assert!(!bot_a_prompt.contains("root-orchestrator"));
+
+    // --- Verify Root Jarvis Bot (strictly isolated to root_bot's plugins) ---
+    let root_prompt = run_hook(root_bot.session_id.clone()).await;
+    assert!(root_prompt.contains("<available_skills>"));
+    assert!(
+        root_prompt.contains("**root-orchestrator** (`bot`) — Coordinate cross-space operations.")
+    );
+    assert!(!root_prompt.contains("ROOT_BOT_BODY_SECRET"));
+    assert!(!root_prompt.contains("deploy"));
+    assert!(!root_prompt.contains("repo-lint"));
+    assert!(!root_prompt.contains("bot-a-triage"));
+    assert!(!root_prompt.contains("bot-b-secret"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

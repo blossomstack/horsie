@@ -5,6 +5,7 @@ pub mod metrics_store;
 pub mod project_context;
 pub mod scheduler;
 pub mod session_store;
+pub mod skills;
 
 pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
 pub use computer_control::{
@@ -32,4 +33,9 @@ pub use session_store::{
     BOT_MEMORY_INDEX_FILENAME, BUILTIN_JARVIS_BOT_ID, BUILTIN_JARVIS_SESSION_ID, DEFAULT_SPACE_ID,
     ROOT_SPACE_ID, SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension, is_space_bot,
     space_bot_id, space_bot_session_id,
+};
+pub use skills::{
+    DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,
+    discover_bot_session_skills, discover_coding_session_skills, discover_project_skills,
+    discover_skills_in_plugins_dir, parse_skill_frontmatter,
 };

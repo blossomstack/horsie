@@ -910,6 +910,11 @@ impl SessionStore {
         self.space_dir(space_id).join("memory")
     }
 
+    /// Returns `<jarvis_dir>/spaces/<space_id>/plugins`.
+    pub fn space_plugins_dir(&self, space_id: &str) -> PathBuf {
+        self.space_dir(space_id).join("plugins")
+    }
+
     /// Returns `<jarvis_dir>/spaces/<space_id>/memory/index.md`.
     pub fn space_memory_index_path(&self, space_id: &str) -> PathBuf {
         self.space_memory_dir(space_id)
@@ -3296,6 +3301,11 @@ impl SessionStore {
     /// Returns `<jarvis_dir>/bots/<bot_id>/memory`.
     pub fn bot_memory_dir(&self, bot_id: &str) -> PathBuf {
         self.bot_dir(bot_id).join("memory")
+    }
+
+    /// Returns `<jarvis_dir>/bots/<bot_id>/plugins`.
+    pub fn bot_plugins_dir(&self, bot_id: &str) -> PathBuf {
+        self.bot_dir(bot_id).join("plugins")
     }
 
     /// Returns `<jarvis_dir>/bots/<bot_id>/memory/index.md`.
