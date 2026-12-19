@@ -9667,6 +9667,7 @@ impl JarvisApp {
 
             return div()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .my_1()
                 .p_3()
@@ -9710,13 +9711,27 @@ impl JarvisApp {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_sm()
                         .text_color(theme.foreground)
-                        .child(prompt.to_string()),
+                        .child(
+                            self.markdown_view(
+                                SharedString::from(format!("tv-ask-pending-{id}")),
+                                prompt.to_string(),
+                                cx,
+                            )
+                            .h_auto()
+                            .w_full()
+                            .text_left()
+                            .selectable(true),
+                        ),
                 )
                 .when(!options.is_empty(), |el| {
                     el.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -9731,6 +9746,7 @@ impl JarvisApp {
                                 div()
                                     .id(SharedString::from(format!("qopt-{id}-{idx}-{}", opt.id)))
                                     .w_full()
+                                    .min_w_0()
                                     .px_2p5()
                                     .py_2()
                                     .rounded_md()
@@ -9768,9 +9784,24 @@ impl JarvisApp {
                                     .when_some(description, |d, desc| {
                                         d.child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child(desc),
+                                                .child(
+                                                    self.markdown_view(
+                                                        SharedString::from(format!(
+                                                            "tv-ask-opt-{id}-{idx}-{}",
+                                                            opt.id
+                                                        )),
+                                                        desc,
+                                                        cx,
+                                                    )
+                                                    .h_auto()
+                                                    .w_full()
+                                                    .text_left()
+                                                    .selectable(false),
+                                                ),
                                         )
                                     })
                             })),
@@ -9882,6 +9913,7 @@ impl JarvisApp {
                     .ml_4()
                     .mt_1()
                     .mb_1()
+                    .min_w_0()
                     .p_2p5()
                     .rounded_md()
                     .bg(theme.secondary)
@@ -9892,10 +9924,21 @@ impl JarvisApp {
                     .gap_1p5()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(prompt.to_string()),
+                            .child(
+                                self.markdown_view(
+                                    SharedString::from(format!("tv-ask-answered-{id}")),
+                                    prompt.to_string(),
+                                    cx,
+                                )
+                                .h_auto()
+                                .w_full()
+                                .text_left()
+                                .selectable(true),
+                            ),
                     )
                     .when(!options.is_empty(), |el| {
                         el.child(
@@ -14348,6 +14391,8 @@ impl JarvisApp {
                                         let allow_free = allow_freeform;
                                         div()
                                             .id(SharedString::from(format!("jarvis-q-{id}")))
+                                            .w_full()
+                                            .min_w_0()
                                             .p_3()
                                             .rounded_lg()
                                             .bg(theme.secondary)
@@ -14358,10 +14403,23 @@ impl JarvisApp {
                                             .gap_2()
                                             .child(
                                                 div()
+                                                    .w_full()
+                                                    .min_w_0()
                                                     .text_xs()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child(prompt),
+                                                    .child(
+                                                        self.markdown_view(
+                                                            SharedString::from(format!(
+                                                                "jarvis-q-md-{id}"
+                                                            )),
+                                                            prompt,
+                                                            cx,
+                                                        )
+                                                        .h_auto()
+                                                        .w_full()
+                                                        .text_left()
+                                                        .selectable(true),
+                                                    ),
                                             )
                                             .when(!options.is_empty(), |el| {
                                                 el.child(

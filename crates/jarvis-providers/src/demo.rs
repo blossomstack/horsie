@@ -167,10 +167,10 @@ impl ModelProvider for DemoProvider {
                 })
                 .await;
                 let args = json!({
-                    "prompt": "Which direction would you like to take for this task?",
+                    "prompt": "### Choose an implementation strategy\n\nPlease pick the **preferred** direction (*you can change this later*):\n\n1. Review the `Cargo.toml` dependencies\n2. Decide on the rollout scope:\n   - **Minimal** for quick iteration\n   - **Full** for production tooling\n\n```rust\nlet mode = Mode::Minimal;\n```",
                     "options": [
-                        { "id": "minimal", "label": "Minimal prototype", "description": "Keep dependencies small and iterate fast" },
-                        { "id": "full", "label": "Full-featured", "description": "Include extra tooling and configuration" }
+                        { "id": "minimal", "label": "Minimal prototype", "description": "Keep **dependencies** small and iterate fast with `cargo check`." },
+                        { "id": "full", "label": "Full-featured", "description": "Include extra *tooling*, CI checks, and `release` configuration." }
                     ],
                     "allow_multiple": false,
                     "allow_freeform": true
