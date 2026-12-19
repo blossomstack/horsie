@@ -822,6 +822,7 @@ enum PendingDelete {
     },
     Issue {
         issue_id: String,
+        issue_number: i64,
         issue_title: String,
     },
 }
@@ -866,8 +867,12 @@ impl PendingDelete {
             Self::Session { session_title, .. } => format!(
                 "Delete session \"{session_title}\"? It will be archived and automatically purged after the retention period."
             ),
-            Self::Issue { issue_title, .. } => format!(
-                "Delete issue \"{issue_title}\"? This action cannot be undone."
+            Self::Issue {
+                issue_number,
+                issue_title,
+                ..
+            } => format!(
+                "Delete issue #{issue_number} \"{issue_title}\"? This action cannot be undone."
             ),
         }
     }
@@ -3779,10 +3784,14 @@ impl JarvisApp {
             self.refresh_issues();
         }
         let prompt = if issue.description.trim().is_empty() {
-            format!("Please work on this issue:\n\n**{}**", issue.title)
+            format!(
+                "Please work on issue #{}:\n\n**{}**",
+                issue.number, issue.title
+            )
         } else {
             format!(
-                "Please work on this issue:\n\n**{}**\n\n{}",
+                "Please work on issue #{}:\n\n**{}**\n\n{}",
+                issue.number,
                 issue.title,
                 issue.description.trim()
             )
@@ -9088,6 +9097,13 @@ impl JarvisApp {
                                                     .child(
                                                         div()
                                                             .text_xs()
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!("#{}", issue.number)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(theme.foreground)
                                                             .child(issue.title.clone()),
@@ -9170,6 +9186,7 @@ impl JarvisApp {
                     // Right-side Issue Detail Drawer
                     .when_some(selected_issue, |el, issue| {
                         let iid_del = issue.id.clone();
+                        let inum_del = issue.number;
                         let ititle_del = issue.title.clone();
                         let iid_send = issue.id.clone();
                         let has_bot = !self.bots.is_empty();
@@ -9195,10 +9212,27 @@ impl JarvisApp {
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(theme.foreground)
-                                                .child("Issue Details"),
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(theme.foreground)
+                                                        .child("Issue"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded_sm()
+                                                        .bg(theme.secondary)
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!("#{}", issue.number)),
+                                                ),
                                         )
                                         .child(
                                             Button::new("close-issue-drawer")
@@ -9461,6 +9495,7 @@ impl JarvisApp {
                                                     this.request_delete(
                                                         PendingDelete::Issue {
                                                             issue_id: iid_del.clone(),
+                                                            issue_number: inum_del,
                                                             issue_title: ititle_del.clone(),
                                                         },
                                                         window,
@@ -12535,11 +12570,15 @@ impl JarvisApp {
                     IssueStatus::Review => "review in review",
                     IssueStatus::Done => "done completed closed",
                 };
+                let issue_keywords = format!(
+                    "#{} {}#{} {}",
+                    issue.number, space.name, issue.number, status_keywords
+                );
                 items.push(
                     QuickSwitchItem::new(
                         format!("issue:{}", issue.id),
                         QuickSwitchKind::Issue,
-                        issue.title.clone(),
+                        format!("#{} {}", issue.number, issue.title),
                         format!("{} · {}", space.name, issue.status.label()),
                         false,
                         is_active,
@@ -12549,7 +12588,7 @@ impl JarvisApp {
                             issue_id: issue.id,
                         },
                     )
-                    .with_keywords(status_keywords),
+                    .with_keywords(issue_keywords),
                 );
                 recency += 1;
             }

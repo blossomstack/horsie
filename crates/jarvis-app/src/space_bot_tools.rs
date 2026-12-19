@@ -754,6 +754,79 @@ impl Tool for SpaceSessionsTool {
 // 2. space_issues — manage issues within the bot's space
 // ============================================================================
 
+/// Resolve an issue reference within `space_id`.
+/// Accepts `#12`, `12`, `<space_name>#12` (case-insensitive match against the current space name),
+/// or a full UUID (backward compatibility).
+fn resolve_space_issue(
+    store: &SessionStore,
+    space_id: &str,
+    raw_ref: &str,
+) -> std::result::Result<jarvis_core::IssueMeta, String> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return Err("Missing required 'issue_id' parameter.".to_string());
+    }
+
+    if let Some((prefix, num_part)) = trimmed.split_once('#') {
+        let num_str = num_part.trim();
+        let Ok(number) = num_str.parse::<i64>() else {
+            return Err(format!("Invalid issue reference '{trimmed}'."));
+        };
+        if number <= 0 {
+            return Err(format!("Invalid issue number in '{trimmed}'."));
+        }
+        let prefix = prefix.trim();
+        if !prefix.is_empty() {
+            let current_space_name = store
+                .get_space(space_id)
+                .ok()
+                .flatten()
+                .map(|s| s.name)
+                .unwrap_or_default();
+            if !prefix.eq_ignore_ascii_case(current_space_name.trim()) {
+                return Err(format!(
+                    "Issue '{trimmed}' does not belong to this space ('{current_space_name}')."
+                ));
+            }
+        }
+        return store
+            .get_issue_by_number(space_id, number)
+            .ok()
+            .flatten()
+            .ok_or_else(|| format!("Issue '#{number}' not found in this space."));
+    }
+
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let Ok(number) = trimmed.parse::<i64>() else {
+            return Err(format!("Invalid issue number '{trimmed}'."));
+        };
+        if number <= 0 {
+            return Err(format!("Invalid issue number '{trimmed}'."));
+        }
+        return store
+            .get_issue_by_number(space_id, number)
+            .ok()
+            .flatten()
+            .ok_or_else(|| format!("Issue '#{number}' not found in this space."));
+    }
+
+    let Some(issue) = store.get_issue(trimmed).ok().flatten() else {
+        return Err(format!("Issue '{trimmed}' not found."));
+    };
+    if issue.space_id != space_id {
+        return Err(format!("Issue '{trimmed}' does not belong to this space."));
+    }
+    Ok(issue)
+}
+
+fn extract_issue_id_arg(arguments: &serde_json::Value) -> String {
+    match arguments.get("issue_id") {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
 struct SpaceIssuesTool {
     admin: Arc<JarvisAdminContext>,
 }
@@ -773,7 +846,7 @@ impl Tool for SpaceIssuesTool {
                     },
                     "issue_id": {
                         "type": "string",
-                        "description": "Target issue ID in this space (required for get, update, move, delete)."
+                        "description": "Target issue in this space — accepts '#N', 'N', '<space_name>#N', or full UUID (required for get, update, move, delete)."
                     },
                     "title": {
                         "type": "string",
@@ -835,6 +908,8 @@ impl Tool for SpaceIssuesTool {
                     .map(|i| {
                         json!({
                             "id": i.id,
+                            "number": i.number,
+                            "ref": format!("#{}", i.number),
                             "title": i.title,
                             "description": i.description,
                             "status": i.status.as_str(),
@@ -854,33 +929,11 @@ impl Tool for SpaceIssuesTool {
                 ))
             }
             "get" => {
-                let iid = call
-                    .arguments
-                    .get("issue_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if iid.is_empty() {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        "Missing required 'issue_id' parameter.",
-                    ));
-                }
-                let Some(issue) = self.admin.store.get_issue(iid).ok().flatten() else {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Issue '{iid}' not found."),
-                    ));
+                let iid = extract_issue_id_arg(&call.arguments);
+                let issue = match resolve_space_issue(&self.admin.store, &space_id, &iid) {
+                    Ok(issue) => issue,
+                    Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
                 };
-                if issue.space_id != space_id {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Issue '{iid}' does not belong to this space."),
-                    ));
-                }
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
@@ -888,6 +941,8 @@ impl Tool for SpaceIssuesTool {
                         "issue": {
                             "id": issue.id,
                             "space_id": issue.space_id,
+                            "number": issue.number,
+                            "ref": format!("#{}", issue.number),
                             "title": issue.title,
                             "description": issue.description,
                             "status": issue.status.as_str(),
@@ -947,6 +1002,8 @@ impl Tool for SpaceIssuesTool {
                                 "ok": true,
                                 "issue": {
                                     "id": issue.id,
+                                    "number": issue.number,
+                                    "ref": format!("#{}", issue.number),
                                     "title": issue.title,
                                     "description": issue.description,
                                     "status": issue.status.as_str(),
@@ -963,33 +1020,11 @@ impl Tool for SpaceIssuesTool {
                 }
             }
             "update" | "move" | "delete" => {
-                let iid = call
-                    .arguments
-                    .get("issue_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if iid.is_empty() {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        "Missing required 'issue_id' parameter.",
-                    ));
-                }
-                let Some(mut issue) = self.admin.store.get_issue(iid).ok().flatten() else {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Issue '{iid}' not found."),
-                    ));
+                let iid = extract_issue_id_arg(&call.arguments);
+                let mut issue = match resolve_space_issue(&self.admin.store, &space_id, &iid) {
+                    Ok(issue) => issue,
+                    Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
                 };
-                if issue.space_id != space_id {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Issue '{iid}' does not belong to this space."),
-                    ));
-                }
 
                 match action {
                     "delete" => {
@@ -1007,6 +1042,8 @@ impl Tool for SpaceIssuesTool {
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
                                 "deleted_issue_id": issue.id,
+                                "number": issue.number,
+                                "ref": format!("#{}", issue.number),
                             }))
                             .unwrap_or_default(),
                         ))
@@ -1041,6 +1078,8 @@ impl Tool for SpaceIssuesTool {
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
                                 "issue_id": issue.id,
+                                "number": issue.number,
+                                "ref": format!("#{}", issue.number),
                                 "status": st.as_str(),
                             }))
                             .unwrap_or_default(),
@@ -1085,6 +1124,8 @@ impl Tool for SpaceIssuesTool {
                                 "ok": true,
                                 "issue": {
                                     "id": issue.id,
+                                    "number": issue.number,
+                                    "ref": format!("#{}", issue.number),
                                     "title": issue.title,
                                     "description": issue.description,
                                     "status": issue.status.as_str(),
@@ -1565,6 +1606,206 @@ mod tests {
             .await
             .unwrap();
         assert!(res.is_error);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[tokio::test]
+    async fn space_issues_resolves_numbers_space_refs_and_uuids() {
+        let (data_dir, project_dir, store, host, _rx) = make_test_env("issue-nums");
+
+        let space_a = store.create_space("Jarvis").unwrap();
+        let space_b = store.create_space("OtherSpace").unwrap();
+        let bot_a = store
+            .ensure_space_bot(
+                &space_a.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let issue_b = store
+            .create_issue(&space_b.id, "B Issue 1", "secret", IssueStatus::Todo, None)
+            .unwrap();
+        assert_eq!(issue_b.number, 1);
+
+        let ctx_a = tool_ctx(&bot_a.session_id, project_dir.clone());
+        let issues_tool = host.tools.get("space_issues").unwrap();
+
+        // Create #1 and #2 in Space A ("Jarvis")
+        let res1 = issues_tool
+            .execute(
+                &mk_call(
+                    "c1",
+                    "space_issues",
+                    json!({ "action": "create", "title": "First Issue", "description": "d1" }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!res1.is_error, "{}", result_text(&res1));
+        let v1: serde_json::Value = serde_json::from_str(&result_text(&res1)).unwrap();
+        assert_eq!(v1["issue"]["number"], 1);
+        assert_eq!(v1["issue"]["ref"], "#1");
+        let issue1_uuid = v1["issue"]["id"].as_str().unwrap().to_string();
+
+        let res2 = issues_tool
+            .execute(
+                &mk_call(
+                    "c2",
+                    "space_issues",
+                    json!({ "action": "create", "title": "Second Issue", "description": "d2" }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!res2.is_error, "{}", result_text(&res2));
+        let v2: serde_json::Value = serde_json::from_str(&result_text(&res2)).unwrap();
+        assert_eq!(v2["issue"]["number"], 2);
+        assert_eq!(v2["issue"]["ref"], "#2");
+
+        // `list` returns `number` and `ref`
+        let list_res = issues_tool
+            .execute(&mk_call("l1", "space_issues", json!({ "action": "list" })), &ctx_a)
+            .await
+            .unwrap();
+        assert!(!list_res.is_error);
+        let list_v: serde_json::Value = serde_json::from_str(&result_text(&list_res)).unwrap();
+        let listed = list_v["issues"].as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|i| i["number"] == 1 && i["ref"] == "#1"));
+        assert!(listed.iter().any(|i| i["number"] == 2 && i["ref"] == "#2"));
+
+        // `get` by `#1`
+        let get_hash = issues_tool
+            .execute(
+                &mk_call("g1", "space_issues", json!({ "action": "get", "issue_id": "#1" })),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!get_hash.is_error, "{}", result_text(&get_hash));
+        let gv: serde_json::Value = serde_json::from_str(&result_text(&get_hash)).unwrap();
+        assert_eq!(gv["issue"]["id"], issue1_uuid);
+        assert_eq!(gv["issue"]["number"], 1);
+        assert_eq!(gv["issue"]["ref"], "#1");
+
+        // `get` by bare number `"2"`
+        let get_bare = issues_tool
+            .execute(
+                &mk_call("g2", "space_issues", json!({ "action": "get", "issue_id": "2" })),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!get_bare.is_error, "{}", result_text(&get_bare));
+        let gv2: serde_json::Value = serde_json::from_str(&result_text(&get_bare)).unwrap();
+        assert_eq!(gv2["issue"]["number"], 2);
+        assert_eq!(gv2["issue"]["title"], "Second Issue");
+
+        // `update` by case-insensitive `<space_name>#N` (`"jArViS#1"`)
+        let upd_res = issues_tool
+            .execute(
+                &mk_call(
+                    "u1",
+                    "space_issues",
+                    json!({
+                        "action": "update",
+                        "issue_id": "jArViS#1",
+                        "title": "First Issue Updated"
+                    }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!upd_res.is_error, "{}", result_text(&upd_res));
+        let uv: serde_json::Value = serde_json::from_str(&result_text(&upd_res)).unwrap();
+        assert_eq!(uv["issue"]["number"], 1);
+        assert_eq!(uv["issue"]["ref"], "#1");
+        assert_eq!(uv["issue"]["title"], "First Issue Updated");
+
+        // `move` by full UUID (backward compatibility)
+        let mv_res = issues_tool
+            .execute(
+                &mk_call(
+                    "m1",
+                    "space_issues",
+                    json!({
+                        "action": "move",
+                        "issue_id": issue1_uuid,
+                        "status": "in_progress"
+                    }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!mv_res.is_error, "{}", result_text(&mv_res));
+        let mv_v: serde_json::Value = serde_json::from_str(&result_text(&mv_res)).unwrap();
+        assert_eq!(mv_v["number"], 1);
+        assert_eq!(mv_v["ref"], "#1");
+        assert_eq!(mv_v["status"], "in_progress");
+
+        // Reject mismatched space name (`OtherSpace#1`)
+        let bad_space = issues_tool
+            .execute(
+                &mk_call(
+                    "e1",
+                    "space_issues",
+                    json!({ "action": "get", "issue_id": "OtherSpace#1" }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(bad_space.is_error);
+
+        // Reject unknown number (`#99`, `99`, `Jarvis#99`)
+        for bad_ref in ["#99", "99", "Jarvis#99", "#0", "0", "#abc"] {
+            let bad = issues_tool
+                .execute(
+                    &mk_call(
+                        "e2",
+                        "space_issues",
+                        json!({ "action": "get", "issue_id": bad_ref }),
+                    ),
+                    &ctx_a,
+                )
+                .await
+                .unwrap();
+            assert!(bad.is_error, "expected error for ref '{bad_ref}'");
+        }
+
+        // `delete` by `#2` succeeds and returns `number` + `ref`
+        let del_res = issues_tool
+            .execute(
+                &mk_call("d1", "space_issues", json!({ "action": "delete", "issue_id": "#2" })),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!del_res.is_error, "{}", result_text(&del_res));
+        let dv: serde_json::Value = serde_json::from_str(&result_text(&del_res)).unwrap();
+        assert_eq!(dv["number"], 2);
+        assert_eq!(dv["ref"], "#2");
+
+        // Next created issue is #3 (not #2)
+        let res3 = issues_tool
+            .execute(
+                &mk_call("c3", "space_issues", json!({ "action": "create", "title": "Third Issue" })),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!res3.is_error, "{}", result_text(&res3));
+        let v3: serde_json::Value = serde_json::from_str(&result_text(&res3)).unwrap();
+        assert_eq!(v3["issue"]["number"], 3);
+        assert_eq!(v3["issue"]["ref"], "#3");
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);

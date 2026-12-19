@@ -70,7 +70,8 @@ impl SessionStore {
                 default_project_id TEXT,
                 hidden INTEGER NOT NULL DEFAULT 0,
                 computer_control_enabled INTEGER NOT NULL DEFAULT 0,
-                computer_control_allowed_apps TEXT NOT NULL DEFAULT '[]'
+                computer_control_allowed_apps TEXT NOT NULL DEFAULT '[]',
+                next_issue_number INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY,
@@ -125,6 +126,7 @@ impl SessionStore {
             CREATE TABLE IF NOT EXISTS issues (
                 id TEXT PRIMARY KEY,
                 space_id TEXT NOT NULL DEFAULT 'default',
+                number INTEGER NOT NULL DEFAULT 0,
                 title TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'todo',
@@ -194,6 +196,10 @@ impl SessionStore {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE spaces ADD COLUMN next_issue_number INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN space_id TEXT NOT NULL DEFAULT 'default'",
             [],
         );
@@ -212,6 +218,104 @@ impl SessionStore {
             "ALTER TABLE issues ADD COLUMN image_paths TEXT NOT NULL DEFAULT '[]'",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE issues ADD COLUMN number INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+
+        // Backfill per-space sequential issue numbers for any pre-migration rows (number <= 0)
+        // in deterministic `created_at ASC, id ASC` order, then initialize per-space counters
+        // and enforce `UNIQUE(space_id, number)`.
+        {
+            let spaces_needing_backfill: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT DISTINCT space_id FROM issues WHERE number <= 0 OR number IS NULL")
+                    .map_err(|e| {
+                        AgentError::Storage(format!("failed to query spaces for issue backfill: {e}"))
+                    })?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| {
+                        AgentError::Storage(format!("failed to read spaces for issue backfill: {e}"))
+                    })?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| AgentError::Storage(e.to_string()))?);
+                }
+                out
+            };
+
+            for space_id in spaces_needing_backfill {
+                let max_existing: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(number), 0) FROM issues WHERE space_id = ?1 AND number > 0",
+                        params![space_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let space_next: i64 = conn
+                    .query_row(
+                        "SELECT next_issue_number FROM spaces WHERE id = ?1",
+                        params![space_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                let mut next_num = (max_existing + 1).max(space_next.max(1));
+
+                let issue_ids: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id FROM issues
+                             WHERE space_id = ?1 AND (number <= 0 OR number IS NULL)
+                             ORDER BY created_at ASC, id ASC",
+                        )
+                        .map_err(|e| {
+                            AgentError::Storage(format!("failed to query issues for backfill: {e}"))
+                        })?;
+                    let rows = stmt
+                        .query_map(params![space_id], |r| r.get::<_, String>(0))
+                        .map_err(|e| {
+                            AgentError::Storage(format!("failed to read issues for backfill: {e}"))
+                        })?;
+                    let mut out = Vec::new();
+                    for r in rows {
+                        out.push(r.map_err(|e| AgentError::Storage(e.to_string()))?);
+                    }
+                    out
+                };
+
+                for issue_id in issue_ids {
+                    conn.execute(
+                        "UPDATE issues SET number = ?1 WHERE id = ?2",
+                        params![next_num, issue_id],
+                    )
+                    .map_err(|e| {
+                        AgentError::Storage(format!("failed to backfill issue number: {e}"))
+                    })?;
+                    next_num += 1;
+                }
+            }
+
+            conn.execute(
+                "UPDATE spaces
+                 SET next_issue_number = MAX(
+                     COALESCE(next_issue_number, 1),
+                     COALESCE((SELECT MAX(number) + 1 FROM issues WHERE issues.space_id = spaces.id), 1)
+                 )",
+                [],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to sync space next_issue_number: {e}"))
+            })?;
+
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_issues_space_number ON issues(space_id, number)",
+                [],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to create unique issue number index: {e}"))
+            })?;
+        }
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id, created_at ASC)",
             [],
@@ -2958,19 +3062,20 @@ impl SessionStore {
     // ---- Issues (Kanban) ----
 
     fn row_to_issue_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueMeta> {
-        let status_str: String = row.get(4)?;
-        let image_paths_json: String = row.get(6)?;
+        let status_str: String = row.get(5)?;
+        let image_paths_json: String = row.get(7)?;
         let image_paths: Vec<PathBuf> =
             serde_json::from_str(&image_paths_json).unwrap_or_default();
-        let created_str: String = row.get(7)?;
-        let updated_str: String = row.get(8)?;
+        let created_str: String = row.get(8)?;
+        let updated_str: String = row.get(9)?;
         Ok(IssueMeta {
             id: row.get(0)?,
             space_id: row.get(1)?,
-            title: row.get(2)?,
-            description: row.get(3)?,
+            number: row.get(2)?,
+            title: row.get(3)?,
+            description: row.get(4)?,
             status: IssueStatus::from_str_lossy(&status_str),
-            assigned_bot_id: row.get(5)?,
+            assigned_bot_id: row.get(6)?,
             image_paths,
             created_at: DateTime::parse_from_rfc3339(&created_str)
                 .map(|d| d.with_timezone(&Utc))
@@ -2985,7 +3090,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
+                "SELECT id, space_id, number, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
                  FROM issues
                  WHERE id = ?1",
             )
@@ -3000,11 +3105,30 @@ impl SessionStore {
         }
     }
 
+    pub fn get_issue_by_number(&self, space_id: &str, number: i64) -> Result<Option<IssueMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, number, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
+                 FROM issues
+                 WHERE space_id = ?1 AND number = ?2",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![space_id, number], Self::row_to_issue_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if let Some(row) = rows.next() {
+            Ok(Some(row.map_err(|e| AgentError::Storage(e.to_string()))?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn list_issues_in_space(&self, space_id: &str) -> Result<Vec<IssueMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
+                "SELECT id, space_id, number, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
                  FROM issues
                  WHERE space_id = ?1
                  ORDER BY updated_at DESC",
@@ -3054,9 +3178,38 @@ impl SessionStore {
         let now = Utc::now();
         let image_paths_json =
             serde_json::to_string(&image_paths).unwrap_or_else(|_| "[]".to_string());
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| AgentError::Storage(format!("failed to start issue transaction: {e}")))?;
+        let next_from_space: Option<i64> = tx
+            .query_row(
+                "SELECT next_issue_number FROM spaces WHERE id = ?1",
+                params![space_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let max_existing: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(number), 0) FROM issues WHERE space_id = ?1",
+                params![space_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let number = next_from_space
+            .unwrap_or(1)
+            .max(max_existing + 1)
+            .max(1);
+        tx.execute(
+            "UPDATE spaces SET next_issue_number = ?1 WHERE id = ?2",
+            params![number + 1, space_id],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to advance space issue counter: {e}")))?;
+
         let meta = IssueMeta {
             id: id.clone(),
             space_id: space_id.clone(),
+            number,
             title: title.clone(),
             description: description.clone(),
             status,
@@ -3065,13 +3218,13 @@ impl SessionStore {
             created_at: now,
             updated_at: now,
         };
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "INSERT INTO issues (id, space_id, title, description, status, assigned_bot_id, image_paths, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        tx.execute(
+            "INSERT INTO issues (id, space_id, number, title, description, status, assigned_bot_id, image_paths, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 meta.id,
                 meta.space_id,
+                meta.number,
                 meta.title,
                 meta.description,
                 meta.status.as_str(),
@@ -3082,6 +3235,8 @@ impl SessionStore {
             ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to insert issue: {e}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit issue transaction: {e}")))?;
         Ok(meta)
     }
 
@@ -3446,6 +3601,172 @@ mod tests {
             .unwrap();
         assert!(!reopened.is_computer_control_enabled_for_session(&session.id));
         assert!(!reopened.is_computer_control_enabled_for_session(&bot.session_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issues_migration_backfills_sequential_numbers_per_space_in_created_at_order() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jarvis-store-issue-mig-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db_path = dir.join("jarvis.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE spaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    hidden INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE issues (
+                    id TEXT PRIMARY KEY,
+                    space_id TEXT NOT NULL DEFAULT 'default',
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'todo',
+                    assigned_bot_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO spaces (id, name, created_at, hidden) VALUES ('space-a', 'Alpha', '2025-01-01T00:00:00Z', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO spaces (id, name, created_at, hidden) VALUES ('space-b', 'Beta', '2025-01-01T00:00:00Z', 0)",
+                [],
+            )
+            .unwrap();
+
+            // Insert out of chronological order to ensure backfill orders by created_at ASC, id ASC.
+            conn.execute(
+                "INSERT INTO issues (id, space_id, title, created_at, updated_at)
+                 VALUES ('a-late', 'space-a', 'Third A', '2025-01-03T00:00:00Z', '2025-01-03T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO issues (id, space_id, title, created_at, updated_at)
+                 VALUES ('a-tie-2', 'space-a', 'Second A', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO issues (id, space_id, title, created_at, updated_at)
+                 VALUES ('a-tie-1', 'space-a', 'First A', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO issues (id, space_id, title, created_at, updated_at)
+                 VALUES ('b-only', 'space-b', 'First B', '2025-01-05T00:00:00Z', '2025-01-05T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SessionStore::open(&dir).unwrap();
+        assert_eq!(store.get_issue("a-tie-1").unwrap().unwrap().number, 1);
+        assert_eq!(store.get_issue("a-tie-2").unwrap().unwrap().number, 2);
+        assert_eq!(store.get_issue("a-late").unwrap().unwrap().number, 3);
+        assert_eq!(store.get_issue("b-only").unwrap().unwrap().number, 1);
+
+        // Next created issues continue from MAX(number) + 1 per space.
+        let a4 = store
+            .create_issue("space-a", "Fourth A", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert_eq!(a4.number, 4);
+
+        let b2 = store
+            .create_issue("space-b", "Second B", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert_eq!(b2.number, 2);
+
+        // Reopening is idempotent and preserves existing numbers & counters.
+        drop(store);
+        let reopened = SessionStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened
+                .get_issue_by_number("space-a", 3)
+                .unwrap()
+                .unwrap()
+                .id,
+            "a-late"
+        );
+        let a5 = reopened
+            .create_issue("space-a", "Fifth A", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert_eq!(a5.number, 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issues_per_space_independence_and_monotonic_non_reuse_after_delete() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jarvis-store-issue-mono-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = SessionStore::open(&dir).unwrap();
+        let space_a = store.create_space("Space A").unwrap();
+        let space_b = store.create_space("Space B").unwrap();
+
+        let a1 = store
+            .create_issue(&space_a.id, "A1", "", IssueStatus::Todo, None)
+            .unwrap();
+        let a2 = store
+            .create_issue(&space_a.id, "A2", "", IssueStatus::Todo, None)
+            .unwrap();
+        let b1 = store
+            .create_issue(&space_b.id, "B1", "", IssueStatus::Todo, None)
+            .unwrap();
+
+        // Independent numbering per space.
+        assert_eq!(a1.number, 1);
+        assert_eq!(a2.number, 2);
+        assert_eq!(b1.number, 1);
+
+        // JSON serialization exposes `number`.
+        let serialized = serde_json::to_value(&a2).unwrap();
+        assert_eq!(serialized["number"], 2);
+
+        // Deleting the highest-numbered issue must NOT reuse its number.
+        store.delete_issue(&a2.id).unwrap();
+        assert!(store.get_issue_by_number(&space_a.id, 2).unwrap().is_none());
+
+        let a3 = store
+            .create_issue(&space_a.id, "A3", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert_eq!(a3.number, 3);
+
+        // Deleting the highest-numbered issue and reopening the store must ALSO not reuse its number.
+        store.delete_issue(&a3.id).unwrap();
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        let a4 = reopened
+            .create_issue(&space_a.id, "A4", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert_eq!(a4.number, 4);
+
+        // Space B is unaffected by Space A's deletions/creations.
+        let b2 = reopened
+            .create_issue(&space_b.id, "B2", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert_eq!(b2.number, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

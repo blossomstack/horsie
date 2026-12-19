@@ -687,6 +687,7 @@ impl IssueStatus {
 pub struct IssueMeta {
     pub id: String,
     pub space_id: String,
+    pub number: i64,
     pub title: String,
     pub description: String,
     pub status: IssueStatus,
