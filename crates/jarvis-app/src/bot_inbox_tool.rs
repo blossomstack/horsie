@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub const BOT_INBOX_TOOL_NAME: &str = "bot_inbox";
+pub const APP_STARTED_EVENT_TYPE: &str = "app_started";
 
 /// Controls whether wake-up evaluation checks for an immediate threshold breach or a periodic digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +197,98 @@ pub fn enqueue_space_session_event(
             &metadata_json,
         )
         .ok()
+}
+
+/// Metadata included in the `app_started` bot inbox event emitted once on Jarvis startup.
+#[derive(Debug, Clone)]
+pub struct AppStartedMetadata {
+    pub started_at: DateTime<Utc>,
+    pub pid: u32,
+    pub version: String,
+    pub git_commit: Option<String>,
+}
+
+impl AppStartedMetadata {
+    pub fn current() -> Self {
+        let git_commit = option_env!("JARVIS_GIT_COMMIT")
+            .or(option_env!("GIT_COMMIT"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self {
+            started_at: Utc::now(),
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            git_commit,
+        }
+    }
+}
+
+/// Enqueues an `app_started` inbox event to every Space Manager Bot's inbox so bots can
+/// immediately resume pending work on Jarvis startup.
+///
+/// Only targets Space Manager Bots (visible spaces returned by `store.list_spaces()`, never the
+/// hidden root space / built-in Jarvis bot).
+///
+/// Uses `InboxSeverity::Urgent` so bots wake immediately under default `BotInboxSettings`
+/// (`immediate_min_severity = Urgent`), while still respecting each bot's `muted_event_types`
+/// (e.g., if `"app_started"` is muted) and `paused` state when wake-ups are claimed.
+pub fn enqueue_app_started_events(
+    store: &SessionStore,
+    meta: &AppStartedMetadata,
+) -> Vec<InboxMessage> {
+    let Ok(spaces) = store.list_spaces() else {
+        return Vec::new();
+    };
+
+    let started_at_rfc3339 = meta.started_at.to_rfc3339();
+    let started_at_human = meta.started_at.format("%Y-%m-%d %H:%M:%S UTC");
+    let version_display = match meta.git_commit.as_deref() {
+        Some(commit) => format!("v{} ({commit})", meta.version),
+        None => format!("v{}", meta.version),
+    };
+
+    let mut enqueued = Vec::new();
+    for space in spaces {
+        if space.id == ROOT_SPACE_ID {
+            continue;
+        }
+        let Ok(Some(bot)) = store.get_space_bot(&space.id) else {
+            continue;
+        };
+
+        let title = format!("Jarvis started ({version_display})");
+        let body = format!(
+            "Jarvis {version_display} started at {started_at_human} (PID {}). Review any in-progress work, open issues, or pending sessions in space '{}' and resume as needed.",
+            meta.pid, space.name
+        );
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("event".to_string(), json!(APP_STARTED_EVENT_TYPE));
+        payload.insert("started_at".to_string(), json!(started_at_rfc3339));
+        payload.insert("pid".to_string(), json!(meta.pid));
+        payload.insert("version".to_string(), json!(meta.version));
+        if let Some(ref commit) = meta.git_commit {
+            payload.insert("git_commit".to_string(), json!(commit));
+        }
+        payload.insert("space_id".to_string(), json!(space.id));
+        payload.insert("space_name".to_string(), json!(space.name));
+        let metadata_json = Value::Object(payload).to_string();
+
+        if let Ok(msg) = store.enqueue_bot_inbox_message(
+            &bot.id,
+            "system",
+            APP_STARTED_EVENT_TYPE,
+            InboxSeverity::Urgent,
+            &title,
+            &body,
+            &metadata_json,
+        ) {
+            enqueued.push(msg);
+        }
+    }
+
+    enqueued
 }
 
 // ============================================================================
@@ -1101,6 +1194,239 @@ mod tests {
         .expect("regular coding session should enqueue to Space Manager bot inbox");
         assert_eq!(msg.bot_id, space_bot.id);
         assert_eq!(msg.event_type, "session_finished");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_app_started_events_targets_all_space_manager_bots_only() {
+        let dir = temp_dir("app_started_all_bots");
+        let store = SessionStore::open(&dir).unwrap();
+        let jarvis_bot = store
+            .ensure_builtin_jarvis_bot("openai", "gpt-4o", ThinkingLevel::Medium, dir.clone())
+            .unwrap();
+        let default_bot = store
+            .ensure_space_bot(
+                jarvis_extensions::DEFAULT_SPACE_ID,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+        let space_a = store.create_space("Alpha").unwrap();
+        let bot_a = store
+            .ensure_space_bot(
+                &space_a.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+        let space_b = store.create_space("Beta").unwrap();
+        let bot_b = store
+            .ensure_space_bot(
+                &space_b.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        let started_at = Utc::now();
+        let meta = AppStartedMetadata {
+            started_at,
+            pid: 4242,
+            version: "0.2.0".to_string(),
+            git_commit: Some("abc1234".to_string()),
+        };
+
+        let enqueued = enqueue_app_started_events(&store, &meta);
+        assert_eq!(enqueued.len(), 3);
+
+        let enqueued_bot_ids: Vec<&str> = enqueued.iter().map(|m| m.bot_id.as_str()).collect();
+        assert!(enqueued_bot_ids.contains(&default_bot.id.as_str()));
+        assert!(enqueued_bot_ids.contains(&bot_a.id.as_str()));
+        assert!(enqueued_bot_ids.contains(&bot_b.id.as_str()));
+        assert!(!enqueued_bot_ids.contains(&jarvis_bot.id.as_str()));
+
+        // Built-in Jarvis bot in hidden root space must not receive app_started
+        assert!(
+            store
+                .list_bot_inbox_messages(&jarvis_bot.id, true, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Verify payload & metadata for one Space Manager bot
+        let bot_a_msgs = store.list_bot_inbox_messages(&bot_a.id, true, 10).unwrap();
+        assert_eq!(bot_a_msgs.len(), 1);
+        let msg = &bot_a_msgs[0];
+        assert_eq!(msg.source, "system");
+        assert_eq!(msg.event_type, APP_STARTED_EVENT_TYPE);
+        assert_eq!(msg.severity, InboxSeverity::Urgent);
+        assert!(msg.title.contains("v0.2.0 (abc1234)"));
+        assert!(msg.body.contains("PID 4242"));
+        assert!(msg.body.contains("Alpha"));
+
+        let parsed: Value = serde_json::from_str(&msg.metadata_json).unwrap();
+        assert_eq!(parsed["event"], APP_STARTED_EVENT_TYPE);
+        assert_eq!(parsed["pid"], 4242);
+        assert_eq!(parsed["version"], "0.2.0");
+        assert_eq!(parsed["git_commit"], "abc1234");
+        assert_eq!(parsed["space_id"], space_a.id);
+        assert_eq!(parsed["space_name"], "Alpha");
+        assert_eq!(parsed["started_at"], started_at.to_rfc3339());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_started_wakes_immediately_under_default_settings() {
+        let dir = temp_dir("app_started_immediate_default");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Work").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        // Confirm default settings are untouched
+        let defaults = store.get_bot_inbox_settings(&bot.id).unwrap();
+        assert_eq!(defaults.immediate_min_severity, InboxSeverity::Urgent);
+        assert!(!defaults.is_event_muted(APP_STARTED_EVENT_TYPE));
+
+        let meta = AppStartedMetadata {
+            started_at: Utc::now(),
+            pid: 1001,
+            version: "0.1.0".to_string(),
+            git_commit: None,
+        };
+        let enqueued = enqueue_app_started_events(&store, &meta);
+        assert!(enqueued.iter().any(|m| m.bot_id == bot.id));
+
+        let now = Utc::now();
+        let wakeup = claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, now)
+            .unwrap()
+            .expect("app_started should trigger an immediate wake-up under default settings");
+        assert!(!wakeup.is_digest);
+        assert_eq!(wakeup.messages.len(), 1);
+        assert_eq!(wakeup.messages[0].event_type, APP_STARTED_EVENT_TYPE);
+        assert!(wakeup.prompt.contains("app_started"));
+
+        // Second claim immediately or via digest returns None (no double-triggering)
+        assert!(
+            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Digest,
+                now + chrono::Duration::seconds(120),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_started_respects_muted_event_types_and_paused_bots() {
+        let dir = temp_dir("app_started_muted_and_paused");
+        let store = SessionStore::open(&dir).unwrap();
+
+        let muted_space = store.create_space("MutedSpace").unwrap();
+        let muted_bot = store
+            .ensure_space_bot(
+                &muted_space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+        store
+            .update_bot_inbox_settings(
+                &muted_bot.id,
+                None,
+                None,
+                Some(vec!["session_created".into(), "APP_STARTED".into()]),
+                None,
+            )
+            .unwrap();
+
+        let paused_space = store.create_space("PausedSpace").unwrap();
+        let mut paused_bot = store
+            .ensure_space_bot(
+                &paused_space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+        paused_bot.paused = true;
+        store.update_bot(&paused_bot).unwrap();
+
+        let meta = AppStartedMetadata {
+            started_at: Utc::now(),
+            pid: 7777,
+            version: "0.1.0".to_string(),
+            git_commit: None,
+        };
+        let enqueued = enqueue_app_started_events(&store, &meta);
+        assert!(enqueued.iter().any(|m| m.bot_id == muted_bot.id));
+        assert!(enqueued.iter().any(|m| m.bot_id == paused_bot.id));
+
+        let now = Utc::now();
+        // Muted bot: stored in inbox, but never wakes (neither immediate nor digest)
+        assert_eq!(
+            store
+                .list_bot_inbox_messages(&muted_bot.id, true, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            claim_bot_inbox_wakeup(&store, &muted_bot.id, BotInboxWakeupMode::Immediate, now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &muted_bot.id,
+                BotInboxWakeupMode::Digest,
+                now + chrono::Duration::seconds(120),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Paused bot: stored in inbox, but never wakes while paused
+        assert_eq!(
+            store
+                .list_bot_inbox_messages(&paused_bot.id, true, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            claim_bot_inbox_wakeup(&store, &paused_bot.id, BotInboxWakeupMode::Immediate, now)
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

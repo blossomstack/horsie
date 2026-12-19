@@ -1,6 +1,6 @@
 use crate::bot_inbox_tool::{
-    BotInboxWakeup, BotInboxWakeupMode, claim_bot_inbox_wakeup, claim_due_digest_wakeups,
-    enqueue_space_session_event,
+    AppStartedMetadata, BotInboxWakeup, BotInboxWakeupMode, claim_bot_inbox_wakeup,
+    claim_due_digest_wakeups, enqueue_app_started_events, enqueue_space_session_event,
 };
 use crate::jarvis_tools::JarvisStateChange;
 use crate::quick_switcher::{
@@ -2170,6 +2170,7 @@ impl JarvisApp {
         app.maybe_start_vertex_discovery(window, cx);
         app.maybe_start_openai_discovery(window, cx);
         app.maybe_start_custom_openai_discovery(window, cx);
+        app.emit_app_started_events(cx);
         app
     }
 
@@ -4606,6 +4607,20 @@ impl JarvisApp {
             }
         } else {
             self.start_turn_for_session_inner(&session.id, blocks, true, cx);
+        }
+    }
+
+    fn emit_app_started_events(&mut self, cx: &mut Context<Self>) {
+        let meta = AppStartedMetadata::current();
+        let messages = enqueue_app_started_events(&self.store, &meta);
+        tracing::info!(
+            count = messages.len(),
+            pid = meta.pid,
+            version = %meta.version,
+            "emitted app_started inbox events to space manager bots"
+        );
+        for msg in messages {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
         }
     }
 

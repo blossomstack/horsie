@@ -750,7 +750,7 @@ pub struct InboxMessage {
     pub bot_id: String,
     /// Origin of the message: `"session_event" | "user" | "bot" | "system"`.
     pub source: String,
-    /// Event category: `"session_created" | "session_finished" | "session_failed" | "message"`.
+    /// Event category: `"app_started" | "session_created" | "session_finished" | "session_failed" | "message"`.
     pub event_type: String,
     pub severity: InboxSeverity,
     pub title: String,
@@ -841,6 +841,7 @@ mod inbox_tests {
         assert!(!settings.should_wake_immediately("session_created", InboxSeverity::Urgent));
         assert!(!settings.should_wake_immediately("session_finished", InboxSeverity::Info));
         assert!(settings.should_wake_immediately("session_failed", InboxSeverity::Urgent));
+        assert!(settings.should_wake_immediately("app_started", InboxSeverity::Urgent));
 
         let t0 = Utc::now();
         assert!(!settings.is_digest_due(t0, t0 + chrono::Duration::seconds(59)));
