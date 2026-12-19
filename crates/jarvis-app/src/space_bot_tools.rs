@@ -123,17 +123,14 @@ impl Hook for SpaceBotGateHook {
                     ));
                 };
                 let resolved = resolve_path(&bot.working_dir, path_str);
-                let own_space_memory = self.store.space_memory_dir(&bot.space_id);
-                let allowed = is_within_dir(&resolved, &bot.bot_dir)
-                    || is_within_dir(&resolved, &own_space_memory);
+                let allowed = is_within_dir(&resolved, &bot.bot_dir);
                 if !allowed {
                     return Ok(HookAction::Block(format!(
-                        "Space Manager Bot has read-only access to the project and cannot modify '{}'. \
-                         You may only write to your own bot memory ({}) or this space's memory directory ({}). \
-                         Delegate project changes to a coding session via `space_sessions`.",
+                        "Space Manager Bot has read-only access to the project and space memory, and cannot modify '{}'. \
+                         You may only write to your own bot directory ({}). \
+                         Delegate project changes and space memory updates to a coding session via `space_sessions`.",
                         resolved.display(),
                         bot.bot_dir.display(),
-                        own_space_memory.display(),
                     )));
                 }
             }
@@ -1302,12 +1299,12 @@ mod tests {
             HookAction::Block(_)
         ));
 
-        // 3. Write to bot's own memory.md is ALLOWED
+        // 3. Write to bot's own memory/ directory is ALLOWED
         let mut write_bot_mem = mk_call(
             "2",
             "write",
             json!({
-                "path": bot_a.bot_dir.join("memory.md").display().to_string(),
+                "path": bot_a.bot_dir.join("memory").join("notes.md").display().to_string(),
                 "content": "remember this"
             }),
         );
@@ -1316,17 +1313,35 @@ mod tests {
             HookAction::Continue
         );
 
-        // 4. Write to bot's own space memory is ALLOWED
+        // 4. Own space memory is READ-ONLY for space bot: read is ALLOWED, write & edit are BLOCKED
         let own_mem = store.space_memory_dir(&space_a.id).join("notes.md");
+        let mut read_space_mem = mk_call(
+            "3a",
+            "read",
+            json!({ "path": own_mem.display().to_string() }),
+        );
+        assert_eq!(
+            hook.before_tool_call(&bot_a.session_id, &mut read_space_mem).await.unwrap(),
+            HookAction::Continue
+        );
         let mut write_space_mem = mk_call(
-            "3",
+            "3b",
             "write",
             json!({ "path": own_mem.display().to_string(), "content": "notes" }),
         );
-        assert_eq!(
+        assert!(matches!(
             hook.before_tool_call(&bot_a.session_id, &mut write_space_mem).await.unwrap(),
-            HookAction::Continue
+            HookAction::Block(_)
+        ));
+        let mut edit_space_mem = mk_call(
+            "3c",
+            "edit",
+            json!({ "path": own_mem.display().to_string(), "old_text": "a", "new_text": "b" }),
         );
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut edit_space_mem).await.unwrap(),
+            HookAction::Block(_)
+        ));
 
         // 5. Write or read on Space B's memory or Bot B's memory is BLOCKED
         let other_space_mem = store.space_memory_dir(&space_b.id).join("index.md");
@@ -1342,7 +1357,7 @@ mod tests {
         let mut read_other_bot = mk_call(
             "5",
             "read",
-            json!({ "path": bot_b.bot_dir.join("memory.md").display().to_string() }),
+            json!({ "path": bot_b.bot_dir.join("memory").join("index.md").display().to_string() }),
         );
         assert!(matches!(
             hook.before_tool_call(&bot_a.session_id, &mut read_other_bot).await.unwrap(),

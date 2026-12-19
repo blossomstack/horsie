@@ -595,7 +595,7 @@ pub enum SessionEntry {
     },
 }
 
-/// Persistent background bot persisted in SQLite with its own local folder (`agent.md`, `memory.md`).
+/// Persistent background bot persisted in SQLite with its own local folder (`agent.md`, `memory/index.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotMeta {
     pub id: String,

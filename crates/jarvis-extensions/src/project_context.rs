@@ -106,6 +106,59 @@ fn build_space_memory_prompt(
     )
 }
 
+fn build_bot_memory_prompt(
+    bot_id: &str,
+    bot_name: &str,
+    memory_dir: &Path,
+    index_path: &Path,
+    index_content: &str,
+) -> String {
+    let trimmed = index_content.trim();
+    let (rendered_index, truncated_note) = if trimmed.len() > MAX_INLINE_SPACE_INDEX_BYTES {
+        (
+            truncate_utf8(trimmed, MAX_INLINE_SPACE_INDEX_BYTES),
+            format!(
+                "\n... [truncated; use `read` on `{}` to view the full root index]",
+                index_path.display()
+            ),
+        )
+    } else {
+        (trimmed, String::new())
+    };
+
+    format!(
+        "<bot_memory bot_id=\"{bot_id}\" bot_name=\"{bot_name}\" memory_dir=\"{}\" index_path=\"{}\">\n\
+         You have persistent hierarchical markdown memory for bot \"{bot_name}\".\n\
+         - Memory directory: `{}`\n\
+         - Root index file: `{}`\n\n\
+         How bot memory is organized:\n\
+         - Memory files are Markdown (`.md`) files stored under the memory directory.\n\
+         - The root `index.md` lists relative paths to memory files (or sub-folder `index.md` files for hierarchical topics) along with concise summaries, e.g.:\n\
+           `- [notes.md](notes.md) — Ongoing working notes and learned preferences.`\n\
+           `- [plans/index.md](plans/index.md) — Sub-index for multi-step plans and tracking notes.`\n\
+         - Sub-folder `index.md` files follow the same format, indexing files or deeper sub-folders relative to their own folder.\n\n\
+         How to use and maintain bot memory:\n\
+         1. Consult the root index below first; use `read` to load relevant memory files or sub-indexes on demand when prior context may help.\n\
+         2. When you learn durable, reusable knowledge (ongoing plans, preferences, recurring conventions, or long-term notes), write or update a focused `.md` file under `{}`.\n\
+         3. Do not store ephemeral task logs, raw compaction dumps, or easily re-derivable details.\n\
+         4. Whenever you create, rename, reorganize, or delete a memory file or sub-folder, update its parent `index.md` (and the root `index.md` if needed) so every entry has an accurate relative path and concise summary.\n\
+         5. When a topic grows beyond a few notes, group it into a sub-folder with its own `index.md` and link that sub-index from the parent `index.md`.\n\
+         6. Keep entries concise and up to date—update or prune stale notes rather than duplicating information.\n\n\
+         <root_index path=\"{}\">\n\
+         {}{}\n\
+         </root_index>\n\
+         </bot_memory>",
+        memory_dir.display(),
+        index_path.display(),
+        memory_dir.display(),
+        index_path.display(),
+        memory_dir.display(),
+        index_path.display(),
+        rendered_index,
+        truncated_note,
+    )
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -134,12 +187,18 @@ impl Hook for ProjectContextHook {
     ) -> Result<HookAction> {
         let mut prompt = request.system_prompt.take().unwrap_or_default();
 
-        // If this session belongs to a persistent Bot, inject its local agent.md and memory.md
+        // If this session belongs to a persistent Bot, inject its local agent.md and hierarchical memory
+        let mut is_bot_session = false;
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            is_bot_session = true;
             let agent_md_path = bot.bot_dir.join("agent.md");
-            let memory_md_path = bot.bot_dir.join("memory.md");
             let agent_md = self.store.read_bot_agent_md(&bot);
-            let memory_md = self.store.read_bot_memory_md(&bot);
+            let memory_dir = self.store.bot_memory_dir(&bot.id);
+            let index_path = self
+                .store
+                .ensure_bot_memory(&bot.id, &bot.name)
+                .unwrap_or_else(|_| self.store.bot_memory_index_path(&bot.id));
+            let index_content = self.store.read_bot_memory_index(&bot.id);
 
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
@@ -152,11 +211,12 @@ impl Hook for ProjectContextHook {
                     .flatten()
                     .map(|s| s.name)
                     .unwrap_or_else(|| bot.space_id.clone());
+                let space_memory_dir = self.store.space_memory_dir(&bot.space_id);
                 prompt.push_str(&format!(
-                    "<bot_identity role=\"space_manager\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\" bot_dir=\"{}\">\n\
+                    "<bot_identity role=\"space_manager\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\" bot_dir=\"{}\" space_memory_dir=\"{}\">\n\
                      You are the dedicated Space Manager Bot (\"{}\") for space \"{}\" (`{}`).\n\
-                     - Your personal persistent files live in `{}` (`agent.md` for instructions and `memory.md` for your own long-term memory across compactions).\n\
-                     - You can also read and maintain shared space memory under this space's memory directory.\n\
+                     - Your personal persistent files live in `{}` (`agent.md` for instructions and `memory/` for your own long-term hierarchical memory).\n\
+                     - Shared space memory lives in `{}` (read-only for you): read it on demand when helpful, and delegate any updates to coding sessions via `space_sessions`.\n\
                      - You manage this space's issues via `space_issues` and delegate implementation work to coding sessions via `space_sessions`.\n\
                      - Project access is strictly **read-only**: inspect files or run read-only commands to plan and review, but delegate all code edits and task execution to sessions via `space_sessions`.\n\
                      - You are strictly isolated to space \"{}\" and cannot access other spaces' sessions, issues, or memories.\n\
@@ -166,18 +226,19 @@ impl Hook for ProjectContextHook {
                     bot.space_id,
                     space_name,
                     bot.bot_dir.display(),
+                    space_memory_dir.display(),
                     bot.name,
                     space_name,
                     bot.space_id,
                     bot.bot_dir.display(),
+                    space_memory_dir.display(),
                     space_name,
                 ));
             } else {
                 prompt.push_str(&format!(
                     "<bot_identity name=\"{}\" icon=\"{}\" bot_dir=\"{}\">\n\
                      You are a persistent background bot named \"{}\". \
-                     Your persistent files live in `{}` (`agent.md` for your instructions and `memory.md` for long-term memory). \
-                     You may read or update `memory.md` when you learn important facts to remember across compactions.\n\
+                     Your persistent files live in `{}` (`agent.md` for your instructions and `memory/` for hierarchical long-term memory).\n\
                      </bot_identity>",
                     bot.name,
                     bot.icon,
@@ -194,37 +255,42 @@ impl Hook for ProjectContextHook {
                     agent_md.trim()
                 ));
             }
-            if !memory_md.trim().is_empty() {
-                prompt.push_str(&format!(
-                    "\n\n<bot_memory path=\"{}\">\n{}\n</bot_memory>",
-                    memory_md_path.display(),
-                    memory_md.trim()
-                ));
-            }
+            let bot_memory_section = build_bot_memory_prompt(
+                &bot.id,
+                &bot.name,
+                &memory_dir,
+                &index_path,
+                &index_content,
+            );
+            prompt.push_str("\n\n");
+            prompt.push_str(&bot_memory_section);
         }
 
         let session_meta = self.store.get_session(session_id).ok().flatten();
 
         // Inject space-level hierarchical markdown memory instructions and root index
-        if let Some(ref session) = session_meta {
-            if session.space_id != ROOT_SPACE_ID {
-                if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
-                    if let Ok(index_path) =
-                        self.store.ensure_space_memory(&space.id, &space.name)
-                    {
-                        let memory_dir = self.store.space_memory_dir(&space.id);
-                        let index_content = self.store.read_space_memory_index(&space.id);
-                        let section = build_space_memory_prompt(
-                            &space.id,
-                            &space.name,
-                            &memory_dir,
-                            &index_path,
-                            &index_content,
-                        );
-                        if !prompt.is_empty() {
-                            prompt.push_str("\n\n");
+        // (skipped for bot sessions, which have their own hierarchical bot memory).
+        if !is_bot_session {
+            if let Some(ref session) = session_meta {
+                if session.space_id != ROOT_SPACE_ID {
+                    if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
+                        if let Ok(index_path) =
+                            self.store.ensure_space_memory(&space.id, &space.name)
+                        {
+                            let memory_dir = self.store.space_memory_dir(&space.id);
+                            let index_content = self.store.read_space_memory_index(&space.id);
+                            let section = build_space_memory_prompt(
+                                &space.id,
+                                &space.name,
+                                &memory_dir,
+                                &index_path,
+                                &index_content,
+                            );
+                            if !prompt.is_empty() {
+                                prompt.push_str("\n\n");
+                            }
+                            prompt.push_str(&section);
                         }
-                        prompt.push_str(&section);
                     }
                 }
             }

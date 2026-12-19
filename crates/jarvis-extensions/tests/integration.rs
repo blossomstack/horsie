@@ -513,7 +513,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
     let store = SessionStore::open(&dir).unwrap();
     let space = store.create_space("Engineering").unwrap();
 
-    // 1. Create a bot with an initial prompt -> creates agent.md, memory.md, history.jsonl
+    // 1. Create a bot with an initial prompt -> creates agent.md, memory/index.md, history.jsonl
     let bot = store
         .create_bot(
             space.id.clone(),
@@ -528,7 +528,8 @@ fn test_bots_folder_compaction_and_issues_kanban() {
         .unwrap();
 
     assert!(bot.bot_dir.join("agent.md").is_file());
-    assert!(bot.bot_dir.join("memory.md").is_file());
+    assert!(store.bot_memory_index_path(&bot.id).is_file());
+    assert!(!bot.bot_dir.join("memory.md").exists());
     assert!(bot.bot_dir.join("history.jsonl").is_file());
     assert!(store.read_bot_agent_md(&bot).contains("Review PRs carefully"));
 
@@ -546,12 +547,16 @@ fn test_bots_folder_compaction_and_issues_kanban() {
             .append_message(&bot.session_id, &Message::user_text(format!("message {i}")))
             .unwrap();
     }
+    let before_compact_memory = store.read_bot_memory_index(&bot.id);
     let compacted = store.compact_session_history(&bot.session_id, 3, None).unwrap();
     assert_eq!(compacted, 7);
     let after = store.load_messages(&bot.session_id).unwrap();
     assert_eq!(after.len(), 4); // 1 summary message + 3 recent messages
     assert!(after[0].plain_text().contains("<compacted_history"));
-    assert!(store.read_bot_memory_md(&bot).contains("## Compaction"));
+    // Compaction must NOT auto-append ## Compaction dumps into bot memory or create legacy memory.md
+    assert_eq!(store.read_bot_memory_index(&bot.id), before_compact_memory);
+    assert!(!store.read_bot_memory_index(&bot.id).contains("## Compaction"));
+    assert!(!bot.bot_dir.join("memory.md").exists());
 
     // 3. Create, move, assign bot to, and delete Issues
     let mut issue = store
@@ -1022,7 +1027,8 @@ fn test_hidden_root_space_and_builtin_jarvis_bot() {
     assert_eq!(bot1.session_id, BUILTIN_JARVIS_SESSION_ID);
     assert_eq!(bot1.space_id, ROOT_SPACE_ID);
     assert!(bot1.bot_dir.join("agent.md").exists());
-    assert!(bot1.bot_dir.join("memory.md").exists());
+    assert!(store.bot_memory_index_path(&bot1.id).is_file());
+    assert!(!bot1.bot_dir.join("memory.md").exists());
 
     let bot2 = store
         .ensure_builtin_jarvis_bot("openai", "gpt-4o", ThinkingLevel::High, dir.clone())
@@ -1469,6 +1475,130 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
     // Deleting the Work space removes <data_dir>/spaces/<work.id>
     store.delete_space(&work.id).unwrap();
     assert!(!store.space_dir(&work.id).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
+    let dir = temp_dir("bot_memory_hierarchy");
+    let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("Alpha").unwrap();
+
+    // 1. Space manager bot gets hierarchical memory/index.md (no flat memory.md)
+    let bot = store
+        .ensure_space_bot(
+            &space.id,
+            "demo",
+            "jarvis-demo-v1",
+            jarvis_core::ThinkingLevel::Medium,
+            dir.clone(),
+        )
+        .unwrap();
+    let bot_mem_dir = store.bot_memory_dir(&bot.id);
+    let bot_index = store.bot_memory_index_path(&bot.id);
+    assert_eq!(bot_mem_dir, bot.bot_dir.join("memory"));
+    assert_eq!(bot_index, bot.bot_dir.join("memory").join("index.md"));
+    assert!(bot_index.is_file());
+    assert!(!bot.bot_dir.join("memory.md").exists());
+
+    // 2. Test automatic migration of legacy flat memory.md -> memory/index.md
+    let legacy_content = "# Legacy Notes\n\n- Keep track of release milestones.\n- Prefer concise summaries.\n";
+    std::fs::remove_dir_all(&bot_mem_dir).unwrap();
+    let legacy_path = bot.bot_dir.join("memory.md");
+    std::fs::write(&legacy_path, legacy_content).unwrap();
+    assert!(legacy_path.is_file());
+    assert!(!bot_index.exists());
+
+    let migrated_index = store.ensure_bot_memory(&bot.id, &bot.name).unwrap();
+    assert_eq!(migrated_index, bot_index);
+    assert!(bot_index.is_file());
+    assert!(!legacy_path.exists());
+    assert_eq!(store.read_bot_memory_index(&bot.id), legacy_content);
+
+    // Add nested markdown file under bot memory/ and verify listing
+    std::fs::create_dir_all(bot_mem_dir.join("plans")).unwrap();
+    std::fs::write(
+        bot_mem_dir.join("plans").join("q1.md"),
+        "# Q1 Plan\nShip hierarchical bot memory.\n",
+    )
+    .unwrap();
+    let listed = store.list_bot_memory_files(&bot.id).unwrap();
+    assert_eq!(
+        listed,
+        vec![
+            std::path::PathBuf::from("index.md"),
+            std::path::PathBuf::from("plans/q1.md"),
+        ]
+    );
+
+    // 3. Populate space memory so we can verify bot does NOT auto-load <space_memory>
+    let space_mem_dir = store.space_memory_dir(&space.id);
+    let space_index = store.space_memory_index_path(&space.id);
+    std::fs::write(
+        &space_index,
+        "# Space Memory Index — Alpha\n\n- [secrets-of-alpha.md](secrets-of-alpha.md) — Alpha space notes.\n",
+    )
+    .unwrap();
+
+    // 4. Verify ProjectContextHook for space bot vs regular coding session in same space
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+    let host = ExtensionHost::new(tools, providers);
+    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+        .unwrap();
+
+    let mut bot_req = ModelRequest {
+        model: "jarvis-demo-v1".to_string(),
+        system_prompt: Some("Base prompt.".to_string()),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_tokens: None,
+        temperature: None,
+        thinking_level: None,
+        provider_options: Default::default(),
+    };
+    for hook in host.hooks() {
+        hook.before_model_request(&bot.session_id, &mut bot_req)
+            .await
+            .unwrap();
+    }
+    let bot_prompt = bot_req.system_prompt.unwrap();
+    assert!(bot_prompt.contains("<bot_identity"));
+    assert!(bot_prompt.contains(&format!("space_memory_dir=\"{}\"", space_mem_dir.display())));
+    assert!(bot_prompt.contains("<bot_memory"));
+    assert!(bot_prompt.contains(&format!("memory_dir=\"{}\"", bot_mem_dir.display())));
+    assert!(bot_prompt.contains(&format!("index_path=\"{}\"", bot_index.display())));
+    assert!(bot_prompt.contains("<root_index"));
+    assert!(bot_prompt.contains("Keep track of release milestones."));
+    assert!(bot_prompt.contains("How to use and maintain bot memory:"));
+    // Space memory must NOT be auto-injected for bot sessions
+    assert!(!bot_prompt.contains("<space_memory"));
+    assert!(!bot_prompt.contains("secrets-of-alpha.md"));
+
+    // Regular coding session in Alpha space still receives <space_memory>
+    let coding_session = store
+        .create_session_in_space(&space.id, None, None, "demo", "jarvis-demo-v1", dir.clone())
+        .unwrap();
+    let mut coding_req = ModelRequest {
+        model: "jarvis-demo-v1".to_string(),
+        system_prompt: Some("Base prompt.".to_string()),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_tokens: None,
+        temperature: None,
+        thinking_level: None,
+        provider_options: Default::default(),
+    };
+    for hook in host.hooks() {
+        hook.before_model_request(&coding_session.id, &mut coding_req)
+            .await
+            .unwrap();
+    }
+    let coding_prompt = coding_req.system_prompt.unwrap();
+    assert!(coding_prompt.contains("<space_memory"));
+    assert!(coding_prompt.contains("secrets-of-alpha.md"));
+    assert!(!coding_prompt.contains("<bot_memory"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

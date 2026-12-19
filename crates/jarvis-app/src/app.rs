@@ -934,7 +934,6 @@ pub struct JarvisApp {
     bot_edit_name_input: Entity<InputState>,
     bot_edit_icon: String,
     bot_edit_agent_md_input: Entity<TextareaState>,
-    bot_edit_memory_md_input: Entity<TextareaState>,
     bot_settings_feedback: Option<String>,
 
     // Built-in floating Jarvis root bot (lives in hidden root space)
@@ -1215,11 +1214,6 @@ impl JarvisApp {
             TextareaState::new(window, cx)
                 .auto_grow(6, 14)
                 .placeholder("Bot instructions (agent.md)")
-        });
-        let bot_edit_memory_md_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(6, 14)
-                .placeholder("Persistent bot memory (memory.md)")
         });
         let new_issue_title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Add a new issue title and press Enter…")
@@ -2000,7 +1994,6 @@ impl JarvisApp {
             bot_edit_name_input,
             bot_edit_icon: "🤖".to_string(),
             bot_edit_agent_md_input,
-            bot_edit_memory_md_input,
             bot_settings_feedback: None,
             jarvis_bot,
             jarvis_panel_open: false,
@@ -3426,7 +3419,7 @@ impl JarvisApp {
                 }
                 let run = self.session_runs.entry(bot.session_id.clone()).or_default();
                 run.notices.push((
-                    format!("Compacted {compacted} older messages and saved summary to memory.md."),
+                    format!("Compacted {compacted} older messages."),
                     false,
                 ));
             }
@@ -3470,9 +3463,7 @@ impl JarvisApp {
                         .entry(session_id.to_string())
                         .or_default();
                     run.notices.push((
-                        format!(
-                            "Auto-compacted {compacted} earlier messages into memory.md."
-                        ),
+                        format!("Auto-compacted {compacted} earlier messages."),
                         false,
                     ));
                 }
@@ -3491,14 +3482,11 @@ impl JarvisApp {
             return;
         };
         let agent_md = self.store.read_bot_agent_md(&bot);
-        let memory_md = self.store.read_bot_memory_md(&bot);
         self.bot_edit_name_input
             .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
         self.bot_edit_icon = bot.icon.clone();
         self.bot_edit_agent_md_input
             .update(cx, |s, cx| s.set_value(agent_md, window, cx));
-        self.bot_edit_memory_md_input
-            .update(cx, |s, cx| s.set_value(memory_md, window, cx));
         self.bot_settings_feedback = None;
         self.bot_settings_open = true;
         cx.notify();
@@ -3514,7 +3502,6 @@ impl JarvisApp {
         }
         bot.icon = self.bot_edit_icon.clone();
         let agent_md = self.bot_edit_agent_md_input.read(cx).value().to_string();
-        let memory_md = self.bot_edit_memory_md_input.read(cx).value().to_string();
 
         if let Err(err) = self.store.update_bot(&bot) {
             self.bot_settings_feedback = Some(format!("Failed to save bot: {err}"));
@@ -3522,12 +3509,11 @@ impl JarvisApp {
             return;
         }
         let _ = self.store.write_bot_agent_md(&bot, &agent_md);
-        let _ = self.store.write_bot_memory_md(&bot, &memory_md);
         self.refresh_bots();
         if let Ok(Some(sess)) = self.store.get_session(&bot.session_id) {
             self.active_session = Some(sess);
         }
-        self.bot_settings_feedback = Some("Saved bot settings, agent.md & memory.md.".to_string());
+        self.bot_settings_feedback = Some("Saved bot settings & agent.md.".to_string());
         cx.notify();
     }
 
@@ -6867,21 +6853,7 @@ impl JarvisApp {
                                                 &active_space_id_for_mem,
                                                 &active_space_name_for_mem,
                                             );
-                                            #[cfg(target_os = "macos")]
-                                            let _ = std::process::Command::new("open")
-                                                .arg(&active_space_memory_dir_open)
-                                                .spawn();
-                                            #[cfg(target_os = "windows")]
-                                            let _ = std::process::Command::new("explorer")
-                                                .arg(&active_space_memory_dir_open)
-                                                .spawn();
-                                            #[cfg(all(
-                                                not(target_os = "macos"),
-                                                not(target_os = "windows")
-                                            ))]
-                                            let _ = std::process::Command::new("xdg-open")
-                                                .arg(&active_space_memory_dir_open)
-                                                .spawn();
+                                            open_folder_in_os(&active_space_memory_dir_open);
                                         })),
                                 ),
                             ),
@@ -8279,7 +8251,12 @@ impl JarvisApp {
                                     )
                                     .child(Textarea::new(&self.bot_edit_agent_md_input).small()),
                             )
-                            .child(
+                            .child({
+                                let bot_memory_dir = self.store.bot_memory_dir(&bot.id);
+                                let bot_memory_dir_display = bot_memory_dir.display().to_string();
+                                let bot_memory_dir_open = bot_memory_dir.clone();
+                                let bot_id_for_mem = bot.id.clone();
+                                let bot_name_for_mem = bot.name.clone();
                                 div()
                                     .flex()
                                     .flex_col()
@@ -8289,13 +8266,46 @@ impl JarvisApp {
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child(format!(
-                                                "memory.md ({})",
-                                                bot.bot_dir.join("memory.md").display()
-                                            )),
+                                            .child("Memory"),
                                     )
-                                    .child(Textarea::new(&self.bot_edit_memory_md_input).small()),
-                            )
+                                    .child(
+                                        div()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(bot_memory_dir_display),
+                                            )
+                                            .child(
+                                                div().flex_shrink_0().child(
+                                                    Button::new("open-bot-memory-dir")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::FolderOpen)
+                                                        .label("Open Folder")
+                                                        .on_click(cx.listener(move |this, _, _, _| {
+                                                            let _ = this.store.ensure_bot_memory(
+                                                                &bot_id_for_mem,
+                                                                &bot_name_for_mem,
+                                                            );
+                                                            open_folder_in_os(&bot_memory_dir_open);
+                                                        })),
+                                                ),
+                                            ),
+                                    )
+                            })
                             .when_some(self.bot_settings_feedback.clone(), |el, fb| {
                                 el.child(
                                     div()
@@ -11086,7 +11096,7 @@ impl JarvisApp {
             let run = self.session_runs.entry(sid).or_default();
             if compacted > 0 {
                 run.notices.push((
-                    format!("Compacted {compacted} earlier messages into memory.md."),
+                    format!("Compacted {compacted} earlier messages."),
                     false,
                 ));
             } else {
@@ -11340,7 +11350,7 @@ impl JarvisApp {
                                                 .ghost()
                                                 .xsmall()
                                                 .label("Compact")
-                                                .tooltip("Compact history into Jarvis memory.md")
+                                                .tooltip("Compact conversation history")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.compact_jarvis_bot(cx);
                                                 })),
@@ -12582,6 +12592,15 @@ impl Render for JarvisApp {
             .child(self.render_floating_jarvis_bot(window, cx))
 
     }
+}
+
+fn open_folder_in_os(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
 #[cfg(test)]

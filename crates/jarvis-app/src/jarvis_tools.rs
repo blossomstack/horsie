@@ -1358,9 +1358,9 @@ impl Tool for JarvisBotsTool {
                         "type": "string",
                         "description": "Updated agent.md contents (for update)."
                     },
-                    "memory_md": {
+                    "memory_index": {
                         "type": "string",
-                        "description": "Updated memory.md contents (for update)."
+                        "description": "Updated root memory/index.md contents (for update)."
                     },
                     "provider_id": {
                         "type": "string",
@@ -1424,6 +1424,8 @@ impl Tool for JarvisBotsTool {
                 for sid in target_spaces {
                     if let Ok(bots) = self.admin.store.list_bots_in_space(&sid) {
                         for b in bots {
+                            let memory_dir = self.admin.store.bot_memory_dir(&b.id);
+                            let memory_index_path = self.admin.store.bot_memory_index_path(&b.id);
                             items.push(json!({
                                 "id": b.id,
                                 "space_id": b.space_id,
@@ -1434,6 +1436,8 @@ impl Tool for JarvisBotsTool {
                                 "model_id": b.model_id,
                                 "thinking_level": thinking_level_str(b.thinking_level),
                                 "working_dir": b.working_dir.display().to_string(),
+                                "memory_dir": memory_dir.display().to_string(),
+                                "memory_index_path": memory_index_path.display().to_string(),
                                 "paused": b.paused,
                                 "auto_compact_threshold": b.auto_compact_threshold,
                             }));
@@ -1703,8 +1707,13 @@ impl Tool for JarvisBotsTool {
                     if let Some(md) = call.arguments.get("agent_md").and_then(|v| v.as_str()) {
                         let _ = self.admin.store.write_bot_agent_md(&bot, md);
                     }
-                    if let Some(mem) = call.arguments.get("memory_md").and_then(|v| v.as_str()) {
-                        let _ = self.admin.store.write_bot_memory_md(&bot, mem);
+                    if let Some(mem) = call
+                        .arguments
+                        .get("memory_index")
+                        .or_else(|| call.arguments.get("memory_md"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let _ = self.admin.store.write_bot_memory_index(&bot.id, mem);
                     }
                 }
 

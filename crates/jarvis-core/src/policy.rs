@@ -470,8 +470,8 @@ pub fn is_within_jarvis_space_memory(resolved_path: &Path) -> bool {
     valid_space_id && is_memory_dir && all_normal && is_md
 }
 
-/// Returns `true` if `resolved_path` points to a `.md` file directly inside
-/// `~/.jarvis/bots/<bot_id>/...`.
+/// Returns `true` if `resolved_path` points to a `.md` file inside
+/// `~/.jarvis/bots/<bot_id>/memory/...` or `~/.jarvis/bots/<bot_id>/agent.md`.
 pub fn is_within_jarvis_bot_memory(resolved_path: &Path) -> bool {
     let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
         return false;
@@ -481,18 +481,32 @@ pub fn is_within_jarvis_bot_memory(resolved_path: &Path) -> bool {
         return false;
     };
     let comps: Vec<_> = rel.components().collect();
-    // Expect: [<bot_id>, <file.md>] or deeper normal components
     if comps.len() < 2 {
         return false;
     }
     let valid_bot_id = matches!(comps[0], Component::Normal(s) if !s.is_empty());
-    let all_normal = comps[1..].iter().all(|c| matches!(c, Component::Normal(_)));
+    if !valid_bot_id {
+        return false;
+    }
     let is_md = resolved_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("md"))
         .unwrap_or(false);
-    valid_bot_id && all_normal && is_md
+    if !is_md {
+        return false;
+    }
+    // Allow ~/.jarvis/bots/<bot_id>/agent.md
+    if comps.len() == 2 {
+        return matches!(
+            comps[1],
+            Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("agent.md")
+        );
+    }
+    // Allow ~/.jarvis/bots/<bot_id>/memory/<file_or_subdir>/.../*.md
+    let is_memory_dir = matches!(comps[1], Component::Normal(s) if s == "memory");
+    let all_normal = comps[2..].iter().all(|c| matches!(c, Component::Normal(_)));
+    is_memory_dir && all_normal
 }
 
 /// Identifies sensitive credential, system, shell-startup, and git-hook paths.
@@ -704,6 +718,68 @@ mod tests {
         ));
 
         // Traversal out of memory dir into ~/.jarvis/jarvis.db requires approval
+        let escape = make_call(
+            "write",
+            json!({"path": mem_base.join("../../../jarvis.db").to_string_lossy(), "content": "bad"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &escape, ToolRisk::Mutating, &ws),
+            RuleOutcome::AskUser(_)
+        ));
+    }
+
+    #[test]
+    fn auto_mode_allows_bot_memory_markdown_writes_and_blocks_escapes() {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return;
+        };
+        let ws = std::env::temp_dir().join("jarvis-policy-bot-mem-test");
+        let _ = std::fs::create_dir_all(&ws);
+        let bot_base = PathBuf::from(&home)
+            .join(".jarvis")
+            .join("bots")
+            .join("bot-123");
+        let mem_base = bot_base.join("memory");
+
+        let index_write = make_call(
+            "write",
+            json!({"path": mem_base.join("index.md").to_string_lossy(), "content": "# Index"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &index_write, ToolRisk::Mutating, &ws),
+            RuleOutcome::Allow(_)
+        ));
+
+        let nested_edit = make_call(
+            "edit",
+            json!({"path": mem_base.join("plans/roadmap.md").to_string_lossy(), "old_text": "a", "new_text": "b"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &nested_edit, ToolRisk::Mutating, &ws),
+            RuleOutcome::Allow(_)
+        ));
+
+        let agent_md_edit = make_call(
+            "edit",
+            json!({"path": bot_base.join("agent.md").to_string_lossy(), "old_text": "a", "new_text": "b"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &agent_md_edit, ToolRisk::Mutating, &ws),
+            RuleOutcome::Allow(_)
+        ));
+
+        // Non-markdown file inside bot memory dir still requires approval
+        let non_md = make_call(
+            "write",
+            json!({"path": mem_base.join("script.sh").to_string_lossy(), "content": "echo hi"}),
+        );
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &non_md, ToolRisk::Mutating, &ws),
+            RuleOutcome::AskUser(_)
+        ));
+
+        // Traversal out of bot memory dir into ~/.jarvis/jarvis.db requires approval
         let escape = make_call(
             "write",
             json!({"path": mem_base.join("../../../jarvis.db").to_string_lossy(), "content": "bad"}),

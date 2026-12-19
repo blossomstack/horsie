@@ -17,6 +17,7 @@ pub const ROOT_SPACE_ID: &str = "__jarvis_root__";
 pub const BUILTIN_JARVIS_BOT_ID: &str = "jarvis-root-bot";
 pub const BUILTIN_JARVIS_SESSION_ID: &str = "bot-jarvis-root-bot";
 pub const SPACE_MEMORY_INDEX_FILENAME: &str = "index.md";
+pub const BOT_MEMORY_INDEX_FILENAME: &str = "index.md";
 
 pub fn space_bot_id(space_id: &str) -> String {
     format!("space-bot-{space_id}")
@@ -1763,23 +1764,19 @@ impl SessionStore {
         std::fs::create_dir_all(&bot_dir)?;
         let jsonl_path = bot_dir.join("history.jsonl");
 
-        // Write local agent.md and memory.md inside the bot folder
+        // Write local agent.md and initialize hierarchical memory/ inside the bot folder
         let prompt_trimmed = initial_prompt.as_ref().trim();
         let agent_md = if prompt_trimmed.is_empty() {
             format!(
                 "# {name}\n\nYou are {name}, a persistent background agent.\n\
-                 Maintain important long-term context in `memory.md` inside your bot folder.\n"
+                 Maintain important long-term context in your hierarchical `memory/` directory (indexed by `memory/index.md`).\n"
             )
         } else {
             format!("# {name}\n\n{prompt_trimmed}\n")
         };
         std::fs::write(bot_dir.join("agent.md"), agent_md)?;
 
-        let memory_md = format!(
-            "# {name} Memory\n\n\
-             Persistent notes, learned preferences, and compacted summaries.\n"
-        );
-        std::fs::write(bot_dir.join("memory.md"), memory_md)?;
+        self.ensure_bot_memory(&id, &name)?;
 
         self.append_entry(
             &jsonl_path,
@@ -1963,13 +1960,7 @@ impl SessionStore {
             if !agent_md_path.exists() {
                 std::fs::write(&agent_md_path, Self::default_jarvis_agent_md())?;
             }
-            let memory_md_path = existing.bot_dir.join("memory.md");
-            if !memory_md_path.exists() {
-                std::fs::write(
-                    &memory_md_path,
-                    "# Jarvis Memory\n\nPersistent notes, user preferences, and compacted summaries.\n",
-                )?;
-            }
+            self.ensure_bot_memory(&existing.id, &existing.name)?;
             return Ok(existing);
         }
 
@@ -1989,13 +1980,7 @@ impl SessionStore {
         if !agent_md_path.exists() {
             std::fs::write(&agent_md_path, Self::default_jarvis_agent_md())?;
         }
-        let memory_md_path = bot_dir.join("memory.md");
-        if !memory_md_path.exists() {
-            std::fs::write(
-                &memory_md_path,
-                "# Jarvis Memory\n\nPersistent notes, user preferences, and compacted summaries.\n",
-            )?;
-        }
+        self.ensure_bot_memory(&id, &name)?;
         if !jsonl_path.exists() {
             File::create(&jsonl_path)?;
         }
@@ -2113,16 +2098,7 @@ impl SessionStore {
             if !agent_md_path.exists() {
                 std::fs::write(&agent_md_path, Self::default_space_bot_agent_md(&space.name))?;
             }
-            let memory_md_path = existing.bot_dir.join("memory.md");
-            if !memory_md_path.exists() {
-                std::fs::write(
-                    &memory_md_path,
-                    format!(
-                        "# {} Memory\n\nPersistent notes, ongoing plans, delegated task tracking, and compacted summaries.\n",
-                        existing.name
-                    ),
-                )?;
-            }
+            self.ensure_bot_memory(&existing.id, &existing.name)?;
             return Ok(existing);
         }
 
@@ -2167,15 +2143,7 @@ impl SessionStore {
         if !agent_md_path.exists() {
             std::fs::write(&agent_md_path, Self::default_space_bot_agent_md(&space.name))?;
         }
-        let memory_md_path = bot_dir.join("memory.md");
-        if !memory_md_path.exists() {
-            std::fs::write(
-                &memory_md_path,
-                format!(
-                    "# {name} Memory\n\nPersistent notes, ongoing plans, delegated task tracking, and compacted summaries.\n"
-                ),
-            )?;
-        }
+        self.ensure_bot_memory(&id, &name)?;
         if !jsonl_path.exists() {
             self.append_entry(
                 &jsonl_path,
@@ -2265,10 +2233,10 @@ impl SessionStore {
              - Discuss goals, architecture, and execution plans with the user.\n\
              - Manage this space's issues using `space_issues` (create, triage, update, move status, delete).\n\
              - Manage and delegate implementation tasks to coding sessions in this space using `space_sessions` (create sessions, send prompts/tasks, inspect session history/progress, archive).\n\
-             - Maintain shared space knowledge in the space memory directory and keep your own working notes/plan state in your personal `memory.md`.\n\n\
+             - Keep your own working notes and plan state in your personal hierarchical memory directory (`memory/`). You can read shared space memory on demand; delegate any updates to shared space memory to coding sessions via `space_sessions`.\n\n\
              ## Strict Boundaries\n\
-             - **Read-only project access**: You can inspect project files (`read` and read-only shell commands like `ls`, `rg`, `find`, `git status`, `git log`, `git diff`) to understand the codebase and review work, but you MUST NOT edit project files or execute code changes yourself. Always delegate implementation tasks to coding sessions via `space_sessions`.\n\
-             - **Space isolation**: You only have access to this space's sessions, issues, space memory, and your own bot memory. You cannot access other spaces.\n"
+             - **Read-only project & space memory access**: You can inspect project files and this space's memory directory (`read` and read-only shell commands like `ls`, `rg`, `find`, `git status`, `git log`, `git diff`) to understand context and review work, but you MUST NOT edit project files or space memory directly. Always delegate code changes and space memory updates to coding sessions via `space_sessions`.\n\
+             - **Space isolation**: You only have access to this space's sessions, issues, space memory (read-only), and your own bot memory. You cannot access other spaces.\n"
         )
     }
 
@@ -2323,19 +2291,102 @@ impl SessionStore {
         Ok(())
     }
 
-    pub fn read_bot_memory_md(&self, bot: &BotMeta) -> String {
-        std::fs::read_to_string(bot.bot_dir.join("memory.md")).unwrap_or_default()
+    /// Returns `<jarvis_dir>/bots/<bot_id>`.
+    pub fn bot_dir(&self, bot_id: &str) -> PathBuf {
+        self.bots_dir.join(bot_id)
     }
 
-    pub fn write_bot_memory_md(&self, bot: &BotMeta, content: &str) -> Result<()> {
-        std::fs::create_dir_all(&bot.bot_dir)?;
-        std::fs::write(bot.bot_dir.join("memory.md"), content)?;
+    /// Returns `<jarvis_dir>/bots/<bot_id>/memory`.
+    pub fn bot_memory_dir(&self, bot_id: &str) -> PathBuf {
+        self.bot_dir(bot_id).join("memory")
+    }
+
+    /// Returns `<jarvis_dir>/bots/<bot_id>/memory/index.md`.
+    pub fn bot_memory_index_path(&self, bot_id: &str) -> PathBuf {
+        self.bot_memory_dir(bot_id).join(BOT_MEMORY_INDEX_FILENAME)
+    }
+
+    /// Ensures `<jarvis_dir>/bots/<bot_id>/memory/` and its root `index.md` exist,
+    /// returning the path to the root `index.md`.
+    ///
+    /// If a legacy flat `<bot_dir>/memory.md` exists and `memory/index.md` does not yet exist,
+    /// migrates its contents into `memory/index.md` and removes the legacy `memory.md` file.
+    pub fn ensure_bot_memory(&self, bot_id: &str, bot_name: &str) -> Result<PathBuf> {
+        let bot_dir = self.bot_dir(bot_id);
+        let memory_dir = self.bot_memory_dir(bot_id);
+        std::fs::create_dir_all(&memory_dir)?;
+        let index_path = memory_dir.join(BOT_MEMORY_INDEX_FILENAME);
+        let legacy_path = bot_dir.join("memory.md");
+
+        if !index_path.exists() {
+            if legacy_path.is_file() {
+                let legacy_content = std::fs::read_to_string(&legacy_path)?;
+                if legacy_content.trim().is_empty() {
+                    std::fs::write(&index_path, Self::default_bot_memory_index(bot_name))?;
+                } else {
+                    std::fs::write(&index_path, legacy_content)?;
+                }
+                std::fs::remove_file(&legacy_path)?;
+            } else {
+                std::fs::write(&index_path, Self::default_bot_memory_index(bot_name))?;
+            }
+        }
+        Ok(index_path)
+    }
+
+    fn default_bot_memory_index(bot_name: &str) -> String {
+        format!(
+            "# Bot Memory Index — {bot_name}\n\n\
+             Root memory index for bot `{bot_name}`.\n\
+             List each memory markdown file (or sub-folder `index.md` for hierarchical topics) with its relative path and a concise summary.\n\n\
+             ## Entries\n\n\
+             <!--\n\
+             Example entries:\n\
+             - [notes.md](notes.md) — Ongoing working notes and learned preferences.\n\
+             - [plans/index.md](plans/index.md) — Sub-index for multi-step plans and tracking notes.\n\
+             -->\n"
+        )
+    }
+
+    /// Reads the root memory index (`memory/index.md`) for `bot_id`, migrating legacy flat
+    /// `memory.md` if present. Returns an empty string if missing.
+    pub fn read_bot_memory_index(&self, bot_id: &str) -> String {
+        let index_path = self.bot_memory_index_path(bot_id);
+        if !index_path.exists() && self.bot_dir(bot_id).join("memory.md").is_file() {
+            let bot_name = self
+                .get_bot(bot_id)
+                .ok()
+                .flatten()
+                .map(|b| b.name)
+                .unwrap_or_else(|| bot_id.to_string());
+            let _ = self.ensure_bot_memory(bot_id, &bot_name);
+        }
+        std::fs::read_to_string(index_path).unwrap_or_default()
+    }
+
+    /// Writes the root memory index (`memory/index.md`) for `bot_id`.
+    pub fn write_bot_memory_index(&self, bot_id: &str, content: &str) -> Result<()> {
+        let memory_dir = self.bot_memory_dir(bot_id);
+        std::fs::create_dir_all(&memory_dir)?;
+        std::fs::write(self.bot_memory_index_path(bot_id), content)?;
         Ok(())
     }
 
+    /// Recursively lists all `.md` files under `<jarvis_dir>/bots/<bot_id>/memory/`
+    /// as relative paths from the memory directory, sorted lexicographically.
+    pub fn list_bot_memory_files(&self, bot_id: &str) -> Result<Vec<PathBuf>> {
+        let root = self.bot_memory_dir(bot_id);
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut files = Vec::new();
+        collect_markdown_files(&root, &root, &mut files)?;
+        files.sort();
+        Ok(files)
+    }
+
     /// Compacts older messages of a session into a single summary message while keeping the
-    /// most recent `keep_recent` messages intact. If the session belongs to a bot, also
-    /// appends the summary to the bot's `memory.md`.
+    /// most recent `keep_recent` messages intact.
     pub fn compact_session_history(
         &self,
         session_id: &str,
@@ -2430,21 +2481,6 @@ impl SessionStore {
                 params![new_count, now.to_rfc3339(), session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
-        }
-
-        // Append compacted snapshot to bot's memory.md if this is a bot session
-        if let Ok(Some(bot)) = self.get_bot_by_session_id(session_id) {
-            let memory_path = bot.bot_dir.join("memory.md");
-            let mut existing = std::fs::read_to_string(&memory_path).unwrap_or_default();
-            if !existing.ends_with('\n') && !existing.is_empty() {
-                existing.push('\n');
-            }
-            existing.push_str(&format!(
-                "\n## Compaction ({})\n{}\n",
-                now.format("%Y-%m-%d %H:%M UTC"),
-                summary
-            ));
-            let _ = std::fs::write(&memory_path, existing);
         }
 
         Ok(older.len())
