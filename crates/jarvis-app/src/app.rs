@@ -11360,6 +11360,21 @@ impl JarvisApp {
                                                     .truncate()
                                                     .child(plugin.name.clone()),
                                             )
+                                            .when(plugin.is_custom, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(theme.secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Built-in"),
+                                                )
+                                            })
                                             .when_some(plugin.version.clone(), |row, ver| {
                                                 row.child(
                                                     div()

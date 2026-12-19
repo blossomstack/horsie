@@ -650,9 +650,11 @@ impl Agent {
         // Enforce space-level revocation for `computer_control` BEFORE session allow caches
         // so toggling the space setting off immediately revokes access mid-session.
         if call.name == COMPUTER_CONTROL_TOOL_NAME
-            && !space_ctx.is_some_and(|c| c.in_space && c.computer_control_enabled)
+            && !space_ctx
+                .as_ref()
+                .is_some_and(|c| c.in_space && c.computer_control_enabled)
         {
-            let reason = match space_ctx {
+            let reason = match space_ctx.as_ref() {
                 Some(c) if c.in_space => {
                     "Tool 'computer_control' is disabled for this space. Enable Computer Control in Space Settings to grant access."
                 }

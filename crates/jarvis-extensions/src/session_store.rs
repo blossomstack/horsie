@@ -33,6 +33,14 @@ pub fn is_space_bot(bot: &BotMeta) -> bool {
     bot.space_id != ROOT_SPACE_ID
 }
 
+/// Ensures `<custom_dir>/{skills,agents,hooks}` subdirectories exist cleanly.
+pub fn ensure_custom_plugins_dir(custom_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(custom_dir.join("skills"))?;
+    std::fs::create_dir_all(custom_dir.join("agents"))?;
+    std::fs::create_dir_all(custom_dir.join("hooks"))?;
+    Ok(())
+}
+
 /// Stores spaces, projects, and session index/metadata in SQLite,
 /// and session history in per-session `.jsonl` files.
 pub struct SessionStore {
@@ -710,33 +718,44 @@ impl SessionStore {
     ///
     /// Sessions not found in SQLite or belonging to the hidden root space return `in_space: false`.
     pub fn space_policy_for_session(&self, session_id: &str) -> SpacePolicyContext {
+        let bot = self.get_bot_by_session_id(session_id).ok().flatten();
+        let data_dir = Some(self.data_dir.clone());
+
         let Ok(Some(session)) = self.get_session(session_id) else {
             return SpacePolicyContext {
                 in_space: false,
                 computer_control_enabled: false,
+                own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
+                data_dir,
             };
         };
         if session.space_id == ROOT_SPACE_ID {
             return SpacePolicyContext {
                 in_space: false,
                 computer_control_enabled: false,
+                own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
+                data_dir,
             };
         }
         // Space Manager Bots (and any other bot sessions) must never receive Computer Control
         // access even when enabled for their space.
-        let is_bot_session = self
-            .get_bot_by_session_id(session_id)
-            .ok()
-            .flatten()
-            .is_some();
+        let is_bot_session = bot.is_some();
+        let own_custom_plugins_dir = match bot {
+            Some(ref b) => Some(self.bot_custom_plugins_dir(&b.id)),
+            None => Some(self.space_custom_plugins_dir(&session.space_id)),
+        };
         match self.get_space(&session.space_id) {
             Ok(Some(space)) => SpacePolicyContext {
                 in_space: true,
                 computer_control_enabled: space.computer_control_enabled && !is_bot_session,
+                own_custom_plugins_dir,
+                data_dir,
             },
             _ => SpacePolicyContext {
                 in_space: false,
                 computer_control_enabled: false,
+                own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
+                data_dir,
             },
         }
     }
@@ -930,6 +949,12 @@ impl SessionStore {
     /// Returns `<jarvis_dir>/spaces/<space_id>/plugins`.
     pub fn space_plugins_dir(&self, space_id: &str) -> PathBuf {
         self.space_dir(space_id).join("plugins")
+    }
+
+    /// Returns `<jarvis_dir>/spaces/<space_id>/plugins/custom`.
+    pub fn space_custom_plugins_dir(&self, space_id: &str) -> PathBuf {
+        self.space_plugins_dir(space_id)
+            .join(crate::plugins::CUSTOM_PLUGIN_ID)
     }
 
     /// Returns `<jarvis_dir>/spaces/<space_id>/memory/index.md`.
@@ -3374,6 +3399,12 @@ impl SessionStore {
         self.bot_dir(bot_id).join("plugins")
     }
 
+    /// Returns `<jarvis_dir>/bots/<bot_id>/plugins/custom`.
+    pub fn bot_custom_plugins_dir(&self, bot_id: &str) -> PathBuf {
+        self.bot_plugins_dir(bot_id)
+            .join(crate::plugins::CUSTOM_PLUGIN_ID)
+    }
+
     /// Returns `<jarvis_dir>/bots/<bot_id>/memory/index.md`.
     pub fn bot_memory_index_path(&self, bot_id: &str) -> PathBuf {
         self.bot_memory_dir(bot_id).join(BOT_MEMORY_INDEX_FILENAME)
@@ -4453,6 +4484,8 @@ mod tests {
             SpacePolicyContext {
                 in_space: true,
                 computer_control_enabled: true,
+                own_custom_plugins_dir: Some(reopened.space_custom_plugins_dir(&new_space.id)),
+                data_dir: Some(dir.clone()),
             }
         );
         assert!(reopened.is_computer_control_enabled_for_session(&session.id));
@@ -4463,14 +4496,23 @@ mod tests {
             SpacePolicyContext {
                 in_space: true,
                 computer_control_enabled: false,
+                own_custom_plugins_dir: Some(reopened.bot_custom_plugins_dir(&bot.id)),
+                data_dir: Some(dir.clone()),
             }
         );
         assert!(!reopened.is_computer_control_enabled_for_session(&bot.session_id));
+        let expected_root_custom = reopened
+            .get_bot_by_session_id(BUILTIN_JARVIS_SESSION_ID)
+            .ok()
+            .flatten()
+            .map(|b| reopened.bot_custom_plugins_dir(&b.id));
         assert_eq!(
             reopened.space_policy_for_session(BUILTIN_JARVIS_SESSION_ID),
             SpacePolicyContext {
                 in_space: false,
                 computer_control_enabled: false,
+                own_custom_plugins_dir: expected_root_custom,
+                data_dir: Some(dir.clone()),
             }
         );
         assert!(!reopened.is_computer_control_enabled_for_session(BUILTIN_JARVIS_SESSION_ID));
@@ -4479,6 +4521,8 @@ mod tests {
             SpacePolicyContext {
                 in_space: false,
                 computer_control_enabled: false,
+                own_custom_plugins_dir: None,
+                data_dir: Some(dir.clone()),
             }
         );
 

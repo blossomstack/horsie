@@ -42,6 +42,9 @@ pub const PLUGIN_STATE_FILENAME: &str = "plugins_state.json";
 /// Synthetic plugin ID used for direct `<plugins_dir>/{skills,agents,hooks}` items.
 pub const DIRECT_PLUGIN_ID: &str = "__direct__";
 
+/// Built-in plugin bundle ID for agent-authored skills, subagents, and hooks (`<plugins_dir>/custom/`).
+pub const CUSTOM_PLUGIN_ID: &str = "custom";
+
 /// Default timeout for command hooks when `timeout` is not specified in `hooks.json`.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 15;
 
@@ -1296,9 +1299,11 @@ impl Extension for PluginHooksExtension {
 /// Summary of a discovered plugin bundle (or direct items) inside a scope's `<plugins_dir>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredPlugin {
-    /// Directory name for a bundle, or `DIRECT_PLUGIN_ID` (`"__direct__"`) for direct items.
+    /// Directory name for a bundle, `CUSTOM_PLUGIN_ID` (`"custom"`) for agent-authored custom plugins,
+    /// or `DIRECT_PLUGIN_ID` (`"__direct__"`) for direct items.
     pub id: String,
     pub is_direct: bool,
+    pub is_custom: bool,
     pub name: String,
     pub version: Option<String>,
     pub description: Option<String>,
@@ -1356,6 +1361,7 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
         plugins.push(DiscoveredPlugin {
             id: DIRECT_PLUGIN_ID.to_string(),
             is_direct: true,
+            is_custom: false,
             name: "Direct Plugins".to_string(),
             version: None,
             description: Some(
@@ -1381,6 +1387,8 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
     }
 
     // 2. Plugin bundles: <plugins_dir>/<bundle>/
+    //    `custom/` is treated as a first-class built-in bundle sorted ahead of third-party bundles.
+    let mut custom_bundle: Option<DiscoveredPlugin> = None;
     let mut bundles = Vec::new();
     for entry in sorted_subdirs(plugins_dir) {
         let Some(bundle_id) = entry.file_name().and_then(|n| n.to_str()) else {
@@ -1390,6 +1398,7 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             continue;
         }
 
+        let is_custom = bundle_id == CUSTOM_PLUGIN_ID;
         let manifest = load_plugin_manifest(&entry);
         let bundle_src = if is_bot {
             SkillSource::BotPlugin {
@@ -1416,8 +1425,13 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             bundle_id,
         );
 
-        // Skip unrelated subdirectories that contain neither a manifest nor any plugin components.
-        if manifest.is_none() && skills.is_empty() && agents.is_empty() && hooks.is_empty() {
+        // For `plugins/custom/`, only surface it when it contains at least one skill, subagent, or hook.
+        // For other bundles, skip unrelated subdirectories that have neither a manifest nor components.
+        if is_custom {
+            if skills.is_empty() && agents.is_empty() && hooks.is_empty() {
+                continue;
+            }
+        } else if manifest.is_none() && skills.is_empty() && agents.is_empty() && hooks.is_empty() {
             continue;
         }
 
@@ -1426,7 +1440,7 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             .and_then(|m| m.name.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(bundle_id)
+            .unwrap_or(if is_custom { "Custom" } else { bundle_id })
             .to_string();
         let version = manifest
             .as_ref()
@@ -1439,7 +1453,14 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             .and_then(|m| m.description.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+            .map(ToString::to_string)
+            .or_else(|| {
+                if is_custom {
+                    Some("Agent-authored skills, subagents, and hooks.".to_string())
+                } else {
+                    None
+                }
+            });
         let author = manifest
             .as_ref()
             .and_then(|m| m.author.as_ref())
@@ -1454,9 +1475,10 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
 
         let enabled = state.is_enabled(bundle_id);
         let id = bundle_id.to_string();
-        bundles.push(DiscoveredPlugin {
+        let discovered = DiscoveredPlugin {
             id,
             is_direct: false,
+            is_custom,
             name,
             version,
             description,
@@ -1469,9 +1491,17 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             skill_names: skills.into_iter().map(|s| s.frontmatter.name).collect(),
             subagent_names: agents.into_iter().map(|a| a.frontmatter.name).collect(),
             hook_events,
-        });
+        };
+        if is_custom {
+            custom_bundle = Some(discovered);
+        } else {
+            bundles.push(discovered);
+        }
     }
 
+    if let Some(custom) = custom_bundle {
+        plugins.push(custom);
+    }
     bundles.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     plugins.extend(bundles);
     plugins
@@ -1525,7 +1555,7 @@ fn sanitize_bundle_dir_name(raw: &str) -> Option<String> {
         })
         .collect();
     let cleaned = cleaned.trim_matches(|c| c == '-' || c == '.').to_string();
-    if cleaned.is_empty() || is_reserved_plugin_entry(&cleaned) {
+    if cleaned.is_empty() || is_reserved_plugin_entry(&cleaned) || cleaned == CUSTOM_PLUGIN_ID {
         None
     } else {
         Some(cleaned)
@@ -2038,5 +2068,88 @@ Explore files quickly.
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn custom_plugins_bundle_discovery_sorting_and_toggle() {
+        let root = temp_dir("custom-bundle-discovery");
+        let plugins_dir = root.join("plugins");
+        let custom_dir = plugins_dir.join(CUSTOM_PLUGIN_ID);
+
+        // 1. Empty `plugins/custom/{skills,agents,hooks}` created by helper is NOT surfaced yet.
+        crate::ensure_custom_plugins_dir(&custom_dir).unwrap();
+        assert!(custom_dir.join("skills").is_dir());
+        assert!(custom_dir.join("agents").is_dir());
+        assert!(custom_dir.join("hooks").is_dir());
+        assert!(discover_plugins(&plugins_dir, false).is_empty());
+
+        // 2. Add a third-party bundle ("alpha-pack") and populate `plugins/custom/` WITHOUT plugin.json.
+        write_file(
+            &plugins_dir.join("alpha-pack/skills/alpha-skill/SKILL.md"),
+            "---\nname: alpha-skill\ndescription: Alpha skill.\n---\nBody\n",
+        );
+        write_file(
+            &custom_dir.join("skills/my-lint/SKILL.md"),
+            "---\nname: my-lint\ndescription: Custom lint skill.\n---\nRun lint.\n",
+        );
+        write_file(
+            &custom_dir.join("agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: Custom code reviewer.\ntools: [read]\n---\nReview carefully.\n",
+        );
+        write_file(
+            &custom_dir.join("hooks/hooks.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":"echo ok"}]}]}}"#,
+        );
+
+        // 3. `discover_plugins` surfaces "Custom" FIRST (ahead of "alpha-pack") with built-in metadata.
+        let discovered = discover_plugins(&plugins_dir, false);
+        assert_eq!(discovered.len(), 2);
+        let custom = &discovered[0];
+        assert_eq!(custom.id, CUSTOM_PLUGIN_ID);
+        assert!(custom.is_custom);
+        assert!(!custom.is_direct);
+        assert_eq!(custom.name, "Custom");
+        assert_eq!(
+            custom.description.as_deref(),
+            Some("Agent-authored skills, subagents, and hooks.")
+        );
+        assert!(custom.enabled);
+        assert_eq!(custom.skill_count, 1);
+        assert_eq!(custom.subagent_count, 1);
+        assert_eq!(custom.hook_count, 1);
+        assert_eq!(custom.skill_names, vec!["my-lint"]);
+        assert_eq!(custom.subagent_names, vec!["reviewer"]);
+        assert_eq!(discovered[1].id, "alpha-pack");
+        assert!(!discovered[1].is_custom);
+
+        // 4. Skills, subagents, and hooks are all discovered while enabled.
+        assert_eq!(
+            crate::skills::discover_skills_in_plugins_dir(&plugins_dir, false).len(),
+            2
+        );
+        assert_eq!(discover_subagents_in_plugins_dir(&plugins_dir, false).len(), 1);
+        assert_eq!(discover_hooks_in_plugins_dir(&plugins_dir, None).len(), 1);
+
+        // 5. Disabling `custom` hides its skills, subagents, and hooks while keeping it visible in UI.
+        set_plugin_enabled(&plugins_dir, CUSTOM_PLUGIN_ID, false).unwrap();
+        let after_disable = discover_plugins(&plugins_dir, false);
+        assert!(!after_disable[0].enabled);
+        assert_eq!(
+            crate::skills::discover_skills_in_plugins_dir(&plugins_dir, false).len(),
+            1
+        );
+        assert!(discover_subagents_in_plugins_dir(&plugins_dir, false).is_empty());
+        assert!(discover_hooks_in_plugins_dir(&plugins_dir, None).is_empty());
+
+        // 6. Re-enabling restores everything.
+        set_plugin_enabled(&plugins_dir, CUSTOM_PLUGIN_ID, true).unwrap();
+        assert!(discover_plugins(&plugins_dir, false)[0].enabled);
+        assert_eq!(discover_subagents_in_plugins_dir(&plugins_dir, false).len(), 1);
+        assert_eq!(discover_hooks_in_plugins_dir(&plugins_dir, None).len(), 1);
+
+        // 7. Installing a third-party plugin named "custom" is rejected by sanitizer.
+        assert!(sanitize_bundle_dir_name("custom").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

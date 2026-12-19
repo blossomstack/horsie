@@ -224,6 +224,17 @@ impl Hook for SpaceBotGateHook {
                         bot.bot_dir.display(),
                     )));
                 }
+                let bot_plugins_dir = self.store.bot_plugins_dir(&bot.id);
+                let bot_custom_plugins_dir = self.store.bot_custom_plugins_dir(&bot.id);
+                if is_within_dir(&resolved, &bot_plugins_dir)
+                    && !is_within_dir(&resolved, &bot_custom_plugins_dir)
+                {
+                    return Ok(HookAction::Block(format!(
+                        "Space Manager Bot may only write plugin files inside its own custom plugins directory ({}), not '{}'.",
+                        bot_custom_plugins_dir.display(),
+                        resolved.display(),
+                    )));
+                }
             }
             "read" => {
                 if let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) {
@@ -2737,6 +2748,122 @@ mod tests {
             .await
             .unwrap();
         assert!(!del.is_error, "{}", result_text(&del));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[tokio::test]
+    async fn space_bot_custom_plugins_gate_and_policy_enforce_isolation_and_hook_confirmation() {
+        use jarvis_core::{
+            PermissionMode, RuleOutcome, ToolRisk, evaluate_deterministic_with_context,
+        };
+
+        let data_dir = std::env::temp_dir().join(format!("jarvis-sb-custom-{}", jarvis_core::new_id()));
+        let project_dir = std::env::temp_dir().join(format!("jarvis-sb-proj-{}", jarvis_core::new_id()));
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let store = SessionStore::open(&data_dir).unwrap();
+
+        let space_a = store.create_space("Space A").unwrap();
+        let space_b = store.create_space("Space B").unwrap();
+        let bot_a = store
+            .ensure_space_bot(
+                &space_a.id,
+                "p",
+                "m",
+                jarvis_core::ThinkingLevel::Off,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let bot_b = store
+            .ensure_space_bot(
+                &space_b.id,
+                "p",
+                "m",
+                jarvis_core::ThinkingLevel::Off,
+                project_dir.clone(),
+            )
+            .unwrap();
+
+        let hook = SpaceBotGateHook {
+            store: store.clone(),
+        };
+        let mk_call = |id: &str, name: &str, path: &Path| ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: json!({ "path": path.display().to_string(), "content": "x" }),
+            provider_meta: Default::default(),
+        };
+
+        let bot_a_custom = store.bot_custom_plugins_dir(&bot_a.id);
+        let bot_a_plugins = store.bot_plugins_dir(&bot_a.id);
+        let bot_a_policy = Some(store.space_policy_for_session(&bot_a.session_id));
+
+        // 1. Own plugins/custom/skills/ and agents/ pass gate AND are auto-allowed in Ask & Auto.
+        for path in [
+            bot_a_custom.join("skills/triage/SKILL.md"),
+            bot_a_custom.join("agents/helper.md"),
+        ] {
+            let mut call = mk_call("c1", "write", &path);
+            assert_eq!(
+                hook.before_tool_call(&bot_a.session_id, &mut call).await.unwrap(),
+                HookAction::Continue
+            );
+            for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+                assert!(matches!(
+                    evaluate_deterministic_with_context(
+                        mode,
+                        &call,
+                        ToolRisk::Mutating,
+                        &bot_a.working_dir,
+                        bot_a_policy.clone(),
+                    ),
+                    RuleOutcome::Allow(_)
+                ));
+            }
+        }
+
+        // 2. Own plugins/custom/hooks/hooks.json passes gate (so user CAN confirm),
+        //    and MUST return AskUser from policy (never silently allowed!).
+        let mut hook_write = mk_call("c2", "write", &bot_a_custom.join("hooks/hooks.json"));
+        assert_eq!(
+            hook.before_tool_call(&bot_a.session_id, &mut hook_write)
+                .await
+                .unwrap(),
+            HookAction::Continue
+        );
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            assert!(matches!(
+                evaluate_deterministic_with_context(
+                    mode,
+                    &hook_write,
+                    ToolRisk::Mutating,
+                    &bot_a.working_dir,
+                    bot_a_policy.clone(),
+                ),
+                RuleOutcome::AskUser(_)
+            ));
+        }
+
+        // 3. Non-custom paths inside bot's own plugins/ (third-party bundle or plugins_state.json) are BLOCKED by gate.
+        for forbidden in [
+            bot_a_plugins.join("plugins_state.json"),
+            bot_a_plugins.join("third-party/skills/x/SKILL.md"),
+            store.space_custom_plugins_dir(&space_a.id).join("skills/x/SKILL.md"),
+            store.bot_custom_plugins_dir(&bot_b.id).join("skills/x/SKILL.md"),
+        ] {
+            let mut call = mk_call("c3", "write", &forbidden);
+            assert!(
+                matches!(
+                    hook.before_tool_call(&bot_a.session_id, &mut call)
+                        .await
+                        .unwrap(),
+                    HookAction::Block(_)
+                ),
+                "expected SpaceBotGateHook to block write to {}",
+                forbidden.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);

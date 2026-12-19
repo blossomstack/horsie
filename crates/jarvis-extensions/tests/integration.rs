@@ -2822,4 +2822,167 @@ fn bot_working_hours_migration_and_persistence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_bots() {
+    use async_trait::async_trait;
+    use jarvis_core::{
+        ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelStreamEvent,
+    };
+    use std::sync::Mutex;
+
+    let dir = temp_dir("custom_plugins_prompt_isolation");
+    let store = SessionStore::open(&dir).unwrap();
+    let work_dir = dir.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alpha = store.create_space("Alpha").unwrap();
+    let beta = store.create_space("Beta").unwrap();
+
+    let sess_alpha = store
+        .create_session_in_space(&alpha.id, None, None, "mock", "mock-1", work_dir.clone())
+        .unwrap();
+    let bot_alpha = store
+        .ensure_space_bot(
+            &alpha.id,
+            "mock",
+            "mock-1",
+            jarvis_core::ThinkingLevel::Off,
+            work_dir.clone(),
+        )
+        .unwrap();
+    let root_bot = store
+        .ensure_builtin_jarvis_bot(
+            "mock",
+            "mock-1",
+            jarvis_core::ThinkingLevel::Off,
+            work_dir.clone(),
+        )
+        .unwrap();
+
+    let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    struct PromptCaptureProvider {
+        captured: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl ModelProvider for PromptCaptureProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        fn name(&self) -> &str {
+            "Mock"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![ModelInfo {
+                id: "mock-1".to_string(),
+                provider_id: "mock".to_string(),
+                name: "Mock 1".to_string(),
+                context_window: Some(8192),
+                capabilities: ModelCapabilities::default(),
+            }]
+        }
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> jarvis_core::Result<ModelEventStream> {
+            self.captured
+                .lock()
+                .unwrap()
+                .push(request.system_prompt.unwrap_or_default());
+            let stream = futures::stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta("ok".to_string())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ]);
+            Ok(Box::pin(stream))
+        }
+    }
+
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(PromptCaptureProvider {
+        captured: captured_prompts.clone(),
+    }));
+    let host = ExtensionHost::new(ToolRegistry::new(), providers);
+    host.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+        .unwrap();
+    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+        .unwrap();
+    let agent = Agent::new(host);
+
+    let run_once = |sid: String| {
+        let agent = &agent;
+        let work_dir = work_dir.clone();
+        async move {
+            let cfg = AgentRunConfig {
+                session_id: sid,
+                provider_id: "mock".to_string(),
+                model_id: "mock-1".to_string(),
+                working_dir: work_dir,
+                system_prompt: Some("Base prompt".to_string()),
+                max_tokens: None,
+                temperature: None,
+                thinking_level: None,
+                max_subagents: 1,
+                permission_mode: PermissionMode::Auto,
+                unattended: false,
+                classifier: ClassifierConfig::default(),
+                allowed_tools: None,
+            };
+            let mut history = Vec::new();
+            agent
+                .run_turn(
+                    &cfg,
+                    &mut history,
+                    vec![ContentBlock::Text {
+                        text: "hello".to_string(),
+                    }],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    run_once(sess_alpha.id.clone()).await;
+    run_once(bot_alpha.session_id.clone()).await;
+    run_once(root_bot.session_id.clone()).await;
+
+    let prompts = captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+
+    let alpha_space_custom = store.space_custom_plugins_dir(&alpha.id);
+    let beta_space_custom = store.space_custom_plugins_dir(&beta.id);
+    let bot_alpha_custom = store.bot_custom_plugins_dir(&bot_alpha.id);
+    let root_bot_custom = store.bot_custom_plugins_dir(&root_bot.id);
+
+    // 1. Space coding session prompt points exclusively to Alpha's plugins/custom/
+    let space_prompt = &prompts[0];
+    assert!(space_prompt.contains("<custom_plugins scope=\"space\""));
+    assert!(space_prompt.contains(&alpha_space_custom.display().to_string()));
+    assert!(space_prompt.contains("skills/<name>/SKILL.md"));
+    assert!(space_prompt.contains("agents/<name>.md"));
+    assert!(space_prompt.contains("hooks/hooks.json"));
+    assert!(space_prompt.contains("explicit user confirmation"));
+    assert!(!space_prompt.contains(&bot_alpha_custom.display().to_string()));
+    assert!(!space_prompt.contains(&beta_space_custom.display().to_string()));
+
+    // 2. Space Manager Bot prompt points exclusively to Bot Alpha's plugins/custom/
+    let space_bot_prompt = &prompts[1];
+    assert!(space_bot_prompt.contains("<custom_plugins scope=\"bot\""));
+    assert!(space_bot_prompt.contains(&bot_alpha_custom.display().to_string()));
+    assert!(!space_bot_prompt.contains(&alpha_space_custom.display().to_string()));
+    assert!(!space_bot_prompt.contains(&root_bot_custom.display().to_string()));
+
+    // 3. Root Jarvis bot prompt points exclusively to Root Bot's plugins/custom/
+    let root_bot_prompt = &prompts[2];
+    assert!(root_bot_prompt.contains("<custom_plugins scope=\"bot\""));
+    assert!(root_bot_prompt.contains(&root_bot_custom.display().to_string()));
+    assert!(!root_bot_prompt.contains(&alpha_space_custom.display().to_string()));
+    assert!(!root_bot_prompt.contains(&bot_alpha_custom.display().to_string()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

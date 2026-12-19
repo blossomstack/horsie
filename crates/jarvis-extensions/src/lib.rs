@@ -27,15 +27,16 @@ pub use metrics_store::{
     backfill_metrics_from_session_store,
 };
 pub use plugins::{
-    DEFAULT_HOOK_TIMEOUT_SECS, DIRECT_PLUGIN_ID, DiscoveredHook, DiscoveredPlugin,
-    DiscoveredSubagent, HookCommandDef, HookEventKind, HookExecutionOutcome, HookMatcherEntry,
-    HooksConfig, MAX_HOOK_TIMEOUT_SECS, PLUGIN_STATE_FILENAME, PluginAuthor, PluginHooksExtension,
-    PluginManifest, PluginState, SubagentFrontmatter, build_available_subagents_prompt,
-    discover_bot_session_subagents, discover_coding_session_subagents,
-    discover_hooks_in_plugins_dir, discover_plugins, discover_subagents_in_plugins_dir,
-    execute_command_hook, hook_matcher_matches, install_plugin_from_source, load_plugin_manifest,
-    load_plugin_state, parse_hooks_json, parse_subagent_markdown,
-    resolve_session_subagent_profile, save_plugin_state, set_plugin_enabled,
+    CUSTOM_PLUGIN_ID, DEFAULT_HOOK_TIMEOUT_SECS, DIRECT_PLUGIN_ID, DiscoveredHook,
+    DiscoveredPlugin, DiscoveredSubagent, HookCommandDef, HookEventKind, HookExecutionOutcome,
+    HookMatcherEntry, HooksConfig, MAX_HOOK_TIMEOUT_SECS, PLUGIN_STATE_FILENAME, PluginAuthor,
+    PluginHooksExtension, PluginManifest, PluginState, SubagentFrontmatter,
+    build_available_subagents_prompt, discover_bot_session_subagents,
+    discover_coding_session_subagents, discover_hooks_in_plugins_dir, discover_plugins,
+    discover_subagents_in_plugins_dir, execute_command_hook, hook_matcher_matches,
+    install_plugin_from_source, load_plugin_manifest, load_plugin_state, parse_hooks_json,
+    parse_subagent_markdown, resolve_session_subagent_profile, save_plugin_state,
+    set_plugin_enabled,
 };
 pub use project_context::{
     ProjectContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,
@@ -43,8 +44,8 @@ pub use project_context::{
 pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
 pub use session_store::{
     BOT_MEMORY_INDEX_FILENAME, BUILTIN_JARVIS_BOT_ID, BUILTIN_JARVIS_SESSION_ID, DEFAULT_SPACE_ID,
-    ROOT_SPACE_ID, SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension, is_space_bot,
-    space_bot_id, space_bot_session_id,
+    ROOT_SPACE_ID, SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension,
+    ensure_custom_plugins_dir, is_space_bot, space_bot_id, space_bot_session_id,
 };
 pub use skills::{
     DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,

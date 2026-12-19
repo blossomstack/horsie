@@ -5,12 +5,16 @@ use std::path::{Component, Path, PathBuf};
 pub const COMPUTER_CONTROL_TOOL_NAME: &str = "computer_control";
 
 /// Space-scoped permission flags evaluated dynamically by deterministic policy rules.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpacePolicyContext {
     /// True when the session belongs to a user space (not the hidden root space or orphaned).
     pub in_space: bool,
     /// True when `SpaceMeta.computer_control_enabled` is enabled for the session's space.
     pub computer_control_enabled: bool,
+    /// The calling session's or bot's own isolated `plugins/custom` directory, if any.
+    pub own_custom_plugins_dir: Option<PathBuf>,
+    /// The Jarvis data directory for this store (falls back to `crate::paths::data_dir()` if `None`).
+    pub data_dir: Option<PathBuf>,
 }
 
 /// Returns `true` if a `computer_control` action only inspects desktop state without sending input.
@@ -75,11 +79,11 @@ pub fn evaluate_deterministic_with_context(
     space_ctx: Option<SpacePolicyContext>,
 ) -> RuleOutcome {
     if call.name == COMPUTER_CONTROL_TOOL_NAME {
-        return evaluate_computer_control(mode, call, space_ctx);
+        return evaluate_computer_control(mode, call, space_ctx.as_ref());
     }
 
     if call.name == "space_issues" {
-        return evaluate_space_issues(mode, call, space_ctx);
+        return evaluate_space_issues(mode, call, space_ctx.as_ref());
     }
 
     match mode {
@@ -98,6 +102,13 @@ pub fn evaluate_deterministic_with_context(
             };
         }
         PermissionMode::Ask => {
+            if matches!(call.name.as_str(), "write" | "edit") {
+                if let Some(outcome) =
+                    evaluate_custom_plugin_file_mutation(call, working_dir, space_ctx.as_ref())
+                {
+                    return outcome;
+                }
+            }
             return match risk {
                 ToolRisk::ReadOnly => {
                     RuleOutcome::Allow("Read-only tool auto-approved".to_string())
@@ -130,7 +141,7 @@ pub fn evaluate_deterministic_with_context(
     }
 
     match call.name.as_str() {
-        "write" | "edit" => evaluate_file_mutation(call, working_dir),
+        "write" | "edit" => evaluate_file_mutation(call, working_dir, space_ctx.as_ref()),
         "bash" => evaluate_bash(call, working_dir),
         "bash_stop" => RuleOutcome::Allow("Stopping a session background job is safe".to_string()),
         "schedule" => {
@@ -176,7 +187,7 @@ pub fn evaluate_deterministic_with_context(
 fn evaluate_space_issues(
     mode: PermissionMode,
     call: &ToolCall,
-    space_ctx: Option<SpacePolicyContext>,
+    space_ctx: Option<&SpacePolicyContext>,
 ) -> RuleOutcome {
     if space_ctx.is_some_and(|ctx| !ctx.in_space) {
         return RuleOutcome::Deny(
@@ -242,7 +253,7 @@ fn evaluate_space_issues(
 fn evaluate_computer_control(
     mode: PermissionMode,
     call: &ToolCall,
-    space_ctx: Option<SpacePolicyContext>,
+    space_ctx: Option<&SpacePolicyContext>,
 ) -> RuleOutcome {
     let Some(ctx) = space_ctx else {
         return RuleOutcome::Deny(
@@ -328,7 +339,57 @@ fn evaluate_computer_control(
     }
 }
 
-fn evaluate_file_mutation(call: &ToolCall, working_dir: &Path) -> RuleOutcome {
+fn evaluate_custom_plugin_file_mutation(
+    call: &ToolCall,
+    working_dir: &Path,
+    space_ctx: Option<&SpacePolicyContext>,
+) -> Option<RuleOutcome> {
+    let path_str = call.arguments.get("path").and_then(|v| v.as_str())?;
+    let resolved = resolve_path(working_dir, path_str);
+
+    if is_sensitive_secret_path(&resolved) {
+        return Some(RuleOutcome::AskUser(format!(
+            "Modifying sensitive file requires approval: {}",
+            resolved.display()
+        )));
+    }
+
+    let own_custom = space_ctx.and_then(|ctx| ctx.own_custom_plugins_dir.as_deref());
+    let data_dir = space_ctx
+        .and_then(|ctx| ctx.data_dir.clone())
+        .unwrap_or_else(crate::paths::data_dir);
+
+    if is_plugin_hooks_target(&resolved, own_custom, &data_dir) {
+        return Some(RuleOutcome::AskUser(format!(
+            "Modifying plugin hooks requires explicit user confirmation: {}",
+            resolved.display()
+        )));
+    }
+
+    if let Some(custom_dir) = own_custom {
+        if is_within_own_custom_plugins_safe_subdir(&resolved, custom_dir) {
+            return Some(RuleOutcome::Allow(format!(
+                "File {} inside own plugins/custom/{{skills,agents}}/ auto-approved",
+                call.name
+            )));
+        }
+    }
+
+    if is_within_any_jarvis_plugins(&resolved, own_custom, &data_dir) {
+        return Some(RuleOutcome::AskUser(format!(
+            "Modifying plugin files outside own plugins/custom/{{skills,agents}}/ requires confirmation: {}",
+            resolved.display()
+        )));
+    }
+
+    None
+}
+
+fn evaluate_file_mutation(
+    call: &ToolCall,
+    working_dir: &Path,
+    space_ctx: Option<&SpacePolicyContext>,
+) -> RuleOutcome {
     let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) else {
         return RuleOutcome::NeedsClassifier("File mutation missing path argument".to_string());
     };
@@ -341,17 +402,25 @@ fn evaluate_file_mutation(call: &ToolCall, working_dir: &Path) -> RuleOutcome {
         ));
     }
 
+    if let Some(outcome) = evaluate_custom_plugin_file_mutation(call, working_dir, space_ctx) {
+        return outcome;
+    }
+
+    let data_dir = space_ctx
+        .and_then(|ctx| ctx.data_dir.clone())
+        .unwrap_or_else(crate::paths::data_dir);
+
     if is_within_workspace(&resolved, working_dir) {
         RuleOutcome::Allow(format!(
             "File {} inside workspace auto-approved",
             call.name
         ))
-    } else if is_within_jarvis_space_memory(&resolved) {
+    } else if is_within_jarvis_space_memory_in(&resolved, &data_dir) {
         RuleOutcome::Allow(format!(
             "File {} inside Jarvis space memory auto-approved",
             call.name
         ))
-    } else if is_within_jarvis_bot_memory(&resolved) {
+    } else if is_within_jarvis_bot_memory_in(&resolved, &data_dir) {
         RuleOutcome::Allow(format!(
             "File {} inside Jarvis bot memory auto-approved",
             call.name
@@ -735,6 +804,113 @@ pub fn is_within_jarvis_bot_memory_in(resolved_path: &Path, data_dir: &Path) -> 
     is_memory_dir && all_normal
 }
 
+fn has_hooks_segment_or_filename(rel: &Path) -> bool {
+    let has_hooks_dir = rel.components().any(|c| match c {
+        Component::Normal(s) => s.to_string_lossy().eq_ignore_ascii_case("hooks"),
+        _ => false,
+    });
+    let is_hooks_json = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("hooks.json"))
+        .unwrap_or(false);
+    has_hooks_dir || is_hooks_json
+}
+
+/// Returns `true` if `resolved_path` targets a file inside `own_custom_plugins_dir/skills/...`
+/// or `own_custom_plugins_dir/agents/...` (excluding any `hooks/` segment or `hooks.json`).
+pub fn is_within_own_custom_plugins_safe_subdir(
+    resolved_path: &Path,
+    own_custom_plugins_dir: &Path,
+) -> bool {
+    let base = canonicalize_best_effort(own_custom_plugins_dir);
+    let Ok(rel) = resolved_path.strip_prefix(&base) else {
+        return false;
+    };
+    let comps: Vec<_> = rel.components().collect();
+    if comps.len() < 2 {
+        return false;
+    }
+    let is_safe_subdir = matches!(
+        comps[0],
+        Component::Normal(s) if s == "skills" || s == "agents"
+    );
+    let all_normal = comps[1..].iter().all(|c| matches!(c, Component::Normal(_)));
+    is_safe_subdir && all_normal && !has_hooks_segment_or_filename(rel)
+}
+
+/// Returns `true` if `resolved_path` targets any file under a `hooks/` directory or named
+/// `hooks.json` inside the caller's own `plugins/` directory or any Jarvis space/bot `plugins/` directory.
+pub fn is_plugin_hooks_target(
+    resolved_path: &Path,
+    own_custom_plugins_dir: Option<&Path>,
+    data_dir: &Path,
+) -> bool {
+    if let Some(custom_dir) = own_custom_plugins_dir {
+        let custom_base = canonicalize_best_effort(custom_dir);
+        if let Ok(rel) = resolved_path.strip_prefix(&custom_base) {
+            if has_hooks_segment_or_filename(rel) {
+                return true;
+            }
+        }
+        if let Some(plugins_dir) = custom_dir.parent() {
+            let plugins_base = canonicalize_best_effort(plugins_dir);
+            if let Ok(rel) = resolved_path.strip_prefix(&plugins_base) {
+                if has_hooks_segment_or_filename(rel) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    for scope_root in [data_dir.join("spaces"), data_dir.join("bots")] {
+        let root_base = canonicalize_best_effort(&scope_root);
+        if let Ok(rel) = resolved_path.strip_prefix(&root_base) {
+            let comps: Vec<_> = rel.components().collect();
+            if comps.len() >= 3
+                && matches!(comps[0], Component::Normal(s) if !s.is_empty())
+                && matches!(comps[1], Component::Normal(s) if s == "plugins")
+            {
+                let sub_rel: PathBuf = comps[2..].iter().map(|c| c.as_os_str()).collect();
+                if has_hooks_segment_or_filename(&sub_rel) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns `true` if `resolved_path` is anywhere inside a Jarvis `spaces/<id>/plugins/...`,
+/// `bots/<id>/plugins/...`, or the caller's own `plugins/` directory.
+pub fn is_within_any_jarvis_plugins(
+    resolved_path: &Path,
+    own_custom_plugins_dir: Option<&Path>,
+    data_dir: &Path,
+) -> bool {
+    if let Some(custom_dir) = own_custom_plugins_dir {
+        if let Some(plugins_dir) = custom_dir.parent() {
+            let plugins_base = canonicalize_best_effort(plugins_dir);
+            if resolved_path.starts_with(&plugins_base) {
+                return true;
+            }
+        }
+    }
+    for scope_root in [data_dir.join("spaces"), data_dir.join("bots")] {
+        let root_base = canonicalize_best_effort(&scope_root);
+        if let Ok(rel) = resolved_path.strip_prefix(&root_base) {
+            let comps: Vec<_> = rel.components().collect();
+            if comps.len() >= 2
+                && matches!(comps[0], Component::Normal(s) if !s.is_empty())
+                && matches!(comps[1], Component::Normal(s) if s == "plugins")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Identifies sensitive credential, system, shell-startup, and git-hook paths.
 pub fn is_sensitive_secret_path(resolved_path: &Path) -> bool {
     let s = resolved_path.to_string_lossy().to_ascii_lowercase();
@@ -1066,26 +1242,29 @@ mod tests {
         let disabled_space = Some(SpacePolicyContext {
             in_space: true,
             computer_control_enabled: false,
+            ..Default::default()
         });
         let non_space = Some(SpacePolicyContext {
             in_space: false,
             computer_control_enabled: true,
+            ..Default::default()
         });
         let enabled_space = Some(SpacePolicyContext {
             in_space: true,
             computer_control_enabled: true,
+            ..Default::default()
         });
 
         // Strictly denied when not in a space or disabled in space, even under FullAuto.
         for mode in PermissionMode::all() {
-            for ctx in [None, non_space, disabled_space] {
+            for ctx in [None, non_space.clone(), disabled_space.clone()] {
                 assert!(matches!(
                     evaluate_deterministic_with_context(
                         mode,
                         &screenshot,
                         ToolRisk::HighRisk,
                         &ws,
-                        ctx
+                        ctx.clone()
                     ),
                     RuleOutcome::Deny(_)
                 ));
@@ -1109,7 +1288,7 @@ mod tests {
                 &screenshot,
                 ToolRisk::HighRisk,
                 &ws,
-                enabled_space
+                enabled_space.clone()
             ),
             RuleOutcome::Allow(_)
         ));
@@ -1119,7 +1298,7 @@ mod tests {
                 &click,
                 ToolRisk::HighRisk,
                 &ws,
-                enabled_space
+                enabled_space.clone()
             ),
             RuleOutcome::Deny(_)
         ));
@@ -1131,7 +1310,7 @@ mod tests {
                 &screenshot,
                 ToolRisk::HighRisk,
                 &ws,
-                enabled_space
+                enabled_space.clone()
             ),
             RuleOutcome::Allow(_)
         ));
@@ -1141,7 +1320,7 @@ mod tests {
                 &click,
                 ToolRisk::HighRisk,
                 &ws,
-                enabled_space
+                enabled_space.clone()
             ),
             RuleOutcome::AskUser(_)
         ));
@@ -1154,7 +1333,7 @@ mod tests {
                     &screenshot,
                     ToolRisk::HighRisk,
                     &ws,
-                    enabled_space
+                    enabled_space.clone()
                 ),
                 RuleOutcome::Allow(_)
             ));
@@ -1164,7 +1343,7 @@ mod tests {
                     &click,
                     ToolRisk::HighRisk,
                     &ws,
-                    enabled_space
+                    enabled_space.clone()
                 ),
                 RuleOutcome::Allow(_)
             ));
@@ -1177,10 +1356,12 @@ mod tests {
         let in_space = Some(SpacePolicyContext {
             in_space: true,
             computer_control_enabled: false,
+            ..Default::default()
         });
         let outside_space = Some(SpacePolicyContext {
             in_space: false,
             computer_control_enabled: false,
+            ..Default::default()
         });
 
         let allowed_actions = [
@@ -1204,7 +1385,7 @@ mod tests {
                     &list_call,
                     ToolRisk::Mutating,
                     &ws,
-                    outside_space
+                    outside_space.clone()
                 ),
                 RuleOutcome::Deny(_)
             ));
@@ -1221,7 +1402,7 @@ mod tests {
                             &call,
                             ToolRisk::Mutating,
                             &ws,
-                            in_space
+                            in_space.clone()
                         ),
                         RuleOutcome::Allow(_)
                     ),
@@ -1237,7 +1418,7 @@ mod tests {
                         &delete_call,
                         ToolRisk::Mutating,
                         &ws,
-                        in_space
+                        in_space.clone()
                     ),
                     RuleOutcome::AskUser(_)
                 ),
@@ -1254,7 +1435,7 @@ mod tests {
                     &call,
                     ToolRisk::Mutating,
                     &ws,
-                    in_space
+                    in_space.clone()
                 ),
                 RuleOutcome::Allow(_)
             ));
@@ -1267,10 +1448,173 @@ mod tests {
                     &call,
                     ToolRisk::Mutating,
                     &ws,
-                    in_space
+                    in_space.clone()
                 ),
                 RuleOutcome::Deny(_)
             ));
         }
+    }
+
+    #[test]
+    fn custom_plugins_policy_auto_allows_own_skills_and_agents_and_gates_hooks_and_cross_scope() {
+        let data_dir = std::env::temp_dir().join("jarvis-custom-plugins-policy-test");
+        let ws = PathBuf::from("/tmp/project-ws");
+
+        let space_a_custom = data_dir.join("spaces").join("space-a").join("plugins").join("custom");
+        let space_b_custom = data_dir.join("spaces").join("space-b").join("plugins").join("custom");
+        let bot_a_dir = data_dir.join("bots").join("bot-a");
+        let bot_a_custom = bot_a_dir.join("plugins").join("custom");
+        let bot_b_custom = data_dir.join("bots").join("bot-b").join("plugins").join("custom");
+
+        let space_a_ctx = Some(SpacePolicyContext {
+            in_space: true,
+            computer_control_enabled: false,
+            own_custom_plugins_dir: Some(space_a_custom.clone()),
+            data_dir: Some(data_dir.clone()),
+        });
+        let bot_a_ctx = Some(SpacePolicyContext {
+            in_space: true,
+            computer_control_enabled: false,
+            own_custom_plugins_dir: Some(bot_a_custom.clone()),
+            data_dir: Some(data_dir.clone()),
+        });
+
+        // 1. Coding session in Ask & Auto: auto-allow write/edit to own plugins/custom/{skills,agents}/
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            for tool in ["write", "edit"] {
+                let skill_call = make_call(
+                    tool,
+                    json!({ "path": space_a_custom.join("skills/lint/SKILL.md").to_string_lossy() }),
+                );
+                assert!(
+                    matches!(
+                        evaluate_deterministic_with_context(mode, &skill_call, ToolRisk::Mutating, &ws, space_a_ctx.clone()),
+                        RuleOutcome::Allow(_)
+                    ),
+                    "expected Allow for {tool} on own skill in {mode:?}"
+                );
+
+                let agent_call = make_call(
+                    tool,
+                    json!({ "path": space_a_custom.join("agents/reviewer.md").to_string_lossy() }),
+                );
+                assert!(
+                    matches!(
+                        evaluate_deterministic_with_context(mode, &agent_call, ToolRisk::Mutating, &ws, space_a_ctx.clone()),
+                        RuleOutcome::Allow(_)
+                    ),
+                    "expected Allow for {tool} on own agent in {mode:?}"
+                );
+
+                // Hooks inside own plugins/custom/ or anywhere under plugins/ MUST return AskUser
+                for hook_path in [
+                    space_a_custom.join("hooks/hooks.json"),
+                    space_a_custom.join("hooks/pre-tool.sh"),
+                    space_a_custom.join("hooks.json"),
+                    data_dir.join("spaces/space-a/plugins/hooks/hooks.json"),
+                    data_dir.join("spaces/space-a/plugins/other-bundle/hooks/hooks.json"),
+                ] {
+                    let hook_call = make_call(
+                        tool,
+                        json!({ "path": hook_path.to_string_lossy() }),
+                    );
+                    assert!(
+                        matches!(
+                            evaluate_deterministic_with_context(mode, &hook_call, ToolRisk::Mutating, &ws, space_a_ctx.clone()),
+                            RuleOutcome::AskUser(_)
+                        ),
+                        "expected AskUser for {tool} on {} in {mode:?}",
+                        hook_path.display()
+                    );
+                }
+
+                // Cross-space, bot, and non-custom plugin writes MUST NOT be auto-allowed
+                for isolated_path in [
+                    space_b_custom.join("skills/lint/SKILL.md"),
+                    bot_a_custom.join("skills/triage/SKILL.md"),
+                    data_dir.join("spaces/space-a/plugins/plugins_state.json"),
+                    data_dir.join("spaces/space-a/plugins/third-party/skills/x/SKILL.md"),
+                ] {
+                    let call = make_call(tool, json!({ "path": isolated_path.to_string_lossy() }));
+                    assert!(
+                        matches!(
+                            evaluate_deterministic_with_context(mode, &call, ToolRisk::Mutating, &ws, space_a_ctx.clone()),
+                            RuleOutcome::AskUser(_)
+                        ),
+                        "expected AskUser for {tool} on isolated path {} in {mode:?}",
+                        isolated_path.display()
+                    );
+                }
+            }
+        }
+
+        // 2. Bot session (even when working_dir == bot_dir!):
+        //    - own skills/ & agents/ auto-allowed in Ask & Auto
+        //    - own hooks/ & hooks.json MUST return AskUser (never auto-allowed by working_dir == bot_dir!)
+        //    - space plugins & other bot plugins MUST return AskUser
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            let bot_skill = make_call(
+                "write",
+                json!({ "path": bot_a_custom.join("skills/triage/SKILL.md").to_string_lossy() }),
+            );
+            assert!(matches!(
+                evaluate_deterministic_with_context(mode, &bot_skill, ToolRisk::Mutating, &bot_a_dir, bot_a_ctx.clone()),
+                RuleOutcome::Allow(_)
+            ));
+
+            let bot_agent = make_call(
+                "edit",
+                json!({ "path": bot_a_custom.join("agents/planner.md").to_string_lossy() }),
+            );
+            assert!(matches!(
+                evaluate_deterministic_with_context(mode, &bot_agent, ToolRisk::Mutating, &bot_a_dir, bot_a_ctx.clone()),
+                RuleOutcome::Allow(_)
+            ));
+
+            let bot_hook = make_call(
+                "write",
+                json!({ "path": bot_a_custom.join("hooks/hooks.json").to_string_lossy() }),
+            );
+            assert!(matches!(
+                evaluate_deterministic_with_context(mode, &bot_hook, ToolRisk::Mutating, &bot_a_dir, bot_a_ctx.clone()),
+                RuleOutcome::AskUser(_)
+            ));
+
+            let bot_to_space = make_call(
+                "write",
+                json!({ "path": space_a_custom.join("skills/x/SKILL.md").to_string_lossy() }),
+            );
+            assert!(matches!(
+                evaluate_deterministic_with_context(mode, &bot_to_space, ToolRisk::Mutating, &bot_a_dir, bot_a_ctx.clone()),
+                RuleOutcome::AskUser(_)
+            ));
+
+            let bot_to_other_bot = make_call(
+                "write",
+                json!({ "path": bot_b_custom.join("skills/x/SKILL.md").to_string_lossy() }),
+            );
+            assert!(matches!(
+                evaluate_deterministic_with_context(mode, &bot_to_other_bot, ToolRisk::Mutating, &bot_a_dir, bot_a_ctx.clone()),
+                RuleOutcome::AskUser(_)
+            ));
+        }
+
+        // 3. Plan mode denies all writes even to own custom skills; FullAuto allows standard writes.
+        let own_skill = make_call(
+            "write",
+            json!({ "path": space_a_custom.join("skills/lint/SKILL.md").to_string_lossy() }),
+        );
+        assert!(matches!(
+            evaluate_deterministic_with_context(PermissionMode::Plan, &own_skill, ToolRisk::Mutating, &ws, space_a_ctx.clone()),
+            RuleOutcome::Deny(_)
+        ));
+        let own_hook = make_call(
+            "write",
+            json!({ "path": space_a_custom.join("hooks/hooks.json").to_string_lossy() }),
+        );
+        assert!(matches!(
+            evaluate_deterministic_with_context(PermissionMode::FullAuto, &own_hook, ToolRisk::Mutating, &ws, space_a_ctx),
+            RuleOutcome::Allow(_)
+        ));
     }
 }

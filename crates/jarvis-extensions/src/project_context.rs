@@ -175,6 +175,53 @@ fn build_bot_memory_prompt(
     )
 }
 
+fn build_custom_plugins_prompt(
+    scope: &str,
+    scope_id: &str,
+    scope_name: &str,
+    custom_plugins_dir: &Path,
+) -> String {
+    let isolation_note = if scope == "bot" {
+        format!(
+            "Strictly isolated to bot \"{scope_name}\" (`{scope_id}`): never write to a space's `plugins/` directory or another bot's `plugins/` directory."
+        )
+    } else {
+        format!(
+            "Strictly isolated to space \"{scope_name}\" (`{scope_id}`): never write to a bot's `plugins/` directory or another space's `plugins/` directory."
+        )
+    };
+    let dir_display = custom_plugins_dir.display();
+
+    format!(
+        "<custom_plugins scope=\"{scope}\" id=\"{scope_id}\" name=\"{scope_name}\" custom_plugins_dir=\"{dir_display}\">\n\
+         You can create, inspect, and manage custom skills, subagents, and lifecycle hooks in `{dir_display}` using `read`/`write`/`edit`. Changes take effect automatically on subsequent turns and tool calls.\n\
+         - {isolation_note}\n\
+         - `skills/<name>/SKILL.md` — reusable skill (YAML frontmatter `name`, `description` + Markdown instructions):\n\
+           ```markdown\n\
+           ---\n\
+           name: my-skill\n\
+           description: Concise summary of when to use this skill.\n\
+           ---\n\
+           Step-by-step instructions...\n\
+           ```\n\
+         - `agents/<name>.md` — custom subagent profile (YAML frontmatter `name`, `description`, optional `tools`, `model` + system prompt body):\n\
+           ```markdown\n\
+           ---\n\
+           name: my-agent\n\
+           description: Concise summary of this subagent's role.\n\
+           tools: [read, bash]\n\
+           model: claude-sonnet-4-5\n\
+           ---\n\
+           Focused system prompt...\n\
+           ```\n\
+         - `hooks/hooks.json` — Claude Code lifecycle hooks (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SubagentStop`). Note: writing or editing `hooks/` or `hooks.json` always requires explicit user confirmation.\n\
+           ```json\n\
+           {{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"bash\",\"hooks\":[{{\"type\":\"command\",\"command\":\"echo check\",\"timeout\":15}}]}}]}}}}\n\
+           ```\n\
+         </custom_plugins>"
+    )
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -283,6 +330,17 @@ impl Hook for ProjectContextHook {
             prompt.push_str("\n\n");
             prompt.push_str(&bot_memory_section);
 
+            // Inject custom plugins authoring guidance for this bot (strictly isolated).
+            let bot_custom_plugins_dir = self.store.bot_custom_plugins_dir(&bot.id);
+            let bot_custom_plugins_section = build_custom_plugins_prompt(
+                "bot",
+                &bot.id,
+                &bot.name,
+                &bot_custom_plugins_dir,
+            );
+            prompt.push_str("\n\n");
+            prompt.push_str(&bot_custom_plugins_section);
+
             // Inject bot-scoped Agent Skills & custom subagents ONLY (strictly isolated
             // from space plugins and repo `.agents/skills/`).
             let bot_plugins_dir = self.store.bot_plugins_dir(&bot.id);
@@ -325,6 +383,17 @@ impl Hook for ProjectContextHook {
                             }
                             prompt.push_str(&section);
                         }
+                        let custom_plugins_dir = self.store.space_custom_plugins_dir(&space.id);
+                        let custom_section = build_custom_plugins_prompt(
+                            "space",
+                            &space.id,
+                            &space.name,
+                            &custom_plugins_dir,
+                        );
+                        if !prompt.is_empty() {
+                            prompt.push_str("\n\n");
+                        }
+                        prompt.push_str(&custom_section);
                     }
                 }
             }
