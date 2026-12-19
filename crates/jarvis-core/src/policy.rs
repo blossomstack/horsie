@@ -84,6 +84,24 @@ pub fn evaluate_deterministic(
                 ))
             }
         }
+        "space_sessions" | "space_issues" => {
+            let action = call
+                .arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
+            if action == "delete" {
+                RuleOutcome::AskUser(format!(
+                    "Deleting via '{}' requires confirmation",
+                    call.name
+                ))
+            } else {
+                RuleOutcome::Allow(format!(
+                    "Space management action '{}' on '{}' auto-approved",
+                    action, call.name
+                ))
+            }
+        }
         _ => RuleOutcome::NeedsClassifier(format!(
             "Tool '{}' requires safety review in Auto mode",
             call.name
@@ -112,6 +130,11 @@ fn evaluate_file_mutation(call: &ToolCall, working_dir: &Path) -> RuleOutcome {
     } else if is_within_jarvis_space_memory(&resolved) {
         RuleOutcome::Allow(format!(
             "File {} inside Jarvis space memory auto-approved",
+            call.name
+        ))
+    } else if is_within_jarvis_bot_memory(&resolved) {
+        RuleOutcome::Allow(format!(
+            "File {} inside Jarvis bot memory auto-approved",
             call.name
         ))
     } else {
@@ -276,6 +299,77 @@ fn is_safe_simple_command(cmd: &str, working_dir: &Path) -> bool {
     }
 }
 
+/// Returns `true` if `raw_cmd` is a strictly read-only shell command suitable for
+/// read-only agents (such as Space Manager Bots). Rejects pipes, redirection, subshells,
+/// mutating flags, and build/test runners that execute arbitrary code or write artifacts.
+pub fn is_read_only_bash_command(raw_cmd: &str, working_dir: &Path) -> bool {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if has_unsafe_shell_metacharacters(trimmed) {
+        return false;
+    }
+    let subcommands: Vec<&str> = trimmed
+        .split("&&")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if subcommands.is_empty() {
+        return false;
+    }
+    subcommands
+        .iter()
+        .all(|sub| is_strictly_read_only_simple_command(sub, working_dir))
+}
+
+fn is_strictly_read_only_simple_command(cmd: &str, working_dir: &Path) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let Some(&prog) = tokens.first() else {
+        return false;
+    };
+    let args = &tokens[1..];
+
+    for arg in args {
+        if !arg.starts_with('-') {
+            let candidate = resolve_path(working_dir, arg);
+            if is_sensitive_secret_path(&candidate) {
+                return false;
+            }
+        }
+    }
+
+    match prog {
+        "ls" | "pwd" | "which" | "whoami" | "uname" | "date" | "wc" | "file" | "stat"
+        | "tree" | "rg" | "grep" | "head" | "tail" | "cat" | "echo" => true,
+        "find" => !args.iter().any(|a| {
+            matches!(
+                *a,
+                "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0"
+                    | "-fprintf" | "-fls"
+            )
+        }),
+        "git" => matches!(
+            args.first().copied(),
+            Some("status" | "diff" | "log" | "branch" | "show" | "rev-parse" | "tag" | "remote")
+        ) && !args.iter().any(|a| {
+            matches!(
+                *a,
+                "-d" | "-D" | "-m" | "-M" | "--delete" | "--move" | "set-url" | "add" | "remove"
+                    | "rename"
+            )
+        }),
+        "cargo" => matches!(
+            args.first().copied(),
+            Some("metadata" | "tree" | "--version")
+        ),
+        "rustc" | "node" | "python3" | "python" | "go" => {
+            matches!(args.first().copied(), Some("--version" | "-V" | "version"))
+        }
+        _ => false,
+    }
+}
+
 /// Resolves `raw_path` relative to `working_dir`, expanding `~`, resolving symlinks on the
 /// deepest existing ancestor, and lexically normalizing `..` and `.`.
 pub fn resolve_path(working_dir: &Path, raw_path: &str) -> PathBuf {
@@ -374,6 +468,31 @@ pub fn is_within_jarvis_space_memory(resolved_path: &Path) -> bool {
         .map(|e| e.eq_ignore_ascii_case("md"))
         .unwrap_or(false);
     valid_space_id && is_memory_dir && all_normal && is_md
+}
+
+/// Returns `true` if `resolved_path` points to a `.md` file directly inside
+/// `~/.jarvis/bots/<bot_id>/...`.
+pub fn is_within_jarvis_bot_memory(resolved_path: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return false;
+    };
+    let bots_root = canonicalize_best_effort(&PathBuf::from(home).join(".jarvis").join("bots"));
+    let Ok(rel) = resolved_path.strip_prefix(&bots_root) else {
+        return false;
+    };
+    let comps: Vec<_> = rel.components().collect();
+    // Expect: [<bot_id>, <file.md>] or deeper normal components
+    if comps.len() < 2 {
+        return false;
+    }
+    let valid_bot_id = matches!(comps[0], Component::Normal(s) if !s.is_empty());
+    let all_normal = comps[1..].iter().all(|c| matches!(c, Component::Normal(_)));
+    let is_md = resolved_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("md"))
+        .unwrap_or(false);
+    valid_bot_id && all_normal && is_md
 }
 
 /// Identifies sensitive credential, system, shell-startup, and git-hook paths.

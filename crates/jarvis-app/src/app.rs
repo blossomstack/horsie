@@ -134,6 +134,11 @@ fn model_supports_thinking(provider_id: &str, model_id: &str) -> bool {
                 || m.contains("gemini-3")
                 || m.contains("gemini-4")
                 || m.contains("thinking")
+                || (m.contains("gemini-")
+                    && !m.contains("gemini-1.")
+                    && !m.contains("gemini-2.0")
+                    && !m.contains("gemini-pro")
+                    && !m.contains("gemini-ultra"))
         }
         "anthropic" => {
             m.contains("3-7")
@@ -620,7 +625,6 @@ impl SelectItem for ProjectOption {
 enum ActiveView {
     Chat,
     Bot,
-    NewBot,
     Issues,
     Settings,
 }
@@ -672,9 +676,6 @@ impl SessionDraft {
 #[derive(Default, Clone)]
 struct SpaceDraft {
     new_issue_title: String,
-    new_bot_name: String,
-    new_bot_icon: String,
-    new_bot_prompt: String,
     last_active_session_id: Option<String>,
     last_active_bot_id: Option<String>,
 }
@@ -814,10 +815,6 @@ enum PendingDelete {
         session_id: String,
         session_title: String,
     },
-    Bot {
-        bot_id: String,
-        bot_name: String,
-    },
     Issue {
         issue_id: String,
         issue_title: String,
@@ -832,7 +829,6 @@ impl PendingDelete {
             Self::Space { .. } => "Delete Space",
             Self::Project { .. } => "Remove Project",
             Self::Session { .. } => "Delete Session",
-            Self::Bot { .. } => "Delete Bot",
             Self::Issue { .. } => "Delete Issue",
         }
     }
@@ -865,9 +861,6 @@ impl PendingDelete {
             Self::Session { session_title, .. } => format!(
                 "Delete session \"{session_title}\"? It will be archived and automatically purged after the retention period."
             ),
-            Self::Bot { bot_name, .. } => format!(
-                "Delete bot \"{bot_name}\"? Its configuration and chat history will be permanently removed. This action cannot be undone."
-            ),
             Self::Issue { issue_title, .. } => format!(
                 "Delete issue \"{issue_title}\"? This action cannot be undone."
             ),
@@ -877,9 +870,7 @@ impl PendingDelete {
     fn confirm_label(&self) -> &'static str {
         match self {
             Self::Model { .. } | Self::Project { .. } | Self::CustomProvider { .. } => "Remove",
-            Self::Space { .. } | Self::Session { .. } | Self::Bot { .. } | Self::Issue { .. } => {
-                "Delete"
-            }
+            Self::Space { .. } | Self::Session { .. } | Self::Issue { .. } => "Delete",
         }
     }
 }
@@ -938,13 +929,8 @@ pub struct JarvisApp {
     // Bots (persistent background agents scoped to a space)
     bots: Vec<BotMeta>,
     active_bot: Option<BotMeta>,
-    bots_section_collapsed: bool,
     sessions_section_collapsed: bool,
     bot_settings_open: bool,
-    new_bot_name_input: Entity<InputState>,
-    new_bot_icon: String,
-    new_bot_prompt_input: Entity<TextareaState>,
-    new_bot_error: Option<String>,
     bot_edit_name_input: Entity<InputState>,
     bot_edit_icon: String,
     bot_edit_agent_md_input: Entity<TextareaState>,
@@ -975,7 +961,6 @@ pub struct JarvisApp {
     // New Bot draft selectors (defaulted from active space)
     new_session_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
     new_session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
-    new_session_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
 
     // Per-space default selectors (in Settings -> Spaces & Projects)
     space_default_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
@@ -1177,6 +1162,26 @@ impl JarvisApp {
         });
 
         let projects = store.list_projects().unwrap_or_default();
+        let initial_candidate_models = Self::build_candidate_model_options(
+            &vertex_provider,
+            &openai_provider,
+            &[],
+            &anthropic_provider,
+        );
+        let (init_def_provider, init_def_model) = initial_candidate_models
+            .first()
+            .map(|o| o.value.clone())
+            .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()));
+        let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        for sp in &spaces {
+            let _ = store.ensure_space_bot(
+                &sp.id,
+                init_def_provider.clone(),
+                init_def_model.clone(),
+                initial_thinking,
+                default_cwd.clone(),
+            );
+        }
         let sessions = store
             .list_sessions_in_space(&active_space_id)
             .unwrap_or_default();
@@ -1186,7 +1191,16 @@ impl JarvisApp {
         let issues = store
             .list_issues_in_space(&active_space_id)
             .unwrap_or_default();
-        let active_session = sessions.first().cloned();
+        let initial_space_bot = bots.first().cloned();
+        let initial_bot_session = initial_space_bot
+            .as_ref()
+            .and_then(|b| store.get_session(&b.session_id).ok().flatten());
+        let (initial_view, active_bot, active_session) =
+            if let (Some(bot), Some(bot_sess)) = (initial_space_bot, initial_bot_session) {
+                (ActiveView::Bot, Some(bot), Some(bot_sess))
+            } else {
+                (ActiveView::Chat, None, sessions.first().cloned())
+            };
         let messages = active_session
             .as_ref()
             .and_then(|s| store.load_messages(&s.id).ok())
@@ -1196,14 +1210,6 @@ impl JarvisApp {
             InputState::new(window, cx).placeholder("New space name (e.g. Work, Personal)")
         });
         let rename_space_input = cx.new(|cx| InputState::new(window, cx).placeholder("Space name"));
-        let new_bot_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Bot name (e.g. Reviewer, Ops Bot)")
-        });
-        let new_bot_prompt_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(4, 12)
-                .placeholder("Instructions for this bot (saved to agent.md in its local bot folder)…")
-        });
         let bot_edit_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
         let bot_edit_agent_md_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1310,9 +1316,6 @@ impl JarvisApp {
                 cx,
             )
             .searchable(true)
-        });
-        let new_session_thinking_select = cx.new(|cx| {
-            SelectState::new(thinking_opts.clone(), Some(IndexPath::new(2)), window, cx)
         });
 
         let space_default_project_select = cx.new(|cx| {
@@ -1969,7 +1972,7 @@ impl JarvisApp {
             openai_provider,
             custom_openai,
             anthropic_provider,
-            active_view: ActiveView::Chat,
+            active_view: initial_view,
             settings_tab: SettingsTab::Models,
             revealed_providers: HashSet::new(),
             theme_mode: initial_theme,
@@ -1991,14 +1994,9 @@ impl JarvisApp {
             subagent_panel_width: 460.0,
             resizing_subagent_panel: false,
             bots,
-            active_bot: None,
-            bots_section_collapsed: false,
+            active_bot,
             sessions_section_collapsed: false,
             bot_settings_open: false,
-            new_bot_name_input,
-            new_bot_icon: "🤖".to_string(),
-            new_bot_prompt_input,
-            new_bot_error: None,
             bot_edit_name_input,
             bot_edit_icon: "🤖".to_string(),
             bot_edit_agent_md_input,
@@ -2021,7 +2019,6 @@ impl JarvisApp {
             session_thinking_select,
             new_session_project_select,
             new_session_model_select,
-            new_session_thinking_select,
             space_default_project_select,
             space_default_model_select,
             space_default_thinking_select,
@@ -2629,7 +2626,6 @@ impl JarvisApp {
                 self.delete_project(&project_id, window, cx)
             }
             PendingDelete::Session { session_id, .. } => self.delete_session(session_id, window, cx),
-            PendingDelete::Bot { bot_id, .. } => self.delete_bot(bot_id, window, cx),
             PendingDelete::Issue { issue_id, .. } => self.delete_issue(issue_id, cx),
         }
     }
@@ -2800,6 +2796,16 @@ impl JarvisApp {
         if let Some(active) = &self.active_session {
             if let Some(updated) = self.sessions.iter().find(|s| s.id == active.id) {
                 self.active_session = Some(updated.clone());
+            } else if self
+                .active_bot
+                .as_ref()
+                .map(|b| b.session_id.as_str())
+                == Some(active.id.as_str())
+                || active.id.starts_with("bot-")
+            {
+                if let Ok(Some(updated)) = self.store.get_session(&active.id) {
+                    self.active_session = Some(updated);
+                }
             } else {
                 self.active_session = self.sessions.first().cloned();
             }
@@ -2864,9 +2870,6 @@ impl JarvisApp {
     fn save_active_space_draft(&mut self, cx: &Context<Self>) {
         let draft = SpaceDraft {
             new_issue_title: self.new_issue_title_input.read(cx).value().to_string(),
-            new_bot_name: self.new_bot_name_input.read(cx).value().to_string(),
-            new_bot_icon: self.new_bot_icon.clone(),
-            new_bot_prompt: self.new_bot_prompt_input.read(cx).value().to_string(),
             last_active_bot_id: self.active_bot.as_ref().map(|b| b.id.clone()),
             last_active_session_id: if self.active_bot.is_none() {
                 self.active_session.as_ref().map(|s| s.id.clone())
@@ -2885,16 +2888,20 @@ impl JarvisApp {
             .unwrap_or_default();
         self.new_issue_title_input
             .update(cx, |s, cx| s.set_value(draft.new_issue_title, window, cx));
-        self.new_bot_name_input
-            .update(cx, |s, cx| s.set_value(draft.new_bot_name, window, cx));
-        self.new_bot_icon = if draft.new_bot_icon.is_empty() {
-            "🤖".to_string()
-        } else {
-            draft.new_bot_icon
-        };
-        self.new_bot_prompt_input
-            .update(cx, |s, cx| s.set_value(draft.new_bot_prompt, window, cx));
-        self.new_bot_error = None;
+    }
+
+    fn ensure_space_bot_for(&self, space_id: &str) -> Option<BotMeta> {
+        let (provider_id, model_id) = self.resolve_space_default_model(space_id);
+        let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.store
+            .ensure_space_bot(
+                space_id,
+                provider_id,
+                model_id,
+                self.thinking_level,
+                default_cwd,
+            )
+            .ok()
     }
 
     fn switch_space(&mut self, space_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2906,6 +2913,7 @@ impl JarvisApp {
 
         self.active_space_id = space_id;
         self.persist_last_space();
+        let _ = self.ensure_space_bot_for(&self.active_space_id);
         self.sessions = self
             .store
             .list_sessions_in_space(&self.active_space_id)
@@ -2921,12 +2929,25 @@ impl JarvisApp {
         self.bot_settings_open = false;
         self.selected_issue_id = None;
 
-        // Restore the last active bot or session in this space if it still exists
+        // Restore the last active bot or session in this space if it still exists;
+        // otherwise default to the space's manager bot.
         let saved_space_draft = self.space_drafts.get(&self.active_space_id).cloned();
         let restored_bot = saved_space_draft
             .as_ref()
             .and_then(|d| d.last_active_bot_id.as_deref())
             .and_then(|bid| self.bots.iter().find(|b| b.id == bid).cloned())
+            .or_else(|| {
+                let has_saved_session = saved_space_draft
+                    .as_ref()
+                    .and_then(|d| d.last_active_session_id.as_deref())
+                    .map(|sid| self.sessions.iter().any(|s| s.id == sid))
+                    .unwrap_or(false);
+                if !has_saved_session {
+                    self.bots.first().cloned()
+                } else {
+                    None
+                }
+            })
             .and_then(|bot| {
                 self.store
                     .get_session(&bot.session_id)
@@ -2938,7 +2959,7 @@ impl JarvisApp {
         if let Some((bot, sess)) = restored_bot {
             self.active_bot = Some(bot);
             self.active_session = Some(sess);
-            if matches!(self.active_view, ActiveView::Chat | ActiveView::NewBot) {
+            if self.active_view == ActiveView::Chat {
                 self.active_view = ActiveView::Bot;
             }
         } else {
@@ -2948,7 +2969,7 @@ impl JarvisApp {
                 .and_then(|d| d.last_active_session_id.as_deref())
                 .and_then(|sid| self.sessions.iter().find(|s| s.id == sid).cloned())
                 .or_else(|| self.sessions.first().cloned());
-            if matches!(self.active_view, ActiveView::Bot | ActiveView::NewBot) {
+            if self.active_view == ActiveView::Bot {
                 self.active_view = ActiveView::Chat;
             }
         }
@@ -3000,6 +3021,7 @@ impl JarvisApp {
         if let Ok(space) = self.store.create_space(name) {
             self.new_space_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            let _ = self.ensure_space_bot_for(&space.id);
             self.save_active_session_draft(cx);
             self.save_active_space_draft(cx);
             self.active_space_id = space.id.clone();
@@ -3018,9 +3040,15 @@ impl JarvisApp {
                 .store
                 .list_issues_in_space(&self.active_space_id)
                 .unwrap_or_default();
-            self.active_bot = None;
             self.selected_issue_id = None;
-            self.active_session = self.sessions.first().cloned();
+            if let Some(space_bot) = self.bots.first().cloned() {
+                self.active_bot = Some(space_bot.clone());
+                self.active_session = self.store.get_session(&space_bot.session_id).ok().flatten();
+                self.active_view = ActiveView::Bot;
+            } else {
+                self.active_bot = None;
+                self.active_session = self.sessions.first().cloned();
+            }
             self.messages.clear();
             self.load_active_space_draft(window, cx);
             self.load_active_session_draft(window, cx);
@@ -3302,126 +3330,6 @@ impl JarvisApp {
         }
     }
 
-    fn open_new_bot_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_project_selects(window, cx);
-        self.sync_model_select(window, cx);
-
-        let space = self.active_space().cloned();
-        let candidates = Self::build_candidate_model_options(
-            &self.vertex_provider,
-            &self.openai_provider,
-            &self.custom_openai,
-            &self.anthropic_provider,
-        );
-
-        let proj_ix = space
-            .as_ref()
-            .and_then(|sp| sp.default_project_id.as_ref())
-            .and_then(|pid| self.projects.iter().position(|p| &p.id == pid))
-            .or(if self.projects.is_empty() { None } else { Some(0) })
-            .map(IndexPath::new);
-        self.new_session_project_select.update(cx, |state, cx| {
-            state.set_selected_index(proj_ix, window, cx);
-        });
-
-        let model_ix = space
-            .as_ref()
-            .and_then(|sp| match (&sp.default_provider_id, &sp.default_model_id) {
-                (Some(p), Some(m)) => candidates
-                    .iter()
-                    .position(|o| &o.value.0 == p && &o.value.1 == m),
-                _ => None,
-            })
-            .or(if candidates.is_empty() { None } else { Some(0) })
-            .map(IndexPath::new);
-        self.new_session_model_select.update(cx, |state, cx| {
-            state.set_selected_index(model_ix, window, cx);
-        });
-
-        let default_thinking = space
-            .as_ref()
-            .and_then(|sp| sp.default_thinking_level)
-            .unwrap_or(self.thinking_level);
-        let thinking_ix = ThinkingLevel::all()
-            .iter()
-            .position(|t| *t == default_thinking)
-            .map(IndexPath::new)
-            .or(Some(IndexPath::new(2)));
-        self.new_session_thinking_select.update(cx, |state, cx| {
-            state.set_selected_index(thinking_ix, window, cx);
-        });
-
-        self.new_bot_name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_bot_prompt_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_bot_icon = "🤖".to_string();
-        self.new_bot_error = None;
-        self.active_view = ActiveView::NewBot;
-        self.new_bot_name_input.update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
-    }
-
-    fn create_bot_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.new_bot_name_input.read(cx).value().trim().to_string();
-        if name.is_empty() {
-            self.new_bot_error = Some("Please enter a bot name.".to_string());
-            cx.notify();
-            return;
-        }
-        let Some((provider_id, model_id)) = self
-            .new_session_model_select
-            .read(cx)
-            .selected_value()
-            .cloned()
-        else {
-            self.new_bot_error = Some(
-                "No candidate model selected. Add a candidate model in Settings first."
-                    .to_string(),
-            );
-            cx.notify();
-            return;
-        };
-
-        let working_dir = self
-            .new_session_project_select
-            .read(cx)
-            .selected_value()
-            .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
-            .map(|p| p.path.clone())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-        let thinking = self
-            .new_session_thinking_select
-            .read(cx)
-            .selected_value()
-            .copied()
-            .unwrap_or(self.thinking_level);
-
-        let prompt = self.new_bot_prompt_input.read(cx).value().to_string();
-
-        match self.store.create_bot(
-            self.active_space_id.clone(),
-            name,
-            self.new_bot_icon.clone(),
-            &prompt,
-            provider_id,
-            model_id,
-            thinking,
-            working_dir,
-        ) {
-            Ok(bot) => {
-                self.new_bot_error = None;
-                self.refresh_bots();
-                self.select_bot(bot.id, window, cx);
-            }
-            Err(err) => {
-                self.new_bot_error = Some(format!("Failed to create bot: {err}"));
-                cx.notify();
-            }
-        }
-    }
-
     fn select_bot(&mut self, bot_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
             return;
@@ -3623,34 +3531,6 @@ impl JarvisApp {
         cx.notify();
     }
 
-    fn delete_bot(&mut self, bot_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(Some(bot)) = self.store.get_bot(&bot_id) {
-            self.session_drafts.remove(&bot.session_id);
-            if let Some(run) = self.session_runs.remove(&bot.session_id) {
-                if let Some(token) = run.cancel_token {
-                    token.cancel();
-                }
-            }
-        }
-        let _ = self.store.delete_bot(&bot_id);
-        self.refresh_bots();
-        self.refresh_issues();
-        if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot_id.as_str()) {
-            self.active_bot = None;
-            self.bot_settings_open = false;
-            self.active_session = self.sessions.first().cloned();
-            self.messages = self
-                .active_session
-                .as_ref()
-                .and_then(|s| self.store.load_messages(&s.id).ok())
-                .unwrap_or_default();
-            self.active_view = ActiveView::Chat;
-            self.load_active_session_draft(window, cx);
-            self.sync_model_select(window, cx);
-        }
-        cx.notify();
-    }
-
     // ---- Issues (Kanban) Methods ----
 
     fn open_issues_view(&mut self, cx: &mut Context<Self>) {
@@ -3748,15 +3628,23 @@ impl JarvisApp {
     }
 
     fn send_issue_to_bot(&mut self, issue_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
+        let Some(mut issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
             return;
         };
-        let Some(bot_id) = issue.assigned_bot_id.clone() else {
+        let bot = issue
+            .assigned_bot_id
+            .as_deref()
+            .and_then(|bid| self.store.get_bot(bid).ok().flatten())
+            .or_else(|| self.bots.first().cloned())
+            .or_else(|| self.ensure_space_bot_for(&self.active_space_id));
+        let Some(bot) = bot else {
             return;
         };
-        let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
-            return;
-        };
+        if issue.assigned_bot_id.as_deref() != Some(bot.id.as_str()) {
+            issue.assigned_bot_id = Some(bot.id.clone());
+            let _ = self.store.update_issue(&issue);
+            self.refresh_issues();
+        }
         if issue.status == IssueStatus::Todo {
             let _ = self.store.move_issue(&issue.id, IssueStatus::InProgress);
             self.refresh_issues();
@@ -5311,205 +5199,128 @@ impl JarvisApp {
                             ),
                     ),
             )
-            // Pinned Issues / Kanban entry
-            .child(
-                div().px_2().pt_2().pb_1().child(
-                    div()
-                        .id("sidebar-issues-entry")
-                        .px_2()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(if in_issues {
-                            theme.secondary
-                        } else {
-                            theme.sidebar
-                        })
-                        .border_1()
-                        .border_color(if in_issues {
-                            theme.primary
-                        } else {
-                            theme.sidebar
-                        })
-                        .hover(|s| s.bg(theme.secondary).border_color(theme.border))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_issues_view(cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("📋")
-                                .child("Issues"),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded_sm()
-                                .bg(theme.secondary)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{open_issues_count}")),
-                        ),
-                ),
-            )
-            // Collapsible BOTS section
+            // Pinned Space Manager Bot & Issues entries
             .child(
                 div()
                     .px_2()
                     .pt_2()
-                    .pb_1()
-                    .border_t_1()
-                    .border_color(theme.border)
+                    .pb_2()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
+                    .children(self.bots.iter().take(1).map(|bot| {
+                        let is_active =
+                            in_bot && active_bot_id.as_deref() == Some(bot.id.as_str());
+                        let bid = bot.id.clone();
+                        let run_state = self.session_runs.get(&bot.session_id);
+                        let is_running = run_state.map(|r| r.is_running).unwrap_or(false);
+                        let has_q = run_state
+                            .map(|r| r.pending_question.is_some())
+                            .unwrap_or(false);
+                        let active_status = if has_q {
+                            Some((gpui::Hsla::from(rgb(0xd29922)), "● Input"))
+                        } else if is_running {
+                            Some((gpui::Hsla::from(rgb(0x3fb950)), "● Running"))
+                        } else if bot.paused {
+                            Some((theme.muted_foreground, "Paused"))
+                        } else {
+                            None
+                        };
+
                         div()
-                            .px_1()
+                            .id(SharedString::from(format!("bot-{}", bot.id)))
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if is_active {
+                                theme.secondary
+                            } else {
+                                theme.sidebar
+                            })
+                            .border_1()
+                            .border_color(if is_active {
+                                theme.border
+                            } else {
+                                theme.sidebar
+                            })
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_bot(bid.clone(), window, cx);
+                            }))
                             .child(
                                 div()
-                                    .id("toggle-bots-section")
-                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_2()
+                                    .overflow_hidden()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .hover(|s| s.text_color(theme.foreground))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.bots_section_collapsed = !this.bots_section_collapsed;
-                                        cx.notify();
-                                    }))
-                                    .child(if self.bots_section_collapsed {
-                                        "▸"
-                                    } else {
-                                        "▾"
-                                    })
-                                    .child(format!("BOTS ({})", self.bots.len())),
+                                    .text_color(theme.foreground)
+                                    .child(bot.icon.clone())
+                                    .child(div().truncate().child(bot.name.clone())),
+                            )
+                            .when_some(active_status, |el, (dot_color, label)| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(dot_color)
+                                        .child(label),
+                                )
+                            })
+                    }))
+                    .child(
+                        div()
+                            .id("sidebar-issues-entry")
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if in_issues {
+                                theme.secondary
+                            } else {
+                                theme.sidebar
+                            })
+                            .border_1()
+                            .border_color(if in_issues {
+                                theme.border
+                            } else {
+                                theme.sidebar
+                            })
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_issues_view(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("📋")
+                                    .child("Issues"),
                             )
                             .child(
-                                Button::new("new-bot-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_bot_view(window, cx);
-                                    })),
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{open_issues_count}")),
                             ),
-                    )
-                    .when(!self.bots_section_collapsed, |el| {
-                        el.child(
-                            div()
-                                .id("bot-list")
-                                .max_h(px(210.0))
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .when(self.bots.is_empty(), |list| {
-                                    list.child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("No bots yet — click + to create"),
-                                    )
-                                })
-                                .children(self.bots.iter().map(|bot| {
-                                    let is_active =
-                                        in_bot && active_bot_id.as_deref() == Some(bot.id.as_str());
-                                    let bid = bot.id.clone();
-                                    let run_state = self.session_runs.get(&bot.session_id);
-                                    let is_running =
-                                        run_state.map(|r| r.is_running).unwrap_or(false);
-                                    let has_q = run_state
-                                        .map(|r| r.pending_question.is_some())
-                                        .unwrap_or(false);
-                                    let (dot_color, status_label) = if has_q {
-                                        (gpui::Hsla::from(rgb(0xd29922)), "Input")
-                                    } else if is_running {
-                                        (gpui::Hsla::from(rgb(0x3fb950)), "Running")
-                                    } else if bot.paused {
-                                        (theme.muted_foreground, "Paused")
-                                    } else {
-                                        (theme.muted_foreground, "Idle")
-                                    };
-
-                                    div()
-                                        .id(SharedString::from(format!("bot-{}", bot.id)))
-                                        .px_2()
-                                        .py_1p5()
-                                        .rounded_md()
-                                        .bg(if is_active {
-                                            theme.secondary
-                                        } else {
-                                            theme.sidebar
-                                        })
-                                        .border_1()
-                                        .border_color(if is_active {
-                                            theme.primary
-                                        } else {
-                                            theme.sidebar
-                                        })
-                                        .hover(|s| {
-                                            s.bg(theme.secondary).border_color(theme.border)
-                                        })
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.select_bot(bid.clone(), window, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .overflow_hidden()
-                                                .child(div().text_xs().child(bot.icon.clone()))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.foreground)
-                                                        .overflow_hidden()
-                                                        .child(bot.name.clone()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_xs()
-                                                .text_color(dot_color)
-                                                .child(if is_running || has_q {
-                                                    "●"
-                                                } else if bot.paused {
-                                                    "⏸"
-                                                } else {
-                                                    "○"
-                                                })
-                                                .child(status_label),
-                                        )
-                                })),
-                        )
-                    }),
+                    ),
             )
             // Collapsible SESSIONS section (flex-1 scrollable)
             .child(
@@ -8263,242 +8074,6 @@ impl JarvisApp {
         card
     }
 
-    fn render_new_bot_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let space_name = self
-            .active_space()
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "Default".to_string());
-        let icon_choices = ["🤖", "🔍", "🛠️", "📝", "⚡", "🧠", "🚀", "🛡️"];
-
-        div()
-            .id("new-bot-view")
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .items_center()
-            .p_6()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(600.0))
-                    .p_5()
-                    .rounded_lg()
-                    .bg(theme.sidebar)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(theme.foreground)
-                                            .child("Create Persistent Bot"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!(
-                                                "Space: {space_name} · Stored locally with agent.md & memory.md"
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                Button::new("cancel-new-bot-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_view = ActiveView::Chat;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    // Name + Icon picker
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Name & Icon"),
-                            )
-                            .child(Input::new(&self.new_bot_name_input).small())
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .children(icon_choices.iter().map(|ic| {
-                                        let ic_str = (*ic).to_string();
-                                        let is_selected = self.new_bot_icon == ic_str;
-                                        let ic_click = ic_str.clone();
-                                        div()
-                                            .id(SharedString::from(format!("new-bot-icon-{ic_str}")))
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(if is_selected {
-                                                theme.secondary
-                                            } else {
-                                                theme.background
-                                            })
-                                            .border_1()
-                                            .border_color(if is_selected {
-                                                theme.primary
-                                            } else {
-                                                theme.border
-                                            })
-                                            .text_sm()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.new_bot_icon = ic_click.clone();
-                                                cx.notify();
-                                            }))
-                                            .child(ic_str)
-                                    })),
-                            ),
-                    )
-                    // Initial Prompt (saved to agent.md)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Bot Prompt (saved to agent.md)"),
-                            )
-                            .child(Textarea::new(&self.new_bot_prompt_input).small()),
-                    )
-                    // Project / Working Dir
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child("Working Directory / Project"),
-                                    )
-                                    .child(
-                                        Button::new("new-bot-add-proj")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::FolderOpen)
-                                            .label("Add Folder")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.pick_new_project(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(Select::new(&self.new_session_project_select).small()),
-                    )
-                    // Model + Thinking
-                    .child(
-                        div()
-                            .flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child("Model"),
-                                    )
-                                    .child(Select::new(&self.new_session_model_select).small()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(160.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child("Thinking"),
-                                    )
-                                    .child(Select::new(&self.new_session_thinking_select).small()),
-                            ),
-                    )
-                    .when_some(self.new_bot_error.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xf85149))
-                                .child(err),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("new-bot-cancel-btn")
-                                    .ghost()
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_view = ActiveView::Chat;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("create-bot-submit-btn")
-                                    .primary()
-                                    .small()
-                                    .label("Create Bot")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_bot_from_form(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-    }
-
     fn render_bot_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let Some(bot) = self.active_bot.clone() else {
@@ -8531,8 +8106,6 @@ impl JarvisApp {
 
         let bid_pause = bot.id.clone();
         let bid_compact = bot.id.clone();
-        let bid_delete = bot.id.clone();
-        let bname_delete = bot.name.clone();
         let icon_choices = ["🤖", "🔍", "🛠️", "📝", "⚡", "🧠", "🚀", "🛡️"];
 
         div()
@@ -8573,13 +8146,12 @@ impl JarvisApp {
                                             .child(bot.name.clone()),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(status_color)
-                                            .child(format!(
-                                                "{status_text} · {}",
-                                                bot.bot_dir.display()
-                                            )),
+                                    div()
+                                        .text_xs()
+                                        .text_color(status_color)
+                                        .child(format!(
+                                            "{status_text} · Space manager (read-only project)"
+                                        )),
                                     ),
                             ),
                     )
@@ -8736,24 +8308,7 @@ impl JarvisApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .child(
-                                        Button::new("delete-bot-btn")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Delete)
-                                            .label("Delete Bot")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.request_delete(
-                                                    PendingDelete::Bot {
-                                                        bot_id: bid_delete.clone(),
-                                                        bot_name: bname_delete.clone(),
-                                                    },
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
+                                    .justify_end()
                                     .child(
                                         Button::new("save-bot-settings-btn")
                                             .primary()
@@ -9065,7 +8620,7 @@ impl JarvisApp {
                         let iid_del = issue.id.clone();
                         let ititle_del = issue.title.clone();
                         let iid_send = issue.id.clone();
-                        let has_bot = issue.assigned_bot_id.is_some();
+                        let has_bot = !self.bots.is_empty();
 
                         el.child(
                             div()
@@ -9325,7 +8880,7 @@ impl JarvisApp {
                                             .primary()
                                             .small()
                                             .icon(IconName::Bot)
-                                            .label("Send to Assigned Bot")
+                                            .label("Send to Space Bot")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.save_selected_issue(cx);
                                                 this.send_issue_to_bot(
@@ -9781,7 +9336,8 @@ impl JarvisApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(
+            .when(self.active_view != ActiveView::Bot, |el| {
+                el.child(
                 // Minimal Chat Top Bar
                 div()
                     .px_4()
@@ -10281,7 +9837,8 @@ impl JarvisApp {
                                     .child(if is_running { "Running…" } else { "Ready" }),
                             ),
                     ),
-            )
+                )
+            })
             .child(
                 // Scrollable Chat Timeline (virtualized via gpui::list)
                 {
@@ -11397,6 +10954,53 @@ impl JarvisApp {
                 }
                 self.select_session(session_id, window, cx);
             }
+            JarvisStateChange::SendSessionMessage {
+                space_id,
+                session_id,
+                prompt,
+            } => {
+                if self.active_space_id == space_id {
+                    self.refresh_sessions();
+                }
+                let Ok(Some(session)) = self.store.get_session(&session_id) else {
+                    return;
+                };
+                let title_prompt =
+                    (session.title == "New Session" && !prompt.trim().is_empty()).then(|| prompt.clone());
+                let content = vec![ContentBlock::Text { text: prompt }];
+                let is_running = self.is_session_running(&session.id);
+                let has_pending = !self
+                    .session_runs
+                    .get(&session.id)
+                    .map(|r| r.pending_messages.is_empty())
+                    .unwrap_or(true);
+
+                if is_running || has_pending {
+                    let pending_msg = Message::new(Role::User, content);
+                    let _ = self
+                        .store
+                        .enqueue_pending_message(&session.id, &pending_msg);
+                    self.session_runs
+                        .entry(session.id.clone())
+                        .or_default()
+                        .pending_messages
+                        .push(pending_msg);
+                    if !is_running {
+                        self.dispatch_pending_messages(&session.id, cx);
+                    }
+                } else {
+                    self.start_turn_for_session(&session.id, content, cx);
+                }
+
+                if let Some(tp) = title_prompt {
+                    self.spawn_session_title_generation(session.id.clone(), tp, cx);
+                }
+                cx.notify();
+            }
+            JarvisStateChange::IssuesUpdated => {
+                self.refresh_issues();
+                cx.notify();
+            }
         }
     }
 
@@ -12349,10 +11953,10 @@ impl JarvisApp {
         ));
         recency += 1;
         items.push(QuickSwitchItem::new(
-            "action:new-bot",
+            "action:space-bot",
             QuickSwitchKind::Action,
-            "New Bot",
-            "Create a scheduled autonomous bot in the current space",
+            "Open Space Manager Bot",
+            "Open this space's dedicated manager bot",
             false,
             false,
             recency,
@@ -12779,7 +12383,17 @@ impl JarvisApp {
                 self.open_new_session_view(window, cx);
             }
             QuickSwitchTarget::NewBot => {
-                self.open_new_bot_view(window, cx);
+                if let Some(bot) = self
+                    .bots
+                    .first()
+                    .cloned()
+                    .or_else(|| self.ensure_space_bot_for(&self.active_space_id))
+                {
+                    self.refresh_bots();
+                    self.select_bot(bot.id, window, cx);
+                    self.composer_input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
             }
             QuickSwitchTarget::CreateSessionInSpace {
                 space_id,
@@ -12930,7 +12544,6 @@ impl Render for JarvisApp {
                     .child(match self.active_view {
                         ActiveView::Chat => self.render_chat_view(window, cx).into_any_element(),
                         ActiveView::Bot => self.render_bot_view(window, cx).into_any_element(),
-                        ActiveView::NewBot => self.render_new_bot_view(cx).into_any_element(),
                         ActiveView::Issues => self.render_issues_view(cx).into_any_element(),
                         ActiveView::Settings => self.render_settings_page(cx).into_any_element(),
                     })

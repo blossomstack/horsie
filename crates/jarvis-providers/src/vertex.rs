@@ -452,14 +452,13 @@ impl ModelProvider for VertexProvider {
             gen_cfg["temperature"] = json!(temp);
         }
         let model_lower = request.model.to_ascii_lowercase();
-        let uses_thinking_level =
-            model_lower.contains("gemini-3") || model_lower.contains("gemini-4");
+        let uses_thinking_level = uses_thinking_level_api(&model_lower);
 
         match request.thinking_level {
             Some(ThinkingLevel::Off) => {
                 if uses_thinking_level {
-                    // Only Gemini 3/4 Flash models accept `MINIMAL`; Pro/Neon models require `LOW` minimum.
-                    let level = if model_lower.contains("flash") {
+                    // Gemini 3/4 Flash & Hydrogen models accept `MINIMAL`; Pro/Neon models require `LOW` minimum.
+                    let level = if model_lower.contains("flash") || model_lower.contains("hydrogen") {
                         "MINIMAL"
                     } else {
                         "LOW"
@@ -1118,4 +1117,32 @@ mod tests {
         assert_eq!(sanitized["properties"]["items_list"]["items"]["type"], "integer");
         assert_eq!(sanitized["properties"]["items_list"]["items"]["nullable"], true);
     }
+
+    #[test]
+    fn vertex_thinking_level_detection_covers_codename_models() {
+        assert!(!uses_thinking_level_api("gemini-2.5-pro"));
+        assert!(!uses_thinking_level_api("gemini-2.5-flash"));
+        assert!(!uses_thinking_level_api("gemini-2.0-flash"));
+        assert!(!uses_thinking_level_api("gemini-1.5-pro"));
+        assert!(uses_thinking_level_api("gemini-3-pro"));
+        assert!(uses_thinking_level_api("gemini-3-flash"));
+        assert!(uses_thinking_level_api("gemini-4-neon"));
+        assert!(uses_thinking_level_api("gemini-4-hydrogen"));
+        assert!(uses_thinking_level_api("gemini-helium"));
+        assert!(uses_thinking_level_api("gemini-hydrogen"));
+        assert!(!uses_thinking_level_api("claude-sonnet-4"));
+    }
+}
+
+fn uses_thinking_level_api(model_lower: &str) -> bool {
+    // Gemini 1.x / 2.x models use numeric `thinkingBudget`;
+    // Gemini 3+, 4+, and codename models (e.g. `gemini-helium`, `gemini-hydrogen`, `gemini-neon`)
+    // require `thinkingLevel` instead of `thinkingBudget`.
+    if model_lower.contains("gemini-1.")
+        || model_lower.contains("gemini-2.")
+        || model_lower.contains("gemini-2-")
+    {
+        return false;
+    }
+    model_lower.contains("gemini-")
 }

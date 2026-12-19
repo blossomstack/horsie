@@ -144,18 +144,48 @@ impl Hook for ProjectContextHook {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
             }
-            prompt.push_str(&format!(
-                "<bot_identity name=\"{}\" icon=\"{}\" bot_dir=\"{}\">\n\
-                 You are a persistent background bot named \"{}\". \
-                 Your persistent files live in `{}` (`agent.md` for your instructions and `memory.md` for long-term memory). \
-                 You may read or update `memory.md` when you learn important facts to remember across compactions.\n\
-                 </bot_identity>",
-                bot.name,
-                bot.icon,
-                bot.bot_dir.display(),
-                bot.name,
-                bot.bot_dir.display()
-            ));
+            if bot.space_id != ROOT_SPACE_ID {
+                let space_name = self
+                    .store
+                    .get_space(&bot.space_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.name)
+                    .unwrap_or_else(|| bot.space_id.clone());
+                prompt.push_str(&format!(
+                    "<bot_identity role=\"space_manager\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\" bot_dir=\"{}\">\n\
+                     You are the dedicated Space Manager Bot (\"{}\") for space \"{}\" (`{}`).\n\
+                     - Your personal persistent files live in `{}` (`agent.md` for instructions and `memory.md` for your own long-term memory across compactions).\n\
+                     - You can also read and maintain shared space memory under this space's memory directory.\n\
+                     - You manage this space's issues via `space_issues` and delegate implementation work to coding sessions via `space_sessions`.\n\
+                     - Project access is strictly **read-only**: inspect files or run read-only commands to plan and review, but delegate all code edits and task execution to sessions via `space_sessions`.\n\
+                     - You are strictly isolated to space \"{}\" and cannot access other spaces' sessions, issues, or memories.\n\
+                     </bot_identity>",
+                    bot.name,
+                    bot.icon,
+                    bot.space_id,
+                    space_name,
+                    bot.bot_dir.display(),
+                    bot.name,
+                    space_name,
+                    bot.space_id,
+                    bot.bot_dir.display(),
+                    space_name,
+                ));
+            } else {
+                prompt.push_str(&format!(
+                    "<bot_identity name=\"{}\" icon=\"{}\" bot_dir=\"{}\">\n\
+                     You are a persistent background bot named \"{}\". \
+                     Your persistent files live in `{}` (`agent.md` for your instructions and `memory.md` for long-term memory). \
+                     You may read or update `memory.md` when you learn important facts to remember across compactions.\n\
+                     </bot_identity>",
+                    bot.name,
+                    bot.icon,
+                    bot.bot_dir.display(),
+                    bot.name,
+                    bot.bot_dir.display()
+                ));
+            }
 
             if !agent_md.trim().is_empty() {
                 prompt.push_str(&format!(

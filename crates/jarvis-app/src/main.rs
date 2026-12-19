@@ -4,6 +4,7 @@ mod app;
 mod jarvis_tools;
 mod quick_switcher;
 mod settings;
+mod space_bot_tools;
 mod system_tray;
 mod timeline;
 mod usage;
@@ -15,6 +16,7 @@ use gpui::{
 use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
+use space_bot_tools::SpaceBotExtension;
 use jarvis_core::{Agent, ExtensionHost, ProviderRegistry, ToolRegistry};
 use jarvis_extensions::{
     CoreToolsExtension, ProjectContextExtension, ScheduleExtension, SessionStore,
@@ -135,8 +137,11 @@ fn main() {
         .register_extension(Arc::new(ScheduleExtension::new(store.clone())))
         .expect("failed to register ScheduleExtension");
     extensions
-        .register_extension(Arc::new(JarvisAdminExtension::new(admin_ctx)))
+        .register_extension(Arc::new(JarvisAdminExtension::new(admin_ctx.clone())))
         .expect("failed to register JarvisAdminExtension");
+    extensions
+        .register_extension(Arc::new(SpaceBotExtension::new(admin_ctx)))
+        .expect("failed to register SpaceBotExtension");
 
     let agent = Agent::new(extensions);
 

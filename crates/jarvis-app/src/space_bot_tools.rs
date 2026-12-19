@@ -1,0 +1,1542 @@
+use crate::jarvis_tools::{JarvisAdminContext, JarvisStateChange};
+use async_trait::async_trait;
+use jarvis_core::policy::{is_read_only_bash_command, resolve_path};
+use jarvis_core::{
+    BotMeta, Extension, ExtensionContext, Hook, HookAction, IssueStatus, ModelRequest, Result,
+    SUBAGENT_TOOL_NAME, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
+};
+use jarvis_extensions::{ROOT_SPACE_ID, SessionStore};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
+    let bot = store.get_bot_by_session_id(session_id).ok().flatten()?;
+    if bot.space_id == ROOT_SPACE_ID {
+        return None;
+    }
+    Some(bot)
+}
+
+fn canonical_dir(path: &Path) -> PathBuf {
+    resolve_path(path, ".")
+}
+
+fn is_space_tool_name(name: &str) -> bool {
+    matches!(name, "space_sessions" | "space_issues")
+}
+
+fn is_within_dir(resolved_target: &Path, allowed_dir: &Path) -> bool {
+    let base = canonical_dir(allowed_dir);
+    resolved_target.starts_with(&base)
+}
+
+fn is_other_space_or_bot_path(store: &SessionStore, bot: &BotMeta, resolved: &Path) -> bool {
+    let spaces_root = canonical_dir(store.spaces_dir());
+    let own_space_dir = canonical_dir(&store.space_dir(&bot.space_id));
+    if resolved.starts_with(&spaces_root) && !resolved.starts_with(&own_space_dir) {
+        return true;
+    }
+    let bots_root = canonical_dir(store.bots_dir());
+    let own_bot_dir = canonical_dir(&bot.bot_dir);
+    if resolved.starts_with(&bots_root) && !resolved.starts_with(&own_bot_dir) {
+        return true;
+    }
+    false
+}
+
+fn parse_issue_status(s: &str) -> Option<IssueStatus> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "todo" => Some(IssueStatus::Todo),
+        "in_progress" | "in-progress" | "inprogress" => Some(IssueStatus::InProgress),
+        "done" => Some(IssueStatus::Done),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Gate Hook: space-bot tool visibility, read-only project access, and space isolation
+// ============================================================================
+
+struct SpaceBotGateHook {
+    store: Arc<SessionStore>,
+}
+
+#[async_trait]
+impl Hook for SpaceBotGateHook {
+    fn id(&self) -> &str {
+        "jarvis.space_bot_gate"
+    }
+
+    async fn before_model_request(
+        &self,
+        session_id: &str,
+        request: &mut ModelRequest,
+    ) -> Result<HookAction> {
+        if resolve_space_bot(&self.store, session_id).is_some() {
+            // Space bots delegate via `space_sessions` rather than spawning subagents or
+            // managing background bash jobs.
+            request.tools.retain(|t| {
+                t.name != SUBAGENT_TOOL_NAME
+                    && t.name != "bash_output"
+                    && t.name != "bash_stop"
+            });
+        } else {
+            // Regular sessions and the root Jarvis bot do not get space-bot-only tools.
+            request.tools.retain(|t| !is_space_tool_name(&t.name));
+        }
+        Ok(HookAction::Continue)
+    }
+
+    async fn before_tool_call(
+        &self,
+        session_id: &str,
+        call: &mut ToolCall,
+    ) -> Result<HookAction> {
+        let Some(bot) = resolve_space_bot(&self.store, session_id) else {
+            if is_space_tool_name(&call.name) {
+                return Ok(HookAction::Block(
+                    "Space management tools are only available to a space's manager bot."
+                        .to_string(),
+                ));
+            }
+            return Ok(HookAction::Continue);
+        };
+
+        match call.name.as_str() {
+            SUBAGENT_TOOL_NAME => {
+                return Ok(HookAction::Block(
+                    "Space Manager Bot cannot spawn subagents. Delegate tasks to coding sessions using `space_sessions`."
+                        .to_string(),
+                ));
+            }
+            "bash_output" | "bash_stop" => {
+                return Ok(HookAction::Block(
+                    "Background bash jobs are not available to the Space Manager Bot. Delegate execution tasks to a coding session via `space_sessions`."
+                        .to_string(),
+                ));
+            }
+            "write" | "edit" => {
+                let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+                    return Ok(HookAction::Block(
+                        "Missing required argument: path".to_string(),
+                    ));
+                };
+                let resolved = resolve_path(&bot.working_dir, path_str);
+                let own_space_memory = self.store.space_memory_dir(&bot.space_id);
+                let allowed = is_within_dir(&resolved, &bot.bot_dir)
+                    || is_within_dir(&resolved, &own_space_memory);
+                if !allowed {
+                    return Ok(HookAction::Block(format!(
+                        "Space Manager Bot has read-only access to the project and cannot modify '{}'. \
+                         You may only write to your own bot memory ({}) or this space's memory directory ({}). \
+                         Delegate project changes to a coding session via `space_sessions`.",
+                        resolved.display(),
+                        bot.bot_dir.display(),
+                        own_space_memory.display(),
+                    )));
+                }
+            }
+            "read" => {
+                if let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) {
+                    let resolved = resolve_path(&bot.working_dir, path_str);
+                    if is_other_space_or_bot_path(&self.store, &bot, &resolved) {
+                        return Ok(HookAction::Block(
+                            "Access denied: Space Manager Bot cannot read files belonging to other spaces or bots."
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            "bash" => {
+                if call
+                    .arguments
+                    .get("background")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Ok(HookAction::Block(
+                        "Space Manager Bot cannot run background shell commands. Delegate execution tasks to a coding session via `space_sessions`."
+                            .to_string(),
+                    ));
+                }
+                let raw_cmd = call
+                    .arguments
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !is_read_only_bash_command(raw_cmd, &bot.working_dir) {
+                    return Ok(HookAction::Block(
+                        "Space Manager Bot has read-only access to the project and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                            .to_string(),
+                    ));
+                }
+                // Enforce space isolation for any path arguments in the command.
+                for token in raw_cmd.split_whitespace().skip(1) {
+                    if !token.starts_with('-') && token != "&&" {
+                        let candidate = resolve_path(&bot.working_dir, token);
+                        if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
+                            return Ok(HookAction::Block(
+                                "Access denied: Space Manager Bot cannot access files belonging to other spaces or bots."
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(HookAction::Continue)
+    }
+}
+
+// ============================================================================
+// 1. space_sessions — manage & delegate tasks to sessions within the bot's space
+// ============================================================================
+
+struct SpaceSessionsTool {
+    admin: Arc<JarvisAdminContext>,
+}
+
+#[async_trait]
+impl Tool for SpaceSessionsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "space_sessions".to_string(),
+            description: "Manage coding sessions within THIS space only: list sessions, inspect a session's recent messages, create a new session (optionally with an initial prompt to start immediately), send/delegate a task prompt to an existing session, rename, open in UI, archive, or delete.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get", "create", "send_message", "rename", "open", "archive", "delete"]
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID in this space (required for get, send_message, rename, open, archive, delete)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Session title (for create or rename)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Task prompt to send and execute immediately in the session (optional for create, required for send_message)."
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "Optional project ID to associate with a newly created session."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Optional explicit working directory for a newly created session."
+                    },
+                    "provider_id": {
+                        "type": "string",
+                        "description": "Optional provider ID override for a newly created session."
+                    },
+                    "model_id": {
+                        "type": "string",
+                        "description": "Optional model ID override for a newly created session."
+                    },
+                    "open": {
+                        "type": "boolean",
+                        "description": "If true, focus/open the session in the UI (for create or send_message)."
+                    },
+                    "include_archived": {
+                        "type": "boolean",
+                        "description": "For 'list': also include archived sessions in this space (default false)."
+                    },
+                    "last_n_messages": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "For 'get': number of recent messages to return (default 10)."
+                    }
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let Some(bot) = resolve_space_bot(&self.admin.store, &ctx.session_id) else {
+            return Ok(ToolResult::error(
+                &call.id,
+                &call.name,
+                "Only a space's manager bot can call `space_sessions`.",
+            ));
+        };
+        let space_id = bot.space_id.clone();
+
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list");
+
+        match action {
+            "list" => {
+                let include_archived = call
+                    .arguments
+                    .get("include_archived")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut sessions = self
+                    .admin
+                    .store
+                    .list_sessions_in_space(&space_id)
+                    .unwrap_or_default();
+                if include_archived {
+                    let archived: Vec<_> = self
+                        .admin
+                        .store
+                        .list_archived_sessions()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| s.space_id == space_id)
+                        .collect();
+                    sessions.extend(archived);
+                }
+                let items: Vec<_> = sessions
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "title": s.title,
+                            "project_id": s.project_id,
+                            "working_dir": s.working_dir.display().to_string(),
+                            "provider_id": s.provider_id,
+                            "model_id": s.model_id,
+                            "message_count": s.message_count,
+                            "archived": s.archived_at.is_some(),
+                            "created_at": s.created_at.to_rfc3339(),
+                            "updated_at": s.updated_at.to_rfc3339(),
+                        })
+                    })
+                    .collect();
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&json!({
+                        "space_id": space_id,
+                        "sessions": items
+                    }))
+                    .unwrap_or_default(),
+                ))
+            }
+            "get" => {
+                let sid = call
+                    .arguments
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if sid.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'session_id' parameter.",
+                    ));
+                }
+                let Some(sess) = self.admin.store.get_session(sid).ok().flatten() else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Session '{sid}' not found."),
+                    ));
+                };
+                let is_bot_session = self
+                    .admin
+                    .store
+                    .get_bot_by_session_id(&sess.id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if sess.space_id != space_id || is_bot_session {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Session '{sid}' does not belong to this space."),
+                    ));
+                }
+                let last_n = call
+                    .arguments
+                    .get("last_n_messages")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10)
+                    .clamp(1, 50) as usize;
+                let messages = self.admin.store.load_messages(&sess.id).unwrap_or_default();
+                let start = messages.len().saturating_sub(last_n);
+                let recent: Vec<_> = messages[start..]
+                    .iter()
+                    .map(|m| {
+                        let text = m.plain_text();
+                        let preview: String = text.chars().take(1200).collect();
+                        json!({
+                            "role": format!("{:?}", m.role).to_ascii_lowercase(),
+                            "created_at": m.created_at.to_rfc3339(),
+                            "text": preview,
+                        })
+                    })
+                    .collect();
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&json!({
+                        "session": {
+                            "id": sess.id,
+                            "title": sess.title,
+                            "project_id": sess.project_id,
+                            "working_dir": sess.working_dir.display().to_string(),
+                            "provider_id": sess.provider_id,
+                            "model_id": sess.model_id,
+                            "message_count": sess.message_count,
+                            "archived": sess.archived_at.is_some(),
+                            "updated_at": sess.updated_at.to_rfc3339(),
+                        },
+                        "total_messages": messages.len(),
+                        "recent_messages": recent,
+                    }))
+                    .unwrap_or_default(),
+                ))
+            }
+            "create" => {
+                let space_meta = self.admin.store.get_space(&space_id).ok().flatten();
+                let (def_prov, def_model) = self.admin.default_provider_model();
+                let provider_id = call
+                    .arguments
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        space_meta
+                            .as_ref()
+                            .and_then(|s| s.default_provider_id.clone())
+                    })
+                    .unwrap_or(def_prov);
+                let model_id = call
+                    .arguments
+                    .get("model_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
+                    .unwrap_or(def_model);
+                let title = call
+                    .arguments
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("New Session")
+                    .to_string();
+
+                let project_id = call
+                    .arguments
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        space_meta
+                            .as_ref()
+                            .and_then(|s| s.default_project_id.clone())
+                    });
+
+                let working_dir = if let Some(wd) = call
+                    .arguments
+                    .get("working_dir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    PathBuf::from(wd)
+                } else {
+                    project_id
+                        .as_deref()
+                        .and_then(|pid| {
+                            self.admin
+                                .store
+                                .list_projects()
+                                .ok()
+                                .and_then(|ps| ps.into_iter().find(|p| p.id == pid))
+                                .map(|p| p.path)
+                        })
+                        .unwrap_or_else(|| bot.working_dir.clone())
+                };
+
+                let open = call
+                    .arguments
+                    .get("open")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let prompt = call
+                    .arguments
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+
+                match self.admin.store.create_session_in_space(
+                    &space_id,
+                    project_id,
+                    Some(title),
+                    provider_id,
+                    model_id,
+                    working_dir,
+                ) {
+                    Ok(sess) => {
+                        self.admin.emit(JarvisStateChange::SessionsUpdated);
+                        let delegated = if let Some(prompt_text) = prompt {
+                            self.admin.emit(JarvisStateChange::SendSessionMessage {
+                                space_id: space_id.clone(),
+                                session_id: sess.id.clone(),
+                                prompt: prompt_text,
+                            });
+                            true
+                        } else {
+                            false
+                        };
+                        if open {
+                            self.admin.emit(JarvisStateChange::OpenSession {
+                                space_id: space_id.clone(),
+                                session_id: sess.id.clone(),
+                            });
+                        }
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "delegated": delegated,
+                                "session": {
+                                    "id": sess.id,
+                                    "space_id": sess.space_id,
+                                    "title": sess.title,
+                                    "provider_id": sess.provider_id,
+                                    "model_id": sess.model_id,
+                                    "working_dir": sess.working_dir.display().to_string(),
+                                }
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    Err(e) => Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Failed to create session: {e}"),
+                    )),
+                }
+            }
+            "send_message" => {
+                let sid = call
+                    .arguments
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let prompt = call
+                    .arguments
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if sid.is_empty() || prompt.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Both 'session_id' and non-empty 'prompt' are required for send_message.",
+                    ));
+                }
+                let Some(sess) = self.admin.store.get_session(sid).ok().flatten() else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Session '{sid}' not found."),
+                    ));
+                };
+                let is_bot_session = self
+                    .admin
+                    .store
+                    .get_bot_by_session_id(&sess.id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if sess.space_id != space_id || is_bot_session {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Session '{sid}' does not belong to this space."),
+                    ));
+                }
+                self.admin.emit(JarvisStateChange::SendSessionMessage {
+                    space_id: space_id.clone(),
+                    session_id: sess.id.clone(),
+                    prompt: prompt.to_string(),
+                });
+                if call
+                    .arguments
+                    .get("open")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    self.admin.emit(JarvisStateChange::OpenSession {
+                        space_id: space_id.clone(),
+                        session_id: sess.id.clone(),
+                    });
+                }
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "dispatched_to_session_id": sess.id,
+                        "title": sess.title,
+                    }))
+                    .unwrap_or_default(),
+                ))
+            }
+            "rename" | "open" | "archive" | "delete" => {
+                let sid = call
+                    .arguments
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if sid.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'session_id' parameter.",
+                    ));
+                }
+                let Some(sess) = self.admin.store.get_session(sid).ok().flatten() else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Session '{sid}' not found."),
+                    ));
+                };
+                let is_bot_session = self
+                    .admin
+                    .store
+                    .get_bot_by_session_id(&sess.id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if sess.space_id != space_id || is_bot_session {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Session '{sid}' does not belong to this space."),
+                    ));
+                }
+
+                match action {
+                    "rename" => {
+                        let title = call
+                            .arguments
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if title.is_empty() {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Missing required 'title' parameter for rename.",
+                            ));
+                        }
+                        if let Err(e) = self.admin.store.update_session_title(&sess.id, title) {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to rename session: {e}"),
+                            ));
+                        }
+                        self.admin.emit(JarvisStateChange::SessionsUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "session_id": sess.id,
+                                "title": title,
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    "open" => {
+                        self.admin.emit(JarvisStateChange::OpenSession {
+                            space_id,
+                            session_id: sess.id.clone(),
+                        });
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "opened_session_id": sess.id,
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    "archive" => {
+                        if let Err(e) = self.admin.store.archive_session(&sess.id) {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to archive session: {e}"),
+                            ));
+                        }
+                        self.admin.emit(JarvisStateChange::SessionsUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "archived_session_id": sess.id,
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    "delete" => {
+                        if let Err(e) = self.admin.store.delete_session(&sess.id) {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to delete session: {e}"),
+                            ));
+                        }
+                        self.admin.emit(JarvisStateChange::SessionsUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "deleted_session_id": sess.id,
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            other => Ok(ToolResult::error(
+                &call.id,
+                &call.name,
+                format!("Unknown action '{other}'."),
+            )),
+        }
+    }
+}
+
+// ============================================================================
+// 2. space_issues — manage issues within the bot's space
+// ============================================================================
+
+struct SpaceIssuesTool {
+    admin: Arc<JarvisAdminContext>,
+}
+
+#[async_trait]
+impl Tool for SpaceIssuesTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "space_issues".to_string(),
+            description: "Manage issues on THIS space's Kanban board: list, get, create, update, move status (todo, in_progress, done), or delete.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get", "create", "update", "move", "delete"]
+                    },
+                    "issue_id": {
+                        "type": "string",
+                        "description": "Target issue ID in this space (required for get, update, move, delete)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Issue title (required for create, optional for update)."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Issue description / execution plan (optional for create and update)."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["todo", "in_progress", "done"],
+                        "description": "Issue status (filter for list, initial status for create, new status for update/move)."
+                    }
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let Some(bot) = resolve_space_bot(&self.admin.store, &ctx.session_id) else {
+            return Ok(ToolResult::error(
+                &call.id,
+                &call.name,
+                "Only a space's manager bot can call `space_issues`.",
+            ));
+        };
+        let space_id = bot.space_id.clone();
+
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list");
+
+        match action {
+            "list" => {
+                let status_filter = match call.arguments.get("status").and_then(|v| v.as_str()) {
+                    Some(raw) => match parse_issue_status(raw) {
+                        Some(st) => Some(st),
+                        None => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Invalid status: must be 'todo', 'in_progress', or 'done'.",
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+                let issues: Vec<_> = self
+                    .admin
+                    .store
+                    .list_issues_in_space(&space_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|i| status_filter.map(|st| i.status == st).unwrap_or(true))
+                    .map(|i| {
+                        json!({
+                            "id": i.id,
+                            "title": i.title,
+                            "description": i.description,
+                            "status": i.status.as_str(),
+                            "created_at": i.created_at.to_rfc3339(),
+                            "updated_at": i.updated_at.to_rfc3339(),
+                        })
+                    })
+                    .collect();
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&json!({
+                        "space_id": space_id,
+                        "issues": issues
+                    }))
+                    .unwrap_or_default(),
+                ))
+            }
+            "get" => {
+                let iid = call
+                    .arguments
+                    .get("issue_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if iid.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'issue_id' parameter.",
+                    ));
+                }
+                let Some(issue) = self.admin.store.get_issue(iid).ok().flatten() else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Issue '{iid}' not found."),
+                    ));
+                };
+                if issue.space_id != space_id {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Issue '{iid}' does not belong to this space."),
+                    ));
+                }
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&json!({
+                        "issue": {
+                            "id": issue.id,
+                            "space_id": issue.space_id,
+                            "title": issue.title,
+                            "description": issue.description,
+                            "status": issue.status.as_str(),
+                            "image_paths": issue.image_paths,
+                            "created_at": issue.created_at.to_rfc3339(),
+                            "updated_at": issue.updated_at.to_rfc3339(),
+                        }
+                    }))
+                    .unwrap_or_default(),
+                ))
+            }
+            "create" => {
+                let title = call
+                    .arguments
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if title.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'title' parameter.",
+                    ));
+                }
+                let description = call
+                    .arguments
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let status = match call.arguments.get("status").and_then(|v| v.as_str()) {
+                    Some(raw) => match parse_issue_status(raw) {
+                        Some(st) => st,
+                        None => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Invalid status: must be 'todo', 'in_progress', or 'done'.",
+                            ));
+                        }
+                    },
+                    None => IssueStatus::Todo,
+                };
+                match self.admin.store.create_issue(
+                    space_id,
+                    title,
+                    description,
+                    status,
+                    Some(bot.id.clone()),
+                ) {
+                    Ok(issue) => {
+                        self.admin.emit(JarvisStateChange::IssuesUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "issue": {
+                                    "id": issue.id,
+                                    "title": issue.title,
+                                    "description": issue.description,
+                                    "status": issue.status.as_str(),
+                                }
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    Err(e) => Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Failed to create issue: {e}"),
+                    )),
+                }
+            }
+            "update" | "move" | "delete" => {
+                let iid = call
+                    .arguments
+                    .get("issue_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if iid.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'issue_id' parameter.",
+                    ));
+                }
+                let Some(mut issue) = self.admin.store.get_issue(iid).ok().flatten() else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Issue '{iid}' not found."),
+                    ));
+                };
+                if issue.space_id != space_id {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Issue '{iid}' does not belong to this space."),
+                    ));
+                }
+
+                match action {
+                    "delete" => {
+                        if let Err(e) = self.admin.store.delete_issue(&issue.id) {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to delete issue: {e}"),
+                            ));
+                        }
+                        self.admin.emit(JarvisStateChange::IssuesUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "deleted_issue_id": issue.id,
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    "move" => {
+                        let Some(raw_st) = call.arguments.get("status").and_then(|v| v.as_str())
+                        else {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Missing required 'status' parameter for move.",
+                            ));
+                        };
+                        let Some(st) = parse_issue_status(raw_st) else {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Invalid status: must be 'todo', 'in_progress', or 'done'.",
+                            ));
+                        };
+                        if let Err(e) = self.admin.store.move_issue(&issue.id, st) {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to move issue: {e}"),
+                            ));
+                        }
+                        self.admin.emit(JarvisStateChange::IssuesUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "issue_id": issue.id,
+                                "status": st.as_str(),
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    "update" => {
+                        if let Some(t) = call
+                            .arguments
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            issue.title = t.to_string();
+                        }
+                        if let Some(d) = call.arguments.get("description").and_then(|v| v.as_str()) {
+                            issue.description = d.to_string();
+                        }
+                        if let Some(raw_st) = call.arguments.get("status").and_then(|v| v.as_str())
+                        {
+                            let Some(st) = parse_issue_status(raw_st) else {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    "Invalid status: must be 'todo', 'in_progress', or 'done'.",
+                                ));
+                            };
+                            issue.status = st;
+                        }
+                        if let Err(e) = self.admin.store.update_issue(&issue) {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to update issue: {e}"),
+                            ));
+                        }
+                        self.admin.emit(JarvisStateChange::IssuesUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "issue": {
+                                    "id": issue.id,
+                                    "title": issue.title,
+                                    "description": issue.description,
+                                    "status": issue.status.as_str(),
+                                }
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            other => Ok(ToolResult::error(
+                &call.id,
+                &call.name,
+                format!("Unknown action '{other}'."),
+            )),
+        }
+    }
+}
+
+// ============================================================================
+// Extension registration
+// ============================================================================
+
+pub struct SpaceBotExtension {
+    admin: Arc<JarvisAdminContext>,
+}
+
+impl SpaceBotExtension {
+    pub fn new(admin: Arc<JarvisAdminContext>) -> Self {
+        Self { admin }
+    }
+}
+
+impl Extension for SpaceBotExtension {
+    fn id(&self) -> &str {
+        "jarvis.extension.space_bot"
+    }
+
+    fn name(&self) -> &str {
+        "Space Manager Bot Tools & Isolation"
+    }
+
+    fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
+        ctx.register_hook(Arc::new(SpaceBotGateHook {
+            store: self.admin.store.clone(),
+        }));
+        ctx.register_tool(Arc::new(SpaceSessionsTool {
+            admin: self.admin.clone(),
+        }));
+        ctx.register_tool(Arc::new(SpaceIssuesTool {
+            admin: self.admin.clone(),
+        }));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jarvis_core::{
+        ExtensionHost, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
+    };
+    use jarvis_extensions::BUILTIN_JARVIS_SESSION_ID;
+    use jarvis_providers::{
+        AnthropicConfig, AnthropicProvider, OpenAiConfig, OpenAiCompatibleProvider, VertexConfig,
+        VertexProvider,
+    };
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis_space_bot_test_{name}_{}",
+            jarvis_core::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_test_env(
+        name: &str,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        Arc<SessionStore>,
+        Arc<ExtensionHost>,
+        broadcast::Receiver<JarvisStateChange>,
+    ) {
+        let data_dir = temp_dir(&format!("{name}_data"));
+        let project_dir = temp_dir(&format!("{name}_proj"));
+        let store = SessionStore::open(&data_dir).unwrap();
+        let (tx, rx) = broadcast::channel(64);
+        let vertex = Arc::new(VertexProvider::new(VertexConfig {
+            models: vec!["gemini-2.5-pro".to_string()],
+            ..VertexConfig::default()
+        }));
+        let openai = Arc::new(OpenAiCompatibleProvider::new(OpenAiConfig::default()));
+        let anthropic = Arc::new(AnthropicProvider::new(AnthropicConfig::default()));
+        let admin = JarvisAdminContext::new(
+            store.clone(),
+            data_dir.clone(),
+            vertex,
+            openai,
+            anthropic,
+            tx,
+        );
+        let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        host.register_extension(Arc::new(SpaceBotExtension::new(admin)))
+            .unwrap();
+        (data_dir, project_dir, store, host, rx)
+    }
+
+    fn tool_ctx(session_id: &str, working_dir: PathBuf) -> ToolContext {
+        let (events, _) = broadcast::channel(16);
+        ToolContext {
+            session_id: session_id.to_string(),
+            working_dir,
+            cancel: CancellationToken::new(),
+            question_broker: QuestionBroker::new(),
+            events,
+            subagent_executor: None,
+        }
+    }
+
+    fn mk_call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+            provider_meta: Default::default(),
+        }
+    }
+
+    fn result_text(res: &ToolResult) -> String {
+        res.content
+            .iter()
+            .filter_map(|b| match b {
+                jarvis_core::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn gate_hook_enforces_readonly_project_and_space_isolation() {
+        let (data_dir, project_dir, store, host, _rx) = make_test_env("gate");
+        let space_a = store.create_space("Alpha").unwrap();
+        let space_b = store.create_space("Beta").unwrap();
+        let bot_a = store
+            .ensure_space_bot(
+                &space_a.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let bot_b = store
+            .ensure_space_bot(
+                &space_b.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+
+        let hook = host.hooks().into_iter().next().unwrap();
+
+        // 1. Model request tool visibility
+        let all_tools = vec![
+            ToolDefinition { name: "read".into(), description: "".into(), input_schema: json!({}) },
+            ToolDefinition { name: "write".into(), description: "".into(), input_schema: json!({}) },
+            ToolDefinition { name: "subagent".into(), description: "".into(), input_schema: json!({}) },
+            ToolDefinition { name: "space_sessions".into(), description: "".into(), input_schema: json!({}) },
+            ToolDefinition { name: "space_issues".into(), description: "".into(), input_schema: json!({}) },
+        ];
+
+        let mut req_regular = ModelRequest {
+            model: "m".into(),
+            system_prompt: None,
+            messages: vec![],
+            tools: all_tools.clone(),
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            provider_options: Default::default(),
+        };
+        hook.before_model_request("regular-session", &mut req_regular).await.unwrap();
+        assert!(req_regular.tools.iter().all(|t| !is_space_tool_name(&t.name)));
+        assert!(req_regular.tools.iter().any(|t| t.name == "subagent"));
+
+        let mut req_root = ModelRequest {
+            model: "m".into(),
+            system_prompt: None,
+            messages: vec![],
+            tools: all_tools.clone(),
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            provider_options: Default::default(),
+        };
+        hook.before_model_request(BUILTIN_JARVIS_SESSION_ID, &mut req_root).await.unwrap();
+        assert!(req_root.tools.iter().all(|t| !is_space_tool_name(&t.name)));
+
+        let mut req_bot = ModelRequest {
+            model: "m".into(),
+            system_prompt: None,
+            messages: vec![],
+            tools: all_tools,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            provider_options: Default::default(),
+        };
+        hook.before_model_request(&bot_a.session_id, &mut req_bot).await.unwrap();
+        assert!(req_bot.tools.iter().any(|t| t.name == "space_sessions"));
+        assert!(req_bot.tools.iter().any(|t| t.name == "space_issues"));
+        assert!(req_bot.tools.iter().all(|t| t.name != "subagent"));
+
+        // 2. Write to project file is BLOCKED for space bot
+        let mut write_proj = mk_call("1", "write", json!({ "path": "src/main.rs", "content": "hi" }));
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut write_proj).await.unwrap(),
+            HookAction::Block(_)
+        ));
+
+        // 3. Write to bot's own memory.md is ALLOWED
+        let mut write_bot_mem = mk_call(
+            "2",
+            "write",
+            json!({
+                "path": bot_a.bot_dir.join("memory.md").display().to_string(),
+                "content": "remember this"
+            }),
+        );
+        assert_eq!(
+            hook.before_tool_call(&bot_a.session_id, &mut write_bot_mem).await.unwrap(),
+            HookAction::Continue
+        );
+
+        // 4. Write to bot's own space memory is ALLOWED
+        let own_mem = store.space_memory_dir(&space_a.id).join("notes.md");
+        let mut write_space_mem = mk_call(
+            "3",
+            "write",
+            json!({ "path": own_mem.display().to_string(), "content": "notes" }),
+        );
+        assert_eq!(
+            hook.before_tool_call(&bot_a.session_id, &mut write_space_mem).await.unwrap(),
+            HookAction::Continue
+        );
+
+        // 5. Write or read on Space B's memory or Bot B's memory is BLOCKED
+        let other_space_mem = store.space_memory_dir(&space_b.id).join("index.md");
+        let mut write_other_space = mk_call(
+            "4",
+            "write",
+            json!({ "path": other_space_mem.display().to_string(), "content": "x" }),
+        );
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut write_other_space).await.unwrap(),
+            HookAction::Block(_)
+        ));
+        let mut read_other_bot = mk_call(
+            "5",
+            "read",
+            json!({ "path": bot_b.bot_dir.join("memory.md").display().to_string() }),
+        );
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut read_other_bot).await.unwrap(),
+            HookAction::Block(_)
+        ));
+
+        // 6. Bash: read-only allowed, mutating blocked
+        let mut bash_ro = mk_call("6", "bash", json!({ "command": "git status && ls -la" }));
+        assert_eq!(
+            hook.before_tool_call(&bot_a.session_id, &mut bash_ro).await.unwrap(),
+            HookAction::Continue
+        );
+        let mut bash_mut = mk_call("7", "bash", json!({ "command": "echo hacked > README.md" }));
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut bash_mut).await.unwrap(),
+            HookAction::Block(_)
+        ));
+        let mut bash_cargo_test = mk_call("8", "bash", json!({ "command": "cargo test" }));
+        assert!(matches!(
+            hook.before_tool_call(&bot_a.session_id, &mut bash_cargo_test).await.unwrap(),
+            HookAction::Block(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[tokio::test]
+    async fn space_tools_manage_own_space_and_isolate_other_spaces() {
+        let (data_dir, project_dir, store, host, mut rx) = make_test_env("tools");
+        let space_a = store.create_space("Alpha").unwrap();
+        let space_b = store.create_space("Beta").unwrap();
+        let bot_a = store
+            .ensure_space_bot(
+                &space_a.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let _bot_b = store
+            .ensure_space_bot(
+                &space_b.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+
+        // Pre-create a session & issue in Space B
+        let sess_b = store
+            .create_session_in_space(
+                &space_b.id,
+                None,
+                Some("Secret B Session".to_string()),
+                "vertex",
+                "gemini-2.5-pro",
+                project_dir.clone(),
+            )
+            .unwrap();
+        let issue_b = store
+            .create_issue(&space_b.id, "Secret B Issue", "desc", IssueStatus::Todo, None)
+            .unwrap();
+
+        let ctx_a = tool_ctx(&bot_a.session_id, project_dir.clone());
+        let sessions_tool = host.tools.get("space_sessions").unwrap();
+        let issues_tool = host.tools.get("space_issues").unwrap();
+
+        // Bot A creates a session in Space A with a delegated prompt
+        let res = sessions_tool
+            .execute(
+                &mk_call(
+                    "1",
+                    "space_sessions",
+                    json!({
+                        "action": "create",
+                        "title": "Implement feature X",
+                        "prompt": "Please implement feature X"
+                    }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        let body = result_text(&res);
+        assert!(!res.is_error, "{body}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["delegated"], true);
+        let sess_a_id = parsed["session"]["id"].as_str().unwrap().to_string();
+
+        // Verify SendSessionMessage state change was emitted
+        let mut saw_send = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let JarvisStateChange::SendSessionMessage {
+                space_id,
+                session_id,
+                prompt,
+            } = ev
+            {
+                if space_id == space_a.id
+                    && session_id == sess_a_id
+                    && prompt == "Please implement feature X"
+                {
+                    saw_send = true;
+                }
+            }
+        }
+        assert!(saw_send, "expected SendSessionMessage event");
+
+        // Bot A listing sessions only sees Space A's session, never Space B's
+        let res = sessions_tool
+            .execute(
+                &mk_call("2", "space_sessions", json!({ "action": "list" })),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        let list_body = result_text(&res);
+        assert!(list_body.contains(&sess_a_id));
+        assert!(!list_body.contains(&sess_b.id));
+
+        // Bot A attempting to access Space B's session is rejected
+        let res = sessions_tool
+            .execute(
+                &mk_call(
+                    "3",
+                    "space_sessions",
+                    json!({ "action": "get", "session_id": sess_b.id }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+
+        // Bot A creates & moves an issue in Space A
+        let res = issues_tool
+            .execute(
+                &mk_call(
+                    "4",
+                    "space_issues",
+                    json!({
+                        "action": "create",
+                        "title": "Plan feature X",
+                        "description": "Step 1, Step 2"
+                    }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        let issue_body = result_text(&res);
+        assert!(!res.is_error, "{issue_body}");
+        let parsed: serde_json::Value = serde_json::from_str(&issue_body).unwrap();
+        let issue_a_id = parsed["issue"]["id"].as_str().unwrap().to_string();
+
+        let res = issues_tool
+            .execute(
+                &mk_call(
+                    "5",
+                    "space_issues",
+                    json!({
+                        "action": "move",
+                        "issue_id": issue_a_id,
+                        "status": "in_progress"
+                    }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error);
+
+        // Bot A cannot view or modify Space B's issue
+        let res = issues_tool
+            .execute(
+                &mk_call(
+                    "6",
+                    "space_issues",
+                    json!({
+                        "action": "move",
+                        "issue_id": issue_b.id,
+                        "status": "done"
+                    }),
+                ),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+}

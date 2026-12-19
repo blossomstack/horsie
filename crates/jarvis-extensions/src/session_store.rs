@@ -18,6 +18,18 @@ pub const BUILTIN_JARVIS_BOT_ID: &str = "jarvis-root-bot";
 pub const BUILTIN_JARVIS_SESSION_ID: &str = "bot-jarvis-root-bot";
 pub const SPACE_MEMORY_INDEX_FILENAME: &str = "index.md";
 
+pub fn space_bot_id(space_id: &str) -> String {
+    format!("space-bot-{space_id}")
+}
+
+pub fn space_bot_session_id(space_id: &str) -> String {
+    format!("bot-space-bot-{space_id}")
+}
+
+pub fn is_space_bot(bot: &BotMeta) -> bool {
+    bot.space_id != ROOT_SPACE_ID
+}
+
 /// Stores spaces, projects, and session index/metadata in SQLite,
 /// and session history in per-session `.jsonl` files.
 pub struct SessionStore {
@@ -229,6 +241,14 @@ impl SessionStore {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".jarvis")
+    }
+
+    pub fn bots_dir(&self) -> &Path {
+        &self.bots_dir
+    }
+
+    pub fn spaces_dir(&self) -> &Path {
+        &self.spaces_dir
     }
 
     // ---- Spaces ----
@@ -1714,6 +1734,11 @@ impl SessionStore {
         let id = new_id();
         let session_id = format!("bot-{id}");
         let space_id = space_id.into();
+        if space_id != ROOT_SPACE_ID && !self.list_bots_in_space(&space_id)?.is_empty() {
+            return Err(AgentError::Storage(
+                "Each space can only have one bot (the space manager bot).".to_string(),
+            ));
+        }
         let name = {
             let trimmed = name.into().trim().to_string();
             if trimmed.is_empty() {
@@ -2056,6 +2081,197 @@ impl SessionStore {
          Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n"
     }
 
+    pub fn get_space_bot(&self, space_id: &str) -> Result<Option<BotMeta>> {
+        if space_id == ROOT_SPACE_ID {
+            return Ok(None);
+        }
+        Ok(self.list_bots_in_space(space_id)?.into_iter().next())
+    }
+
+    /// Ensure the single Space Manager Bot exists for `space_id`.
+    /// Idempotent: returns the existing bot if one already exists in this space.
+    pub fn ensure_space_bot(
+        &self,
+        space_id: &str,
+        default_provider_id: impl Into<String>,
+        default_model_id: impl Into<String>,
+        default_thinking_level: ThinkingLevel,
+        default_working_dir: PathBuf,
+    ) -> Result<BotMeta> {
+        if space_id == ROOT_SPACE_ID {
+            return Err(AgentError::Storage(
+                "Cannot create a space manager bot in the hidden root space".to_string(),
+            ));
+        }
+        let space = self.get_space(space_id)?.ok_or_else(|| {
+            AgentError::Storage(format!("Space '{space_id}' not found"))
+        })?;
+
+        if let Some(existing) = self.get_space_bot(space_id)? {
+            std::fs::create_dir_all(&existing.bot_dir)?;
+            let agent_md_path = existing.bot_dir.join("agent.md");
+            if !agent_md_path.exists() {
+                std::fs::write(&agent_md_path, Self::default_space_bot_agent_md(&space.name))?;
+            }
+            let memory_md_path = existing.bot_dir.join("memory.md");
+            if !memory_md_path.exists() {
+                std::fs::write(
+                    &memory_md_path,
+                    format!(
+                        "# {} Memory\n\nPersistent notes, ongoing plans, delegated task tracking, and compacted summaries.\n",
+                        existing.name
+                    ),
+                )?;
+            }
+            return Ok(existing);
+        }
+
+        let id = space_bot_id(space_id);
+        let session_id = space_bot_session_id(space_id);
+        let space_name = space.name.trim();
+        let name = if space_name.is_empty() {
+            "Space Manager".to_string()
+        } else {
+            format!("{space_name} Manager")
+        };
+        let icon = "🧭".to_string();
+        let provider_id = space
+            .default_provider_id
+            .clone()
+            .unwrap_or_else(|| default_provider_id.into());
+        let model_id = space
+            .default_model_id
+            .clone()
+            .unwrap_or_else(|| default_model_id.into());
+        let thinking_level = space
+            .default_thinking_level
+            .unwrap_or(default_thinking_level);
+        let working_dir = space
+            .default_project_id
+            .as_deref()
+            .and_then(|pid| {
+                self.list_projects()
+                    .ok()
+                    .and_then(|ps| ps.into_iter().find(|p| p.id == pid))
+                    .map(|p| p.path)
+            })
+            .unwrap_or(default_working_dir);
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let bot_dir = self.bots_dir.join(&id);
+        std::fs::create_dir_all(&bot_dir)?;
+        let jsonl_path = bot_dir.join("history.jsonl");
+
+        let agent_md_path = bot_dir.join("agent.md");
+        if !agent_md_path.exists() {
+            std::fs::write(&agent_md_path, Self::default_space_bot_agent_md(&space.name))?;
+        }
+        let memory_md_path = bot_dir.join("memory.md");
+        if !memory_md_path.exists() {
+            std::fs::write(
+                &memory_md_path,
+                format!(
+                    "# {name} Memory\n\nPersistent notes, ongoing plans, delegated task tracking, and compacted summaries.\n"
+                ),
+            )?;
+        }
+        if !jsonl_path.exists() {
+            self.append_entry(
+                &jsonl_path,
+                &SessionEntry::SessionCreated {
+                    id: session_id.clone(),
+                    title: name.clone(),
+                    provider_id: provider_id.clone(),
+                    model_id: model_id.clone(),
+                    working_dir: working_dir.clone(),
+                    created_at: now,
+                },
+            )?;
+        }
+
+        let auto_compact_threshold = 40usize;
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, is_bot)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 1)",
+                params![
+                    session_id,
+                    space_id,
+                    space.default_project_id,
+                    name,
+                    now_str,
+                    now_str,
+                    provider_id,
+                    model_id,
+                    working_dir.to_string_lossy().as_ref(),
+                    jsonl_path.to_string_lossy().as_ref(),
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create space bot session: {e}")))?;
+
+            conn.execute(
+                "INSERT INTO bots (id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13)",
+                params![
+                    id,
+                    space_id,
+                    session_id,
+                    name,
+                    icon,
+                    provider_id,
+                    model_id,
+                    Self::thinking_to_str(thinking_level),
+                    working_dir.to_string_lossy().as_ref(),
+                    bot_dir.to_string_lossy().as_ref(),
+                    auto_compact_threshold as i64,
+                    now_str,
+                    now_str,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create space bot: {e}")))?;
+        }
+
+        Ok(BotMeta {
+            id,
+            space_id: space_id.to_string(),
+            session_id,
+            name,
+            icon,
+            provider_id,
+            model_id,
+            thinking_level,
+            working_dir,
+            bot_dir,
+            auto_compact_threshold,
+            paused: false,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    fn default_space_bot_agent_md(space_name: &str) -> String {
+        let label = if space_name.trim().is_empty() {
+            "this space"
+        } else {
+            space_name.trim()
+        };
+        format!(
+            "# {label} Manager\n\n\
+             You are the dedicated Space Manager Bot for \"{label}\".\n\
+             You are the user's primary collaborator for planning, organizing, and coordinating work in this space.\n\n\
+             ## Responsibilities\n\
+             - Discuss goals, architecture, and execution plans with the user.\n\
+             - Manage this space's issues using `space_issues` (create, triage, update, move status, delete).\n\
+             - Manage and delegate implementation tasks to coding sessions in this space using `space_sessions` (create sessions, send prompts/tasks, inspect session history/progress, archive).\n\
+             - Maintain shared space knowledge in the space memory directory and keep your own working notes/plan state in your personal `memory.md`.\n\n\
+             ## Strict Boundaries\n\
+             - **Read-only project access**: You can inspect project files (`read` and read-only shell commands like `ls`, `rg`, `find`, `git status`, `git log`, `git diff`) to understand the codebase and review work, but you MUST NOT edit project files or execute code changes yourself. Always delegate implementation tasks to coding sessions via `space_sessions`.\n\
+             - **Space isolation**: You only have access to this space's sessions, issues, space memory, and your own bot memory. You cannot access other spaces.\n"
+        )
+    }
+
     pub fn delete_bot(&self, bot_id: &str) -> Result<()> {
         if bot_id == BUILTIN_JARVIS_BOT_ID {
             return Err(AgentError::Storage(
@@ -2063,6 +2279,13 @@ impl SessionStore {
             ));
         }
         let bot = self.get_bot(bot_id)?;
+        if let Some(ref b) = bot {
+            if b.space_id != ROOT_SPACE_ID {
+                return Err(AgentError::Storage(
+                    "Cannot delete a space's manager bot; delete the space instead.".to_string(),
+                ));
+            }
+        }
         {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             if let Some(ref b) = bot {
@@ -2251,6 +2474,25 @@ impl SessionStore {
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
         })
+    }
+
+    pub fn get_issue(&self, issue_id: &str) -> Result<Option<IssueMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
+                 FROM issues
+                 WHERE id = ?1",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![issue_id], Self::row_to_issue_meta)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if let Some(row) = rows.next() {
+            Ok(Some(row.map_err(|e| AgentError::Storage(e.to_string()))?))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn list_issues_in_space(&self, space_id: &str) -> Result<Vec<IssueMeta>> {

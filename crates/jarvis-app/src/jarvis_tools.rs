@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
-/// Live UI notification emitted whenever a Jarvis management tool mutates state.
+/// Live UI notification emitted whenever a Jarvis or Space Bot management tool mutates state.
 #[derive(Debug, Clone)]
 pub enum JarvisStateChange {
     SettingsUpdated,
@@ -26,6 +26,12 @@ pub enum JarvisStateChange {
     OpenBot { space_id: String, bot_id: String },
     SessionsUpdated,
     OpenSession { space_id: String, session_id: String },
+    SendSessionMessage {
+        space_id: String,
+        session_id: String,
+        prompt: String,
+    },
+    IssuesUpdated,
 }
 
 /// Shared backend handles used by all `jarvis_*` management tools.
@@ -59,7 +65,7 @@ impl JarvisAdminContext {
         })
     }
 
-    fn emit(&self, change: JarvisStateChange) {
+    pub(crate) fn emit(&self, change: JarvisStateChange) {
         let _ = self.changes_tx.send(change);
     }
 
@@ -86,7 +92,7 @@ impl JarvisAdminContext {
         Ok(s)
     }
 
-    fn default_provider_model(&self) -> (String, String) {
+    pub(crate) fn default_provider_model(&self) -> (String, String) {
         let v = self.vertex_provider.current_config();
         if let Some(m) = v.models.first() {
             return ("vertex".to_string(), m.clone());
@@ -517,7 +523,23 @@ impl Tool for JarvisSpacesTool {
                 }
                 match self.admin.store.create_space(name) {
                     Ok(space) => {
+                        let settings = self.admin.load_settings();
+                        let (def_prov, def_model) = self.admin.default_provider_model();
+                        let working_dir =
+                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                        let space_bot = self
+                            .admin
+                            .store
+                            .ensure_space_bot(
+                                &space.id,
+                                def_prov,
+                                def_model,
+                                settings.thinking_level,
+                                working_dir,
+                            )
+                            .ok();
                         self.admin.emit(JarvisStateChange::SpacesUpdated);
+                        self.admin.emit(JarvisStateChange::BotsUpdated);
                         let memory_dir = self.admin.store.space_memory_dir(&space.id);
                         let memory_index_path = self.admin.store.space_memory_index_path(&space.id);
                         Ok(ToolResult::text(
@@ -531,6 +553,7 @@ impl Tool for JarvisSpacesTool {
                                     "memory_dir": memory_dir.to_string_lossy(),
                                     "memory_index_path": memory_index_path.to_string_lossy(),
                                     "created_at": space.created_at.to_rfc3339(),
+                                    "space_bot_id": space_bot.as_ref().map(|b| b.id.clone()),
                                 }
                             }))
                             .unwrap_or_default(),
@@ -2272,7 +2295,10 @@ mod tests {
                 .contains(&"gpt-4.1".to_string())
         );
 
-        // Create a bot in the new space
+        // New space automatically has its one-and-only Space Manager Bot;
+        // creating a second bot is rejected, while updating the existing space bot succeeds.
+        assert_eq!(admin.store.list_bots_in_space(&space_id).unwrap().len(), 1);
+        let space_bot = admin.store.get_space_bot(&space_id).unwrap().unwrap();
         let bots_tool = host.tools.get("jarvis_bots").unwrap();
         let res = bots_tool
             .execute(
@@ -2282,7 +2308,26 @@ mod tests {
                     arguments: json!({
                         "action": "create",
                         "space_id": space_id,
-                        "name": "Reviewer",
+                        "name": "Extra Bot",
+                        "icon": "🔍"
+                    }),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error, "expected second bot creation to fail");
+
+        let res = bots_tool
+            .execute(
+                &ToolCall {
+                    id: "3b".into(),
+                    name: "jarvis_bots".into(),
+                    arguments: json!({
+                        "action": "update",
+                        "bot_id": space_bot.id,
+                        "name": "R&D Manager",
                         "icon": "🔍"
                     }),
                     provider_meta: Default::default(),
@@ -2292,7 +2337,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!res.is_error, "{}", res.text_summary());
-        assert_eq!(admin.store.list_bots_in_space(&space_id).unwrap().len(), 1);
+        assert_eq!(
+            admin.store.get_space_bot(&space_id).unwrap().unwrap().name,
+            "R&D Manager"
+        );
 
         // Create a session in the new space
         let sessions_tool = host.tools.get("jarvis_sessions").unwrap();

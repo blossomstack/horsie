@@ -10,5 +10,6 @@ pub use project_context::{ProjectContextExtension, load_agent_markdown};
 pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
 pub use session_store::{
     BUILTIN_JARVIS_BOT_ID, BUILTIN_JARVIS_SESSION_ID, DEFAULT_SPACE_ID, ROOT_SPACE_ID,
-    SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension,
+    SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension, is_space_bot, space_bot_id,
+    space_bot_session_id,
 };

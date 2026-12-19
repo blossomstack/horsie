@@ -570,14 +570,30 @@ fn test_bots_folder_compaction_and_issues_kanban() {
     assert_eq!(listed[0].status, IssueStatus::InProgress);
     assert_eq!(listed[0].assigned_bot_id.as_deref(), Some(bot.id.as_str()));
 
-    // Deleting bot unassigns it from issues and removes local bot_dir
-    store.delete_bot(&bot.id).unwrap();
-    assert!(!bot.bot_dir.exists());
-    let listed = store.list_issues_in_space(&space.id).unwrap();
-    assert!(listed[0].assigned_bot_id.is_none());
+    // Attempting to create a second bot in the same space fails (one and only one bot per space)
+    assert!(
+        store
+            .create_bot(
+                space.id.clone(),
+                "Second Bot",
+                "🤖",
+                "Should fail",
+                "demo",
+                "jarvis-demo-v1",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .is_err()
+    );
+
+    // Space manager bot cannot be deleted directly; deleting the space removes it cleanly
+    assert!(store.delete_bot(&bot.id).is_err());
 
     store.delete_issue(&issue.id).unwrap();
     assert!(store.list_issues_in_space(&space.id).unwrap().is_empty());
+
+    store.delete_space(&space.id).unwrap();
+    assert!(!bot.bot_dir.exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
