@@ -2896,6 +2896,56 @@ impl SessionStore {
         }))
     }
 
+    /// Updates an existing unread (`acked_at IS NULL`) inbox message in place, refreshing its
+    /// `severity`, `title`, `body`, `metadata_json`, and `created_at` while resetting
+    /// `notified_at = NULL` so the coalesced update can be delivered.
+    ///
+    /// Returns `Ok(None)` if the message does not exist, belongs to another bot, or has already
+    /// been acknowledged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_unread_bot_inbox_message(
+        &self,
+        bot_id: &str,
+        message_id: &str,
+        severity: InboxSeverity,
+        title: &str,
+        body: &str,
+        metadata_json: &str,
+    ) -> Result<Option<InboxMessage>> {
+        let now = Utc::now();
+        let now_str = format_utc_sortable(now);
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let changed = conn
+            .execute(
+                "UPDATE bot_inbox_messages
+                 SET severity = ?1, title = ?2, body = ?3, metadata_json = ?4, created_at = ?5, notified_at = NULL
+                 WHERE id = ?6 AND bot_id = ?7 AND acked_at IS NULL",
+                params![
+                    severity.as_str(),
+                    title,
+                    body,
+                    metadata_json,
+                    now_str,
+                    message_id,
+                    bot_id,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to update bot inbox message: {e}")))?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let msg = conn
+            .query_row(
+                "SELECT id, bot_id, source, event_type, severity, title, body, metadata_json, created_at, notified_at, acked_at
+                 FROM bot_inbox_messages
+                 WHERE id = ?1 AND bot_id = ?2",
+                params![message_id, bot_id],
+                Self::row_to_inbox_message,
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(Some(msg))
+    }
+
     pub fn list_bot_inbox_messages(
         &self,
         bot_id: &str,

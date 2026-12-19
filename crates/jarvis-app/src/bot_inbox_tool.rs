@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use jarvis_core::{
-    BotMeta, Extension, ExtensionContext, Hook, HookAction, InboxMessage, InboxSeverity,
-    ModelRequest, Result, SessionMeta, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
-    ToolRisk,
+    BotMeta, Extension, ExtensionContext, Hook, HookAction, InboxMessage, InboxSeverity, IssueMeta,
+    IssueStatus, ModelRequest, Result, SessionMeta, Tool, ToolCall, ToolContext, ToolDefinition,
+    ToolResult, ToolRisk,
 };
 use jarvis_extensions::{ROOT_SPACE_ID, SessionStore};
 use serde_json::{Value, json};
@@ -11,6 +11,11 @@ use std::sync::Arc;
 
 pub const BOT_INBOX_TOOL_NAME: &str = "bot_inbox";
 pub const APP_STARTED_EVENT_TYPE: &str = "app_started";
+pub const ISSUE_CREATED_EVENT_TYPE: &str = "issue_created";
+pub const ISSUE_UPDATED_EVENT_TYPE: &str = "issue_updated";
+pub const ISSUE_MOVED_EVENT_TYPE: &str = "issue_moved";
+pub const ISSUE_REORDERED_EVENT_TYPE: &str = "issue_reordered";
+pub const ISSUE_DELETED_EVENT_TYPE: &str = "issue_deleted";
 
 /// Controls whether wake-up evaluation checks for an immediate threshold breach or a periodic digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +229,277 @@ pub fn enqueue_space_session_event(
         )
         .ok()
         .flatten()
+}
+
+/// Enqueues a user-initiated issue lifecycle event into that space's Space Manager bot inbox.
+///
+/// Skips root-space issues and returns `None` if the space has no manager bot or the bot is paused.
+pub fn enqueue_space_issue_event(
+    store: &SessionStore,
+    issue: &IssueMeta,
+    event_type: &str,
+    severity: InboxSeverity,
+    title: &str,
+    body: &str,
+    extra_metadata: Value,
+) -> Option<InboxMessage> {
+    if issue.space_id == ROOT_SPACE_ID {
+        return None;
+    }
+    let bot = store.get_space_bot(&issue.space_id).ok().flatten()?;
+    if bot.paused {
+        return None;
+    }
+
+    let mut meta = match extra_metadata {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    meta.insert("issue_id".to_string(), json!(issue.id));
+    meta.insert("issue_number".to_string(), json!(issue.number));
+    meta.insert("space_id".to_string(), json!(issue.space_id));
+    meta.insert("title".to_string(), json!(issue.title));
+    let metadata_json = Value::Object(meta).to_string();
+
+    store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "issue_event",
+            event_type,
+            severity,
+            title,
+            body,
+            &metadata_json,
+        )
+        .ok()
+        .flatten()
+}
+
+/// Emits an `issue_created` inbox event when the user creates an issue in the UI.
+pub fn enqueue_issue_created(store: &SessionStore, issue: &IssueMeta) -> Option<InboxMessage> {
+    let title = format!("Issue #{} created: {}", issue.number, issue.title);
+    let body = format!(
+        "User created issue #{} \"{}\" in {} (position {}, id: {}).",
+        issue.number,
+        issue.title,
+        issue.status.label(),
+        issue.position,
+        issue.id,
+    );
+    enqueue_space_issue_event(
+        store,
+        issue,
+        ISSUE_CREATED_EVENT_TYPE,
+        InboxSeverity::Info,
+        &title,
+        &body,
+        json!({
+            "status": issue.status.as_str(),
+            "position": issue.position,
+        }),
+    )
+}
+
+/// Emits an `issue_updated` inbox event when the user edits an issue's title or description.
+///
+/// Returns `None` if `changed_fields` is empty.
+pub fn enqueue_issue_updated(
+    store: &SessionStore,
+    issue: &IssueMeta,
+    changed_fields: &[&str],
+) -> Option<InboxMessage> {
+    if changed_fields.is_empty() {
+        return None;
+    }
+    let fields_summary = changed_fields.join(", ");
+    let title = format!("Issue #{} updated: {}", issue.number, issue.title);
+    let body = format!(
+        "User updated issue #{} \"{}\" (changed: {}, status: {}, id: {}).",
+        issue.number,
+        issue.title,
+        fields_summary,
+        issue.status.label(),
+        issue.id,
+    );
+    enqueue_space_issue_event(
+        store,
+        issue,
+        ISSUE_UPDATED_EVENT_TYPE,
+        InboxSeverity::Info,
+        &title,
+        &body,
+        json!({
+            "status": issue.status.as_str(),
+            "changed_fields": changed_fields,
+        }),
+    )
+}
+
+/// Emits an `issue_moved` inbox event when the user moves an issue across columns.
+///
+/// Moving an issue into `in_progress` uses `InboxSeverity::Warning`; moves to other statuses
+/// use `InboxSeverity::Info`. Returns `None` if `from_status == issue.status`.
+pub fn enqueue_issue_moved(
+    store: &SessionStore,
+    issue: &IssueMeta,
+    from_status: IssueStatus,
+) -> Option<InboxMessage> {
+    if from_status == issue.status {
+        return None;
+    }
+    let severity = if issue.status == IssueStatus::InProgress {
+        InboxSeverity::Warning
+    } else {
+        InboxSeverity::Info
+    };
+    let title = format!(
+        "Issue #{} moved to {}: {}",
+        issue.number,
+        issue.status.label(),
+        issue.title,
+    );
+    let body = format!(
+        "User moved issue #{} \"{}\" from {} to {} (position {}, id: {}).",
+        issue.number,
+        issue.title,
+        from_status.label(),
+        issue.status.label(),
+        issue.position,
+        issue.id,
+    );
+    enqueue_space_issue_event(
+        store,
+        issue,
+        ISSUE_MOVED_EVENT_TYPE,
+        severity,
+        &title,
+        &body,
+        json!({
+            "from_status": from_status.as_str(),
+            "to_status": issue.status.as_str(),
+            "position": issue.position,
+        }),
+    )
+}
+
+/// Emits an `issue_reordered` inbox event when the user drags an issue to a new position within
+/// the same column.
+///
+/// Returns `None` if `from_position == issue.position`.
+/// Coalesces consecutive unread `issue_reordered` events for the same `issue_id` and column by
+/// updating the existing unread inbox row in place, preserving the original `from_position` and
+/// updating `to_position` to the latest position.
+pub fn enqueue_issue_reordered(
+    store: &SessionStore,
+    issue: &IssueMeta,
+    from_position: i64,
+) -> Option<InboxMessage> {
+    if from_position == issue.position || issue.space_id == ROOT_SPACE_ID {
+        return None;
+    }
+    let bot = store.get_space_bot(&issue.space_id).ok().flatten()?;
+    if bot.paused {
+        return None;
+    }
+
+    let status_str = issue.status.as_str();
+    let existing = store
+        .list_bot_inbox_messages(&bot.id, true, 100)
+        .ok()
+        .and_then(|msgs| {
+            msgs.into_iter().find(|m| {
+                if m.event_type != ISSUE_REORDERED_EVENT_TYPE {
+                    return false;
+                }
+                let Ok(meta) = serde_json::from_str::<Value>(&m.metadata_json) else {
+                    return false;
+                };
+                meta.get("issue_id").and_then(|v| v.as_str()) == Some(issue.id.as_str())
+                    && meta.get("status").and_then(|v| v.as_str()) == Some(status_str)
+            })
+        });
+
+    let effective_from = existing
+        .as_ref()
+        .and_then(|m| serde_json::from_str::<Value>(&m.metadata_json).ok())
+        .and_then(|meta| meta.get("from_position").and_then(|v| v.as_i64()))
+        .unwrap_or(from_position);
+    let to_position = issue.position;
+
+    let title = format!(
+        "Issue #{} reordered in {}: {}",
+        issue.number,
+        issue.status.label(),
+        issue.title,
+    );
+    let body = format!(
+        "User reordered issue #{} \"{}\" in {} from position {} to {} (id: {}).",
+        issue.number,
+        issue.title,
+        issue.status.label(),
+        effective_from,
+        to_position,
+        issue.id,
+    );
+    let metadata_json = json!({
+        "issue_id": issue.id,
+        "issue_number": issue.number,
+        "space_id": issue.space_id,
+        "title": issue.title,
+        "status": status_str,
+        "from_position": effective_from,
+        "to_position": to_position,
+    })
+    .to_string();
+
+    if let Some(prev) = existing {
+        if let Ok(Some(updated)) = store.update_unread_bot_inbox_message(
+            &bot.id,
+            &prev.id,
+            InboxSeverity::Info,
+            &title,
+            &body,
+            &metadata_json,
+        ) {
+            return Some(updated);
+        }
+    }
+
+    store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "issue_event",
+            ISSUE_REORDERED_EVENT_TYPE,
+            InboxSeverity::Info,
+            &title,
+            &body,
+            &metadata_json,
+        )
+        .ok()
+        .flatten()
+}
+
+/// Emits an `issue_deleted` inbox event when the user deletes an issue in the UI.
+pub fn enqueue_issue_deleted(store: &SessionStore, issue: &IssueMeta) -> Option<InboxMessage> {
+    let title = format!("Issue #{} deleted: {}", issue.number, issue.title);
+    let body = format!(
+        "User deleted issue #{} \"{}\" (was in {}, id: {}).",
+        issue.number,
+        issue.title,
+        issue.status.label(),
+        issue.id,
+    );
+    enqueue_space_issue_event(
+        store,
+        issue,
+        ISSUE_DELETED_EVENT_TYPE,
+        InboxSeverity::Info,
+        &title,
+        &body,
+        json!({
+            "status": issue.status.as_str(),
+        }),
+    )
 }
 
 /// Metadata included in the `app_started` bot inbox event emitted once on Jarvis startup.
@@ -1958,5 +2234,234 @@ mod tests {
             !digest.lines().any(|line| !line.is_empty() && line.trim().is_empty()),
             "blank lines should not contain trailing spaces"
         );
+    }
+
+    #[test]
+    fn user_issue_events_enqueue_expected_payloads_and_severities() {
+        let dir = temp_dir("user_issue_events");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("KanbanSpace").unwrap();
+        let mut bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        // 1. issue_created
+        let issue = store
+            .create_issue(&space.id, "Add dark mode", "", IssueStatus::Todo, None)
+            .unwrap();
+        let created_msg =
+            enqueue_issue_created(&store, &issue).expect("issue_created should be enqueued");
+        assert_eq!(created_msg.bot_id, bot.id);
+        assert_eq!(created_msg.source, "issue_event");
+        assert_eq!(created_msg.event_type, ISSUE_CREATED_EVENT_TYPE);
+        assert_eq!(created_msg.severity, InboxSeverity::Info);
+        assert!(created_msg.title.contains(&format!("#{}", issue.number)));
+        assert!(created_msg.title.contains("Add dark mode"));
+        let created_meta: Value = serde_json::from_str(&created_msg.metadata_json).unwrap();
+        assert_eq!(created_meta["issue_id"], issue.id);
+        assert_eq!(created_meta["issue_number"], issue.number);
+        assert_eq!(created_meta["title"], "Add dark mode");
+        assert_eq!(created_meta["status"], "todo");
+        assert_eq!(created_meta["position"], 0);
+
+        // 2. issue_updated (empty changed_fields -> no-op; non-empty -> Info)
+        assert!(enqueue_issue_updated(&store, &issue, &[]).is_none());
+        let mut edited = issue.clone();
+        edited.title = "Add dark mode theme".to_string();
+        edited.description = "Support system preference".to_string();
+        store.update_issue(&edited).unwrap();
+        let updated_msg = enqueue_issue_updated(&store, &edited, &["title", "description"])
+            .expect("issue_updated should be enqueued");
+        assert_eq!(updated_msg.event_type, ISSUE_UPDATED_EVENT_TYPE);
+        assert_eq!(updated_msg.severity, InboxSeverity::Info);
+        assert!(updated_msg.body.contains("title, description"));
+        let updated_meta: Value = serde_json::from_str(&updated_msg.metadata_json).unwrap();
+        assert_eq!(updated_meta["issue_id"], edited.id);
+        assert_eq!(updated_meta["issue_number"], edited.number);
+        assert_eq!(updated_meta["title"], "Add dark mode theme");
+        assert_eq!(
+            updated_meta["changed_fields"],
+            json!(["title", "description"])
+        );
+
+        // 3. issue_moved -> same status is no-op; to in_progress is Warning; to review is Info
+        assert!(enqueue_issue_moved(&store, &edited, IssueStatus::Todo).is_none());
+        let moved_wip = store
+            .move_issue_to_position(&edited.id, IssueStatus::InProgress, None)
+            .unwrap();
+        let wip_msg = enqueue_issue_moved(&store, &moved_wip, IssueStatus::Todo)
+            .expect("move to in_progress should be enqueued");
+        assert_eq!(wip_msg.event_type, ISSUE_MOVED_EVENT_TYPE);
+        assert_eq!(wip_msg.severity, InboxSeverity::Warning);
+        assert!(wip_msg.title.contains("In Progress"));
+        let wip_meta: Value = serde_json::from_str(&wip_msg.metadata_json).unwrap();
+        assert_eq!(wip_meta["issue_id"], moved_wip.id);
+        assert_eq!(wip_meta["from_status"], "todo");
+        assert_eq!(wip_meta["to_status"], "in_progress");
+        assert_eq!(wip_meta["position"], 0);
+
+        let moved_review = store
+            .move_issue_to_position(&moved_wip.id, IssueStatus::Review, None)
+            .unwrap();
+        let review_msg = enqueue_issue_moved(&store, &moved_review, IssueStatus::InProgress)
+            .expect("move to review should be enqueued");
+        assert_eq!(review_msg.event_type, ISSUE_MOVED_EVENT_TYPE);
+        assert_eq!(review_msg.severity, InboxSeverity::Info);
+        let review_meta: Value = serde_json::from_str(&review_msg.metadata_json).unwrap();
+        assert_eq!(review_meta["from_status"], "in_progress");
+        assert_eq!(review_meta["to_status"], "review");
+        assert_eq!(review_meta["position"], 0);
+
+        // 4. issue_deleted
+        store.delete_issue(&moved_review.id).unwrap();
+        let deleted_msg = enqueue_issue_deleted(&store, &moved_review)
+            .expect("issue_deleted should be enqueued");
+        assert_eq!(deleted_msg.event_type, ISSUE_DELETED_EVENT_TYPE);
+        assert_eq!(deleted_msg.severity, InboxSeverity::Info);
+        let deleted_meta: Value = serde_json::from_str(&deleted_msg.metadata_json).unwrap();
+        assert_eq!(deleted_meta["issue_id"], moved_review.id);
+        assert_eq!(deleted_meta["issue_number"], moved_review.number);
+        assert_eq!(deleted_meta["title"], "Add dark mode theme");
+        assert_eq!(deleted_meta["status"], "review");
+
+        // 5. Paused bot drops issue events cleanly
+        bot.paused = true;
+        store.update_bot(&bot).unwrap();
+        let issue2 = store
+            .create_issue(&space.id, "While paused", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert!(enqueue_issue_created(&store, &issue2).is_none());
+        assert!(enqueue_issue_updated(&store, &issue2, &["title"]).is_none());
+        assert!(enqueue_issue_deleted(&store, &issue2).is_none());
+
+        // 6. Muted event type is skipped for wake-up
+        bot.paused = false;
+        store.update_bot(&bot).unwrap();
+        store.ack_all_bot_inbox_messages(&bot.id).unwrap();
+        store
+            .update_bot_inbox_settings(
+                &bot.id,
+                Some(InboxSeverity::Warning),
+                None,
+                Some(vec![ISSUE_CREATED_EVENT_TYPE.to_string()]),
+                None,
+            )
+            .unwrap();
+        let muted_issue = store
+            .create_issue(&space.id, "Muted create", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert!(enqueue_issue_created(&store, &muted_issue).is_some());
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                Utc::now(),
+            )
+            .unwrap()
+            .is_none(),
+            "muted issue_created must not trigger wake-up"
+        );
+
+        // Unmuted Warning (`issue_moved` -> `in_progress`) wakes even a busy bot when threshold is Warning
+        let wip2 = store
+            .move_issue_to_position(&muted_issue.id, IssueStatus::InProgress, None)
+            .unwrap();
+        assert!(enqueue_issue_moved(&store, &wip2, IssueStatus::Todo).is_some());
+        let wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            false,
+            Utc::now(),
+        )
+        .unwrap()
+        .expect("Warning issue_moved to in_progress should wake busy bot at Warning threshold");
+        assert!(!wakeup.is_digest);
+        assert_eq!(wakeup.messages.len(), 1);
+        assert_eq!(wakeup.messages[0].event_type, ISSUE_MOVED_EVENT_TYPE);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_reordered_coalesces_unread_rows_and_skips_noop() {
+        let dir = temp_dir("issue_reordered_coalesce");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("ReorderSpace").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        let i1 = store
+            .create_issue(&space.id, "First", "", IssueStatus::Todo, None)
+            .unwrap();
+        let i2 = store
+            .create_issue(&space.id, "Second", "", IssueStatus::Todo, None)
+            .unwrap();
+        let _i3 = store
+            .create_issue(&space.id, "Third", "", IssueStatus::Todo, None)
+            .unwrap();
+
+        // No-op when from_position == to_position
+        assert!(enqueue_issue_reordered(&store, &i1, i1.position).is_none());
+
+        // Drag #1 from 0 -> 2
+        let i1_pos2 = store.reorder_issue(&i1.id, 2).unwrap();
+        let r1 = enqueue_issue_reordered(&store, &i1_pos2, 0)
+            .expect("first reorder should enqueue a message");
+        assert_eq!(r1.event_type, ISSUE_REORDERED_EVENT_TYPE);
+        assert_eq!(r1.severity, InboxSeverity::Info);
+        let m1: Value = serde_json::from_str(&r1.metadata_json).unwrap();
+        assert_eq!(m1["issue_id"], i1.id);
+        assert_eq!(m1["from_position"], 0);
+        assert_eq!(m1["to_position"], 2);
+
+        // Rapidly drag #1 again from 2 -> 1 while unread -> coalesces into same row, preserving from_position=0
+        let i1_pos1 = store.reorder_issue(&i1.id, 1).unwrap();
+        let r2 = enqueue_issue_reordered(&store, &i1_pos1, 2)
+            .expect("second reorder should coalesce into existing unread message");
+        assert_eq!(r2.id, r1.id, "should update existing unread row in place");
+        let m2: Value = serde_json::from_str(&r2.metadata_json).unwrap();
+        assert_eq!(m2["issue_id"], i1.id);
+        assert_eq!(m2["from_position"], 0);
+        assert_eq!(m2["to_position"], 1);
+        assert!(r2.body.contains("from position 0 to 1"));
+
+        let unread = store.list_bot_inbox_messages(&bot.id, true, 50).unwrap();
+        assert_eq!(unread.len(), 1, "coalesced reorders must not spam duplicate rows");
+
+        // Reordering a different issue (#2) creates its own separate unread row
+        let i2_pos2 = store.reorder_issue(&i2.id, 2).unwrap();
+        let r_other = enqueue_issue_reordered(&store, &i2_pos2, 0)
+            .expect("different issue should enqueue its own reorder message");
+        assert_ne!(r_other.id, r1.id);
+        let unread = store.list_bot_inbox_messages(&bot.id, true, 50).unwrap();
+        assert_eq!(unread.len(), 2);
+
+        // After acknowledging #1's reorder message, a subsequent reorder creates a fresh row
+        store.ack_bot_inbox_message(&bot.id, &r1.id).unwrap();
+        let i1_pos0 = store.reorder_issue(&i1.id, 0).unwrap();
+        let r3 = enqueue_issue_reordered(&store, &i1_pos0, 1)
+            .expect("reorder after ack should create a fresh row");
+        assert_ne!(r3.id, r1.id);
+        let m3: Value = serde_json::from_str(&r3.metadata_json).unwrap();
+        assert_eq!(m3["from_position"], 1);
+        assert_eq!(m3["to_position"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

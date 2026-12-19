@@ -1,6 +1,8 @@
 use crate::bot_inbox_tool::{
     AppStartedMetadata, BotInboxWakeup, BotInboxWakeupMode, claim_bot_inbox_wakeup,
-    claim_due_digest_wakeups, enqueue_app_started_events, enqueue_space_session_event,
+    claim_due_digest_wakeups, enqueue_app_started_events, enqueue_issue_created,
+    enqueue_issue_deleted, enqueue_issue_moved, enqueue_issue_reordered, enqueue_issue_updated,
+    enqueue_space_session_event,
 };
 use crate::jarvis_tools::JarvisStateChange;
 use crate::quick_switcher::{
@@ -3950,6 +3952,7 @@ impl JarvisApp {
             self.new_issue_title_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.refresh_issues();
+            self.notify_space_issue_created(&issue, cx);
             self.select_issue(issue.id, window, cx);
         }
     }
@@ -3968,8 +3971,28 @@ impl JarvisApp {
     }
 
     fn move_issue(&mut self, issue_id: String, status: IssueStatus, cx: &mut Context<Self>) {
-        let _ = self.store.move_issue(&issue_id, status);
-        self.refresh_issues();
+        let prev_status = self
+            .issues
+            .iter()
+            .find(|i| i.id == issue_id)
+            .map(|i| i.status)
+            .or_else(|| {
+                self.store
+                    .get_issue(&issue_id)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.status)
+            });
+        if let Ok(updated) = self.store.move_issue_to_position(&issue_id, status, None) {
+            self.refresh_issues();
+            if let Some(from_status) = prev_status {
+                if from_status != updated.status {
+                    self.notify_space_issue_moved(&updated, from_status, cx);
+                }
+            }
+        } else {
+            self.refresh_issues();
+        }
         cx.notify();
     }
 
@@ -3980,10 +4003,27 @@ impl JarvisApp {
         position: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let _ = self
+        let prev = self
+            .issues
+            .iter()
+            .find(|i| i.id == issue_id)
+            .cloned()
+            .or_else(|| self.store.get_issue(&issue_id).ok().flatten());
+        if let Ok(updated) = self
             .store
-            .move_issue_to_position(&issue_id, status, position);
-        self.refresh_issues();
+            .move_issue_to_position(&issue_id, status, position)
+        {
+            self.refresh_issues();
+            if let Some(prev) = prev {
+                if prev.status != updated.status {
+                    self.notify_space_issue_moved(&updated, prev.status, cx);
+                } else if prev.position != updated.position {
+                    self.notify_space_issue_reordered(&updated, prev.position, cx);
+                }
+            }
+        } else {
+            self.refresh_issues();
+        }
         cx.notify();
     }
 
@@ -4015,13 +4055,22 @@ impl JarvisApp {
             .value()
             .trim()
             .to_string();
-        if !title.is_empty() {
+        let mut changed_fields: Vec<&str> = Vec::new();
+        if !title.is_empty() && title != issue.title {
             issue.title = title;
+            changed_fields.push("title");
         }
-        issue.description = self.issue_edit_desc_input.read(cx).value().to_string();
-        let _ = self.store.update_issue(&issue);
+        let new_description = self.issue_edit_desc_input.read(cx).value().to_string();
+        if new_description != issue.description {
+            issue.description = new_description;
+            changed_fields.push("description");
+        }
+        let updated_ok = self.store.update_issue(&issue).is_ok();
         self.issue_desc_editing = issue.description.trim().is_empty();
         self.refresh_issues();
+        if updated_ok && !changed_fields.is_empty() {
+            self.notify_space_issue_updated(&issue, &changed_fields, cx);
+        }
         cx.notify();
     }
 
@@ -4317,11 +4366,22 @@ impl JarvisApp {
     }
 
     fn delete_issue(&mut self, issue_id: String, cx: &mut Context<Self>) {
-        let _ = self.store.delete_issue(&issue_id);
+        let deleted = self
+            .issues
+            .iter()
+            .find(|i| i.id == issue_id)
+            .cloned()
+            .or_else(|| self.store.get_issue(&issue_id).ok().flatten());
+        let deleted_ok = self.store.delete_issue(&issue_id).is_ok();
         if self.selected_issue_id.as_deref() == Some(issue_id.as_str()) {
             self.selected_issue_id = None;
         }
         self.refresh_issues();
+        if deleted_ok {
+            if let Some(issue) = deleted {
+                self.notify_space_issue_deleted(&issue, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -5361,6 +5421,51 @@ impl JarvisApp {
             &body,
             serde_json::json!({ "error": error_message }),
         ) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+        }
+    }
+
+    fn notify_space_issue_created(&mut self, issue: &IssueMeta, cx: &mut Context<Self>) {
+        if let Some(msg) = enqueue_issue_created(&self.store, issue) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+        }
+    }
+
+    fn notify_space_issue_updated(
+        &mut self,
+        issue: &IssueMeta,
+        changed_fields: &[&str],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(msg) = enqueue_issue_updated(&self.store, issue, changed_fields) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+        }
+    }
+
+    fn notify_space_issue_moved(
+        &mut self,
+        issue: &IssueMeta,
+        from_status: IssueStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(msg) = enqueue_issue_moved(&self.store, issue, from_status) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+        }
+    }
+
+    fn notify_space_issue_reordered(
+        &mut self,
+        issue: &IssueMeta,
+        from_position: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(msg) = enqueue_issue_reordered(&self.store, issue, from_position) {
+            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
+        }
+    }
+
+    fn notify_space_issue_deleted(&mut self, issue: &IssueMeta, cx: &mut Context<Self>) {
+        if let Some(msg) = enqueue_issue_deleted(&self.store, issue) {
             self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
         }
     }
@@ -14293,6 +14398,7 @@ impl JarvisApp {
             return;
         };
 
+        self.notify_space_issue_created(&issue, cx);
         let issue_id = issue.id.clone();
         self.open_issues_view(cx);
         self.select_issue(issue_id.clone(), window, cx);

@@ -2057,4 +2057,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);
     }
+
+    #[tokio::test]
+    async fn space_issues_bot_mutations_do_not_enqueue_self_notifications() {
+        let (data_dir, project_dir, store, host, _rx) =
+            make_test_env("space_issues_no_self_notify");
+
+        let space = store.create_space("BotOwned").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "openai",
+                "gpt-4o",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+
+        let issues_tool = host.tools.get("space_issues").unwrap();
+        let ctx = tool_ctx(&bot.session_id, project_dir.clone());
+
+        // Create two issues via bot tool
+        for (cid, title) in [("c1", "Bot Issue 1"), ("c2", "Bot Issue 2")] {
+            let res = issues_tool
+                .execute(
+                    &mk_call(cid, "space_issues", json!({ "action": "create", "title": title })),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!res.is_error, "{}", result_text(&res));
+        }
+
+        // Update issue #1
+        let res = issues_tool
+            .execute(
+                &mk_call(
+                    "u1",
+                    "space_issues",
+                    json!({
+                        "action": "update",
+                        "issue_id": "#1",
+                        "title": "Bot Issue 1 Edited",
+                        "description": "Updated by bot"
+                    }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+
+        // Reorder issue #2 within todo
+        let res = issues_tool
+            .execute(
+                &mk_call(
+                    "r1",
+                    "space_issues",
+                    json!({ "action": "reorder", "issue_id": "#2", "position": 0 }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+
+        // Move issue #1 to in_progress
+        let res = issues_tool
+            .execute(
+                &mk_call(
+                    "m1",
+                    "space_issues",
+                    json!({ "action": "move", "issue_id": "#1", "status": "in_progress" }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+
+        // Delete issue #2
+        let res = issues_tool
+            .execute(
+                &mk_call(
+                    "d1",
+                    "space_issues",
+                    json!({ "action": "delete", "issue_id": "#2" }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+
+        // Bot's own inbox must remain completely empty (no self-notifications)
+        let inbox = store
+            .list_bot_inbox_messages(&bot.id, false, 100)
+            .unwrap();
+        assert!(
+            inbox.is_empty(),
+            "bot-initiated space_issues calls must not enqueue self-notifications, found: {inbox:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
 }
