@@ -275,14 +275,14 @@ impl Hook for ProjectContextHook {
                     .map(|s| s.name)
                     .unwrap_or_else(|| bot.space_id.clone());
                 let space_memory_dir = self.store.space_memory_dir(&bot.space_id);
-                let sample_issue_uri = JarvisLink::issue_number(&space_name, 49).to_uri();
+                let sample_issue_uri = JarvisLink::issue_number(&space_name, 50).to_uri();
                 prompt.push_str(&format!(
                     "<bot_identity role=\"space_manager\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\" bot_dir=\"{}\" space_memory_dir=\"{}\">\n\
                      You are the dedicated Space Manager Bot (\"{}\") for space \"{}\" (`{}`).\n\
                      - Your personal persistent files live in `{}` (`agent.md` for instructions and `memory/` for your own long-term hierarchical memory).\n\
                      - Shared space memory lives in `{}` (read-only for you): read it on demand when helpful, and delegate any updates to coding sessions via `space_sessions`.\n\
                      - You manage this space's issues via `space_issues` and delegate implementation work to coding sessions via `space_sessions`.\n\
-                     - Always refer to Kanban issues in this space using `{}#N` (e.g. `{}#49` or `[{}#49]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
+                     - Always refer to Kanban issues in this space using `#{}/N` (e.g. `#{}/50` or `[#{}/50]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
                      - You have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`) for session lifecycle notifications and messages.\n\
                      - Project access is strictly **read-only**: inspect files or run read-only commands to plan and review, but delegate all code edits and task execution to sessions via `space_sessions`.\n\
                      - You are strictly isolated to space \"{}\" and cannot access other spaces' sessions, issues, or memories.\n\
@@ -401,10 +401,10 @@ impl Hook for ProjectContextHook {
                         }
                         prompt.push_str(&custom_section);
 
-                        let sample_issue_uri = JarvisLink::issue_number(&space.name, 49).to_uri();
+                        let sample_issue_uri = JarvisLink::issue_number(&space.name, 50).to_uri();
                         prompt.push_str(&format!(
                             "\n\n<space_issues_convention space_name=\"{}\">\n\
-                             When referring to Kanban issues in this space (in messages, session titles, issue descriptions, or comments), always use `{}#N` (e.g. `{}#49` or `[{}#49]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
+                             When referring to Kanban issues in this space (in messages, session titles, issue descriptions, or comments), always use `#{}/N` (e.g. `#{}/50` or `[#{}/50]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
                              </space_issues_convention>",
                             space.name, space.name, space.name, space.name, sample_issue_uri
                         ));

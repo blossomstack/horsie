@@ -176,7 +176,7 @@ impl SessionStore {
                 UNIQUE(issue_id, session_id, message_id)
             );
             CREATE INDEX IF NOT EXISTS idx_issue_session_links_issue_created
-                ON issue_session_links(issue_id, created_at DESC);
+                ON issue_session_links(issue_id, created_at ASC);
             CREATE INDEX IF NOT EXISTS idx_issue_session_links_session
                 ON issue_session_links(session_id);
             CREATE TABLE IF NOT EXISTS schedules (
@@ -1569,15 +1569,15 @@ impl SessionStore {
 
         if matches!(message.role, Role::User | Role::Assistant) {
             let text = message.plain_text();
-            if !text.trim().is_empty() {
-                let snippet = extract_mention_snippet(&text, 120);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
                 let _ = self.link_extracted_issues_for_text(
                     session_id,
                     &meta.space_id,
                     &text,
                     Some(&message.id),
                     "message",
-                    snippet.as_deref(),
+                    Some(trimmed),
                     message.created_at,
                 );
             }
@@ -4340,9 +4340,14 @@ impl SessionStore {
             };
             let changed = conn
                 .execute(
-                    "INSERT OR IGNORE INTO issue_session_links
+                    "INSERT INTO issue_session_links
                      (id, issue_id, session_id, message_id, source_kind, snippet, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(issue_id, session_id, message_id) DO UPDATE SET
+                         snippet = excluded.snippet
+                     WHERE excluded.snippet IS NOT NULL
+                       AND (issue_session_links.snippet IS NULL
+                            OR issue_session_links.snippet != excluded.snippet)",
                     params![
                         new_id(),
                         issue_id,
@@ -4451,7 +4456,7 @@ impl SessionStore {
                  FROM issue_session_links l
                  INNER JOIN sessions s ON s.id = l.session_id
                  WHERE l.issue_id = ?1
-                 ORDER BY l.created_at DESC, l.rowid DESC",
+                 ORDER BY l.created_at ASC, l.rowid ASC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
@@ -4488,8 +4493,9 @@ impl SessionStore {
         Ok(out)
     }
 
-    /// Idempotent backfill that scans existing sessions' titles and JSONL messages
-    /// and inserts any missing `issue_session_links` using `INSERT OR IGNORE`.
+    /// Idempotent backfill that scans existing sessions' titles and JSONL messages,
+    /// inserting any missing `issue_session_links` and upgrading previously truncated
+    /// message snippets to the full trimmed message text in place.
     /// Uses short, chunked transactions so `jarvis.db` is never held locked during I/O.
     pub fn backfill_issue_session_links(&self) -> Result<usize> {
         let (space_names, space_issues, sessions) = {
@@ -4589,9 +4595,14 @@ impl SessionStore {
             for item in batch.drain(..) {
                 let changed = tx
                     .execute(
-                        "INSERT OR IGNORE INTO issue_session_links
+                        "INSERT INTO issue_session_links
                          (id, issue_id, session_id, message_id, source_kind, snippet, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(issue_id, session_id, message_id) DO UPDATE SET
+                             snippet = excluded.snippet
+                         WHERE excluded.snippet IS NOT NULL
+                           AND (issue_session_links.snippet IS NULL
+                                OR issue_session_links.snippet != excluded.snippet)",
                         params![
                             new_id(),
                             item.issue_id,
@@ -4693,13 +4704,13 @@ impl SessionStore {
                         {
                             if matches!(message.role, Role::User | Role::Assistant) {
                                 let text = message.plain_text();
-                                if !text.trim().is_empty() && might_contain_issue_ref(&text) {
-                                    let snippet = extract_mention_snippet(&text, 120);
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() && might_contain_issue_ref(&text) {
                                     collect_for_text(
                                         &text,
                                         &message.id,
                                         "message",
-                                        snippet,
+                                        Some(trimmed.to_string()),
                                         message.created_at.to_rfc3339(),
                                         &mut batch,
                                     );
@@ -4747,7 +4758,8 @@ fn might_contain_issue_ref(text: &str) -> bool {
 ///
 /// Recognizes ONLY unambiguous Jarvis references (bare `#N` is intentionally ignored
 /// so GitHub PR/issue references like `PR #42` or `Closes #18` never collide):
-/// - `<space_name>#N` (case-insensitive, with clean word boundaries before `<space_name>` and after `N`).
+/// - `#<space_name>/N` (canonical format; case-insensitive, clean boundary before `#` and after `N`).
+/// - `<space_name>#N` (legacy format; case-insensitive, clean word boundaries before `<space_name>` and after `N`).
 /// - `jarvis://issue/<space_name>/N` (case-insensitive, URL-decoded space segment).
 pub fn extract_issue_numbers(text: &str, space_name: &str) -> Vec<i64> {
     let space_trimmed = space_name.trim();
@@ -4796,7 +4808,47 @@ pub fn extract_issue_numbers(text: &str, space_name: &str) -> Vec<i64> {
             continue;
         }
 
-        // 2. Check `<space_name>#N` (case-insensitive, clean word boundaries).
+        // 2. Check canonical `#<space_name>/N` (case-insensitive, clean boundary before `#` and after `N`).
+        if bytes[i] == b'#' {
+            let prev_ok = i == 0
+                || text[..i]
+                    .chars()
+                    .next_back()
+                    .map(|c| !c.is_alphanumeric() && c != '_' && c != '/' && c != '#' && c != '\\')
+                    .unwrap_or(true);
+            if prev_ok {
+                let rem = &text[i + 1..];
+                let space_byte_len = space_trimmed.len();
+                if rem.len() > space_byte_len
+                    && rem.is_char_boundary(space_byte_len)
+                    && rem[..space_byte_len].eq_ignore_ascii_case(space_trimmed)
+                    && bytes[i + 1 + space_byte_len] == b'/'
+                {
+                    let digit_start = i + 1 + space_byte_len + 1;
+                    if digit_start < len && matches!(bytes[digit_start], b'1'..=b'9') {
+                        let mut digit_end = digit_start;
+                        while digit_end < len && bytes[digit_end].is_ascii_digit() {
+                            digit_end += 1;
+                        }
+                        let next_ok = digit_end == len
+                            || text[digit_end..]
+                                .chars()
+                                .next()
+                                .map(|c| !c.is_alphanumeric() && c != '_')
+                                .unwrap_or(true);
+                        if next_ok && (digit_end - digit_start) <= 9 {
+                            if let Ok(num) = text[digit_start..digit_end].parse::<i64>() {
+                                push_num(num);
+                                i = digit_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Check legacy `<space_name>#N` (case-insensitive, clean word boundaries).
         if text.is_char_boundary(i) {
             let prev_ok = i == 0
                 || text[..i]
@@ -4866,46 +4918,6 @@ fn extract_historical_trailing_paren_issue_number(title: &str) -> Option<i64> {
         return None;
     }
     digits.parse::<i64>().ok().filter(|&n| n > 0)
-}
-
-fn extract_mention_snippet(text: &str, max_chars: usize) -> Option<String> {
-    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return None;
-    }
-    let chars: Vec<char> = normalized.chars().collect();
-    if chars.len() <= max_chars {
-        return Some(normalized);
-    }
-
-    // Center the snippet around the first `#` or `jarvis://issue/` mention.
-    let anchor_byte = normalized
-        .find('#')
-        .or_else(|| {
-            normalized
-                .as_bytes()
-                .windows(15)
-                .position(|w| w.eq_ignore_ascii_case(b"jarvis://issue/"))
-        })
-        .unwrap_or(0);
-    let anchor_char = normalized[..anchor_byte].chars().count();
-
-    let lead = max_chars / 3;
-    let start = anchor_char.saturating_sub(lead);
-    let end = (start + max_chars).min(chars.len());
-    let start = end.saturating_sub(max_chars);
-
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    for &c in &chars[start..end] {
-        out.push(c);
-    }
-    if end < chars.len() {
-        out.push('…');
-    }
-    Some(out)
 }
 
 fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -5770,27 +5782,27 @@ mod tests {
 
     #[test]
     fn extract_issue_numbers_only_matches_unambiguous_jarvis_refs() {
-        // Space-qualified `<SpaceName>#N` (case-insensitive) and `jarvis://issue/<SpaceName>/N`.
+        // Canonical `#<SpaceName>/N`, legacy `<SpaceName>#N` (case-insensitive), and `jarvis://issue/<SpaceName>/N`.
         assert_eq!(
             extract_issue_numbers(
-                "Working on Jarvis#49, jarvis#7, and jarvis://issue/Jarvis/49 plus jarvis://issue/Jarvis/12.",
+                "Working on #Jarvis/50, #jarvis/7, legacy Jarvis#49, and jarvis://issue/Jarvis/50 plus jarvis://issue/Jarvis/12.",
                 "Jarvis"
             ),
-            vec![49, 7, 12]
+            vec![50, 7, 49, 12]
         );
 
-        // Space names with spaces (both raw and URL-encoded in jarvis://).
+        // Space names with spaces (canonical, legacy, and URL-encoded in jarvis://).
         assert_eq!(
             extract_issue_numbers(
-                "See My Space#3 and jarvis://issue/My%20Space/8",
+                "See #My Space/1, My Space#3, and jarvis://issue/My%20Space/8",
                 "My Space"
             ),
-            vec![3, 8]
+            vec![1, 3, 8]
         );
 
-        // Bare `#N`, GitHub PR/issue refs, hex colors, URL anchors, non-digits, and other spaces MUST NOT match.
+        // Bare `#N`, GitHub PR/issue refs, hex colors, URL anchors, attached identifiers, non-digits, and other spaces MUST NOT match.
         assert!(extract_issue_numbers(
-            "PR #49, Closes #18, bare #1, color #123456, #fff, https://example.com/page#12, OtherSpace#49, MyJarvis#49, Jarvis#49abc, Jarvis#0, jarvis://issue/OtherSpace/49",
+            "PR #49, Closes #18, bare #1, color #123456, #fff, https://example.com/page#12, https://example.com/#Jarvis/50, foo#Jarvis/50, ##Jarvis/50, #Jarvis/0, #Jarvis/50abc, #OtherSpace/50, OtherSpace#49, MyJarvis#49, Jarvis#49abc, Jarvis#0, jarvis://issue/OtherSpace/49",
             "Jarvis"
         )
         .is_empty());
@@ -6033,6 +6045,99 @@ mod tests {
         assert!(store.list_issue_session_links(&issue_a2.id).unwrap().is_empty());
 
         let _ = sess_b;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_session_links_chronological_order_full_message_and_backfill_upgrade() {
+        let dir = std::env::temp_dir().join(format!("jarvis-issue-links-chrono-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+
+        let space = store.create_space("Jarvis").unwrap();
+        let issue = store
+            .create_issue(&space.id, "Chronological audit", "", IssueStatus::Todo, None)
+            .unwrap();
+
+        let sess_a = store
+            .create_session_in_space(
+                &space.id,
+                None,
+                Some("Session A".to_string()),
+                "demo",
+                "demo-v1",
+                dir.clone(),
+            )
+            .unwrap();
+        let sess_b = store
+            .create_session_in_space(
+                &space.id,
+                None,
+                Some("Session B".to_string()),
+                "demo",
+                "demo-v1",
+                dir.clone(),
+            )
+            .unwrap();
+
+        let t1 = DateTime::parse_from_rfc3339("2025-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2025-01-01T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t3 = DateTime::parse_from_rfc3339("2025-01-01T10:10:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let long_body = format!(
+            "## Audit entry for Jarvis#1\n\n{}\n\n```rust\nfn audit() {{ println!(\"done\"); }}\n```\n\nFinal tail line preserved intact.",
+            "Detailed investigation notes for the issue. ".repeat(15)
+        );
+        assert!(long_body.chars().count() > 500);
+
+        let mut msg_a1 = Message::user_text("First mention of Jarvis#1 from Session A");
+        msg_a1.created_at = t1;
+        let mut msg_b1 = Message::user_text(format!("  {}  \n", long_body));
+        msg_b1.created_at = t2;
+        let mut msg_a2 = Message::user_text("Follow-up on Jarvis#1 from Session A");
+        msg_a2.created_at = t3;
+
+        // Append out-of-order to verify SQL chronological sorting (created_at ASC).
+        store.append_message(&sess_a.id, &msg_a2).unwrap();
+        store.append_message(&sess_b.id, &msg_b1).unwrap();
+        store.append_message(&sess_a.id, &msg_a1).unwrap();
+
+        let links = store.list_issue_session_links(&issue.id).unwrap();
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].session_id, sess_a.id);
+        assert_eq!(links[0].message_id.as_deref(), Some(msg_a1.id.as_str()));
+        assert_eq!(links[1].session_id, sess_b.id);
+        assert_eq!(links[1].message_id.as_deref(), Some(msg_b1.id.as_str()));
+        assert_eq!(links[2].session_id, sess_a.id);
+        assert_eq!(links[2].message_id.as_deref(), Some(msg_a2.id.as_str()));
+
+        // Full trimmed untruncated message is stored verbatim.
+        assert_eq!(links[1].snippet.as_deref(), Some(long_body.as_str()));
+
+        // Simulate a legacy truncated snippet from Jarvis#49 and verify backfill upgrades it in place.
+        {
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "UPDATE issue_session_links SET snippet = ?1 WHERE message_id = ?2",
+                params!["## Audit entry for Jarvis#1…", &msg_b1.id],
+            )
+            .unwrap();
+        }
+        let upgraded = store.backfill_issue_session_links().unwrap();
+        assert_eq!(upgraded, 1);
+
+        let links_after = store.list_issue_session_links(&issue.id).unwrap();
+        assert_eq!(links_after[1].snippet.as_deref(), Some(long_body.as_str()));
+
+        // Second backfill run must be a no-op (strictly idempotent).
+        assert_eq!(store.backfill_issue_session_links().unwrap(), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

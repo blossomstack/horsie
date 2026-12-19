@@ -221,6 +221,46 @@ pub fn build_message_preview(text: &str) -> Option<String> {
     preview.is_truncated.then_some(preview.text)
 }
 
+/// Issue descriptions with more than this many lines (trimmed) are considered long and collapsible.
+pub const ISSUE_DESCRIPTION_COLLAPSE_MAX_LINES: usize = 15;
+/// Issue descriptions with more than this many characters (trimmed) are considered long and collapsible.
+pub const ISSUE_DESCRIPTION_COLLAPSE_MAX_CHARS: usize = 800;
+/// Maximum lines shown in a collapsed long issue description preview.
+pub const ISSUE_DESCRIPTION_PREVIEW_MAX_LINES: usize = 8;
+/// Maximum characters shown in a collapsed long issue description preview.
+pub const ISSUE_DESCRIPTION_PREVIEW_MAX_CHARS: usize = 500;
+
+/// Returns `true` when an issue description exceeds the collapse thresholds
+/// (`> ISSUE_DESCRIPTION_COLLAPSE_MAX_LINES` lines OR `> ISSUE_DESCRIPTION_COLLAPSE_MAX_CHARS` chars, trimmed).
+pub fn is_long_issue_description(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.lines().count() > ISSUE_DESCRIPTION_COLLAPSE_MAX_LINES
+        || trimmed.chars().count() > ISSUE_DESCRIPTION_COLLAPSE_MAX_CHARS
+}
+
+/// Builds a clean collapsed Markdown preview for a long issue description, balancing any unclosed
+/// triple-backtick code fences. Returns `None` for short descriptions.
+pub fn build_issue_description_preview(text: &str) -> Option<String> {
+    if !is_long_issue_description(text) {
+        return None;
+    }
+    let preview = build_notification_preview(
+        text,
+        ISSUE_DESCRIPTION_PREVIEW_MAX_CHARS,
+        ISSUE_DESCRIPTION_PREVIEW_MAX_LINES,
+    );
+    preview.is_truncated.then_some(preview.text)
+}
+
+/// Collapses arbitrary multi-line text into a compact single-line preview suitable for
+/// horizontally-truncated rows (e.g. chronological linked mentions).
+pub fn build_single_line_preview(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Returns whether a message should render expanded by default when no manual override exists.
 ///
 /// - Short messages are always expanded.
@@ -2218,5 +2258,73 @@ mod tests {
         assert_eq!(fence_count % 2, 0, "preview code fences must be balanced");
         assert!(preview.contains("```rust"));
         assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn is_long_issue_description_respects_line_and_char_thresholds() {
+        assert!(!is_long_issue_description(""));
+        assert!(!is_long_issue_description("   \n\n  "));
+
+        let fifteen_lines = (1..=ISSUE_DESCRIPTION_COLLAPSE_MAX_LINES)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!is_long_issue_description(&fifteen_lines));
+
+        let sixteen_lines = (1..=ISSUE_DESCRIPTION_COLLAPSE_MAX_LINES + 1)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(is_long_issue_description(&sixteen_lines));
+
+        let exact_chars = "a".repeat(ISSUE_DESCRIPTION_COLLAPSE_MAX_CHARS);
+        assert!(!is_long_issue_description(&exact_chars));
+
+        let over_chars = "a".repeat(ISSUE_DESCRIPTION_COLLAPSE_MAX_CHARS + 1);
+        assert!(is_long_issue_description(&over_chars));
+    }
+
+    #[test]
+    fn build_issue_description_preview_balances_code_fences_and_skips_short() {
+        assert!(build_issue_description_preview("Short issue description").is_none());
+
+        let long_desc = [
+            "## Goal",
+            "Implement collapsible descriptions.",
+            "```rust",
+            "fn step_1() {}",
+            "fn step_2() {}",
+            "fn step_3() {}",
+            "fn step_4() {}",
+            "fn step_5() {}",
+            "fn step_6() {}",
+            "fn step_7() {}",
+            "fn step_8() {}",
+            "fn step_9() {}",
+            "fn step_10() {}",
+            "fn step_11() {}",
+            "fn step_12() {}",
+            "```",
+            "Done.",
+        ]
+        .join("\n");
+
+        let preview = build_issue_description_preview(&long_desc)
+            .expect("long description should produce preview");
+        let fence_count = preview
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(fence_count % 2, 0, "preview code fences must be balanced");
+        assert!(preview.contains("```rust"));
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn build_single_line_preview_collapses_newlines_and_whitespace() {
+        assert_eq!(
+            build_single_line_preview("  ## Heading\n\n  Line two\t\twith   spaces  "),
+            "## Heading Line two with spaces"
+        );
     }
 }
