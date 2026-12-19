@@ -56,6 +56,7 @@ actions!(
         SwitchSpace7,
         SwitchSpace8,
         SwitchSpace9,
+        DismissIssueOverlay,
     ]
 );
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -999,7 +1000,8 @@ pub struct JarvisApp {
     // Issues + Kanban board (scoped to a space)
     issues: Vec<IssueMeta>,
     selected_issue_id: Option<String>,
-    issue_desc_editing: bool,
+    issue_editing: bool,
+    issue_overlay_focus_handle: FocusHandle,
     new_issue_title_input: Entity<InputState>,
     issue_edit_title_input: Entity<InputState>,
     issue_edit_desc_input: Entity<TextareaState>,
@@ -1131,6 +1133,17 @@ impl JarvisApp {
             KeyBinding::new(SPACE_KEYS[6], SwitchSpace7, None),
             KeyBinding::new(SPACE_KEYS[7], SwitchSpace8, None),
             KeyBinding::new(SPACE_KEYS[8], SwitchSpace9, None),
+            KeyBinding::new("escape", DismissIssueOverlay, Some("IssueDetailOverlay")),
+            KeyBinding::new(
+                "escape",
+                DismissIssueOverlay,
+                Some("IssueDetailOverlay && Input"),
+            ),
+            KeyBinding::new(
+                "escape",
+                DismissIssueOverlay,
+                Some("IssueDetailOverlay && Textarea"),
+            ),
         ]);
         register_quick_switcher_keybindings(cx);
     }
@@ -1281,8 +1294,8 @@ impl JarvisApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Issue title"));
         let issue_edit_desc_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(4, 12)
-                .placeholder("Issue description, acceptance criteria, or notes…")
+                .auto_grow(6, 18)
+                .placeholder("Write issue description in Markdown (headings, lists, code blocks, links)…")
         });
 
         let custom_openai: Vec<CustomOpenAiEntry> = custom_openai_providers
@@ -2140,7 +2153,8 @@ impl JarvisApp {
             jarvis_question_input,
             issues,
             selected_issue_id: None,
-            issue_desc_editing: false,
+            issue_editing: false,
+            issue_overlay_focus_handle: cx.focus_handle(),
             new_issue_title_input,
             issue_edit_title_input,
             issue_edit_desc_input,
@@ -3235,6 +3249,7 @@ impl JarvisApp {
         self.bot_settings_open = false;
         self.bot_schedules.clear();
         self.selected_issue_id = None;
+        self.issue_editing = false;
 
         // Restore the last active bot or session in this space if it still exists;
         // otherwise default to the space's manager bot.
@@ -3348,6 +3363,7 @@ impl JarvisApp {
                 .list_issues_in_space(&self.active_space_id)
                 .unwrap_or_default();
             self.selected_issue_id = None;
+            self.issue_editing = false;
             if let Some(space_bot) = self.bots.first().cloned() {
                 self.active_bot = Some(space_bot.clone());
                 self.active_session = self.store.get_session(&space_bot.session_id).ok().flatten();
@@ -3438,6 +3454,7 @@ impl JarvisApp {
                 .unwrap_or_default();
             self.active_bot = None;
             self.selected_issue_id = None;
+            self.issue_editing = false;
             self.active_session = self.sessions.first().cloned();
             self.messages = self
                 .active_session
@@ -3635,6 +3652,7 @@ impl JarvisApp {
         if let Some(ref sel) = self.selected_issue_id {
             if !self.issues.iter().any(|i| &i.id == sel) {
                 self.selected_issue_id = None;
+                self.issue_editing = false;
             }
         }
     }
@@ -3993,12 +4011,69 @@ impl JarvisApp {
             return;
         };
         self.selected_issue_id = Some(issue.id.clone());
-        self.issue_desc_editing = issue.description.trim().is_empty();
+        self.issue_editing = false;
         self.issue_edit_title_input
             .update(cx, |s, cx| s.set_value(issue.title.clone(), window, cx));
         self.issue_edit_desc_input
             .update(cx, |s, cx| s.set_value(issue.description.clone(), window, cx));
+        self.issue_overlay_focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    fn start_editing_selected_issue(
+        &mut self,
+        focus_description: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sel_id) = self.selected_issue_id.clone() else {
+            return;
+        };
+        let Some(issue) = self.issues.iter().find(|i| i.id == sel_id).cloned() else {
+            return;
+        };
+        self.issue_edit_title_input
+            .update(cx, |s, cx| s.set_value(issue.title.clone(), window, cx));
+        self.issue_edit_desc_input
+            .update(cx, |s, cx| s.set_value(issue.description.clone(), window, cx));
+        self.issue_editing = true;
+        if focus_description {
+            self.issue_edit_desc_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.issue_edit_title_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn cancel_issue_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sel_id) = self.selected_issue_id.clone() {
+            if let Some(issue) = self.issues.iter().find(|i| i.id == sel_id).cloned() {
+                self.issue_edit_title_input
+                    .update(cx, |s, cx| s.set_value(issue.title.clone(), window, cx));
+                self.issue_edit_desc_input
+                    .update(cx, |s, cx| s.set_value(issue.description.clone(), window, cx));
+            }
+        }
+        self.issue_editing = false;
+        self.issue_overlay_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_issue_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_issue_id = None;
+        self.issue_editing = false;
+        self.app_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn handle_issue_overlay_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match issue_overlay_escape_outcome(self.selected_issue_id.is_some(), self.issue_editing) {
+            IssueOverlayEscapeOutcome::CancelEdit => self.cancel_issue_edit(window, cx),
+            IssueOverlayEscapeOutcome::CloseOverlay => self.close_issue_overlay(window, cx),
+            IssueOverlayEscapeOutcome::None => {}
+        }
     }
 
     fn move_issue(&mut self, issue_id: String, status: IssueStatus, cx: &mut Context<Self>) {
@@ -4073,7 +4148,7 @@ impl JarvisApp {
         cx.notify();
     }
 
-    fn save_selected_issue(&mut self, cx: &mut Context<Self>) {
+    fn save_selected_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sel_id) = self.selected_issue_id.clone() else {
             return;
         };
@@ -4097,11 +4172,12 @@ impl JarvisApp {
             changed_fields.push("description");
         }
         let updated_ok = self.store.update_issue(&issue).is_ok();
-        self.issue_desc_editing = issue.description.trim().is_empty();
+        self.issue_editing = false;
         self.refresh_issues();
         if updated_ok && !changed_fields.is_empty() {
             self.notify_space_issue_updated(&issue, &changed_fields, cx);
         }
+        self.issue_overlay_focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -4406,6 +4482,7 @@ impl JarvisApp {
         let deleted_ok = self.store.delete_issue(&issue_id).is_ok();
         if self.selected_issue_id.as_deref() == Some(issue_id.as_str()) {
             self.selected_issue_id = None;
+            self.issue_editing = false;
         }
         self.refresh_issues();
         if deleted_ok {
@@ -10514,6 +10591,7 @@ impl JarvisApp {
             .cloned();
 
         div()
+            .relative()
             .flex_1()
             .h_full()
             .min_w_0()
@@ -10574,7 +10652,7 @@ impl JarvisApp {
                             ),
                     ),
             )
-            // Board + Optional Right Detail Drawer
+            // Full-width Kanban Board (4 columns; issue details render as a floating overlay above)
             .child(
                 div()
                     .flex_1()
@@ -10888,398 +10966,502 @@ impl JarvisApp {
                                             ),
                                     )
                             })),
-                    )
-                    // Right-side Issue Detail Drawer
-                    .when_some(selected_issue, |el, issue| {
-                        let iid_del = issue.id.clone();
-                        let inum_del = issue.number;
-                        let ititle_del = issue.title.clone();
-                        let iid_send = issue.id.clone();
-                        let has_bot = !self.bots.is_empty();
+                    ),
+            )
+            // Floating Issue Detail Overlay above the full-width Kanban board
+            .when_some(selected_issue, |el, issue| {
+                el.child(self.render_issue_detail_overlay(issue, cx))
+            })
+    }
 
-                        el.child(
-                            div()
-                                .id("issue-detail-drawer")
-                                .w(px(340.0))
-                                .h_full()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .bg(theme.sidebar)
-                                .border_l_1()
-                                .border_color(theme.border)
-                                .p_4()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(theme.foreground)
-                                                        .child("Issue"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py(px(1.0))
-                                                        .rounded_sm()
-                                                        .bg(theme.secondary)
-                                                        .text_xs()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!("#{}", issue.number)),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new("close-issue-drawer")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Close)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.selected_issue_id = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Title"),
-                                        )
-                                        .child(Input::new(&self.issue_edit_title_input).small()),
-                                )
-                                .child({
-                                    let current_desc =
-                                        self.issue_edit_desc_input.read(cx).value().to_string();
-                                    let show_preview =
-                                        !self.issue_desc_editing && !current_desc.trim().is_empty();
-                                    let preview_id =
-                                        SharedString::from(format!("issue-desc-md-{}", issue.id));
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child("Description"),
-                                                )
-                                                .when(!current_desc.trim().is_empty(), |el| {
-                                                    let is_editing = self.issue_desc_editing;
-                                                    el.child(
-                                                        Button::new("toggle-issue-desc-mode")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label(if is_editing {
-                                                                "Preview"
-                                                            } else {
-                                                                "Edit"
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.issue_desc_editing =
-                                                                        !this.issue_desc_editing;
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    )
-                                                }),
-                                        )
-                                        .child(if show_preview {
-                                            div()
-                                                .w_full()
-                                                .min_h(px(72.0))
-                                                .px_2p5()
-                                                .py_2()
-                                                .rounded_md()
-                                                .bg(theme.background)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .text_xs()
-                                                .text_color(theme.foreground)
-                                                .child(
-                                                    self.markdown_view(
-                                                        preview_id,
-                                                        current_desc,
-                                                        cx,
-                                                    )
-                                                    .w_full()
-                                                    .text_left()
-                                                    .selectable(true),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            Textarea::new(&self.issue_edit_desc_input)
-                                                .small()
-                                                .into_any_element()
-                                        })
-                                })
-                                .when(!issue.image_paths.is_empty(), |el| {
-                                    el.child(
+    fn render_issue_detail_overlay(
+        &self,
+        issue: IssueMeta,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_editing = self.issue_editing;
+        let iid_del = issue.id.clone();
+        let inum_del = issue.number;
+        let ititle_del = issue.title.clone();
+        let iid_send = issue.id.clone();
+        let has_bot = !self.bots.is_empty();
+        let timestamps_label = format_issue_local_timestamps(issue.created_at, issue.updated_at);
+        let desc_has_content = !issue.description.trim().is_empty();
+        let preview_id = SharedString::from(format!("issue-desc-md-{}", issue.id));
+        let title_id = SharedString::from(format!("issue-title-view-{}", issue.id));
+
+        // Dimmed backdrop covering the Kanban view; clicking backdrop dismisses the overlay.
+        div()
+            .id("issue-detail-overlay-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000066))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .key_context("IssueDetailOverlay")
+            .track_focus(&self.issue_overlay_focus_handle)
+            .on_action(cx.listener(|this, _: &DismissIssueOverlay, window, cx| {
+                this.handle_issue_overlay_escape(window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_issue_overlay(window, cx);
+                }),
+            )
+            // Floating Modal Panel
+            .child(
+                div()
+                    .id("issue-detail-overlay-panel")
+                    .w(px(740.0))
+                    .max_w_full()
+                    .h(px(640.0))
+                    .max_h_full()
+                    .rounded_xl()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // ---- Header: #N badge, timestamps, Edit/Save/Cancel, Delete, Close, Title, Status ----
+                    .child(
+                        div()
+                            .px_5()
+                            .py_4()
+                            .bg(theme.sidebar)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            // Row 1: Issue ref badge + timestamps + action buttons
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
                                         div()
                                             .flex()
-                                            .flex_col()
-                                            .gap_1()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
                                             .child(
                                                 div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_md()
+                                                    .bg(theme.secondary)
+                                                    .border_1()
+                                                    .border_color(theme.border)
                                                     .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(format!(
-                                                        "Attachments ({})",
-                                                        issue.image_paths.len()
-                                                    )),
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(theme.foreground)
+                                                    .flex_shrink_0()
+                                                    .child(format!("#{}", issue.number)),
                                             )
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap_2()
-                                                    .children(issue.image_paths.iter().map(
-                                                        |path| {
-                                                            div()
-                                                                .rounded_md()
-                                                                .overflow_hidden()
-                                                                .border_1()
-                                                                .border_color(theme.border)
-                                                                .bg(theme.background)
-                                                                .child(
-                                                                    img(path.clone())
-                                                                        .w(px(96.0))
-                                                                        .h(px(72.0)),
-                                                                )
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(timestamps_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .when(!is_editing, |el| {
+                                                el.child(
+                                                    Button::new("edit-issue-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Edit")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.start_editing_selected_issue(
+                                                                    false, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .when(is_editing, |el| {
+                                                el.child(
+                                                    Button::new("cancel-issue-edit-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.cancel_issue_edit(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("save-issue-btn")
+                                                        .primary()
+                                                        .small()
+                                                        .icon(IconName::Check)
+                                                        .label("Save")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.save_selected_issue(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("delete-issue-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Delete)
+                                                    .tooltip("Delete issue")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.request_delete(
+                                                                PendingDelete::Issue {
+                                                                    issue_id: iid_del.clone(),
+                                                                    issue_number: inum_del,
+                                                                    issue_title: ititle_del.clone(),
+                                                                },
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("close-issue-overlay")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Close)
+                                                    .tooltip("Close (Esc)")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.close_issue_overlay(window, cx);
                                                         },
                                                     )),
                                             ),
+                                    ),
+                            )
+                            // Row 2: Title (selectable view mode vs Input in edit mode)
+                            .child(if is_editing {
+                                div()
+                                    .w_full()
+                                    .child(Input::new(&self.issue_edit_title_input))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(
+                                        self.markdown_view(
+                                            title_id,
+                                            escape_markdown_inline(&issue.title),
+                                            cx,
+                                        )
+                                        .w_full()
+                                        .text_left()
+                                        .selectable(true),
                                     )
-                                })
-                                // Status pills
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Status"),
+                                    .into_any_element()
+                            })
+                            // Row 3: Interactive Status Switcher
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .mr_1()
+                                            .child("Status"),
+                                    )
+                                    .children(IssueStatus::all().into_iter().map(|st| {
+                                        let active = issue.status == st;
+                                        let iid = issue.id.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "issue-st-{}",
+                                                st.as_str()
+                                            )))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                theme.primary
+                                            } else {
+                                                theme.background
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if active {
+                                                theme.primary_foreground
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.move_issue(iid.clone(), st, cx);
+                                            }))
+                                            .child(st.label())
+                                    })),
+                            ),
+                    )
+                    // ---- Scrollable Body: Rendered Markdown / Edit Textarea + Attachments ----
+                    .child(
+                        div()
+                            .id("issue-detail-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_5()
+                            .py_4()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(if is_editing {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .child("Description (Markdown)"),
+                                    )
+                                    .child(Textarea::new(&self.issue_edit_desc_input))
+                                    .into_any_element()
+                            } else if desc_has_content {
+                                div()
+                                    .w_full()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child(
+                                        self.markdown_view(
+                                            preview_id,
+                                            issue.description.clone(),
+                                            cx,
                                         )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_1()
-                                                .children(IssueStatus::all().into_iter().map(
-                                                    |st| {
-                                                        let active = issue.status == st;
-                                                        let iid = issue.id.clone();
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "issue-st-{}",
-                                                                st.as_str()
-                                                            )))
-                                                            .px_2()
-                                                            .py_1()
-                                                            .rounded_sm()
-                                                            .cursor_pointer()
-                                                            .bg(if active {
-                                                                theme.primary
-                                                            } else {
-                                                                theme.background
-                                                            })
-                                                            .border_1()
-                                                            .border_color(theme.border)
-                                                            .text_xs()
-                                                            .text_color(if active {
-                                                                theme.primary_foreground
-                                                            } else {
-                                                                theme.foreground
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.move_issue(
-                                                                        iid.clone(),
-                                                                        st,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child(st.label())
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                // Assign to Bot pills
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Assign Bot"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_1()
-                                                .child({
-                                                    let none_active =
-                                                        issue.assigned_bot_id.is_none();
-                                                    let iid = issue.id.clone();
-                                                    div()
-                                                        .id("assign-bot-none")
-                                                        .px_2()
-                                                        .py_1()
-                                                        .rounded_sm()
-                                                        .cursor_pointer()
-                                                        .bg(if none_active {
-                                                            theme.secondary
-                                                        } else {
-                                                            theme.background
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if none_active {
-                                                            theme.primary
-                                                        } else {
-                                                            theme.border
-                                                        })
-                                                        .text_xs()
-                                                        .text_color(theme.foreground)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.assign_issue_bot(
-                                                                    iid.clone(),
-                                                                    None,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("Unassigned")
-                                                })
-                                                .children(self.bots.iter().map(|b| {
-                                                    let active = issue
-                                                        .assigned_bot_id
-                                                        .as_deref()
-                                                        == Some(b.id.as_str());
-                                                    let iid = issue.id.clone();
-                                                    let bid = b.id.clone();
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "assign-bot-{}",
-                                                            b.id
-                                                        )))
-                                                        .px_2()
-                                                        .py_1()
-                                                        .rounded_sm()
-                                                        .cursor_pointer()
-                                                        .bg(if active {
-                                                            theme.secondary
-                                                        } else {
-                                                            theme.background
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if active {
-                                                            theme.primary
-                                                        } else {
-                                                            theme.border
-                                                        })
-                                                        .text_xs()
-                                                        .text_color(theme.foreground)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.assign_issue_bot(
-                                                                    iid.clone(),
-                                                                    Some(bid.clone()),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(format!("{} {}", b.icon, b.name))
-                                                })),
-                                        ),
-                                )
-                                // Actions: Send to Bot, Save, Delete
-                                .when(has_bot, |el| {
-                                    el.child(
-                                        Button::new("send-issue-to-bot-btn")
-                                            .primary()
+                                        .w_full()
+                                        .text_sm()
+                                        .text_left()
+                                        .selectable(true),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .px_4()
+                                    .py_5()
+                                    .rounded_lg()
+                                    .bg(theme.sidebar)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No description yet."),
+                                    )
+                                    .child(
+                                        Button::new("add-issue-desc-btn")
+                                            .ghost()
                                             .small()
-                                            .icon(IconName::Bot)
-                                            .label("Send to Space Bot")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.save_selected_issue(cx);
-                                                this.send_issue_to_bot(
-                                                    iid_send.clone(),
-                                                    window,
-                                                    cx,
+                                            .icon(IconName::Plus)
+                                            .label("Add description")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.start_editing_selected_issue(
+                                                    true, window, cx,
                                                 );
                                             })),
                                     )
-                                })
-                                .child(
+                                    .into_any_element()
+                            })
+                            .when(!issue.image_paths.is_empty(), |el| {
+                                el.child(
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
+                                        .flex_col()
+                                        .gap_2()
                                         .pt_2()
                                         .border_t_1()
                                         .border_color(theme.border)
                                         .child(
-                                            Button::new("delete-issue-btn")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Delete)
-                                                .label("Delete")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.request_delete(
-                                                        PendingDelete::Issue {
-                                                            issue_id: iid_del.clone(),
-                                                            issue_number: inum_del,
-                                                            issue_title: ititle_del.clone(),
-                                                        },
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "Attachments ({})",
+                                                    issue.image_paths.len()
+                                                )),
                                         )
                                         .child(
-                                            Button::new("save-issue-btn")
-                                                .primary()
-                                                .small()
-                                                .label("Save")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.save_selected_issue(cx);
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .children(issue.image_paths.iter().map(|path| {
+                                                    div()
+                                                        .rounded_md()
+                                                        .overflow_hidden()
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .bg(theme.sidebar)
+                                                        .child(
+                                                            img(path.clone())
+                                                                .w(px(120.0))
+                                                                .h(px(90.0)),
+                                                        )
                                                 })),
                                         ),
-                                ),
-                        )
-                    }),
+                                )
+                            }),
+                    )
+                    // ---- Footer: Assign Bot pills + Send to Space Bot ----
+                    .child(
+                        div()
+                            .px_5()
+                            .py_3()
+                            .bg(theme.sidebar)
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .mr_1()
+                                            .child("Bot"),
+                                    )
+                                    .child({
+                                        let none_active = issue.assigned_bot_id.is_none();
+                                        let iid = issue.id.clone();
+                                        div()
+                                            .id("assign-bot-none")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(if none_active {
+                                                theme.secondary
+                                            } else {
+                                                theme.background
+                                            })
+                                            .border_1()
+                                            .border_color(if none_active {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.assign_issue_bot(iid.clone(), None, cx);
+                                            }))
+                                            .child("Unassigned")
+                                    })
+                                    .children(self.bots.iter().map(|b| {
+                                        let active = issue.assigned_bot_id.as_deref()
+                                            == Some(b.id.as_str());
+                                        let iid = issue.id.clone();
+                                        let bid = b.id.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "assign-bot-{}",
+                                                b.id
+                                            )))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                theme.secondary
+                                            } else {
+                                                theme.background
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.assign_issue_bot(
+                                                    iid.clone(),
+                                                    Some(bid.clone()),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(format!("{} {}", b.icon, b.name))
+                                    })),
+                            )
+                            .when(has_bot, |el| {
+                                el.child(
+                                    Button::new("send-issue-to-bot-btn")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Bot)
+                                        .label("Send to Space Bot")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.issue_editing {
+                                                this.save_selected_issue(window, cx);
+                                            }
+                                            this.send_issue_to_bot(iid_send.clone(), window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
             )
     }
 
@@ -15167,6 +15349,19 @@ impl Render for JarvisApp {
         div()
             .id("jarvis-app-root")
             .track_focus(&self.app_focus_handle)
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(this.active_view, ActiveView::Issues)
+                    && this.selected_issue_id.is_some()
+                    && !this.jarvis_panel_open
+                    && event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                {
+                    this.handle_issue_overlay_escape(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.active_view = ActiveView::Settings;
                 cx.notify();
@@ -15457,13 +15652,107 @@ fn format_schedule_timestamp(dt: Option<DateTime<Utc>>, none_label: &str) -> Str
     format_schedule_datetime(dt.map(|ts| ts.with_timezone(&Local)), none_label)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssueOverlayEscapeOutcome {
+    None,
+    CancelEdit,
+    CloseOverlay,
+}
+
+fn issue_overlay_escape_outcome(
+    has_selected_issue: bool,
+    is_editing: bool,
+) -> IssueOverlayEscapeOutcome {
+    if !has_selected_issue {
+        IssueOverlayEscapeOutcome::None
+    } else if is_editing {
+        IssueOverlayEscapeOutcome::CancelEdit
+    } else {
+        IssueOverlayEscapeOutcome::CloseOverlay
+    }
+}
+
+fn format_issue_datetime<Tz: chrono::TimeZone>(ts: DateTime<Tz>, now: DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use chrono::{Datelike, Timelike};
+    if ts.date_naive() == now.date_naive() {
+        format!("{:02}:{:02}", ts.hour(), ts.minute())
+    } else if ts.year() == now.year() {
+        format!(
+            "{} {} {:02}:{:02}",
+            ts.format("%b"),
+            ts.day(),
+            ts.hour(),
+            ts.minute()
+        )
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            ts.year(),
+            ts.month(),
+            ts.day(),
+            ts.hour(),
+            ts.minute()
+        )
+    }
+}
+
+fn format_issue_timestamps<Tz: chrono::TimeZone>(
+    created_at: DateTime<Tz>,
+    updated_at: DateTime<Tz>,
+    now: DateTime<Tz>,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let created_str = format_issue_datetime(created_at.clone(), now.clone());
+    if updated_at > created_at {
+        let updated_str = format_issue_datetime(updated_at, now);
+        if updated_str != created_str {
+            return format!("Created {created_str} · Updated {updated_str}");
+        }
+    }
+    format!("Created {created_str}")
+}
+
+fn format_issue_local_timestamps(
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+) -> String {
+    format_issue_timestamps(
+        created_at.with_timezone(&Local),
+        updated_at.with_timezone(&Local),
+        Local::now(),
+    )
+}
+
+/// Escapes Markdown syntax characters in a single-line issue title so `TextView::markdown`
+/// renders it literally while keeping it selectable in view mode.
+fn escape_markdown_inline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '.' | '!' | '|' | '~' | '>' | '<'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ScheduleDisplayStatus, extract_session_finish_snippet_from_messages,
-        format_interval_duration, format_schedule_cadence, format_schedule_datetime,
-        format_schedule_run_count, format_session_finish_body, markdown_to_plain_text,
-        message_has_content, preview_one_line, schedule_display_title, schedule_status,
+        IssueOverlayEscapeOutcome, ScheduleDisplayStatus, escape_markdown_inline,
+        extract_session_finish_snippet_from_messages, format_interval_duration,
+        format_issue_datetime, format_issue_timestamps, format_schedule_cadence,
+        format_schedule_datetime, format_schedule_run_count, format_session_finish_body,
+        issue_overlay_escape_outcome, markdown_to_plain_text, message_has_content,
+        preview_one_line, schedule_display_title, schedule_status,
     };
     use chrono::{FixedOffset, TimeZone, Utc};
     use jarvis_core::{ContentBlock, FileAttachment, Message, Role, ToolCall};
@@ -15765,6 +16054,71 @@ fn main() {
         assert_eq!(
             format_schedule_datetime::<FixedOffset>(None, "Never"),
             "Never"
+        );
+    }
+
+    #[test]
+    fn issue_overlay_escape_cancels_edit_before_closing() {
+        assert_eq!(
+            issue_overlay_escape_outcome(false, false),
+            IssueOverlayEscapeOutcome::None
+        );
+        assert_eq!(
+            issue_overlay_escape_outcome(false, true),
+            IssueOverlayEscapeOutcome::None
+        );
+        assert_eq!(
+            issue_overlay_escape_outcome(true, true),
+            IssueOverlayEscapeOutcome::CancelEdit
+        );
+        assert_eq!(
+            issue_overlay_escape_outcome(true, false),
+            IssueOverlayEscapeOutcome::CloseOverlay
+        );
+    }
+
+    #[test]
+    fn format_issue_timestamps_handles_same_day_same_year_prior_year_and_updates() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = tz.with_ymd_and_hms(2026, 4, 15, 16, 0, 0).unwrap();
+
+        let created_today = tz.with_ymd_and_hms(2026, 4, 15, 9, 5, 0).unwrap();
+        assert_eq!(format_issue_datetime(created_today, now), "09:05");
+        assert_eq!(
+            format_issue_timestamps(created_today, created_today, now),
+            "Created 09:05"
+        );
+
+        let updated_today = tz.with_ymd_and_hms(2026, 4, 15, 14, 30, 0).unwrap();
+        assert_eq!(
+            format_issue_timestamps(created_today, updated_today, now),
+            "Created 09:05 · Updated 14:30"
+        );
+
+        // Updated within the same formatted minute collapses to Created only
+        let updated_same_min = tz.with_ymd_and_hms(2026, 4, 15, 9, 5, 45).unwrap();
+        assert_eq!(
+            format_issue_timestamps(created_today, updated_same_min, now),
+            "Created 09:05"
+        );
+
+        let earlier_this_year = tz.with_ymd_and_hms(2026, 1, 5, 8, 7, 0).unwrap();
+        assert_eq!(format_issue_datetime(earlier_this_year, now), "Jan 5 08:07");
+        assert_eq!(
+            format_issue_timestamps(earlier_this_year, updated_today, now),
+            "Created Jan 5 08:07 · Updated 14:30"
+        );
+
+        let prior_year = tz.with_ymd_and_hms(2025, 12, 18, 21, 15, 0).unwrap();
+        assert_eq!(format_issue_datetime(prior_year, now), "2025-12-18 21:15");
+    }
+
+    #[test]
+    fn escape_markdown_inline_preserves_plain_text_and_escapes_syntax() {
+        assert_eq!(escape_markdown_inline("Simple title"), "Simple title");
+        assert_eq!(
+            escape_markdown_inline("Fix #6: foo_bar & *bold* `code`"),
+            r"Fix \#6: foo\_bar & \*bold\* \`code\`"
         );
     }
 }
