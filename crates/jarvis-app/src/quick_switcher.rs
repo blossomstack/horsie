@@ -218,10 +218,16 @@ pub fn filter_and_rank_items(items: &[QuickSwitchItem], query: &str) -> Vec<usiz
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let intent = parse_query_intent(&tokens);
     let mut scored: Vec<(i32, usize)> = Vec::new();
 
     for (ix, item) in items.iter().enumerate() {
-        if let Some(score) = score_item(item, &trimmed, &tokens) {
+        let score = if let Some(ref parsed) = intent {
+            score_item_with_intent(item, &trimmed, &tokens, parsed)
+        } else {
+            score_item(item, &trimmed, &tokens)
+        };
+        if let Some(score) = score {
             scored.push((score, ix));
         }
     }
@@ -237,6 +243,97 @@ pub fn filter_and_rank_items(items: &[QuickSwitchItem], query: &str) -> Vec<usiz
     });
 
     scored.into_iter().map(|(_, ix)| ix).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntentKind {
+    Space,
+    SpaceIssues,
+    Issue,
+    Session,
+    Bot,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedIntent<'a> {
+    kind: IntentKind,
+    rest_tokens: Vec<&'a str>,
+    rest_query: String,
+}
+
+fn parse_query_intent<'a>(tokens: &[&'a str]) -> Option<ParsedIntent<'a>> {
+    if tokens.len() >= 2
+        && matches!(tokens[0], "space" | "spaces")
+        && matches!(tokens[1], "issue" | "issues")
+    {
+        let rest_tokens = tokens[2..].to_vec();
+        let rest_query = rest_tokens.join(" ");
+        return Some(ParsedIntent {
+            kind: IntentKind::SpaceIssues,
+            rest_tokens,
+            rest_query,
+        });
+    }
+
+    let kind = match tokens.first().copied()? {
+        "space" | "spaces" => IntentKind::Space,
+        "issue" | "issues" => IntentKind::Issue,
+        "session" | "sessions" => IntentKind::Session,
+        "bot" | "bots" => IntentKind::Bot,
+        "setting" | "settings" => IntentKind::Settings,
+        _ => return None,
+    };
+
+    let rest_tokens = tokens[1..].to_vec();
+    let rest_query = rest_tokens.join(" ");
+    Some(ParsedIntent {
+        kind,
+        rest_tokens,
+        rest_query,
+    })
+}
+
+fn intent_kind_boost(intent: IntentKind, kind: QuickSwitchKind, has_rest: bool) -> i32 {
+    match (intent, kind) {
+        (IntentKind::Space, QuickSwitchKind::Space) => 1200,
+        (IntentKind::SpaceIssues, QuickSwitchKind::Issues) => 1300,
+        (IntentKind::SpaceIssues, QuickSwitchKind::Issue) => 1200,
+        (IntentKind::Issue, QuickSwitchKind::Issues) if !has_rest => 1300,
+        (IntentKind::Issue, QuickSwitchKind::Issue) if !has_rest => 1200,
+        (IntentKind::Issue, QuickSwitchKind::Issue) => 1300,
+        (IntentKind::Issue, QuickSwitchKind::Issues) => 1200,
+        (IntentKind::Session, QuickSwitchKind::Session) => 1200,
+        (IntentKind::Bot, QuickSwitchKind::Bot) => 1200,
+        (IntentKind::Settings, QuickSwitchKind::Settings) => 1200,
+        _ => 0,
+    }
+}
+
+fn score_item_with_intent(
+    item: &QuickSwitchItem,
+    full_query: &str,
+    tokens: &[&str],
+    intent: &ParsedIntent<'_>,
+) -> Option<i32> {
+    let has_rest = !intent.rest_tokens.is_empty();
+    let boost = intent_kind_boost(intent.kind, item.kind, has_rest);
+
+    if !has_rest {
+        if boost > 0 {
+            let active_bonus = if item.is_active { 10 } else { 0 };
+            return Some(800 + boost + active_bonus);
+        }
+        return score_item(item, full_query, tokens);
+    }
+
+    if boost > 0 {
+        if let Some(rest_score) = score_item(item, &intent.rest_query, &intent.rest_tokens) {
+            return Some(boost + rest_score);
+        }
+    }
+
+    score_item(item, full_query, tokens)
 }
 
 fn score_item(item: &QuickSwitchItem, full_query: &str, tokens: &[&str]) -> Option<i32> {
@@ -1818,6 +1915,262 @@ mod tests {
         let wip_short = filter_and_rank_items(&items, "wip");
         assert_eq!(wip_short.len(), 1);
         assert_eq!(items[wip_short[0]].id, "issue-wip");
+    }
+
+    fn intent_ranking_items() -> Vec<QuickSwitchItem> {
+        vec![
+            QuickSwitchItem::new(
+                "space-jarvis",
+                QuickSwitchKind::Space,
+                "Jarvis",
+                "Space · 2 sessions · 2 issues · 1 bot",
+                false,
+                true,
+                0,
+                QuickSwitchTarget::Space {
+                    space_id: "jarvis".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "space-work",
+                QuickSwitchKind::Space,
+                "Work",
+                "Space · 1 session · 1 issue · 0 bots",
+                false,
+                false,
+                1,
+                QuickSwitchTarget::Space {
+                    space_id: "work".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "sess-space-login",
+                QuickSwitchKind::Session,
+                "Space login notes",
+                "Jarvis",
+                true,
+                false,
+                2,
+                QuickSwitchTarget::Session {
+                    space_id: "jarvis".into(),
+                    session_id: "s-login".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "sess-refactor",
+                QuickSwitchKind::Session,
+                "Refactor billing pipeline",
+                "Work",
+                false,
+                false,
+                3,
+                QuickSwitchTarget::Session {
+                    space_id: "work".into(),
+                    session_id: "s-refactor".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "sess-issue-login",
+                QuickSwitchKind::Session,
+                "Issue login debugging",
+                "Work",
+                false,
+                false,
+                4,
+                QuickSwitchTarget::Session {
+                    space_id: "work".into(),
+                    session_id: "s-iss-login".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "issue-login",
+                QuickSwitchKind::Issue,
+                "#12 Fix login flow",
+                "Jarvis · Todo",
+                false,
+                false,
+                5,
+                QuickSwitchTarget::Issue {
+                    space_id: "jarvis".into(),
+                    issue_id: "i-12".into(),
+                },
+            )
+            .with_keywords("#12 Jarvis#12 todo open backlog"),
+            QuickSwitchItem::new(
+                "issue-50",
+                QuickSwitchKind::Issue,
+                "#50 Refactor auth middleware",
+                "Work · In Progress",
+                false,
+                false,
+                6,
+                QuickSwitchTarget::Issue {
+                    space_id: "work".into(),
+                    issue_id: "i-50".into(),
+                },
+            )
+            .with_keywords("#50 Work#50 in progress in_progress wip"),
+            QuickSwitchItem::new(
+                "issues-jarvis",
+                QuickSwitchKind::Issues,
+                "Issues — Jarvis",
+                "Kanban board in Jarvis",
+                false,
+                false,
+                7,
+                QuickSwitchTarget::Issues {
+                    space_id: "jarvis".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "issues-work",
+                QuickSwitchKind::Issues,
+                "Issues — Work",
+                "Kanban board in Work",
+                false,
+                false,
+                8,
+                QuickSwitchTarget::Issues {
+                    space_id: "work".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "bot-manager",
+                QuickSwitchKind::Bot,
+                "Project Manager",
+                "Jarvis",
+                false,
+                false,
+                9,
+                QuickSwitchTarget::Bot {
+                    space_id: "jarvis".into(),
+                    bot_id: "b-mgr".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "sess-bot-manager",
+                QuickSwitchKind::Session,
+                "Bot manager prompt tuning",
+                "Jarvis",
+                false,
+                false,
+                10,
+                QuickSwitchTarget::Session {
+                    space_id: "jarvis".into(),
+                    session_id: "s-bot-mgr".into(),
+                },
+            ),
+            QuickSwitchItem::new(
+                "settings-models",
+                QuickSwitchKind::Settings,
+                "Settings — Models & Providers",
+                "Configure API keys and models",
+                false,
+                false,
+                11,
+                QuickSwitchTarget::Settings {
+                    tab: QuickSettingsTab::Models,
+                },
+            ),
+            QuickSwitchItem::new(
+                "sess-settings-models",
+                QuickSwitchKind::Session,
+                "Settings models migration",
+                "Work",
+                false,
+                false,
+                12,
+                QuickSwitchTarget::Session {
+                    space_id: "work".into(),
+                    session_id: "s-set-mod".into(),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn space_intent_ranks_spaces_above_sessions_containing_space() {
+        let items = intent_ranking_items();
+        for query in ["space", "spaces", "SPACE"] {
+            let res = filter_and_rank_items(&items, query);
+            assert!(res.len() >= 2, "query={query}");
+            assert_eq!(items[res[0]].id, "space-jarvis", "query={query}");
+            assert_eq!(items[res[1]].id, "space-work", "query={query}");
+        }
+    }
+
+    #[test]
+    fn issue_and_space_issue_intents_rank_boards_and_issues_at_top() {
+        let items = intent_ranking_items();
+        for query in ["issue", "issues", "space issue", "space issues"] {
+            let res = filter_and_rank_items(&items, query);
+            assert!(res.len() >= 4, "query={query}");
+            let top4: Vec<&str> = res[..4].iter().map(|&ix| items[ix].id.as_str()).collect();
+            assert_eq!(
+                top4,
+                vec!["issues-jarvis", "issues-work", "issue-login", "issue-50"],
+                "query={query}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_with_query_ranks_matching_issues_above_sessions() {
+        let items = intent_ranking_items();
+
+        let login_res = filter_and_rank_items(&items, "issue login");
+        assert!(!login_res.is_empty());
+        assert_eq!(items[login_res[0]].id, "issue-login");
+
+        let plural_login_res = filter_and_rank_items(&items, "issues login");
+        assert!(!plural_login_res.is_empty());
+        assert_eq!(items[plural_login_res[0]].id, "issue-login");
+
+        let num_res = filter_and_rank_items(&items, "issue 50");
+        assert!(!num_res.is_empty());
+        assert_eq!(items[num_res[0]].id, "issue-50");
+
+        let hash_num_res = filter_and_rank_items(&items, "issue #50");
+        assert!(!hash_num_res.is_empty());
+        assert_eq!(items[hash_num_res[0]].id, "issue-50");
+    }
+
+    #[test]
+    fn session_bot_and_settings_intents_prioritize_matching_kind() {
+        let items = intent_ranking_items();
+
+        let sess_res = filter_and_rank_items(&items, "session refactor");
+        assert!(!sess_res.is_empty());
+        assert_eq!(items[sess_res[0]].id, "sess-refactor");
+
+        let bot_res = filter_and_rank_items(&items, "bot");
+        assert!(!bot_res.is_empty());
+        assert_eq!(items[bot_res[0]].id, "bot-manager");
+
+        let bot_mgr_res = filter_and_rank_items(&items, "bot manager");
+        assert!(!bot_mgr_res.is_empty());
+        assert_eq!(items[bot_mgr_res[0]].id, "bot-manager");
+
+        let settings_res = filter_and_rank_items(&items, "settings models");
+        assert!(!settings_res.is_empty());
+        assert_eq!(items[settings_res[0]].id, "settings-models");
+
+        let setting_res = filter_and_rank_items(&items, "setting");
+        assert!(!setting_res.is_empty());
+        assert_eq!(items[setting_res[0]].id, "settings-models");
+    }
+
+    #[test]
+    fn non_prefixed_queries_preserve_normal_title_ranking() {
+        let items = intent_ranking_items();
+        let res = filter_and_rank_items(&items, "login");
+        assert!(res.len() >= 3);
+        // "Space login notes" has "login" at byte 6 vs "#12 Fix login flow" at byte 8.
+        // Normal query should preserve exact substring position scoring without kind boosting.
+        assert_eq!(items[res[0]].id, "sess-space-login");
+        // Exact prefix match on "jarvis" should put Space "Jarvis" first
+        let j_res = filter_and_rank_items(&items, "jarvis");
+        assert_eq!(items[j_res[0]].id, "space-jarvis");
     }
 
     #[test]
