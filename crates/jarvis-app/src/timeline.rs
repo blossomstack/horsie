@@ -187,6 +187,86 @@ pub fn build_notification_preview(
     }
 }
 
+/// Messages with more than this many lines (trimmed) are considered long and collapsible.
+pub const MESSAGE_COLLAPSE_MAX_LINES: usize = 12;
+/// Messages with more than this many characters (trimmed) are considered long and collapsible.
+pub const MESSAGE_COLLAPSE_MAX_CHARS: usize = 600;
+/// Maximum lines shown in a collapsed long-message preview.
+pub const MESSAGE_PREVIEW_MAX_LINES: usize = 6;
+/// Maximum characters shown in a collapsed long-message preview.
+pub const MESSAGE_PREVIEW_MAX_CHARS: usize = 400;
+
+/// Returns `true` when `text` exceeds the long-message collapse thresholds
+/// (`> MESSAGE_COLLAPSE_MAX_LINES` lines OR `> MESSAGE_COLLAPSE_MAX_CHARS` characters, trimmed).
+pub fn is_long_message(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.lines().count() > MESSAGE_COLLAPSE_MAX_LINES
+        || trimmed.chars().count() > MESSAGE_COLLAPSE_MAX_CHARS
+}
+
+/// Builds a clean collapsed Markdown preview for a long message, balancing any unclosed
+/// triple-backtick code fences. Returns `None` for short messages.
+pub fn build_message_preview(text: &str) -> Option<String> {
+    if !is_long_message(text) {
+        return None;
+    }
+    let preview = build_notification_preview(
+        text,
+        MESSAGE_PREVIEW_MAX_CHARS,
+        MESSAGE_PREVIEW_MAX_LINES,
+    );
+    preview.is_truncated.then_some(preview.text)
+}
+
+/// Returns whether a message should render expanded by default when no manual override exists.
+///
+/// - Short messages are always expanded.
+/// - The latest assistant message and any currently streaming reply are expanded by default.
+/// - Long user messages and older long assistant messages are collapsed by default.
+pub fn is_message_expanded_by_default(
+    is_long: bool,
+    is_latest_assistant: bool,
+    is_streaming: bool,
+) -> bool {
+    !is_long || is_latest_assistant || is_streaming
+}
+
+/// Resolves whether a message should currently render expanded, combining default rules with
+/// any manual per-message override in `overrides`.
+///
+/// Short messages always return `true` regardless of overrides.
+pub fn resolve_message_expanded(
+    message_id: &str,
+    is_long: bool,
+    is_latest_assistant: bool,
+    is_streaming: bool,
+    overrides: &HashMap<String, bool>,
+) -> bool {
+    if !is_long {
+        return true;
+    }
+    if let Some(&override_expanded) = overrides.get(message_id) {
+        override_expanded
+    } else {
+        is_message_expanded_by_default(is_long, is_latest_assistant, is_streaming)
+    }
+}
+
+/// Records a manual toggle for `message_id` based on its current resolved state and returns the
+/// new expanded state.
+pub fn toggle_message_collapse_override(
+    overrides: &mut HashMap<String, bool>,
+    message_id: String,
+    currently_expanded: bool,
+) -> bool {
+    let next = !currently_expanded;
+    overrides.insert(message_id, next);
+    next
+}
+
 /// Compact 1-line summary row extracted from a numbered Bot Inbox notification entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotInboxSummaryItem {
@@ -1991,5 +2071,152 @@ mod tests {
 
         // 4. Single assistant response
         assert!(matches!(items[3], TimelineItem::AssistantText { .. }));
+    }
+
+    #[test]
+    fn is_long_message_respects_line_and_char_thresholds() {
+        assert!(!is_long_message(""));
+        assert!(!is_long_message("   \n\n  "));
+
+        let twelve_lines = (1..=MESSAGE_COLLAPSE_MAX_LINES)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!is_long_message(&twelve_lines));
+
+        // Leading/trailing whitespace should be trimmed before counting lines/chars.
+        let twelve_lines_padded = format!("\n\n{twelve_lines}\n\n");
+        assert!(!is_long_message(&twelve_lines_padded));
+
+        let thirteen_lines = (1..=MESSAGE_COLLAPSE_MAX_LINES + 1)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(is_long_message(&thirteen_lines));
+
+        let exact_chars = "a".repeat(MESSAGE_COLLAPSE_MAX_CHARS);
+        assert!(!is_long_message(&exact_chars));
+
+        let over_chars = "a".repeat(MESSAGE_COLLAPSE_MAX_CHARS + 1);
+        assert!(is_long_message(&over_chars));
+    }
+
+    #[test]
+    fn message_default_expanded_state_collapses_long_user_and_older_assistant() {
+        // Short messages are always expanded by default.
+        assert!(is_message_expanded_by_default(false, false, false));
+        assert!(is_message_expanded_by_default(false, true, false));
+        assert!(is_message_expanded_by_default(false, false, true));
+
+        // Long user messages & older long assistant messages collapse by default.
+        assert!(!is_message_expanded_by_default(true, false, false));
+
+        // Latest assistant message and streaming reply stay expanded by default.
+        assert!(is_message_expanded_by_default(true, true, false));
+        assert!(is_message_expanded_by_default(true, false, true));
+        assert!(is_message_expanded_by_default(true, true, true));
+    }
+
+    #[test]
+    fn resolve_message_expanded_applies_manual_overrides() {
+        let mut overrides = HashMap::new();
+
+        // Older long message starts collapsed; toggling expands it, toggling again collapses it.
+        assert!(!resolve_message_expanded(
+            "older-msg",
+            true,
+            false,
+            false,
+            &overrides
+        ));
+        assert!(toggle_message_collapse_override(
+            &mut overrides,
+            "older-msg".to_string(),
+            false
+        ));
+        assert!(resolve_message_expanded(
+            "older-msg",
+            true,
+            false,
+            false,
+            &overrides
+        ));
+        assert!(!toggle_message_collapse_override(
+            &mut overrides,
+            "older-msg".to_string(),
+            true
+        ));
+        assert!(!resolve_message_expanded(
+            "older-msg",
+            true,
+            false,
+            false,
+            &overrides
+        ));
+
+        // Latest long assistant message starts expanded; user can still collapse it manually.
+        assert!(resolve_message_expanded(
+            "latest-asst",
+            true,
+            true,
+            false,
+            &overrides
+        ));
+        assert!(!toggle_message_collapse_override(
+            &mut overrides,
+            "latest-asst".to_string(),
+            true
+        ));
+        assert!(!resolve_message_expanded(
+            "latest-asst",
+            true,
+            true,
+            false,
+            &overrides
+        ));
+
+        // Short messages always resolve to expanded even if an override entry exists.
+        overrides.insert("short-msg".to_string(), false);
+        assert!(resolve_message_expanded(
+            "short-msg",
+            false,
+            false,
+            false,
+            &overrides
+        ));
+    }
+
+    #[test]
+    fn build_message_preview_balances_markdown_code_fences() {
+        assert!(build_message_preview("Short message").is_none());
+
+        let long_code_msg = [
+            "Here is the snippet:",
+            "```rust",
+            "fn main() {",
+            "    println!(\"line 1\");",
+            "    println!(\"line 2\");",
+            "    println!(\"line 3\");",
+            "    println!(\"line 4\");",
+            "    println!(\"line 5\");",
+            "    println!(\"line 6\");",
+            "    println!(\"line 7\");",
+            "    println!(\"line 8\");",
+            "    println!(\"line 9\");",
+            "}",
+            "```",
+            "Trailing notes.",
+        ]
+        .join("\n");
+
+        let preview =
+            build_message_preview(&long_code_msg).expect("long message should produce preview");
+        let fence_count = preview
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(fence_count % 2, 0, "preview code fences must be balanced");
+        assert!(preview.contains("```rust"));
+        assert!(preview.ends_with('…'));
     }
 }

@@ -16,9 +16,10 @@ use crate::system_tray::{
     mark_allow_quit, show_main_windows, update_global_hotkey, update_running_sessions,
 };
 use crate::timeline::{
-    ActivityEntry, AskUserStatus, ParsedEventNotification, TimelineItem,
+    ActivityEntry, AskUserStatus, ParsedEventNotification, TimelineItem, build_message_preview,
     build_notification_preview, build_timeline, format_message_local_timestamp,
-    parse_event_notification, tool_call_brief,
+    parse_event_notification, resolve_message_expanded, toggle_message_collapse_override,
+    tool_call_brief,
 };
 use crate::usage::{
     BOT_AUTOCOMPACT_KEEP_RECENT, BotAutoCompactInput, BotAutoCompactReason,
@@ -1174,6 +1175,8 @@ pub struct JarvisApp {
     expanded_items: HashSet<String>,
     // Event notification messages (scheduled wake-ups, Bot Inbox digests/alerts) expanded by message_id
     expanded_event_notifications: HashSet<String>,
+    // Per-message manual expand/collapse overrides for long user & assistant messages (true = expanded)
+    message_collapse_overrides: HashMap<String, bool>,
     // Focus + timeline caching + copy feedback
     app_menu_bar: Entity<AppMenuBar>,
     app_focus_handle: FocusHandle,
@@ -2391,6 +2394,7 @@ impl JarvisApp {
             expanded_groups: HashSet::new(),
             expanded_items: HashSet::new(),
             expanded_event_notifications: HashSet::new(),
+            message_collapse_overrides: HashMap::new(),
             app_menu_bar,
             app_focus_handle: cx.focus_handle(),
             chat_list_state: ListState::new(0, ListAlignment::Top, px(300.0)),
@@ -3527,6 +3531,7 @@ impl JarvisApp {
             .unwrap_or_default();
         self.expanded_groups.clear();
         self.expanded_items.clear();
+        self.message_collapse_overrides.clear();
         self.load_active_space_draft(window, cx);
         self.load_active_session_draft(window, cx);
         self.sync_model_select(window, cx);
@@ -3788,6 +3793,7 @@ impl JarvisApp {
             self.active_view = ActiveView::Chat;
             self.expanded_groups.clear();
             self.expanded_items.clear();
+            self.message_collapse_overrides.clear();
             self.prune_idle_session_runs();
             if switching_session {
                 self.load_active_session_draft(window, cx);
@@ -4188,6 +4194,7 @@ impl JarvisApp {
         self.active_view = ActiveView::Bot;
         self.expanded_groups.clear();
         self.expanded_items.clear();
+        self.message_collapse_overrides.clear();
         if switching_session {
             self.load_active_session_draft(window, cx);
         }
@@ -6810,6 +6817,53 @@ impl JarvisApp {
             self.expanded_event_notifications.insert(message_id);
         }
         cx.notify();
+    }
+
+    fn toggle_message_collapse(
+        &mut self,
+        override_key: String,
+        currently_expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        toggle_message_collapse_override(
+            &mut self.message_collapse_overrides,
+            override_key,
+            currently_expanded,
+        );
+        cx.notify();
+    }
+
+    fn render_message_collapse_toggle(
+        &self,
+        btn_id: SharedString,
+        override_key: String,
+        is_expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .w_full()
+            .mt_1()
+            .flex()
+            .items_center()
+            .justify_start()
+            .child(
+                Button::new(btn_id)
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(if is_expanded {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    }))
+                    .label(if is_expanded {
+                        "Show less"
+                    } else {
+                        "Show more"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_message_collapse(override_key.clone(), is_expanded, cx);
+                    })),
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14182,6 +14236,10 @@ impl JarvisApp {
         };
         let is_first = ix == 0;
         let is_last = ix + 1 == self.cached_timeline.len();
+        let latest_assistant_ix = self
+            .cached_timeline
+            .iter()
+            .rposition(|it| matches!(it, CachedTimelineItem::AssistantText { .. }));
         let is_running = self.active_run().map(|r| r.is_running).unwrap_or(false);
         let active_session_id = self.active_session.as_ref().map(|s| s.id.clone());
         let theme = cx.theme().clone();
@@ -14218,6 +14276,24 @@ impl JarvisApp {
                     }
                 }
                 let has_text = !text.trim().is_empty();
+                let preview = build_message_preview(text);
+                let is_long = preview.is_some();
+                let is_expanded = resolve_message_expanded(
+                    id,
+                    is_long,
+                    false,
+                    false,
+                    &self.message_collapse_overrides,
+                );
+                let rendered_text = if is_expanded {
+                    text.clone()
+                } else {
+                    preview.unwrap_or_else(|| text.clone())
+                };
+                let user_md_id = SharedString::from(format!(
+                    "tv-user-{id}-{}",
+                    if is_expanded { "full" } else { "preview" }
+                ));
                 let group_name = SharedString::from(format!("msg-group-{id}"));
                 let sid_for_pending = active_session_id.clone();
                 let mid_for_remove = message_id.clone();
@@ -14390,16 +14466,20 @@ impl JarvisApp {
                                     })
                                     .when(has_text, |el| {
                                         el.child(
-                                            self.markdown_view(
-                                                SharedString::from(format!("tv-user-{id}")),
-                                                text.clone(),
-                                                cx,
-                                            )
-                                            .w_full()
-                                            .text_sm()
-                                            .text_left()
-                                            .selectable(true),
+                                            self.markdown_view(user_md_id, rendered_text, cx)
+                                                .w_full()
+                                                .text_sm()
+                                                .text_left()
+                                                .selectable(true),
                                         )
+                                    })
+                                    .when(is_long, |el| {
+                                        el.child(self.render_message_collapse_toggle(
+                                            SharedString::from(format!("toggle-user-{id}")),
+                                            id.clone(),
+                                            is_expanded,
+                                            cx,
+                                        ))
                                     }),
                             ),
                     )
@@ -14458,6 +14538,25 @@ impl JarvisApp {
             } => {
                 let has_text = !text.trim().is_empty();
                 let is_streaming = message_id.is_none();
+                let is_latest_assistant = latest_assistant_ix == Some(ix);
+                let preview = build_message_preview(text);
+                let is_long = preview.is_some();
+                let is_expanded = resolve_message_expanded(
+                    id,
+                    is_long,
+                    is_latest_assistant,
+                    is_streaming,
+                    &self.message_collapse_overrides,
+                );
+                let rendered_text = if is_expanded {
+                    text.clone()
+                } else {
+                    preview.unwrap_or_else(|| text.clone())
+                };
+                let asst_md_id = SharedString::from(format!(
+                    "tv-asst-{id}-{}",
+                    if is_expanded { "full" } else { "preview" }
+                ));
                 let group_name = SharedString::from(format!("msg-group-{id}"));
                 div()
                     .group(group_name.clone())
@@ -14468,17 +14567,21 @@ impl JarvisApp {
                     .flex_col()
                     .gap_0p5()
                     .child(
-                        self.markdown_view(
-                            SharedString::from(format!("tv-asst-{id}")),
-                            text.clone(),
-                            cx,
-                        )
-                        .w_full()
-                        .text_sm()
-                        .text_left()
-                        .selectable(true)
-                        .stream_fade(is_streaming),
+                        self.markdown_view(asst_md_id, rendered_text, cx)
+                            .w_full()
+                            .text_sm()
+                            .text_left()
+                            .selectable(true)
+                            .stream_fade(is_streaming),
                     )
+                    .when(is_long, |el| {
+                        el.child(self.render_message_collapse_toggle(
+                            SharedString::from(format!("toggle-asst-{id}")),
+                            id.clone(),
+                            is_expanded,
+                            cx,
+                        ))
+                    })
                     .when(has_text || message_id.is_some() || created_at.is_some(), |el| {
                         el.child(self.render_message_copy_bar(
                             id,
@@ -15792,6 +15895,9 @@ impl JarvisApp {
             notices,
             &[],
         );
+        let latest_assistant_ix = timeline
+            .iter()
+            .rposition(|it| matches!(it, TimelineItem::AssistantText { .. }));
 
         let (status_label, status_color) = if is_running {
             ("Running", rgb(0xd29922))
@@ -15906,7 +16012,7 @@ impl JarvisApp {
                                 .child("No messages in this subagent session yet."),
                         )
                     })
-                    .children(timeline.into_iter().map(|item| match item {
+                    .children(timeline.into_iter().enumerate().map(|(ix, item)| match item {
                         TimelineItem::UserMessage {
                             id,
                             message_id,
@@ -15930,6 +16036,21 @@ impl JarvisApp {
                                     );
                                 }
                             }
+                            let override_key = format!("sub-{id}");
+                            let preview = build_message_preview(&text);
+                            let is_long = preview.is_some();
+                            let is_expanded = resolve_message_expanded(
+                                &override_key,
+                                is_long,
+                                false,
+                                false,
+                                &self.message_collapse_overrides,
+                            );
+                            let rendered_text = if is_expanded {
+                                text.clone()
+                            } else {
+                                preview.unwrap_or_else(|| text.clone())
+                            };
                             let group_name = SharedString::from(format!("sub-msg-group-{id}"));
                             let copy_id = format!("sub-{id}");
                             div()
@@ -15961,15 +16082,26 @@ impl JarvisApp {
                                                 .child(
                                                     self.markdown_view(
                                                         SharedString::from(format!(
-                                                            "sub-user-md-{id}"
+                                                            "sub-user-md-{id}-{}",
+                                                            if is_expanded { "full" } else { "preview" }
                                                         )),
-                                                        text.clone(),
+                                                        rendered_text,
                                                         cx,
                                                     )
                                                     .w_full()
                                                     .text_left()
                                                     .selectable(true),
-                                                ),
+                                                )
+                                                .when(is_long, |el| {
+                                                    el.child(self.render_message_collapse_toggle(
+                                                        SharedString::from(format!(
+                                                            "toggle-sub-user-{id}"
+                                                        )),
+                                                        override_key.clone(),
+                                                        is_expanded,
+                                                        cx,
+                                                    ))
+                                                }),
                                         ),
                                 )
                                 .child(self.render_message_copy_bar(
@@ -16009,6 +16141,23 @@ impl JarvisApp {
                             created_at,
                         } => {
                             let has_text = !text.trim().is_empty();
+                            let is_streaming = message_id.is_none();
+                            let is_latest_assistant = latest_assistant_ix == Some(ix);
+                            let override_key = format!("sub-{id}");
+                            let preview = build_message_preview(&text);
+                            let is_long = preview.is_some();
+                            let is_expanded = resolve_message_expanded(
+                                &override_key,
+                                is_long,
+                                is_latest_assistant,
+                                is_streaming,
+                                &self.message_collapse_overrides,
+                            );
+                            let rendered_text = if is_expanded {
+                                text.clone()
+                            } else {
+                                preview.unwrap_or_else(|| text.clone())
+                            };
                             let group_name = SharedString::from(format!("sub-msg-group-{id}"));
                             let copy_id = format!("sub-{id}");
                             div()
@@ -16023,15 +16172,26 @@ impl JarvisApp {
                                 .text_color(theme.foreground)
                                 .child(
                                     self.markdown_view(
-                                        SharedString::from(format!("sub-md-{id}")),
-                                        text.clone(),
+                                        SharedString::from(format!(
+                                            "sub-md-{id}-{}",
+                                            if is_expanded { "full" } else { "preview" }
+                                        )),
+                                        rendered_text,
                                         cx,
                                     )
                                     .w_full()
                                     .text_left()
                                     .selectable(true)
-                                    .stream_fade(message_id.is_none()),
+                                    .stream_fade(is_streaming),
                                 )
+                                .when(is_long, |el| {
+                                    el.child(self.render_message_collapse_toggle(
+                                        SharedString::from(format!("toggle-sub-asst-{id}")),
+                                        override_key.clone(),
+                                        is_expanded,
+                                        cx,
+                                    ))
+                                })
                                 .when(has_text || created_at.is_some(), |el| {
                                     el.child(self.render_message_copy_bar(
                                         &copy_id,
@@ -16685,6 +16845,9 @@ impl JarvisApp {
                     notices,
                     pending_msgs,
                 );
+                let jarvis_latest_assistant_ix = timeline
+                    .iter()
+                    .rposition(|it| matches!(it, TimelineItem::AssistantText { .. }));
 
                 el.child(
                     div()
@@ -16866,7 +17029,7 @@ impl JarvisApp {
                                             ),
                                     )
                                 })
-                                .children(timeline.into_iter().map(|item| match item {
+                                .children(timeline.into_iter().enumerate().map(|(ix, item)| match item {
                                     TimelineItem::UserMessage {
                                         id,
                                         message_id,
@@ -16890,6 +17053,21 @@ impl JarvisApp {
                                                 );
                                             }
                                         }
+                                        let override_key = format!("jarvis-{id}");
+                                        let preview = build_message_preview(&text);
+                                        let is_long = preview.is_some();
+                                        let is_expanded = resolve_message_expanded(
+                                            &override_key,
+                                            is_long,
+                                            false,
+                                            false,
+                                            &self.message_collapse_overrides,
+                                        );
+                                        let rendered_text = if is_expanded {
+                                            text.clone()
+                                        } else {
+                                            preview.unwrap_or_else(|| text.clone())
+                                        };
                                         let group_name =
                                             SharedString::from(format!("jarvis-msg-group-{id}"));
                                         let copy_id = format!("jarvis-{id}");
@@ -16938,15 +17116,28 @@ impl JarvisApp {
                                                             .child(
                                                                 self.markdown_view(
                                                                     SharedString::from(format!(
-                                                                        "jarvis-user-md-{id}"
+                                                                        "jarvis-user-md-{id}-{}",
+                                                                        if is_expanded { "full" } else { "preview" }
                                                                     )),
-                                                                    text.clone(),
+                                                                    rendered_text,
                                                                     cx,
                                                                 )
                                                                 .w_full()
                                                                 .text_left()
                                                                 .selectable(true),
-                                                            ),
+                                                            )
+                                                            .when(is_long, |el| {
+                                                                el.child(
+                                                                    self.render_message_collapse_toggle(
+                                                                        SharedString::from(format!(
+                                                                            "toggle-jarvis-user-{id}"
+                                                                        )),
+                                                                        override_key.clone(),
+                                                                        is_expanded,
+                                                                        cx,
+                                                                    ),
+                                                                )
+                                                            }),
                                                     ),
                                             )
                                             .child(self.render_message_copy_bar(
@@ -16982,6 +17173,24 @@ impl JarvisApp {
                                         created_at,
                                     } => {
                                         let has_text = !text.trim().is_empty();
+                                        let is_streaming = message_id.is_none();
+                                        let is_latest_assistant =
+                                            jarvis_latest_assistant_ix == Some(ix);
+                                        let override_key = format!("jarvis-{id}");
+                                        let preview = build_message_preview(&text);
+                                        let is_long = preview.is_some();
+                                        let is_expanded = resolve_message_expanded(
+                                            &override_key,
+                                            is_long,
+                                            is_latest_assistant,
+                                            is_streaming,
+                                            &self.message_collapse_overrides,
+                                        );
+                                        let rendered_text = if is_expanded {
+                                            text.clone()
+                                        } else {
+                                            preview.unwrap_or_else(|| text.clone())
+                                        };
                                         let group_name =
                                             SharedString::from(format!("jarvis-msg-group-{id}"));
                                         let copy_id = format!("jarvis-{id}");
@@ -16998,16 +17207,27 @@ impl JarvisApp {
                                             .child(
                                                 self.markdown_view(
                                                     SharedString::from(format!(
-                                                        "jarvis-asst-md-{id}"
+                                                        "jarvis-asst-md-{id}-{}",
+                                                        if is_expanded { "full" } else { "preview" }
                                                     )),
-                                                    text.clone(),
+                                                    rendered_text,
                                                     cx,
                                                 )
                                                 .w_full()
                                                 .text_left()
                                                 .selectable(true)
-                                                .stream_fade(message_id.is_none()),
+                                                .stream_fade(is_streaming),
                                             )
+                                            .when(is_long, |el| {
+                                                el.child(self.render_message_collapse_toggle(
+                                                    SharedString::from(format!(
+                                                        "toggle-jarvis-asst-{id}"
+                                                    )),
+                                                    override_key.clone(),
+                                                    is_expanded,
+                                                    cx,
+                                                ))
+                                            })
                                             .when(has_text || created_at.is_some(), |el| {
                                                 el.child(self.render_message_copy_bar(
                                                     &copy_id,
@@ -17713,6 +17933,7 @@ impl JarvisApp {
             self.messages.clear();
             self.expanded_groups.clear();
             self.expanded_items.clear();
+            self.message_collapse_overrides.clear();
             self.refresh_sessions();
             self.load_active_session_draft(window, cx);
             self.sync_model_select(window, cx);
