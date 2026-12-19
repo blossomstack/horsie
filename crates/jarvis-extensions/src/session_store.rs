@@ -130,6 +130,7 @@ impl SessionStore {
                 title TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'todo',
+                position INTEGER NOT NULL DEFAULT 0,
                 assigned_bot_id TEXT,
                 image_paths TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
@@ -221,6 +222,10 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE issues ADD COLUMN number INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE issues ADD COLUMN position INTEGER NOT NULL DEFAULT -1",
             [],
         );
         let _ = conn.execute(
@@ -328,6 +333,93 @@ impl SessionStore {
             )
             .map_err(|e| {
                 AgentError::Storage(format!("failed to create unique issue number index: {e}"))
+            })?;
+        }
+
+        // Backfill per-(space_id, status) issue positions for any pre-migration rows
+        // (position < 0 or NULL) in deterministic `created_at ASC, id ASC` order.
+        {
+            let columns_needing_backfill: Vec<(String, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT space_id, status FROM issues
+                         WHERE position < 0 OR position IS NULL",
+                    )
+                    .map_err(|e| {
+                        AgentError::Storage(format!(
+                            "failed to query columns for issue position backfill: {e}"
+                        ))
+                    })?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| {
+                        AgentError::Storage(format!(
+                            "failed to read columns for issue position backfill: {e}"
+                        ))
+                    })?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| AgentError::Storage(e.to_string()))?);
+                }
+                out
+            };
+
+            for (space_id, status) in columns_needing_backfill {
+                let max_existing: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(position), -1) FROM issues
+                         WHERE space_id = ?1 AND status = ?2 AND position >= 0",
+                        params![space_id, status],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(-1);
+                let mut next_pos = max_existing + 1;
+
+                let issue_ids: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id FROM issues
+                             WHERE space_id = ?1 AND status = ?2 AND (position < 0 OR position IS NULL)
+                             ORDER BY created_at ASC, id ASC",
+                        )
+                        .map_err(|e| {
+                            AgentError::Storage(format!(
+                                "failed to query issues for position backfill: {e}"
+                            ))
+                        })?;
+                    let rows = stmt
+                        .query_map(params![space_id, status], |r| r.get::<_, String>(0))
+                        .map_err(|e| {
+                            AgentError::Storage(format!(
+                                "failed to read issues for position backfill: {e}"
+                            ))
+                        })?;
+                    let mut out = Vec::new();
+                    for r in rows {
+                        out.push(r.map_err(|e| AgentError::Storage(e.to_string()))?);
+                    }
+                    out
+                };
+
+                for issue_id in issue_ids {
+                    conn.execute(
+                        "UPDATE issues SET position = ?1 WHERE id = ?2",
+                        params![next_pos, issue_id],
+                    )
+                    .map_err(|e| {
+                        AgentError::Storage(format!("failed to backfill issue position: {e}"))
+                    })?;
+                    next_pos += 1;
+                }
+            }
+
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_issues_space_status_pos
+                 ON issues(space_id, status, position ASC, created_at ASC)",
+                [],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to create issue position index: {e}"))
             })?;
         }
         let _ = conn.execute(
@@ -3236,11 +3328,12 @@ impl SessionStore {
 
     fn row_to_issue_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueMeta> {
         let status_str: String = row.get(5)?;
-        let image_paths_json: String = row.get(7)?;
+        let position: i64 = row.get(6)?;
+        let image_paths_json: String = row.get(8)?;
         let image_paths: Vec<PathBuf> =
             serde_json::from_str(&image_paths_json).unwrap_or_default();
-        let created_str: String = row.get(8)?;
-        let updated_str: String = row.get(9)?;
+        let created_str: String = row.get(9)?;
+        let updated_str: String = row.get(10)?;
         Ok(IssueMeta {
             id: row.get(0)?,
             space_id: row.get(1)?,
@@ -3248,7 +3341,8 @@ impl SessionStore {
             title: row.get(3)?,
             description: row.get(4)?,
             status: IssueStatus::from_str_lossy(&status_str),
-            assigned_bot_id: row.get(6)?,
+            position,
+            assigned_bot_id: row.get(7)?,
             image_paths,
             created_at: DateTime::parse_from_rfc3339(&created_str)
                 .map(|d| d.with_timezone(&Utc))
@@ -3259,11 +3353,33 @@ impl SessionStore {
         })
     }
 
+    fn column_issue_ids_tx(
+        tx: &rusqlite::Transaction<'_>,
+        space_id: &str,
+        status: IssueStatus,
+    ) -> Result<Vec<String>> {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id FROM issues
+                 WHERE space_id = ?1 AND status = ?2
+                 ORDER BY position ASC, created_at ASC, id ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![space_id, status.as_str()], |r| r.get::<_, String>(0))
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub fn get_issue(&self, issue_id: &str) -> Result<Option<IssueMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, number, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
+                "SELECT id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at
                  FROM issues
                  WHERE id = ?1",
             )
@@ -3282,7 +3398,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, number, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
+                "SELECT id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at
                  FROM issues
                  WHERE space_id = ?1 AND number = ?2",
             )
@@ -3301,10 +3417,10 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, number, title, description, status, assigned_bot_id, image_paths, created_at, updated_at
+                "SELECT id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at
                  FROM issues
                  WHERE space_id = ?1
-                 ORDER BY updated_at DESC",
+                 ORDER BY position ASC, created_at ASC, id ASC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
@@ -3379,6 +3495,14 @@ impl SessionStore {
         )
         .map_err(|e| AgentError::Storage(format!("failed to advance space issue counter: {e}")))?;
 
+        let position: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM issues WHERE space_id = ?1 AND status = ?2",
+                params![space_id, status.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
         let meta = IssueMeta {
             id: id.clone(),
             space_id: space_id.clone(),
@@ -3386,14 +3510,15 @@ impl SessionStore {
             title: title.clone(),
             description: description.clone(),
             status,
+            position,
             assigned_bot_id: assigned_bot_id.clone(),
             image_paths,
             created_at: now,
             updated_at: now,
         };
         tx.execute(
-            "INSERT INTO issues (id, space_id, number, title, description, status, assigned_bot_id, image_paths, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO issues (id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 meta.id,
                 meta.space_id,
@@ -3401,6 +3526,7 @@ impl SessionStore {
                 meta.title,
                 meta.description,
                 meta.status.as_str(),
+                meta.position,
                 meta.assigned_bot_id,
                 image_paths_json,
                 meta.created_at.to_rfc3339(),
@@ -3417,8 +3543,20 @@ impl SessionStore {
         let now = Utc::now().to_rfc3339();
         let image_paths_json =
             serde_json::to_string(&issue.image_paths).unwrap_or_else(|_| "[]".to_string());
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        let prev: Option<(String, String)> = tx
+            .query_row(
+                "SELECT space_id, status FROM issues WHERE id = ?1",
+                params![issue.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+
+        tx.execute(
             "UPDATE issues
              SET title = ?1, description = ?2, status = ?3, assigned_bot_id = ?4, image_paths = ?5, updated_at = ?6
              WHERE id = ?7",
@@ -3433,23 +3571,177 @@ impl SessionStore {
             ],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        if let Some((space_id, prev_status_str)) = prev {
+            let prev_status = IssueStatus::from_str_lossy(&prev_status_str);
+            if prev_status != issue.status {
+                let remaining = Self::column_issue_ids_tx(&tx, &space_id, prev_status)?;
+                for (idx, id) in remaining.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE issues SET position = ?1 WHERE id = ?2",
+                        params![idx as i64, id],
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
+                let mut target_ids = Self::column_issue_ids_tx(&tx, &space_id, issue.status)?;
+                target_ids.retain(|id| id != &issue.id);
+                target_ids.push(issue.id.clone());
+                for (idx, id) in target_ids.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE issues SET position = ?1 WHERE id = ?2",
+                        params![idx as i64, id],
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
     }
 
+    /// Atomically move an issue to `target_status` at an optional 0-based `target_position`
+    /// (clamped to `0..=column_len`; `None` appends to the bottom of a new column, or keeps
+    /// current position if `target_status` equals the issue's current status).
+    /// Normalizes contiguous `0, 1, 2, ...` positions in all affected columns inside a SQLite transaction.
+    pub fn move_issue_to_position(
+        &self,
+        issue_id: &str,
+        target_status: IssueStatus,
+        target_position: Option<usize>,
+    ) -> Result<IssueMeta> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| AgentError::Storage(format!("failed to start reorder transaction: {e}")))?;
+
+        let mut current: IssueMeta = tx
+            .query_row(
+                "SELECT id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at
+                 FROM issues
+                 WHERE id = ?1",
+                params![issue_id],
+                Self::row_to_issue_meta,
+            )
+            .map_err(|_| AgentError::Storage(format!("issue not found: {issue_id}")))?;
+
+        let source_status = current.status;
+        let final_pos: usize;
+
+        if source_status == target_status {
+            let mut ids = Self::column_issue_ids_tx(&tx, &current.space_id, target_status)?;
+            let current_idx = ids.iter().position(|id| id == issue_id).unwrap_or(ids.len());
+            ids.retain(|id| id != issue_id);
+            let insert_idx = match target_position {
+                Some(pos) => pos.min(ids.len()),
+                None => current_idx.min(ids.len()),
+            };
+            ids.insert(insert_idx, issue_id.to_string());
+            final_pos = insert_idx;
+
+            for (idx, id) in ids.iter().enumerate() {
+                if id == issue_id {
+                    tx.execute(
+                        "UPDATE issues SET position = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![idx as i64, now_str, id],
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                } else {
+                    tx.execute(
+                        "UPDATE issues SET position = ?1 WHERE id = ?2",
+                        params![idx as i64, id],
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
+            }
+        } else {
+            let mut source_ids = Self::column_issue_ids_tx(&tx, &current.space_id, source_status)?;
+            source_ids.retain(|id| id != issue_id);
+            for (idx, id) in source_ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE issues SET position = ?1 WHERE id = ?2",
+                    params![idx as i64, id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            }
+
+            let mut target_ids = Self::column_issue_ids_tx(&tx, &current.space_id, target_status)?;
+            target_ids.retain(|id| id != issue_id);
+            let insert_idx = match target_position {
+                Some(pos) => pos.min(target_ids.len()),
+                None => target_ids.len(),
+            };
+            target_ids.insert(insert_idx, issue_id.to_string());
+            final_pos = insert_idx;
+
+            for (idx, id) in target_ids.iter().enumerate() {
+                if id == issue_id {
+                    tx.execute(
+                        "UPDATE issues SET status = ?1, position = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![target_status.as_str(), idx as i64, now_str, id],
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                } else {
+                    tx.execute(
+                        "UPDATE issues SET position = ?1 WHERE id = ?2",
+                        params![idx as i64, id],
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit reorder transaction: {e}")))?;
+
+        current.status = target_status;
+        current.position = final_pos as i64;
+        current.updated_at = now;
+        Ok(current)
+    }
+
+    /// Atomically reorder an issue within its current status column to a 0-based `target_position`.
+    pub fn reorder_issue(&self, issue_id: &str, target_position: usize) -> Result<IssueMeta> {
+        let Some(issue) = self.get_issue(issue_id)? else {
+            return Err(AgentError::Storage(format!("issue not found: {issue_id}")));
+        };
+        self.move_issue_to_position(issue_id, issue.status, Some(target_position))
+    }
+
     pub fn move_issue(&self, issue_id: &str, status: IssueStatus) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE issues SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![status.as_str(), now, issue_id],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let _ = self.move_issue_to_position(issue_id, status, None)?;
         Ok(())
     }
 
     pub fn delete_issue(&self, issue_id: &str) -> Result<()> {
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute("DELETE FROM issues WHERE id = ?1", params![issue_id])
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT space_id, status FROM issues WHERE id = ?1",
+                params![issue_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        tx.execute("DELETE FROM issues WHERE id = ?1", params![issue_id])
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if let Some((space_id, status_str)) = existing {
+            let status = IssueStatus::from_str_lossy(&status_str);
+            let remaining = Self::column_issue_ids_tx(&tx, &space_id, status)?;
+            for (idx, id) in remaining.iter().enumerate() {
+                tx.execute(
+                    "UPDATE issues SET position = ?1 WHERE id = ?2",
+                    params![idx as i64, id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            }
+        }
+        tx.commit()
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
     }
@@ -3945,6 +4237,302 @@ mod tests {
             .create_issue(&space_b.id, "B2", "", IssueStatus::Todo, None)
             .unwrap();
         assert_eq!(b2.number, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issues_position_migration_backfills_per_space_and_status_in_created_at_order() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jarvis-store-issue-pos-mig-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db_path = dir.join("jarvis.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            // Legacy schema without `position` column.
+            conn.execute_batch(
+                "CREATE TABLE spaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    next_issue_number INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE issues (
+                    id TEXT PRIMARY KEY,
+                    space_id TEXT NOT NULL DEFAULT 'default',
+                    number INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'todo',
+                    assigned_bot_id TEXT,
+                    image_paths TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO spaces (id, name, created_at, hidden, next_issue_number)
+                 VALUES ('space-a', 'Space A', '2025-01-01T00:00:00Z', 0, 5),
+                        ('space-b', 'Space B', '2025-01-01T00:00:00Z', 0, 3)",
+                [],
+            )
+            .unwrap();
+            // Insert out of created_at order across columns and spaces.
+            conn.execute(
+                "INSERT INTO issues (id, space_id, number, title, status, created_at, updated_at)
+                 VALUES ('a-todo-2', 'space-a', 2, 'Todo 2', 'todo', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z'),
+                        ('a-todo-1', 'space-a', 1, 'Todo 1', 'todo', '2025-01-01T00:00:00Z', '2025-01-05T00:00:00Z'),
+                        ('a-todo-3', 'space-a', 3, 'Todo 3', 'todo', '2025-01-03T00:00:00Z', '2025-01-03T00:00:00Z'),
+                        ('a-prog-1', 'space-a', 4, 'Prog 1', 'in_progress', '2025-01-04T00:00:00Z', '2025-01-04T00:00:00Z'),
+                        ('b-todo-2', 'space-b', 2, 'B Todo 2', 'todo', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z'),
+                        ('b-todo-1', 'space-b', 1, 'B Todo 1', 'todo', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SessionStore::open(&dir).unwrap();
+        let a_todo: Vec<_> = store
+            .list_issues_in_space("space-a")
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.status == IssueStatus::Todo)
+            .collect();
+        assert_eq!(
+            a_todo.iter().map(|i| (i.id.as_str(), i.position)).collect::<Vec<_>>(),
+            vec![("a-todo-1", 0), ("a-todo-2", 1), ("a-todo-3", 2)]
+        );
+
+        let a_prog: Vec<_> = store
+            .list_issues_in_space("space-a")
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.status == IssueStatus::InProgress)
+            .collect();
+        assert_eq!(
+            a_prog.iter().map(|i| (i.id.as_str(), i.position)).collect::<Vec<_>>(),
+            vec![("a-prog-1", 0)]
+        );
+
+        let b_todo = store.list_issues_in_space("space-b").unwrap();
+        assert_eq!(
+            b_todo.iter().map(|i| (i.id.as_str(), i.position)).collect::<Vec<_>>(),
+            vec![("b-todo-1", 0), ("b-todo-2", 1)]
+        );
+
+        // Creating a new issue appends at max(position) + 1 in its column.
+        let a_todo_4 = store
+            .create_issue("space-a", "Todo 4", "", IssueStatus::Todo, None)
+            .unwrap();
+        assert_eq!(a_todo_4.position, 3);
+
+        // Reorder and reopen to confirm migration is strictly idempotent.
+        store.reorder_issue("a-todo-3", 0).unwrap();
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        let a_todo_after: Vec<_> = reopened
+            .list_issues_in_space("space-a")
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.status == IssueStatus::Todo)
+            .collect();
+        assert_eq!(
+            a_todo_after
+                .iter()
+                .map(|i| (i.id.as_str(), i.position))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a-todo-3", 0),
+                ("a-todo-1", 1),
+                ("a-todo-2", 2),
+                (a_todo_4.id.as_str(), 3),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issues_list_ordering_and_within_column_reorder() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jarvis-store-issue-reorder-{nanos}"));
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Reorder Space").unwrap();
+
+        let a = store
+            .create_issue(&space.id, "A", "", IssueStatus::Todo, None)
+            .unwrap();
+        let b = store
+            .create_issue(&space.id, "B", "", IssueStatus::Todo, None)
+            .unwrap();
+        let c = store
+            .create_issue(&space.id, "C", "", IssueStatus::Todo, None)
+            .unwrap();
+        let d = store
+            .create_issue(&space.id, "D", "", IssueStatus::Todo, None)
+            .unwrap();
+
+        let listed = store.list_issues_in_space(&space.id).unwrap();
+        assert_eq!(
+            listed.iter().map(|i| (i.title.as_str(), i.position)).collect::<Vec<_>>(),
+            vec![("A", 0), ("B", 1), ("C", 2), ("D", 3)]
+        );
+
+        // Move bottom item up to top (position 0).
+        let moved_d = store.reorder_issue(&d.id, 0).unwrap();
+        assert_eq!(moved_d.position, 0);
+        let listed = store.list_issues_in_space(&space.id).unwrap();
+        assert_eq!(
+            listed.iter().map(|i| (i.title.as_str(), i.position)).collect::<Vec<_>>(),
+            vec![("D", 0), ("A", 1), ("B", 2), ("C", 3)]
+        );
+
+        // Move top item down to index 2.
+        let moved_d2 = store.reorder_issue(&d.id, 2).unwrap();
+        assert_eq!(moved_d2.position, 2);
+        let listed = store.list_issues_in_space(&space.id).unwrap();
+        assert_eq!(
+            listed.iter().map(|i| (i.title.as_str(), i.position)).collect::<Vec<_>>(),
+            vec![("A", 0), ("B", 1), ("D", 2), ("C", 3)]
+        );
+
+        // Out-of-range index clamps cleanly to the bottom.
+        let moved_a = store.reorder_issue(&a.id, 999).unwrap();
+        assert_eq!(moved_a.position, 3);
+        let listed = store.list_issues_in_space(&space.id).unwrap();
+        assert_eq!(
+            listed.iter().map(|i| (i.title.as_str(), i.position)).collect::<Vec<_>>(),
+            vec![("B", 0), ("D", 1), ("C", 2), ("A", 3)]
+        );
+
+        // Deleting an issue renormalizes remaining positions contiguously.
+        store.delete_issue(&b.id).unwrap();
+        let listed = store.list_issues_in_space(&space.id).unwrap();
+        assert_eq!(
+            listed.iter().map(|i| (i.title.as_str(), i.position)).collect::<Vec<_>>(),
+            vec![("D", 0), ("C", 1), ("A", 2)]
+        );
+        let _ = c;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issues_cross_column_move_to_position() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jarvis-store-issue-xcol-{nanos}"));
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Cross Column Space").unwrap();
+
+        let t1 = store
+            .create_issue(&space.id, "T1", "", IssueStatus::Todo, None)
+            .unwrap();
+        let t2 = store
+            .create_issue(&space.id, "T2", "", IssueStatus::Todo, None)
+            .unwrap();
+        let t3 = store
+            .create_issue(&space.id, "T3", "", IssueStatus::Todo, None)
+            .unwrap();
+        let p1 = store
+            .create_issue(&space.id, "P1", "", IssueStatus::InProgress, None)
+            .unwrap();
+        let p2 = store
+            .create_issue(&space.id, "P2", "", IssueStatus::InProgress, None)
+            .unwrap();
+
+        let col = |st: IssueStatus| -> Vec<(String, i64)> {
+            store
+                .list_issues_in_space(&space.id)
+                .unwrap()
+                .into_iter()
+                .filter(|i| i.status == st)
+                .map(|i| (i.title, i.position))
+                .collect()
+        };
+
+        // Move T2 into middle (index 1) of InProgress.
+        let m = store
+            .move_issue_to_position(&t2.id, IssueStatus::InProgress, Some(1))
+            .unwrap();
+        assert_eq!(m.status, IssueStatus::InProgress);
+        assert_eq!(m.position, 1);
+        assert_eq!(
+            col(IssueStatus::Todo),
+            vec![("T1".into(), 0), ("T3".into(), 1)]
+        );
+        assert_eq!(
+            col(IssueStatus::InProgress),
+            vec![("P1".into(), 0), ("T2".into(), 1), ("P2".into(), 2)]
+        );
+
+        // Move T3 to top (index 0) of InProgress.
+        store
+            .move_issue_to_position(&t3.id, IssueStatus::InProgress, Some(0))
+            .unwrap();
+        assert_eq!(col(IssueStatus::Todo), vec![("T1".into(), 0)]);
+        assert_eq!(
+            col(IssueStatus::InProgress),
+            vec![
+                ("T3".into(), 0),
+                ("P1".into(), 1),
+                ("T2".into(), 2),
+                ("P2".into(), 3),
+            ]
+        );
+
+        // Move T1 to bottom (clamped index 99) of InProgress.
+        store
+            .move_issue_to_position(&t1.id, IssueStatus::InProgress, Some(99))
+            .unwrap();
+        assert!(col(IssueStatus::Todo).is_empty());
+        assert_eq!(
+            col(IssueStatus::InProgress),
+            vec![
+                ("T3".into(), 0),
+                ("P1".into(), 1),
+                ("T2".into(), 2),
+                ("P2".into(), 3),
+                ("T1".into(), 4),
+            ]
+        );
+
+        // Move P2 into empty Done column at index 0.
+        let moved_done = store
+            .move_issue_to_position(&p2.id, IssueStatus::Done, Some(0))
+            .unwrap();
+        assert_eq!(moved_done.status, IssueStatus::Done);
+        assert_eq!(moved_done.position, 0);
+        assert_eq!(col(IssueStatus::Done), vec![("P2".into(), 0)]);
+        assert_eq!(
+            col(IssueStatus::InProgress),
+            vec![
+                ("T3".into(), 0),
+                ("P1".into(), 1),
+                ("T2".into(), 2),
+                ("T1".into(), 3),
+            ]
+        );
+
+        // Move T1 to Done via `move_issue` (appends to bottom).
+        store.move_issue(&t1.id, IssueStatus::Done).unwrap();
+        assert_eq!(
+            col(IssueStatus::Done),
+            vec![("P2".into(), 0), ("T1".into(), 1)]
+        );
+        let _ = p1;
 
         let _ = std::fs::remove_dir_all(&dir);
     }

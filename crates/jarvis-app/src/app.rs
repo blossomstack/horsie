@@ -888,6 +888,53 @@ struct CustomOpenAiEntry {
     _model_sub: Subscription,
 }
 
+#[derive(Clone, Debug)]
+struct DraggedIssue {
+    issue_id: String,
+    number: i64,
+    title: String,
+    source_status: IssueStatus,
+    source_index: usize,
+}
+
+struct DraggedIssuePreview {
+    number: i64,
+    title: String,
+}
+
+impl Render for DraggedIssuePreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2p5()
+            .py_2()
+            .w(px(220.0))
+            .rounded_md()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.primary)
+            .shadow_md()
+            .opacity(0.92)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .child(format!("#{}", self.number)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(self.title.clone()),
+            )
+    }
+}
+
 pub struct JarvisApp {
     agent: Arc<Agent>,
     store: Arc<SessionStore>,
@@ -3922,6 +3969,20 @@ impl JarvisApp {
 
     fn move_issue(&mut self, issue_id: String, status: IssueStatus, cx: &mut Context<Self>) {
         let _ = self.store.move_issue(&issue_id, status);
+        self.refresh_issues();
+        cx.notify();
+    }
+
+    fn move_issue_to_position(
+        &mut self,
+        issue_id: String,
+        status: IssueStatus,
+        position: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .store
+            .move_issue_to_position(&issue_id, status, position);
         self.refresh_issues();
         cx.notify();
     }
@@ -10019,6 +10080,9 @@ impl JarvisApp {
                                     .bg(theme.sidebar)
                                     .border_1()
                                     .border_color(theme.border)
+                                    .drag_over::<DraggedIssue>(move |style, _dragged, _window, cx| {
+                                        style.border_color(cx.theme().primary)
+                                    })
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -10060,12 +10124,36 @@ impl JarvisApp {
                                             .flex()
                                             .flex_col()
                                             .gap_2()
-                                            .children(col_issues.into_iter().map(|issue| {
+                                            .on_drop(cx.listener(
+                                                move |this, dragged: &DraggedIssue, _window, cx| {
+                                                    if dragged.source_status == col_status
+                                                        && dragged.source_index + 1 == col_count
+                                                    {
+                                                        return;
+                                                    }
+                                                    this.move_issue_to_position(
+                                                        dragged.issue_id.clone(),
+                                                        col_status,
+                                                        Some(col_count),
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .children(col_issues.into_iter().enumerate().map(|(idx, issue)| {
                                                 let is_sel = self.selected_issue_id.as_deref()
                                                     == Some(issue.id.as_str());
                                                 let iid = issue.id.clone();
                                                 let iid_prev = issue.id.clone();
                                                 let iid_next = issue.id.clone();
+                                                let iid_drag_over = issue.id.clone();
+                                                let iid_drop = issue.id.clone();
+                                                let drag_payload = DraggedIssue {
+                                                    issue_id: issue.id.clone(),
+                                                    number: issue.number,
+                                                    title: issue.title.clone(),
+                                                    source_status: col_status,
+                                                    source_index: idx,
+                                                };
                                                 let prev_st = issue.status.prev();
                                                 let next_st = issue.status.next();
                                                 let bot_badge =
@@ -10096,6 +10184,41 @@ impl JarvisApp {
                                                     .flex()
                                                     .flex_col()
                                                     .gap_1p5()
+                                                    .on_drag(
+                                                        drag_payload,
+                                                        |dragged, _offset, _window, cx| {
+                                                            cx.new(|_| DraggedIssuePreview {
+                                                                number: dragged.number,
+                                                                title: dragged.title.clone(),
+                                                            })
+                                                        },
+                                                    )
+                                                    .drag_over::<DraggedIssue>(move |style, dragged, _window, cx| {
+                                                        if dragged.issue_id == iid_drag_over {
+                                                            return style;
+                                                        }
+                                                        let accent = cx.theme().primary;
+                                                        if dragged.source_status == col_status
+                                                            && dragged.source_index < idx
+                                                        {
+                                                            style.border_b_2().border_color(accent)
+                                                        } else {
+                                                            style.border_t_2().border_color(accent)
+                                                        }
+                                                    })
+                                                    .on_drop(cx.listener(
+                                                        move |this, dragged: &DraggedIssue, _window, cx| {
+                                                            if dragged.issue_id == iid_drop {
+                                                                return;
+                                                            }
+                                                            this.move_issue_to_position(
+                                                                dragged.issue_id.clone(),
+                                                                col_status,
+                                                                Some(idx),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.select_issue(
@@ -10190,7 +10313,51 @@ impl JarvisApp {
                                                                     ),
                                                             ),
                                                     )
-                                            })),
+                                            }))
+                                            // Trailing drop zone for appending to the end of a column or dropping into an empty column
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "kanban-col-end-{}",
+                                                        col_status.as_str()
+                                                    )))
+                                                    .flex_1()
+                                                    .min_h(px(36.0))
+                                                    .rounded_md()
+                                                    .drag_over::<DraggedIssue>(move |style, dragged, _window, cx| {
+                                                        if dragged.source_status == col_status
+                                                            && dragged.source_index + 1 == col_count
+                                                        {
+                                                            return style;
+                                                        }
+                                                        let accent = cx.theme().primary;
+                                                        if col_count == 0 {
+                                                            style
+                                                                .border_1()
+                                                                .border_color(accent)
+                                                                .bg(accent.opacity(0.08))
+                                                        } else {
+                                                            style
+                                                                .border_t_2()
+                                                                .border_color(accent)
+                                                        }
+                                                    })
+                                                    .on_drop(cx.listener(
+                                                        move |this, dragged: &DraggedIssue, _window, cx| {
+                                                            if dragged.source_status == col_status
+                                                                && dragged.source_index + 1 == col_count
+                                                            {
+                                                                return;
+                                                            }
+                                                            this.move_issue_to_position(
+                                                                dragged.issue_id.clone(),
+                                                                col_status,
+                                                                Some(col_count),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
                                     )
                             })),
                     )

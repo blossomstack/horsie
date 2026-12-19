@@ -691,6 +691,8 @@ pub struct IssueMeta {
     pub title: String,
     pub description: String,
     pub status: IssueStatus,
+    #[serde(default)]
+    pub position: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

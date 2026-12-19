@@ -50,8 +50,19 @@ fn parse_issue_status(s: &str) -> Option<IssueStatus> {
     match s.trim().to_ascii_lowercase().as_str() {
         "todo" => Some(IssueStatus::Todo),
         "in_progress" | "in-progress" | "inprogress" => Some(IssueStatus::InProgress),
+        "review" => Some(IssueStatus::Review),
         "done" => Some(IssueStatus::Done),
         _ => None,
+    }
+}
+
+fn parse_optional_position(args: &serde_json::Value) -> std::result::Result<Option<usize>, String> {
+    match args.get("position") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(Some(n as usize)),
+            None => Err("Invalid 'position': must be a non-negative integer (0-based index).".to_string()),
+        },
     }
 }
 
@@ -844,17 +855,17 @@ impl Tool for SpaceIssuesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "space_issues".to_string(),
-            description: "Manage issues on THIS space's Kanban board: list, get, create, update, move status (todo, in_progress, done), or delete.".to_string(),
+            description: "Manage issues on THIS space's Kanban board: list (ordered by position ASC, created_at ASC), get, create, update, move status/position (todo, in_progress, review, done), reorder within a column, or delete.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "get", "create", "update", "move", "delete"]
+                        "enum": ["list", "get", "create", "update", "move", "reorder", "delete"]
                     },
                     "issue_id": {
                         "type": "string",
-                        "description": "Target issue in this space — accepts '#N', 'N', '<space_name>#N', or full UUID (required for get, update, move, delete)."
+                        "description": "Target issue in this space — accepts '#N', 'N', '<space_name>#N', or full UUID (required for get, update, move, reorder, delete)."
                     },
                     "title": {
                         "type": "string",
@@ -866,8 +877,13 @@ impl Tool for SpaceIssuesTool {
                     },
                     "status": {
                         "type": "string",
-                        "enum": ["todo", "in_progress", "done"],
-                        "description": "Issue status (filter for list, initial status for create, new status for update/move)."
+                        "enum": ["todo", "in_progress", "review", "done"],
+                        "description": "Issue status (filter for list, initial status for create, new status for update/move/reorder)."
+                    },
+                    "position": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional 0-based target index within the column (0 = top/highest priority; out-of-range values clamp to the bottom). Used by 'move' and required for 'reorder'."
                     }
                 },
                 "required": ["action"]
@@ -900,7 +916,7 @@ impl Tool for SpaceIssuesTool {
                             return Ok(ToolResult::error(
                                 &call.id,
                                 &call.name,
-                                "Invalid status: must be 'todo', 'in_progress', or 'done'.",
+                                "Invalid status: must be 'todo', 'in_progress', 'review', or 'done'.",
                             ));
                         }
                     },
@@ -921,6 +937,7 @@ impl Tool for SpaceIssuesTool {
                             "title": i.title,
                             "description": i.description,
                             "status": i.status.as_str(),
+                            "position": i.position,
                             "created_at": i.created_at.to_rfc3339(),
                             "updated_at": i.updated_at.to_rfc3339(),
                         })
@@ -954,6 +971,7 @@ impl Tool for SpaceIssuesTool {
                             "title": issue.title,
                             "description": issue.description,
                             "status": issue.status.as_str(),
+                            "position": issue.position,
                             "image_paths": issue.image_paths,
                             "created_at": issue.created_at.to_rfc3339(),
                             "updated_at": issue.updated_at.to_rfc3339(),
@@ -988,7 +1006,7 @@ impl Tool for SpaceIssuesTool {
                             return Ok(ToolResult::error(
                                 &call.id,
                                 &call.name,
-                                "Invalid status: must be 'todo', 'in_progress', or 'done'.",
+                                "Invalid status: must be 'todo', 'in_progress', 'review', or 'done'.",
                             ));
                         }
                     },
@@ -1015,6 +1033,7 @@ impl Tool for SpaceIssuesTool {
                                     "title": issue.title,
                                     "description": issue.description,
                                     "status": issue.status.as_str(),
+                                    "position": issue.position,
                                 }
                             }))
                             .unwrap_or_default(),
@@ -1027,7 +1046,7 @@ impl Tool for SpaceIssuesTool {
                     )),
                 }
             }
-            "update" | "move" | "delete" => {
+            "update" | "move" | "reorder" | "delete" => {
                 let iid = extract_issue_id_arg(&call.arguments);
                 let mut issue = match resolve_space_issue(&self.admin.store, &space_id, &iid) {
                     Ok(issue) => issue,
@@ -1056,39 +1075,64 @@ impl Tool for SpaceIssuesTool {
                             .unwrap_or_default(),
                         ))
                     }
-                    "move" => {
-                        let Some(raw_st) = call.arguments.get("status").and_then(|v| v.as_str())
-                        else {
-                            return Ok(ToolResult::error(
-                                &call.id,
-                                &call.name,
-                                "Missing required 'status' parameter for move.",
-                            ));
+                    "move" | "reorder" => {
+                        let target_position = match parse_optional_position(&call.arguments) {
+                            Ok(pos) => pos,
+                            Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
                         };
-                        let Some(st) = parse_issue_status(raw_st) else {
+                        let raw_st = call.arguments.get("status").and_then(|v| v.as_str());
+                        if action == "reorder" && target_position.is_none() {
                             return Ok(ToolResult::error(
                                 &call.id,
                                 &call.name,
-                                "Invalid status: must be 'todo', 'in_progress', or 'done'.",
-                            ));
-                        };
-                        if let Err(e) = self.admin.store.move_issue(&issue.id, st) {
-                            return Ok(ToolResult::error(
-                                &call.id,
-                                &call.name,
-                                format!("Failed to move issue: {e}"),
+                                "Missing required 'position' parameter for reorder.",
                             ));
                         }
+                        if action == "move" && raw_st.is_none() && target_position.is_none() {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Missing required 'status' (or 'position') parameter for move.",
+                            ));
+                        }
+                        let target_status = match raw_st {
+                            Some(s) => match parse_issue_status(s) {
+                                Some(st) => st,
+                                None => {
+                                    return Ok(ToolResult::error(
+                                        &call.id,
+                                        &call.name,
+                                        "Invalid status: must be 'todo', 'in_progress', 'review', or 'done'.",
+                                    ));
+                                }
+                            },
+                            None => issue.status,
+                        };
+                        let updated = match self.admin.store.move_issue_to_position(
+                            &issue.id,
+                            target_status,
+                            target_position,
+                        ) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    format!("Failed to {action} issue: {e}"),
+                                ));
+                            }
+                        };
                         self.admin.emit(JarvisStateChange::IssuesUpdated);
                         Ok(ToolResult::text(
                             &call.id,
                             &call.name,
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
-                                "issue_id": issue.id,
-                                "number": issue.number,
-                                "ref": format!("#{}", issue.number),
-                                "status": st.as_str(),
+                                "issue_id": updated.id,
+                                "number": updated.number,
+                                "ref": format!("#{}", updated.number),
+                                "status": updated.status.as_str(),
+                                "position": updated.position,
                             }))
                             .unwrap_or_default(),
                         ))
@@ -1112,7 +1156,7 @@ impl Tool for SpaceIssuesTool {
                                 return Ok(ToolResult::error(
                                     &call.id,
                                     &call.name,
-                                    "Invalid status: must be 'todo', 'in_progress', or 'done'.",
+                                    "Invalid status: must be 'todo', 'in_progress', 'review', or 'done'.",
                                 ));
                             };
                             issue.status = st;
@@ -1124,6 +1168,14 @@ impl Tool for SpaceIssuesTool {
                                 format!("Failed to update issue: {e}"),
                             ));
                         }
+                        let refreshed_pos = self
+                            .admin
+                            .store
+                            .get_issue(&issue.id)
+                            .ok()
+                            .flatten()
+                            .map(|i| i.position)
+                            .unwrap_or(issue.position);
                         self.admin.emit(JarvisStateChange::IssuesUpdated);
                         Ok(ToolResult::text(
                             &call.id,
@@ -1137,6 +1189,7 @@ impl Tool for SpaceIssuesTool {
                                     "title": issue.title,
                                     "description": issue.description,
                                     "status": issue.status.as_str(),
+                                    "position": refreshed_pos,
                                 }
                             }))
                             .unwrap_or_default(),
@@ -1814,6 +1867,192 @@ mod tests {
         let v3: serde_json::Value = serde_json::from_str(&result_text(&res3)).unwrap();
         assert_eq!(v3["issue"]["number"], 3);
         assert_eq!(v3["issue"]["ref"], "#3");
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[tokio::test]
+    async fn space_issues_ordering_and_position_aware_move_and_reorder() {
+        let (data_dir, project_dir, store, host, _rx) = make_test_env("space_issues_ordering");
+        let space = store.create_space("Board").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "demo",
+                "demo-model",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let ctx = tool_ctx(&bot.session_id, project_dir.clone());
+        let issues_tool = host.tools.get("space_issues").unwrap();
+
+        // Create #1, #2, #3 in todo and #4 in in_progress.
+        for (cid, title, status) in [
+            ("c1", "First Todo", "todo"),
+            ("c2", "Second Todo", "todo"),
+            ("c3", "Third Todo", "todo"),
+            ("c4", "Existing WIP", "in_progress"),
+        ] {
+            let res = issues_tool
+                .execute(
+                    &mk_call(
+                        cid,
+                        "space_issues",
+                        json!({ "action": "create", "title": title, "status": status }),
+                    ),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!res.is_error, "{}", result_text(&res));
+        }
+
+        // `list` returns issues in `position ASC, created_at ASC` order with `position` included.
+        let list_todo = issues_tool
+            .execute(
+                &mk_call("l1", "space_issues", json!({ "action": "list", "status": "todo" })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let lv: serde_json::Value = serde_json::from_str(&result_text(&list_todo)).unwrap();
+        let todo_order: Vec<(i64, i64)> = lv["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["number"].as_i64().unwrap(), i["position"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(todo_order, vec![(1, 0), (2, 1), (3, 2)]);
+
+        // `reorder` promotes #3 to top of todo (position 0).
+        let reord = issues_tool
+            .execute(
+                &mk_call(
+                    "r1",
+                    "space_issues",
+                    json!({ "action": "reorder", "issue_id": "#3", "position": 0 }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!reord.is_error, "{}", result_text(&reord));
+        let rv: serde_json::Value = serde_json::from_str(&result_text(&reord)).unwrap();
+        assert_eq!(rv["status"], "todo");
+        assert_eq!(rv["position"], 0);
+
+        let list_todo2 = issues_tool
+            .execute(
+                &mk_call("l2", "space_issues", json!({ "action": "list", "status": "todo" })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let lv2: serde_json::Value = serde_json::from_str(&result_text(&list_todo2)).unwrap();
+        let todo_order2: Vec<(i64, i64)> = lv2["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["number"].as_i64().unwrap(), i["position"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(todo_order2, vec![(3, 0), (1, 1), (2, 2)]);
+
+        // `move` with target `status` and `position: 0` places #2 at top of in_progress.
+        let mv = issues_tool
+            .execute(
+                &mk_call(
+                    "m1",
+                    "space_issues",
+                    json!({
+                        "action": "move",
+                        "issue_id": "#2",
+                        "status": "in_progress",
+                        "position": 0
+                    }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!mv.is_error, "{}", result_text(&mv));
+        let mv_v: serde_json::Value = serde_json::from_str(&result_text(&mv)).unwrap();
+        assert_eq!(mv_v["status"], "in_progress");
+        assert_eq!(mv_v["position"], 0);
+
+        let list_wip = issues_tool
+            .execute(
+                &mk_call(
+                    "l3",
+                    "space_issues",
+                    json!({ "action": "list", "status": "in_progress" }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let wip_v: serde_json::Value = serde_json::from_str(&result_text(&list_wip)).unwrap();
+        let wip_order: Vec<(i64, i64)> = wip_v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["number"].as_i64().unwrap(), i["position"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(wip_order, vec![(2, 0), (4, 1)]);
+
+        // `move` with only `position` reorders within current column (#3 down to index 1).
+        let mv_same = issues_tool
+            .execute(
+                &mk_call(
+                    "m2",
+                    "space_issues",
+                    json!({ "action": "move", "issue_id": "#3", "position": 1 }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!mv_same.is_error, "{}", result_text(&mv_same));
+
+        let list_todo3 = issues_tool
+            .execute(
+                &mk_call("l4", "space_issues", json!({ "action": "list", "status": "todo" })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let lv3: serde_json::Value = serde_json::from_str(&result_text(&list_todo3)).unwrap();
+        let todo_order3: Vec<(i64, i64)> = lv3["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["number"].as_i64().unwrap(), i["position"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(todo_order3, vec![(1, 0), (3, 1)]);
+
+        // Validation: `reorder` without `position` or negative `position` returns error.
+        let bad_missing = issues_tool
+            .execute(
+                &mk_call("e1", "space_issues", json!({ "action": "reorder", "issue_id": "#1" })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad_missing.is_error);
+
+        let bad_neg = issues_tool
+            .execute(
+                &mk_call(
+                    "e2",
+                    "space_issues",
+                    json!({ "action": "reorder", "issue_id": "#1", "position": -1 }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad_neg.is_error);
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);
