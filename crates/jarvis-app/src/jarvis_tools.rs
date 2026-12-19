@@ -496,6 +496,8 @@ impl Tool for JarvisSpacesTool {
                             "default_model_id": s.default_model_id,
                             "default_thinking_level": s.default_thinking_level.map(thinking_level_str),
                             "default_project_id": s.default_project_id,
+                            "computer_control_enabled": s.computer_control_enabled,
+                            "computer_control_allowed_apps": s.computer_control_allowed_apps,
                             "memory_dir": memory_dir.to_string_lossy(),
                             "memory_index_path": memory_index_path.to_string_lossy(),
                             "created_at": s.created_at.to_rfc3339(),

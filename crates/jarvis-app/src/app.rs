@@ -970,6 +970,7 @@ pub struct JarvisApp {
     space_default_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
     space_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     space_default_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
+    space_computer_control_apps_input: Entity<InputState>,
 
     // Per-session live run & interactive question state (supports background runs)
     session_runs: HashMap<String, SessionRunState>,
@@ -1375,6 +1376,10 @@ impl JarvisApp {
         });
         let space_default_thinking_select =
             cx.new(|cx| SelectState::new(thinking_opts.clone(), None, window, cx));
+        let space_computer_control_apps_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. Jarvis, Safari (empty = all apps)")
+        });
 
         let thinking_ix = thinking_opts
             .iter()
@@ -2043,6 +2048,7 @@ impl JarvisApp {
             space_default_project_select,
             space_default_model_select,
             space_default_thinking_select,
+            space_computer_control_apps_input,
             session_runs: initial_session_runs,
             question_input,
             expanded_groups: HashSet::new(),
@@ -2531,6 +2537,11 @@ impl JarvisApp {
         self.space_default_thinking_select.update(cx, |state, cx| {
             state.set_selected_index(thinking_ix, window, cx);
         });
+        let allowed_apps_text = space.computer_control_allowed_apps.join(", ");
+        self.space_computer_control_apps_input
+            .update(cx, |input, cx| {
+                input.set_value(allowed_apps_text, window, cx);
+            });
     }
 
     fn save_active_space_defaults(&mut self, cx: &mut Context<Self>) {
@@ -2563,6 +2574,66 @@ impl JarvisApp {
         );
         self.spaces = self.store.list_spaces().unwrap_or_default();
         self.settings_feedback = Some("Updated space defaults".to_string());
+        cx.notify();
+    }
+
+    fn toggle_active_space_computer_control(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .active_space()
+            .map(|s| s.computer_control_enabled)
+            .unwrap_or(false);
+        let next = !current;
+        match self
+            .store
+            .set_space_computer_control(&self.active_space_id, next)
+        {
+            Ok(_) => {
+                self.spaces = self.store.list_spaces().unwrap_or_default();
+                self.settings_feedback = Some(if next {
+                    "Enabled Computer Control for this space".to_string()
+                } else {
+                    "Disabled Computer Control for this space".to_string()
+                });
+            }
+            Err(err) => {
+                self.settings_feedback =
+                    Some(format!("Failed to update Computer Control setting: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_active_space_computer_control_apps(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .space_computer_control_apps_input
+            .read(cx)
+            .value()
+            .to_string();
+        let apps: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        match self
+            .store
+            .set_space_computer_control_allowed_apps(&self.active_space_id, apps.clone())
+        {
+            Ok(_) => {
+                self.spaces = self.store.list_spaces().unwrap_or_default();
+                self.settings_feedback = Some(if apps.is_empty() {
+                    "Computer Control app allowlist cleared (all apps permitted)".to_string()
+                } else {
+                    format!(
+                        "Restricted Computer Control to apps matching: {}",
+                        apps.join(", ")
+                    )
+                });
+            }
+            Err(err) => {
+                self.settings_feedback =
+                    Some(format!("Failed to save Computer Control allowlist: {err}"));
+            }
+        }
         cx.notify();
     }
 
@@ -6894,6 +6965,10 @@ impl JarvisApp {
             .active_space()
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "Default".to_string());
+        let active_space_computer_control_enabled = self
+            .active_space()
+            .map(|s| s.computer_control_enabled)
+            .unwrap_or(false);
         let active_space_memory_dir = self.store.space_memory_dir(&self.active_space_id);
         let active_space_memory_index = self.store.space_memory_index_path(&self.active_space_id);
         let active_space_memory_index_display = active_space_memory_index.display().to_string();
@@ -7038,7 +7113,97 @@ impl JarvisApp {
                                         })),
                                 ),
                             ),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("Computer Control (macOS)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(
+                                                "Allow sessions and bots in this space to capture screenshots, focus windows, and send mouse/keyboard input. Requires macOS Screen Recording & Accessibility permissions in System Settings → Privacy & Security.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().child({
+                                    let btn = Button::new("toggle-space-computer-control")
+                                        .xsmall()
+                                        .label(if active_space_computer_control_enabled {
+                                            "Enabled"
+                                        } else {
+                                            "Disabled"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_active_space_computer_control(cx);
+                                        }));
+                                    if active_space_computer_control_enabled {
+                                        btn.primary()
+                                    } else {
+                                        btn.outline()
+                                    }
+                                }),
+                            ),
+                    )
+                    .when(active_space_computer_control_enabled, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Allowed Apps (optional, comma-separated substrings; empty allows all apps)"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&self.space_computer_control_apps_input)
+                                                    .xsmall(),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("save-space-computer-control-apps")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Save")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_active_space_computer_control_apps(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .child(
                 // Spaces management
@@ -10922,6 +11087,17 @@ impl JarvisApp {
             .map(|s| format!("{} — {}", self.window_title, s.title))
             .unwrap_or_else(|| self.window_title.clone());
 
+        let cc_enabled = self
+            .active_space()
+            .map(|s| s.computer_control_enabled)
+            .unwrap_or(false);
+        let cc_actively_running = cc_enabled
+            && self.session_runs.values().any(|r| {
+                r.live_running_tool
+                    .as_ref()
+                    .is_some_and(|t| t.name == "computer_control")
+            });
+
         TitleBar::new()
             .child(
                 div()
@@ -10957,6 +11133,48 @@ impl JarvisApp {
                     .pr_2()
                     .gap_1()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(cc_enabled, |el| {
+                        el.child(
+                            div()
+                                .id("titlebar-computer-control-badge")
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_md()
+                                .bg(if cc_actively_running {
+                                    theme.primary
+                                } else {
+                                    theme.secondary
+                                })
+                                .border_1()
+                                .border_color(if cc_actively_running {
+                                    theme.primary
+                                } else {
+                                    theme.border
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(if cc_actively_running {
+                                    theme.primary_foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .hover(|s| s.bg(theme.accent).text_color(theme.accent_foreground))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.active_view = ActiveView::Settings;
+                                    this.settings_tab = SettingsTab::SpacesAndProjects;
+                                    this.sync_space_select(window, cx);
+                                    cx.notify();
+                                }))
+                                .child(if cc_actively_running {
+                                    "Controlling Desktop…"
+                                } else {
+                                    "Computer Control"
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id("titlebar-quick-switcher")

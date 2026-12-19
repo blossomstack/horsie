@@ -3,7 +3,10 @@ use crate::classifier::evaluate_with_classifier;
 use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
 use crate::extension::{ExtensionHost, HookAction};
-use crate::policy::{RuleOutcome, evaluate_deterministic};
+use crate::policy::{
+    COMPUTER_CONTROL_TOOL_NAME, RuleOutcome, SpacePolicyContext,
+    evaluate_deterministic_with_context,
+};
 use crate::provider::{ModelRequest, ModelStreamEvent};
 use crate::question::QuestionBroker;
 use crate::subagent::{
@@ -22,7 +25,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -52,6 +55,8 @@ pub struct AgentRunConfig {
     pub classifier: ClassifierConfig,
 }
 
+pub type SpacePolicyResolver = Arc<dyn Fn(&str) -> Option<SpacePolicyContext> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Agent {
     pub extensions: Arc<ExtensionHost>,
@@ -60,6 +65,7 @@ pub struct Agent {
     pub subagents: Arc<SubagentTracker>,
     events: broadcast::Sender<AgentEvent>,
     policy_allow_cache: Arc<Mutex<HashMap<SessionId, HashSet<String>>>>,
+    space_policy_resolver: Arc<RwLock<Option<SpacePolicyResolver>>>,
     max_steps: usize,
 }
 
@@ -73,8 +79,27 @@ impl Agent {
             subagents: SubagentTracker::new(),
             events,
             policy_allow_cache: Arc::new(Mutex::new(HashMap::new())),
+            space_policy_resolver: Arc::new(RwLock::new(None)),
             max_steps: 100,
         })
+    }
+
+    /// Registers a dynamic resolver that returns live space-level permissions for a session ID.
+    pub fn set_space_policy_resolver(&self, resolver: SpacePolicyResolver) {
+        let mut guard = self
+            .space_policy_resolver
+            .write()
+            .expect("space policy resolver poisoned");
+        *guard = Some(resolver);
+    }
+
+    fn resolve_space_policy(&self, session_id: &str) -> Option<SpacePolicyContext> {
+        let resolver = self
+            .space_policy_resolver
+            .read()
+            .expect("space policy resolver poisoned")
+            .clone()?;
+        resolver(session_id)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -552,6 +577,32 @@ impl Agent {
             return Ok(None);
         }
 
+        let space_ctx = self.resolve_space_policy(&config.session_id);
+
+        // Enforce space-level revocation for `computer_control` BEFORE session allow caches
+        // so toggling the space setting off immediately revokes access mid-session.
+        if call.name == COMPUTER_CONTROL_TOOL_NAME
+            && !space_ctx.is_some_and(|c| c.in_space && c.computer_control_enabled)
+        {
+            let reason = match space_ctx {
+                Some(c) if c.in_space => {
+                    "Tool 'computer_control' is disabled for this space. Enable Computer Control in Space Settings to grant access."
+                }
+                _ => "Tool 'computer_control' is unavailable outside a space.",
+            }
+            .to_string();
+            self.emit(AgentEvent::ToolPolicyEvaluated {
+                session_id: config.session_id.clone(),
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                source: PolicyDecisionSource::Rule,
+                verdict: PolicyVerdict::Deny,
+                reason: reason.clone(),
+            })
+            .await;
+            return Ok(Some(reason));
+        }
+
         // Check if the user already clicked "Allow for Session" for this tool/command.
         if self
             .approval_broker
@@ -573,11 +624,12 @@ impl Agent {
         let interactive = !config.unattended && !is_subagent;
 
         // Tier 1: Fast deterministic rules
-        let (source, verdict, reason) = match evaluate_deterministic(
+        let (source, verdict, reason) = match evaluate_deterministic_with_context(
             config.permission_mode,
             call,
             risk,
             &config.working_dir,
+            space_ctx,
         ) {
             RuleOutcome::Allow(r) => (PolicyDecisionSource::Rule, PolicyVerdict::Allow, r),
             RuleOutcome::AskUser(r) => (PolicyDecisionSource::Rule, PolicyVerdict::AskUser, r),

@@ -4,7 +4,8 @@ use chrono::{DateTime, Duration, Utc};
 use jarvis_core::{
     AgentError, AgentEvent, BotInboxSettings, BotMeta, ContentBlock, Extension, ExtensionContext,
     Hook, InboxMessage, InboxSeverity, IssueMeta, IssueStatus, Message, ProjectMeta, Result, Role,
-    SessionEntry, SessionId, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, new_id,
+    SessionEntry, SessionId, SessionMeta, SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel,
+    new_id,
 };
 use rusqlite::{Connection, params};
 use std::fs::{File, OpenOptions};
@@ -67,7 +68,9 @@ impl SessionStore {
                 default_model_id TEXT,
                 default_thinking_level TEXT,
                 default_project_id TEXT,
-                hidden INTEGER NOT NULL DEFAULT 0
+                hidden INTEGER NOT NULL DEFAULT 0,
+                computer_control_enabled INTEGER NOT NULL DEFAULT 0,
+                computer_control_allowed_apps TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY,
@@ -183,6 +186,14 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_project_id TEXT", []);
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute(
+            "ALTER TABLE spaces ADD COLUMN computer_control_enabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE spaces ADD COLUMN computer_control_allowed_apps TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN space_id TEXT NOT NULL DEFAULT 'default'",
             [],
         );
@@ -289,7 +300,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, default_provider_id, default_model_id, default_thinking_level, default_project_id
+                "SELECT id, name, created_at, default_provider_id, default_model_id, default_thinking_level, default_project_id, computer_control_enabled, computer_control_allowed_apps
                  FROM spaces
                  WHERE hidden = 0
                  ORDER BY created_at ASC",
@@ -306,6 +317,10 @@ impl SessionStore {
                     "high" => Some(ThinkingLevel::High),
                     _ => None,
                 });
+                let cc_enabled: i64 = row.get(7)?;
+                let allowed_apps_json: String = row.get(8)?;
+                let computer_control_allowed_apps: Vec<String> =
+                    serde_json::from_str(&allowed_apps_json).unwrap_or_default();
                 Ok(SpaceMeta {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -316,6 +331,8 @@ impl SessionStore {
                     default_model_id: row.get(4)?,
                     default_thinking_level,
                     default_project_id: row.get(6)?,
+                    computer_control_enabled: cc_enabled != 0,
+                    computer_control_allowed_apps,
                 })
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -350,6 +367,8 @@ impl SessionStore {
             default_model_id: None,
             default_thinking_level: None,
             default_project_id: None,
+            computer_control_enabled: false,
+            computer_control_allowed_apps: Vec::new(),
         })
     }
 
@@ -409,11 +428,117 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn set_space_computer_control(&self, space_id: &str, enabled: bool) -> Result<SpaceMeta> {
+        if space_id == ROOT_SPACE_ID {
+            return Err(AgentError::Storage(
+                "Cannot enable Computer Control on the hidden root space".to_string(),
+            ));
+        }
+        let updated = {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "UPDATE spaces SET computer_control_enabled = ?1 WHERE id = ?2 AND hidden = 0",
+                params![if enabled { 1i64 } else { 0i64 }, space_id],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to update space computer_control: {e}"))
+            })?
+        };
+        if updated == 0 {
+            return Err(AgentError::Storage(format!("Space '{space_id}' not found")));
+        }
+        self.get_space(space_id)?
+            .ok_or_else(|| AgentError::Storage(format!("Space '{space_id}' not found")))
+    }
+
+    /// Returns live space-level policy permissions for a session ID.
+    ///
+    /// Sessions not found in SQLite or belonging to the hidden root space return `in_space: false`.
+    pub fn space_policy_for_session(&self, session_id: &str) -> SpacePolicyContext {
+        let Ok(Some(session)) = self.get_session(session_id) else {
+            return SpacePolicyContext {
+                in_space: false,
+                computer_control_enabled: false,
+            };
+        };
+        if session.space_id == ROOT_SPACE_ID {
+            return SpacePolicyContext {
+                in_space: false,
+                computer_control_enabled: false,
+            };
+        }
+        match self.get_space(&session.space_id) {
+            Ok(Some(space)) => SpacePolicyContext {
+                in_space: true,
+                computer_control_enabled: space.computer_control_enabled,
+            },
+            _ => SpacePolicyContext {
+                in_space: false,
+                computer_control_enabled: false,
+            },
+        }
+    }
+
+    pub fn is_computer_control_enabled_for_session(&self, session_id: &str) -> bool {
+        let ctx = self.space_policy_for_session(session_id);
+        ctx.in_space && ctx.computer_control_enabled
+    }
+
+    pub fn set_space_computer_control_allowed_apps(
+        &self,
+        space_id: &str,
+        allowed_apps: Vec<String>,
+    ) -> Result<SpaceMeta> {
+        if space_id == ROOT_SPACE_ID {
+            return Err(AgentError::Storage(
+                "Cannot configure Computer Control on the hidden root space".to_string(),
+            ));
+        }
+        let cleaned: Vec<String> = allowed_apps
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let json_str = serde_json::to_string(&cleaned)
+            .map_err(|e| AgentError::Storage(format!("failed to serialize allowed apps: {e}")))?;
+        let updated = {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "UPDATE spaces SET computer_control_allowed_apps = ?1 WHERE id = ?2 AND hidden = 0",
+                params![json_str, space_id],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "failed to update space computer_control_allowed_apps: {e}"
+                ))
+            })?
+        };
+        if updated == 0 {
+            return Err(AgentError::Storage(format!("Space '{space_id}' not found")));
+        }
+        self.get_space(space_id)?
+            .ok_or_else(|| AgentError::Storage(format!("Space '{space_id}' not found")))
+    }
+
+    pub fn computer_control_allowed_apps_for_session(&self, session_id: &str) -> Vec<String> {
+        let Ok(Some(session)) = self.get_session(session_id) else {
+            return Vec::new();
+        };
+        if session.space_id == ROOT_SPACE_ID {
+            return Vec::new();
+        }
+        self.get_space(&session.space_id)
+            .ok()
+            .flatten()
+            .map(|s| s.computer_control_allowed_apps)
+            .unwrap_or_default()
+    }
+
     pub fn get_space(&self, space_id: &str) -> Result<Option<SpaceMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, default_provider_id, default_model_id, default_thinking_level, default_project_id
+                "SELECT id, name, created_at, default_provider_id, default_model_id, default_thinking_level, default_project_id, computer_control_enabled, computer_control_allowed_apps
                  FROM spaces WHERE id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -428,6 +553,10 @@ impl SessionStore {
                     "high" => Some(ThinkingLevel::High),
                     _ => None,
                 });
+                let cc_enabled: i64 = row.get(7)?;
+                let allowed_apps_json: String = row.get(8)?;
+                let computer_control_allowed_apps: Vec<String> =
+                    serde_json::from_str(&allowed_apps_json).unwrap_or_default();
                 Ok(SpaceMeta {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -438,6 +567,8 @@ impl SessionStore {
                     default_model_id: row.get(4)?,
                     default_thinking_level,
                     default_project_id: row.get(6)?,
+                    computer_control_enabled: cc_enabled != 0,
+                    computer_control_allowed_apps,
                 })
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -3176,6 +3307,145 @@ mod tests {
 
         let updated = store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(updated.title, "Fix classifier title timeout");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_computer_control_persists_migrates_and_resolves_session_policy() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jarvis-store-cc-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Simulate a legacy jarvis.db whose `spaces` table predates `computer_control_enabled`.
+        let db_path = dir.join("jarvis.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE spaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    default_provider_id TEXT,
+                    default_model_id TEXT,
+                    default_thinking_level TEXT,
+                    default_project_id TEXT,
+                    hidden INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO spaces (id, name, created_at, hidden) VALUES ('legacy-space', 'Legacy', ?1, 0)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+
+        // Opening SessionStore runs the safe ALTER TABLE migration defaulting to false (0).
+        let store = SessionStore::open(&dir).unwrap();
+        let legacy = store.get_space("legacy-space").unwrap().unwrap();
+        assert!(!legacy.computer_control_enabled);
+
+        // Newly created spaces also default to false.
+        let new_space = store.create_space("QA Space").unwrap();
+        assert!(!new_space.computer_control_enabled);
+
+        // Root space cannot be enabled.
+        assert!(store.set_space_computer_control(ROOT_SPACE_ID, true).is_err());
+
+        // Toggle true -> persists across reopen.
+        let updated = store
+            .set_space_computer_control(&new_space.id, true)
+            .unwrap();
+        assert!(updated.computer_control_enabled);
+        let updated_apps = store
+            .set_space_computer_control_allowed_apps(
+                &new_space.id,
+                vec![" Jarvis ".to_string(), "".to_string(), "Safari".to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            updated_apps.computer_control_allowed_apps,
+            vec!["Jarvis".to_string(), "Safari".to_string()]
+        );
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        let fetched = reopened.get_space(&new_space.id).unwrap().unwrap();
+        assert!(fetched.computer_control_enabled);
+        assert_eq!(
+            fetched.computer_control_allowed_apps,
+            vec!["Jarvis".to_string(), "Safari".to_string()]
+        );
+        assert!(
+            reopened
+                .list_spaces()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == new_space.id)
+                .unwrap()
+                .computer_control_enabled
+        );
+
+        // Verify session policy resolution for regular session, space bot, root bot, and unknown session.
+        let session = reopened
+            .create_session_in_space(
+                &new_space.id,
+                None,
+                Some("CC Session".to_string()),
+                "demo",
+                "demo-model",
+                dir.clone(),
+            )
+            .unwrap();
+        let bot = reopened
+            .ensure_space_bot(
+                &new_space.id,
+                "demo",
+                "demo-model",
+                ThinkingLevel::Medium,
+                dir.clone(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            reopened.space_policy_for_session(&session.id),
+            SpacePolicyContext {
+                in_space: true,
+                computer_control_enabled: true,
+            }
+        );
+        assert_eq!(
+            reopened.space_policy_for_session(&bot.session_id),
+            SpacePolicyContext {
+                in_space: true,
+                computer_control_enabled: true,
+            }
+        );
+        assert_eq!(
+            reopened.space_policy_for_session(BUILTIN_JARVIS_SESSION_ID),
+            SpacePolicyContext {
+                in_space: false,
+                computer_control_enabled: false,
+            }
+        );
+        assert_eq!(
+            reopened.space_policy_for_session("nonexistent-session"),
+            SpacePolicyContext {
+                in_space: false,
+                computer_control_enabled: false,
+            }
+        );
+
+        // Toggle back off -> immediately reflected.
+        reopened
+            .set_space_computer_control(&new_space.id, false)
+            .unwrap();
+        assert!(!reopened.is_computer_control_enabled_for_session(&session.id));
+        assert!(!reopened.is_computer_control_enabled_for_session(&bot.session_id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

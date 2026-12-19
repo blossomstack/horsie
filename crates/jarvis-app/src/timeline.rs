@@ -106,6 +106,83 @@ pub fn tool_call_brief(name: &str, arguments_json: &str) -> String {
                 None => "list jobs".to_string(),
             };
         }
+        if name == "computer_control" {
+            let action = val
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("action");
+            let detail = match action {
+                "focus_window" => val
+                    .get("app_name")
+                    .or_else(|| val.get("window_title"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| {
+                        val.get("window_id")
+                            .and_then(|v| v.as_u64())
+                            .map(|id| format!("window #{id}"))
+                    })
+                    .or_else(|| {
+                        val.get("pid")
+                            .and_then(|v| v.as_i64())
+                            .map(|p| format!("pid {p}"))
+                    })
+                    .unwrap_or_default(),
+                "click" | "double_click" | "triple_click" | "right_click" | "move" => {
+                    match (val.get("x").and_then(|v| v.as_f64()), val.get("y").and_then(|v| v.as_f64())) {
+                        (Some(x), Some(y)) => format!("({:.0}, {:.0})", x, y),
+                        _ => String::new(),
+                    }
+                }
+                "drag" => match (
+                    val.get("from_x").and_then(|v| v.as_f64()),
+                    val.get("from_y").and_then(|v| v.as_f64()),
+                    val.get("to_x").and_then(|v| v.as_f64()),
+                    val.get("to_y").and_then(|v| v.as_f64()),
+                ) {
+                    (Some(fx), Some(fy), Some(tx), Some(ty)) => {
+                        format!("({:.0},{:.0}) → ({:.0},{:.0})", fx, fy, tx, ty)
+                    }
+                    _ => String::new(),
+                },
+                "key_press" => {
+                    let key = val.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let rep = val.get("repeat").and_then(|v| v.as_u64()).unwrap_or(1);
+                    if rep > 1 {
+                        format!("{key} ×{rep}")
+                    } else {
+                        key.to_string()
+                    }
+                }
+                "type_text" | "paste_text" => val
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(|t| format!("\"{}\"", compact_preview(t, 40)))
+                    .unwrap_or_default(),
+                "wait" => val
+                    .get("ms")
+                    .and_then(|v| v.as_u64())
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_default(),
+                "batch" => val
+                    .get("actions")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| format!("{} steps", arr.len()))
+                    .unwrap_or_default(),
+                "inspect_ui" => val
+                    .get("app_name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let summary = if detail.is_empty() {
+                action.to_string()
+            } else {
+                format!("{action} {detail}")
+            };
+            return compact_preview(&summary, 72);
+        }
         if name == "schedule" {
             let action = val
                 .get("action")

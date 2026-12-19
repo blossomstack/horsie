@@ -459,6 +459,7 @@ fn encode_message(msg: &Message) -> Vec<Value> {
         }
         Role::Tool => {
             let mut out = Vec::new();
+            let mut image_parts = Vec::new();
             for block in &msg.content {
                 if let ContentBlock::ToolResult(res) = block {
                     out.push(json!({
@@ -466,7 +467,28 @@ fn encode_message(msg: &Message) -> Vec<Value> {
                         "tool_call_id": res.tool_call_id,
                         "content": res.text_summary(),
                     }));
+                    for item in &res.content {
+                        if let ContentBlock::Image(img) = item {
+                            let data_uri =
+                                format!("data:{};base64,{}", img.media_type, img.data_base64);
+                            image_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": data_uri }
+                            }));
+                        }
+                    }
                 }
+            }
+            if !image_parts.is_empty() {
+                let mut user_parts = vec![json!({
+                    "type": "text",
+                    "text": "Image attachment(s) returned by the preceding tool call:"
+                })];
+                user_parts.extend(image_parts);
+                out.push(json!({
+                    "role": "user",
+                    "content": user_parts,
+                }));
             }
             out
         }

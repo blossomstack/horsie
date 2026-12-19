@@ -21,8 +21,8 @@ use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use space_bot_tools::SpaceBotExtension;
 use jarvis_core::{Agent, ExtensionHost, ProviderRegistry, ToolRegistry};
 use jarvis_extensions::{
-    CoreToolsExtension, ProjectContextExtension, ScheduleExtension, SessionStore,
-    SessionStoreExtension,
+    ComputerControlExtension, CoreToolsExtension, ProjectContextExtension, ScheduleExtension,
+    SessionStore, SessionStoreExtension,
 };
 use jarvis_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
 use settings::AppSettings;
@@ -156,8 +156,15 @@ fn main() {
     extensions
         .register_extension(Arc::new(BotInboxExtension::new(store.clone())))
         .expect("failed to register BotInboxExtension");
+    extensions
+        .register_extension(Arc::new(ComputerControlExtension::new(store.clone())))
+        .expect("failed to register ComputerControlExtension");
 
     let agent = Agent::new(extensions);
+    let policy_store = store.clone();
+    agent.set_space_policy_resolver(Arc::new(move |session_id| {
+        Some(policy_store.space_policy_for_session(session_id))
+    }));
 
     let app = gpui_kit::application().with_assets(JarvisAssets);
     app.on_reopen(|_cx| {

@@ -13,7 +13,7 @@ pub mod title;
 pub mod tool;
 pub mod types;
 
-pub use agent::{Agent, AgentRunConfig, DEFAULT_SYSTEM_PROMPT};
+pub use agent::{Agent, AgentRunConfig, DEFAULT_SYSTEM_PROMPT, SpacePolicyResolver};
 pub use approval::ApprovalBroker;
 pub use classifier::{ClassifierResult, evaluate_with_classifier};
 pub use error::{AgentError, Result};
@@ -25,7 +25,10 @@ pub use paths::{
     resolve_instance_config, resolve_instance_config_with, resolve_window_title,
     resolve_window_title_with, set_data_dir,
 };
-pub use policy::{RuleOutcome, evaluate_deterministic};
+pub use policy::{
+    COMPUTER_CONTROL_TOOL_NAME, RuleOutcome, SpacePolicyContext, evaluate_deterministic,
+    evaluate_deterministic_with_context, is_computer_control_read_only_action,
+};
 pub use provider::{
     ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent,
     ProviderRegistry,

@@ -2,6 +2,50 @@ use crate::tool::ToolRisk;
 use crate::types::{PermissionMode, ToolCall};
 use std::path::{Component, Path, PathBuf};
 
+pub const COMPUTER_CONTROL_TOOL_NAME: &str = "computer_control";
+
+/// Space-scoped permission flags evaluated dynamically by deterministic policy rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpacePolicyContext {
+    /// True when the session belongs to a user space (not the hidden root space or orphaned).
+    pub in_space: bool,
+    /// True when `SpaceMeta.computer_control_enabled` is enabled for the session's space.
+    pub computer_control_enabled: bool,
+}
+
+/// Returns `true` if a `computer_control` action only inspects desktop state without sending input.
+pub fn is_computer_control_read_only_action(action: &str) -> bool {
+    matches!(
+        action,
+        "list_windows" | "screenshot" | "screen_info" | "inspect_ui"
+    )
+}
+
+fn is_computer_control_call_read_only(call: &ToolCall) -> bool {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if action == "batch" {
+        return call
+            .arguments
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr.iter().all(|step| {
+                        step.get("action")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .is_some_and(is_computer_control_read_only_action)
+                    })
+            });
+    }
+    is_computer_control_read_only_action(action)
+}
+
 /// Outcome of Tier-1 deterministic policy evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleOutcome {
@@ -19,6 +63,21 @@ pub fn evaluate_deterministic(
     risk: ToolRisk,
     working_dir: &Path,
 ) -> RuleOutcome {
+    evaluate_deterministic_with_context(mode, call, risk, working_dir, None)
+}
+
+/// Evaluates a tool call using Tier-1 deterministic rules with optional dynamic space permissions.
+pub fn evaluate_deterministic_with_context(
+    mode: PermissionMode,
+    call: &ToolCall,
+    risk: ToolRisk,
+    working_dir: &Path,
+    space_ctx: Option<SpacePolicyContext>,
+) -> RuleOutcome {
+    if call.name == COMPUTER_CONTROL_TOOL_NAME {
+        return evaluate_computer_control(mode, call, space_ctx);
+    }
+
     match mode {
         PermissionMode::FullAuto => {
             return RuleOutcome::Allow("Full Auto mode bypasses permission checks".to_string());
@@ -107,6 +166,95 @@ pub fn evaluate_deterministic(
             "Tool '{}' requires safety review in Auto mode",
             call.name
         )),
+    }
+}
+
+fn evaluate_computer_control(
+    mode: PermissionMode,
+    call: &ToolCall,
+    space_ctx: Option<SpacePolicyContext>,
+) -> RuleOutcome {
+    let Some(ctx) = space_ctx else {
+        return RuleOutcome::Deny(
+            "Tool 'computer_control' is unavailable outside a space.".to_string(),
+        );
+    };
+    if !ctx.in_space {
+        return RuleOutcome::Deny(
+            "Tool 'computer_control' is unavailable outside a space.".to_string(),
+        );
+    }
+    if !ctx.computer_control_enabled {
+        return RuleOutcome::Deny(
+            "Tool 'computer_control' is disabled for this space. Enable Computer Control in Space Settings to grant access."
+                .to_string(),
+        );
+    }
+
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let is_read_only = is_computer_control_call_read_only(call);
+
+    match mode {
+        PermissionMode::FullAuto => {
+            RuleOutcome::Allow("Full Auto mode allows computer_control in enabled space".to_string())
+        }
+        PermissionMode::Plan => {
+            if is_read_only {
+                RuleOutcome::Allow(format!(
+                    "Read-only computer_control action '{action}' allowed in Plan mode"
+                ))
+            } else {
+                RuleOutcome::Deny(format!(
+                    "Interactive computer_control action '{action}' is blocked in Plan (read-only) mode"
+                ))
+            }
+        }
+        PermissionMode::Ask => {
+            if is_read_only {
+                RuleOutcome::Allow(format!(
+                    "Read-only computer_control action '{action}' auto-approved"
+                ))
+            } else {
+                RuleOutcome::AskUser(format!(
+                    "Ask mode requires confirmation before running computer_control '{action}'"
+                ))
+            }
+        }
+        PermissionMode::Auto => {
+            if is_read_only {
+                RuleOutcome::Allow(format!(
+                    "Read-only computer_control action '{action}' auto-approved"
+                ))
+            } else if matches!(
+                action,
+                "focus_window"
+                    | "click"
+                    | "double_click"
+                    | "triple_click"
+                    | "right_click"
+                    | "move"
+                    | "drag"
+                    | "scroll"
+                    | "type_text"
+                    | "paste_text"
+                    | "key_press"
+                    | "wait"
+                    | "batch"
+            ) {
+                RuleOutcome::Allow(format!(
+                    "Computer control action '{action}' auto-approved for space with Computer Control enabled"
+                ))
+            } else {
+                RuleOutcome::NeedsClassifier(format!(
+                    "Unknown computer_control action '{action}' requires safety review"
+                ))
+            }
+        }
     }
 }
 
@@ -831,6 +979,123 @@ mod tests {
             let call = make_call("bot_inbox", json!({ "action": action }));
             assert!(matches!(
                 evaluate_deterministic(PermissionMode::Auto, &call, ToolRisk::Mutating, &ws),
+                RuleOutcome::Allow(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn computer_control_policy_gates_by_space_and_mode() {
+        let ws = PathBuf::from("/tmp/ws");
+        let screenshot = make_call(COMPUTER_CONTROL_TOOL_NAME, json!({ "action": "screenshot" }));
+        let click = make_call(
+            COMPUTER_CONTROL_TOOL_NAME,
+            json!({ "action": "click", "x": 100, "y": 200 }),
+        );
+
+        let disabled_space = Some(SpacePolicyContext {
+            in_space: true,
+            computer_control_enabled: false,
+        });
+        let non_space = Some(SpacePolicyContext {
+            in_space: false,
+            computer_control_enabled: true,
+        });
+        let enabled_space = Some(SpacePolicyContext {
+            in_space: true,
+            computer_control_enabled: true,
+        });
+
+        // Strictly denied when not in a space or disabled in space, even under FullAuto.
+        for mode in PermissionMode::all() {
+            for ctx in [None, non_space, disabled_space] {
+                assert!(matches!(
+                    evaluate_deterministic_with_context(
+                        mode,
+                        &screenshot,
+                        ToolRisk::HighRisk,
+                        &ws,
+                        ctx
+                    ),
+                    RuleOutcome::Deny(_)
+                ));
+                assert!(matches!(
+                    evaluate_deterministic_with_context(
+                        mode,
+                        &click,
+                        ToolRisk::HighRisk,
+                        &ws,
+                        ctx
+                    ),
+                    RuleOutcome::Deny(_)
+                ));
+            }
+        }
+
+        // Enabled space in Plan mode: read-only allowed, interactive denied.
+        assert!(matches!(
+            evaluate_deterministic_with_context(
+                PermissionMode::Plan,
+                &screenshot,
+                ToolRisk::HighRisk,
+                &ws,
+                enabled_space
+            ),
+            RuleOutcome::Allow(_)
+        ));
+        assert!(matches!(
+            evaluate_deterministic_with_context(
+                PermissionMode::Plan,
+                &click,
+                ToolRisk::HighRisk,
+                &ws,
+                enabled_space
+            ),
+            RuleOutcome::Deny(_)
+        ));
+
+        // Enabled space in Ask mode: read-only allowed, interactive asks user.
+        assert!(matches!(
+            evaluate_deterministic_with_context(
+                PermissionMode::Ask,
+                &screenshot,
+                ToolRisk::HighRisk,
+                &ws,
+                enabled_space
+            ),
+            RuleOutcome::Allow(_)
+        ));
+        assert!(matches!(
+            evaluate_deterministic_with_context(
+                PermissionMode::Ask,
+                &click,
+                ToolRisk::HighRisk,
+                &ws,
+                enabled_space
+            ),
+            RuleOutcome::AskUser(_)
+        ));
+
+        // Enabled space in Auto & FullAuto: both read-only and known interactive actions allowed.
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto] {
+            assert!(matches!(
+                evaluate_deterministic_with_context(
+                    mode,
+                    &screenshot,
+                    ToolRisk::HighRisk,
+                    &ws,
+                    enabled_space
+                ),
+                RuleOutcome::Allow(_)
+            ));
+            assert!(matches!(
+                evaluate_deterministic_with_context(
+                    mode,
+                    &click,
+                    ToolRisk::HighRisk,
+                    &ws,
+                    enabled_space
+                ),
                 RuleOutcome::Allow(_)
             ));
         }

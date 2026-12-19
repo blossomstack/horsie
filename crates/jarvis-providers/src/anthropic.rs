@@ -432,10 +432,43 @@ fn encode_anthropic_messages(messages: &[Message]) -> Vec<Value> {
                 let mut blocks = Vec::new();
                 for block in &msg.content {
                     if let ContentBlock::ToolResult(res) = block {
+                        let has_images = res
+                            .content
+                            .iter()
+                            .any(|b| matches!(b, ContentBlock::Image(_)));
+                        let content_value = if has_images {
+                            let mut inner = Vec::new();
+                            for item in &res.content {
+                                match item {
+                                    ContentBlock::Text { text } => {
+                                        if !text.is_empty() {
+                                            inner.push(json!({
+                                                "type": "text",
+                                                "text": text,
+                                            }));
+                                        }
+                                    }
+                                    ContentBlock::Image(img) => {
+                                        inner.push(json!({
+                                            "type": "image",
+                                            "source": {
+                                                "type": "base64",
+                                                "media_type": img.media_type,
+                                                "data": img.data_base64,
+                                            }
+                                        }));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Value::Array(inner)
+                        } else {
+                            Value::String(res.text_summary())
+                        };
                         blocks.push(json!({
                             "type": "tool_result",
                             "tool_use_id": res.tool_call_id,
-                            "content": res.text_summary(),
+                            "content": content_value,
                             "is_error": res.is_error,
                         }));
                     }

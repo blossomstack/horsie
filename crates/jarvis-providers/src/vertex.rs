@@ -840,6 +840,16 @@ fn encode_vertex_contents(messages: &[Message]) -> Vec<Value> {
                                 }
                             }
                         }));
+                        for item in &res.content {
+                            if let ContentBlock::Image(img) = item {
+                                parts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": img.media_type,
+                                        "data": img.data_base64,
+                                    }
+                                }));
+                            }
+                        }
                     }
                 }
                 if !parts.is_empty() {
