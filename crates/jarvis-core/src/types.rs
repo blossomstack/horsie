@@ -701,6 +701,20 @@ pub struct IssueMeta {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Persistent comment attached to an issue card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueComment {
+    pub id: String,
+    pub issue_id: String,
+    /// Author category: `"user"`, `"session"`, or `"bot"`.
+    pub author_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    pub author_name: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Severity level for messages in a bot's inbox.
 ///
 /// Ordered from lowest (`Low`) to highest (`Urgent`) so threshold comparisons

@@ -78,6 +78,10 @@ pub fn evaluate_deterministic_with_context(
         return evaluate_computer_control(mode, call, space_ctx);
     }
 
+    if call.name == "space_issues" {
+        return evaluate_space_issues(mode, call, space_ctx);
+    }
+
     match mode {
         PermissionMode::FullAuto => {
             return RuleOutcome::Allow("Full Auto mode bypasses permission checks".to_string());
@@ -166,6 +170,72 @@ pub fn evaluate_deterministic_with_context(
             "Tool '{}' requires safety review in Auto mode",
             call.name
         )),
+    }
+}
+
+fn evaluate_space_issues(
+    mode: PermissionMode,
+    call: &ToolCall,
+    space_ctx: Option<SpacePolicyContext>,
+) -> RuleOutcome {
+    if space_ctx.is_some_and(|ctx| !ctx.in_space) {
+        return RuleOutcome::Deny(
+            "Tool 'space_issues' is unavailable outside a space.".to_string(),
+        );
+    }
+
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("list")
+        .trim();
+    let is_read_only = matches!(action, "list" | "get" | "list_comments");
+    let is_auto_allowed = matches!(
+        action,
+        "list"
+            | "get"
+            | "create"
+            | "update"
+            | "move"
+            | "reorder"
+            | "comment"
+            | "add_comment"
+            | "list_comments"
+    );
+
+    match mode {
+        PermissionMode::Plan => {
+            if is_read_only {
+                RuleOutcome::Allow(format!(
+                    "Read-only action '{}' on 'space_issues' allowed in Plan mode",
+                    action
+                ))
+            } else {
+                RuleOutcome::Deny(format!(
+                    "Mutating action '{}' on 'space_issues' is blocked in Plan (read-only) mode",
+                    action
+                ))
+            }
+        }
+        PermissionMode::FullAuto => {
+            RuleOutcome::Allow("Full Auto mode bypasses permission checks".to_string())
+        }
+        PermissionMode::Ask | PermissionMode::Auto => {
+            if action == "delete" {
+                RuleOutcome::AskUser("Deleting via 'space_issues' requires confirmation".to_string())
+            } else if is_auto_allowed {
+                RuleOutcome::Allow(format!(
+                    "Space issue action '{}' on 'space_issues' auto-approved",
+                    action
+                ))
+            } else {
+                RuleOutcome::AskUser(format!(
+                    "Action '{}' on 'space_issues' requires confirmation",
+                    action
+                ))
+            }
+        }
     }
 }
 
@@ -1097,6 +1167,109 @@ mod tests {
                     enabled_space
                 ),
                 RuleOutcome::Allow(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn space_issues_policy_allows_standard_actions_and_gates_delete() {
+        let ws = PathBuf::from("/tmp/ws");
+        let in_space = Some(SpacePolicyContext {
+            in_space: true,
+            computer_control_enabled: false,
+        });
+        let outside_space = Some(SpacePolicyContext {
+            in_space: false,
+            computer_control_enabled: false,
+        });
+
+        let allowed_actions = [
+            "list",
+            "get",
+            "create",
+            "update",
+            "move",
+            "reorder",
+            "comment",
+            "add_comment",
+            "list_comments",
+        ];
+
+        // Outside a space: always denied across all modes.
+        for mode in PermissionMode::all() {
+            let list_call = make_call("space_issues", json!({ "action": "list" }));
+            assert!(matches!(
+                evaluate_deterministic_with_context(
+                    mode,
+                    &list_call,
+                    ToolRisk::Mutating,
+                    &ws,
+                    outside_space
+                ),
+                RuleOutcome::Deny(_)
+            ));
+        }
+
+        // Inside a space in Ask & Auto: standard actions auto-approved, delete asks user.
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            for action in allowed_actions {
+                let call = make_call("space_issues", json!({ "action": action }));
+                assert!(
+                    matches!(
+                        evaluate_deterministic_with_context(
+                            mode,
+                            &call,
+                            ToolRisk::Mutating,
+                            &ws,
+                            in_space
+                        ),
+                        RuleOutcome::Allow(_)
+                    ),
+                    "expected Allow for action '{action}' in mode {mode:?}"
+                );
+            }
+
+            let delete_call = make_call("space_issues", json!({ "action": "delete", "issue_id": "#1" }));
+            assert!(
+                matches!(
+                    evaluate_deterministic_with_context(
+                        mode,
+                        &delete_call,
+                        ToolRisk::Mutating,
+                        &ws,
+                        in_space
+                    ),
+                    RuleOutcome::AskUser(_)
+                ),
+                "expected AskUser for delete in mode {mode:?}"
+            );
+        }
+
+        // Plan mode: read-only actions allowed, mutating actions denied.
+        for action in ["list", "get", "list_comments"] {
+            let call = make_call("space_issues", json!({ "action": action }));
+            assert!(matches!(
+                evaluate_deterministic_with_context(
+                    PermissionMode::Plan,
+                    &call,
+                    ToolRisk::Mutating,
+                    &ws,
+                    in_space
+                ),
+                RuleOutcome::Allow(_)
+            ));
+        }
+        for action in ["create", "update", "move", "reorder", "comment", "delete"] {
+            let call = make_call("space_issues", json!({ "action": action }));
+            assert!(matches!(
+                evaluate_deterministic_with_context(
+                    PermissionMode::Plan,
+                    &call,
+                    ToolRisk::Mutating,
+                    &ws,
+                    in_space
+                ),
+                RuleOutcome::Deny(_)
             ));
         }
     }

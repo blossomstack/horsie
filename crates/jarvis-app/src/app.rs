@@ -77,7 +77,8 @@ use gpui_kit::component::{
 use jarvis_core::{
     Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotInboxSettings,
     BotMeta, ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, InboxMessage,
-    InboxSeverity, IssueMeta, IssueRef, IssueStatus, JarvisLink, Message, PermissionMode,
+    InboxSeverity, IssueComment, IssueMeta, IssueRef, IssueStatus, JarvisLink, Message,
+    PermissionMode,
     PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry, QuestionAnswer,
     QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
     ThinkingLevel, TitleKind, ToolCall, ToolResult, generate_title, is_image_path,
@@ -1096,11 +1097,13 @@ pub struct JarvisApp {
     // Issues + Kanban board (scoped to a space)
     issues: Vec<IssueMeta>,
     selected_issue_id: Option<String>,
+    selected_issue_comments: Vec<IssueComment>,
     issue_editing: bool,
     issue_overlay_focus_handle: FocusHandle,
     new_issue_title_input: Entity<InputState>,
     issue_edit_title_input: Entity<InputState>,
     issue_edit_desc_input: Entity<TextareaState>,
+    issue_comment_input: Entity<TextareaState>,
 
     // Active session inline settings selectors (shown in empty chat view so users can adjust defaults)
     session_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
@@ -1401,6 +1404,11 @@ impl JarvisApp {
             TextareaState::new(window, cx)
                 .auto_grow(6, 18)
                 .placeholder("Write issue description in Markdown (headings, lists, code blocks, links)…")
+        });
+        let issue_comment_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder("Add a comment (Markdown supported)…")
         });
 
         let custom_openai: Vec<CustomOpenAiEntry> = custom_openai_providers
@@ -2277,11 +2285,13 @@ impl JarvisApp {
             jarvis_question_input,
             issues,
             selected_issue_id: None,
+            selected_issue_comments: Vec::new(),
             issue_editing: false,
             issue_overlay_focus_handle: cx.focus_handle(),
             new_issue_title_input,
             issue_edit_title_input,
             issue_edit_desc_input,
+            issue_comment_input,
             session_project_select,
             session_model_select,
             session_thinking_select,
@@ -3784,9 +3794,19 @@ impl JarvisApp {
         if let Some(ref sel) = self.selected_issue_id {
             if !self.issues.iter().any(|i| &i.id == sel) {
                 self.selected_issue_id = None;
+                self.selected_issue_comments.clear();
                 self.issue_editing = false;
             }
         }
+        self.refresh_selected_issue_comments();
+    }
+
+    fn refresh_selected_issue_comments(&mut self) {
+        self.selected_issue_comments = self
+            .selected_issue_id
+            .as_deref()
+            .and_then(|id| self.store.list_issue_comments(id).ok())
+            .unwrap_or_default();
     }
 
     fn refresh_active_bot_schedules(&mut self) {
@@ -4474,14 +4494,40 @@ impl JarvisApp {
         let Some(issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
             return;
         };
+        let switching_issue = self.selected_issue_id.as_deref() != Some(issue.id.as_str());
         self.selected_issue_id = Some(issue.id.clone());
         self.issue_editing = false;
         self.issue_edit_title_input
             .update(cx, |s, cx| s.set_value(issue.title.clone(), window, cx));
         self.issue_edit_desc_input
             .update(cx, |s, cx| s.set_value(issue.description.clone(), window, cx));
+        if switching_issue {
+            self.issue_comment_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.refresh_selected_issue_comments();
         self.issue_overlay_focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    fn add_comment_to_selected_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(issue_id) = self.selected_issue_id.clone() else {
+            return;
+        };
+        let body = self.issue_comment_input.read(cx).value().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        if self
+            .store
+            .add_issue_comment(&issue_id, "user", None, "You", body)
+            .is_ok()
+        {
+            self.issue_comment_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.refresh_selected_issue_comments();
+            cx.notify();
+        }
     }
 
     fn start_editing_selected_issue(
@@ -4527,6 +4573,7 @@ impl JarvisApp {
 
     fn close_issue_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_issue_id = None;
+        self.selected_issue_comments.clear();
         self.issue_editing = false;
         self.app_focus_handle.focus(window, cx);
         cx.notify();
@@ -13262,6 +13309,185 @@ impl JarvisApp {
                                                 })),
                                         ),
                                 )
+                            })
+                            // ---- Comments Section ----
+                            .child({
+                                let comments = self.selected_issue_comments.clone();
+                                let comment_count = comments.len();
+                                let now_local = Local::now();
+                                let comments_heading = if comment_count == 0 {
+                                    "Comments".to_string()
+                                } else {
+                                    format!("Comments ({comment_count})")
+                                };
+
+                                div()
+                                    .id("issue-comments-section")
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .pt_4()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child(comments_heading),
+                                    )
+                                    .child(if comments.is_empty() {
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No comments yet.")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2p5()
+                                            .children(comments.into_iter().map(|c| {
+                                                let (badge_label, badge_bg, badge_fg) =
+                                                    match c.author_type.as_str() {
+                                                        "bot" => (
+                                                            "Bot",
+                                                            theme.primary.opacity(0.16),
+                                                            theme.primary,
+                                                        ),
+                                                        "session" => (
+                                                            "Session",
+                                                            theme.secondary,
+                                                            theme.foreground,
+                                                        ),
+                                                        _ => (
+                                                            "User",
+                                                            theme.background,
+                                                            theme.muted_foreground,
+                                                        ),
+                                                    };
+                                                let ts = format_issue_datetime(
+                                                    c.created_at.with_timezone(&Local),
+                                                    now_local,
+                                                );
+                                                let md_id = SharedString::from(format!(
+                                                    "issue-comment-md-{}",
+                                                    c.id
+                                                ));
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "issue-comment-{}",
+                                                        c.id
+                                                    )))
+                                                    .w_full()
+                                                    .px_3()
+                                                    .py_2p5()
+                                                    .rounded_lg()
+                                                    .bg(theme.sidebar)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .min_w_0()
+                                                                    .child(
+                                                                        div()
+                                                                            .px_1p5()
+                                                                            .py(px(1.0))
+                                                                            .rounded_sm()
+                                                                            .bg(badge_bg)
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                theme.border,
+                                                                            )
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(badge_fg)
+                                                                            .flex_shrink_0()
+                                                                            .child(badge_label),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                theme.foreground,
+                                                                            )
+                                                                            .truncate()
+                                                                            .child(c.author_name),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .flex_shrink_0()
+                                                                    .child(ts),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .text_sm()
+                                                            .text_color(theme.foreground)
+                                                            .child(
+                                                                self.markdown_view(
+                                                                    md_id, c.body, cx,
+                                                                )
+                                                                .h_auto()
+                                                                .w_full()
+                                                                .text_sm()
+                                                                .text_left()
+                                                                .selectable(true),
+                                                            ),
+                                                    )
+                                            }))
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .pt_1()
+                                            .child(Textarea::new(&self.issue_comment_input))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .child(
+                                                        Button::new("submit-issue-comment-btn")
+                                                            .primary()
+                                                            .small()
+                                                            .label("Comment")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.add_comment_to_selected_issue(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
                             }),
                     )
                     // ---- Footer: Assign Bot pills + Send to Space Bot ----

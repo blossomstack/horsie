@@ -3,9 +3,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use jarvis_core::{
     ActivityEvent, ActivityKind, AgentError, AgentEvent, BotInboxSettings, BotMeta, ContentBlock,
-    Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity, IssueMeta, IssueStatus,
-    Message, MetricsStore, ProjectMeta, Result, Role, SessionEntry, SessionId, SessionMeta,
-    SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel, new_id,
+    Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity, IssueComment, IssueMeta,
+    IssueStatus, Message, MetricsStore, ProjectMeta, Result, Role, SessionEntry, SessionId,
+    SessionMeta, SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel, new_id,
 };
 use rusqlite::{Connection, params};
 use std::fs::{File, OpenOptions};
@@ -143,6 +143,17 @@ impl SessionStore {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_issues_space ON issues(space_id, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS issue_comments (
+                id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+                author_type TEXT NOT NULL,
+                author_id TEXT,
+                author_name TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_issue_comments_issue_created
+                ON issue_comments(issue_id, created_at ASC);
             CREATE TABLE IF NOT EXISTS schedules (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -3982,6 +3993,11 @@ impl SessionStore {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok();
+        tx.execute(
+            "DELETE FROM issue_comments WHERE issue_id = ?1",
+            params![issue_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
         tx.execute("DELETE FROM issues WHERE id = ?1", params![issue_id])
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         if let Some((space_id, status_str)) = existing {
@@ -3998,6 +4014,98 @@ impl SessionStore {
         tx.commit()
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn add_issue_comment(
+        &self,
+        issue_id: &str,
+        author_type: impl Into<String>,
+        author_id: Option<&str>,
+        author_name: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Result<IssueComment> {
+        let body = body.into();
+        let trimmed_body = body.trim();
+        if trimmed_body.is_empty() {
+            return Err(AgentError::Storage("Comment body cannot be empty".to_string()));
+        }
+        let author_type = author_type.into();
+        let author_name = author_name.into();
+        let author_id = author_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now = Utc::now();
+        let comment = IssueComment {
+            id: new_id(),
+            issue_id: issue_id.to_string(),
+            author_type,
+            author_id,
+            author_name,
+            body: trimmed_body.to_string(),
+            created_at: now,
+        };
+
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM issues WHERE id = ?1)",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if !exists {
+            return Err(AgentError::Storage(format!("issue not found: {issue_id}")));
+        }
+        conn.execute(
+            "INSERT INTO issue_comments (id, issue_id, author_type, author_id, author_name, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                comment.id,
+                comment.issue_id,
+                comment.author_type,
+                comment.author_id,
+                comment.author_name,
+                comment.body,
+                comment.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(comment)
+    }
+
+    pub fn list_issue_comments(&self, issue_id: &str) -> Result<Vec<IssueComment>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, issue_id, author_type, author_id, author_name, body, created_at
+                 FROM issue_comments
+                 WHERE issue_id = ?1
+                 ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![issue_id], |row| {
+                let created_s: String = row.get(6)?;
+                let created_at = DateTime::parse_from_rfc3339(&created_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(IssueComment {
+                    id: row.get(0)?,
+                    issue_id: row.get(1)?,
+                    author_type: row.get(2)?,
+                    author_id: row.get(3)?,
+                    author_name: row.get(4)?,
+                    body: row.get(5)?,
+                    created_at,
+                })
+            })
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     fn append_entry(&self, jsonl_path: &Path, entry: &SessionEntry) -> Result<()> {
@@ -4787,6 +4895,76 @@ mod tests {
             vec![("P2".into(), 0), ("T1".into(), 1)]
         );
         let _ = p1;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_comments_persist_in_chronological_order_and_cleanup_on_delete() {
+        let dir = std::env::temp_dir().join(format!("jarvis_issue_comments_{}", new_id()));
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Comments Space").unwrap();
+        let issue = store
+            .create_issue(&space.id, "Implement comments", "", IssueStatus::Todo, None)
+            .unwrap();
+        let other = store
+            .create_issue(&space.id, "Other issue", "", IssueStatus::Todo, None)
+            .unwrap();
+
+        assert!(store.list_issue_comments(&issue.id).unwrap().is_empty());
+
+        // Empty body rejected.
+        assert!(store
+            .add_issue_comment(&issue.id, "user", None, "You", "   ")
+            .is_err());
+
+        let c1 = store
+            .add_issue_comment(&issue.id, "user", None, "You", "First comment")
+            .unwrap();
+        let c2 = store
+            .add_issue_comment(
+                &issue.id,
+                "bot",
+                Some("bot-1"),
+                "Space Manager",
+                "Bot triage note with **Markdown**",
+            )
+            .unwrap();
+        let c3 = store
+            .add_issue_comment(
+                &issue.id,
+                "session",
+                Some("sess-1234"),
+                "Fix login bug",
+                "Implemented in `src/auth.rs`",
+            )
+            .unwrap();
+        let _other_comment = store
+            .add_issue_comment(&other.id, "user", None, "You", "Unrelated comment")
+            .unwrap();
+
+        let listed = store.list_issue_comments(&issue.id).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].id, c1.id);
+        assert_eq!(listed[0].author_type, "user");
+        assert_eq!(listed[0].author_id, None);
+        assert_eq!(listed[0].author_name, "You");
+        assert_eq!(listed[0].body, "First comment");
+
+        assert_eq!(listed[1].id, c2.id);
+        assert_eq!(listed[1].author_type, "bot");
+        assert_eq!(listed[1].author_id.as_deref(), Some("bot-1"));
+        assert_eq!(listed[1].author_name, "Space Manager");
+
+        assert_eq!(listed[2].id, c3.id);
+        assert_eq!(listed[2].author_type, "session");
+        assert_eq!(listed[2].author_id.as_deref(), Some("sess-1234"));
+        assert_eq!(listed[2].author_name, "Fix login bug");
+
+        // Deleting the issue cleans up its comments without touching other issues' comments.
+        store.delete_issue(&issue.id).unwrap();
+        assert!(store.list_issue_comments(&issue.id).unwrap().is_empty());
+        assert_eq!(store.list_issue_comments(&other.id).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

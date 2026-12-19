@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use jarvis_core::policy::{is_read_only_bash_command, resolve_path};
 use jarvis_core::{
     BotMeta, COMPUTER_CONTROL_TOOL_NAME, Extension, ExtensionContext, Hook, HookAction,
-    IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, Tool, ToolCall, ToolContext,
-    ToolDefinition, ToolResult,
+    IssueComment, IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, SessionMeta, Tool,
+    ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use jarvis_extensions::{ROOT_SPACE_ID, SessionStore};
 use serde_json::json;
@@ -17,6 +17,66 @@ fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> 
         return None;
     }
     Some(bot)
+}
+
+enum SpaceIssueCaller {
+    Bot(BotMeta),
+    Session(SessionMeta),
+}
+
+impl SpaceIssueCaller {
+    fn space_id(&self) -> &str {
+        match self {
+            Self::Bot(bot) => &bot.space_id,
+            Self::Session(session) => &session.space_id,
+        }
+    }
+
+    fn bot_id(&self) -> Option<String> {
+        match self {
+            Self::Bot(bot) => Some(bot.id.clone()),
+            Self::Session(_) => None,
+        }
+    }
+
+    fn comment_author(&self) -> (&'static str, Option<String>, String) {
+        match self {
+            Self::Bot(bot) => ("bot", Some(bot.id.clone()), bot.name.clone()),
+            Self::Session(session) => {
+                let short_id: String = session.id.chars().take(8).collect();
+                let trimmed = session.title.trim();
+                let name = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("new session") {
+                    format!("Session {short_id}")
+                } else {
+                    trimmed.to_string()
+                };
+                ("session", Some(session.id.clone()), name)
+            }
+        }
+    }
+}
+
+fn resolve_space_caller(store: &SessionStore, session_id: &str) -> Option<SpaceIssueCaller> {
+    if let Some(bot) = resolve_space_bot(store, session_id) {
+        return Some(SpaceIssueCaller::Bot(bot));
+    }
+    let session = store.get_session(session_id).ok().flatten()?;
+    if session.space_id == ROOT_SPACE_ID {
+        return None;
+    }
+    Some(SpaceIssueCaller::Session(session))
+}
+
+fn issue_comment_to_json(c: &IssueComment) -> serde_json::Value {
+    json!({
+        "id": c.id,
+        "issue_id": c.issue_id,
+        "author_type": c.author_type,
+        "author_id": c.author_id,
+        "author_name": c.author_name,
+        "body": c.body,
+        "created_at": c.created_at.to_rfc3339(),
+    })
 }
 
 fn canonical_dir(path: &Path) -> PathBuf {
@@ -94,8 +154,12 @@ impl Hook for SpaceBotGateHook {
                     && t.name != "bash_output"
                     && t.name != "bash_stop"
             });
+        } else if resolve_space_caller(&self.store, session_id).is_some() {
+            // Regular coding sessions in a non-root space get `space_issues`,
+            // while `space_sessions` remains strictly reserved for Space Manager bots.
+            request.tools.retain(|t| t.name != "space_sessions");
         } else {
-            // Regular sessions and the root Jarvis bot do not get space-bot-only tools.
+            // Root Jarvis bot and non-space sessions do not get space tools.
             request.tools.retain(|t| !is_space_tool_name(&t.name));
         }
         Ok(HookAction::Continue)
@@ -107,9 +171,17 @@ impl Hook for SpaceBotGateHook {
         call: &mut ToolCall,
     ) -> Result<HookAction> {
         let Some(bot) = resolve_space_bot(&self.store, session_id) else {
-            if is_space_tool_name(&call.name) {
+            if call.name == "space_sessions" {
                 return Ok(HookAction::Block(
-                    "Space management tools are only available to a space's manager bot."
+                    "Space session management is only available to a space's manager bot."
+                        .to_string(),
+                ));
+            }
+            if call.name == "space_issues"
+                && resolve_space_caller(&self.store, session_id).is_none()
+            {
+                return Ok(HookAction::Block(
+                    "Tool `space_issues` is only available to sessions belonging to a space."
                         .to_string(),
                 ));
             }
@@ -855,17 +927,17 @@ impl Tool for SpaceIssuesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "space_issues".to_string(),
-            description: "Manage issues on THIS space's Kanban board: list (ordered by position ASC, created_at ASC), get, create, update, move status/position (todo, in_progress, review, done), reorder within a column, or delete.".to_string(),
+            description: "Manage issues on THIS space's Kanban board: list (ordered by position ASC, created_at ASC), get (includes comments), create, update, move status/position (todo, in_progress, review, done), reorder within a column, comment / list_comments, or delete.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "get", "create", "update", "move", "reorder", "delete"]
+                        "enum": ["list", "get", "create", "update", "move", "reorder", "comment", "list_comments", "delete"]
                     },
                     "issue_id": {
                         "type": "string",
-                        "description": "Target issue in this space — accepts '#N', 'N', '<space_name>#N', or full UUID (required for get, update, move, reorder, delete)."
+                        "description": "Target issue in this space — accepts '#N', 'N', '<space_name>#N', or full UUID (required for get, update, move, reorder, comment, list_comments, delete)."
                     },
                     "title": {
                         "type": "string",
@@ -874,6 +946,10 @@ impl Tool for SpaceIssuesTool {
                     "description": {
                         "type": "string",
                         "description": "Issue description / execution plan (optional for create and update)."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Comment body in Markdown (required for 'comment'; 'comment' is also accepted as an alias)."
                     },
                     "status": {
                         "type": "string",
@@ -892,14 +968,14 @@ impl Tool for SpaceIssuesTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
-        let Some(bot) = resolve_space_bot(&self.admin.store, &ctx.session_id) else {
+        let Some(caller) = resolve_space_caller(&self.admin.store, &ctx.session_id) else {
             return Ok(ToolResult::error(
                 &call.id,
                 &call.name,
-                "Only a space's manager bot can call `space_issues`.",
+                "Only sessions belonging to a space can call `space_issues`.",
             ));
         };
-        let space_id = bot.space_id.clone();
+        let space_id = caller.space_id().to_string();
 
         let action = call
             .arguments
@@ -959,6 +1035,14 @@ impl Tool for SpaceIssuesTool {
                     Ok(issue) => issue,
                     Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
                 };
+                let comments: Vec<_> = self
+                    .admin
+                    .store
+                    .list_issue_comments(&issue.id)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(issue_comment_to_json)
+                    .collect();
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
@@ -975,10 +1059,89 @@ impl Tool for SpaceIssuesTool {
                             "image_paths": issue.image_paths,
                             "created_at": issue.created_at.to_rfc3339(),
                             "updated_at": issue.updated_at.to_rfc3339(),
+                            "comments": comments,
                         }
                     }))
                     .unwrap_or_default(),
                 ))
+            }
+            "list_comments" => {
+                let iid = extract_issue_id_arg(&call.arguments);
+                let issue = match resolve_space_issue(&self.admin.store, &space_id, &iid) {
+                    Ok(issue) => issue,
+                    Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
+                };
+                let comments: Vec<_> = match self.admin.store.list_issue_comments(&issue.id) {
+                    Ok(list) => list.iter().map(issue_comment_to_json).collect(),
+                    Err(e) => {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            format!("Failed to list issue comments: {e}"),
+                        ));
+                    }
+                };
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&json!({
+                        "issue_id": issue.id,
+                        "number": issue.number,
+                        "ref": format!("#{}", issue.number),
+                        "comments": comments,
+                    }))
+                    .unwrap_or_default(),
+                ))
+            }
+            "comment" | "add_comment" => {
+                let iid = extract_issue_id_arg(&call.arguments);
+                let issue = match resolve_space_issue(&self.admin.store, &space_id, &iid) {
+                    Ok(issue) => issue,
+                    Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
+                };
+                let body = call
+                    .arguments
+                    .get("body")
+                    .or_else(|| call.arguments.get("comment"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if body.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'body' parameter for comment.",
+                    ));
+                }
+                let (author_type, author_id, author_name) = caller.comment_author();
+                match self.admin.store.add_issue_comment(
+                    &issue.id,
+                    author_type,
+                    author_id.as_deref(),
+                    author_name,
+                    body,
+                ) {
+                    Ok(comment) => {
+                        self.admin.emit(JarvisStateChange::IssuesUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "issue_id": issue.id,
+                                "number": issue.number,
+                                "ref": format!("#{}", issue.number),
+                                "comment": issue_comment_to_json(&comment),
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    Err(e) => Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Failed to add comment: {e}"),
+                    )),
+                }
             }
             "create" => {
                 let title = call
@@ -1017,7 +1180,7 @@ impl Tool for SpaceIssuesTool {
                     title,
                     description,
                     status,
-                    Some(bot.id.clone()),
+                    caller.bot_id(),
                 ) {
                     Ok(issue) => {
                         self.admin.emit(JarvisStateChange::IssuesUpdated);
@@ -2311,6 +2474,269 @@ mod tests {
                 .unwrap(),
             HookAction::Block(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[tokio::test]
+    async fn regular_space_session_gets_space_issues_not_space_sessions_and_isolates_spaces() {
+        let (data_dir, project_dir, store, host, mut rx) =
+            make_test_env("regular_session_space_issues");
+        let space_a = store.create_space("Alpha").unwrap();
+        let space_b = store.create_space("Beta").unwrap();
+        let bot_a = store
+            .ensure_space_bot(
+                &space_a.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let sess_a = store
+            .create_session_in_space(
+                &space_a.id,
+                None,
+                Some("Auth Refactor".to_string()),
+                "vertex",
+                "gemini-2.5-pro",
+                project_dir.clone(),
+            )
+            .unwrap();
+        let sess_a_untitled = store
+            .create_session_in_space(
+                &space_a.id,
+                None,
+                None,
+                "vertex",
+                "gemini-2.5-pro",
+                project_dir.clone(),
+            )
+            .unwrap();
+        let issue_b = store
+            .create_issue(&space_b.id, "Secret B Issue", "top secret", IssueStatus::Todo, None)
+            .unwrap();
+
+        let hook = host.hooks().into_iter().next().unwrap();
+        let all_tools = vec![
+            ToolDefinition { name: "read".into(), description: "".into(), input_schema: json!({}) },
+            ToolDefinition { name: "subagent".into(), description: "".into(), input_schema: json!({}) },
+            ToolDefinition { name: "space_sessions".into(), description: "".into(), input_schema: json!({}) },
+            ToolDefinition { name: "space_issues".into(), description: "".into(), input_schema: json!({}) },
+        ];
+
+        // Regular space session sees `space_issues`, NOT `space_sessions`, and keeps `subagent`.
+        let mut req_sess = ModelRequest {
+            model: "m".into(),
+            system_prompt: None,
+            messages: vec![],
+            tools: all_tools.clone(),
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            provider_options: Default::default(),
+        };
+        hook.before_model_request(&sess_a.id, &mut req_sess).await.unwrap();
+        assert!(req_sess.tools.iter().any(|t| t.name == "space_issues"));
+        assert!(req_sess.tools.iter().all(|t| t.name != "space_sessions"));
+        assert!(req_sess.tools.iter().any(|t| t.name == "subagent"));
+
+        // Hook blocks `space_sessions` for regular space session, allows `space_issues`.
+        let mut call_sessions = mk_call("h1", "space_sessions", json!({ "action": "list" }));
+        assert!(matches!(
+            hook.before_tool_call(&sess_a.id, &mut call_sessions).await.unwrap(),
+            HookAction::Block(_)
+        ));
+        let mut call_issues = mk_call("h2", "space_issues", json!({ "action": "list" }));
+        assert_eq!(
+            hook.before_tool_call(&sess_a.id, &mut call_issues).await.unwrap(),
+            HookAction::Continue
+        );
+
+        // Root Jarvis bot still cannot see or call `space_issues`.
+        let mut call_root_issues = mk_call("h3", "space_issues", json!({ "action": "list" }));
+        assert!(matches!(
+            hook.before_tool_call(BUILTIN_JARVIS_SESSION_ID, &mut call_root_issues)
+                .await
+                .unwrap(),
+            HookAction::Block(_)
+        ));
+
+        let issues_tool = host.tools.get("space_issues").unwrap();
+        let ctx_sess = tool_ctx(&sess_a.id, project_dir.clone());
+        let ctx_untitled = tool_ctx(&sess_a_untitled.id, project_dir.clone());
+        let ctx_bot = tool_ctx(&bot_a.session_id, project_dir.clone());
+        let ctx_root = tool_ctx(BUILTIN_JARVIS_SESSION_ID, project_dir.clone());
+
+        // Root session rejected at tool level too.
+        let root_res = issues_tool
+            .execute(&mk_call("r1", "space_issues", json!({ "action": "list" })), &ctx_root)
+            .await
+            .unwrap();
+        assert!(root_res.is_error);
+
+        // Regular session creates an issue in Space A.
+        let create_res = issues_tool
+            .execute(
+                &mk_call(
+                    "c1",
+                    "space_issues",
+                    json!({
+                        "action": "create",
+                        "title": "Add issue comments",
+                        "description": "Support persistent comments"
+                    }),
+                ),
+                &ctx_sess,
+            )
+            .await
+            .unwrap();
+        assert!(!create_res.is_error, "{}", result_text(&create_res));
+        let created: serde_json::Value = serde_json::from_str(&result_text(&create_res)).unwrap();
+        assert_eq!(created["issue"]["ref"], "#1");
+
+        // Regular session cannot read, comment on, modify, or delete Space B's issue.
+        for (cid, args) in [
+            ("x1", json!({ "action": "get", "issue_id": issue_b.id })),
+            ("x2", json!({ "action": "comment", "issue_id": issue_b.id, "body": "intrusion" })),
+            ("x3", json!({ "action": "list_comments", "issue_id": issue_b.id })),
+            ("x4", json!({ "action": "update", "issue_id": issue_b.id, "title": "hacked" })),
+            ("x5", json!({ "action": "move", "issue_id": issue_b.id, "status": "done" })),
+            ("x6", json!({ "action": "delete", "issue_id": issue_b.id })),
+        ] {
+            let r = issues_tool
+                .execute(&mk_call(cid, "space_issues", args), &ctx_sess)
+                .await
+                .unwrap();
+            assert!(r.is_error, "expected cross-space error for {cid}");
+        }
+
+        // Drain events before testing comment emissions.
+        while rx.try_recv().is_ok() {}
+
+        // Bot posts a comment.
+        let bot_comment = issues_tool
+            .execute(
+                &mk_call(
+                    "cm1",
+                    "space_issues",
+                    json!({
+                        "action": "comment",
+                        "issue_id": "#1",
+                        "body": "Triaged by **Space Manager**."
+                    }),
+                ),
+                &ctx_bot,
+            )
+            .await
+            .unwrap();
+        assert!(!bot_comment.is_error, "{}", result_text(&bot_comment));
+        let bc_json: serde_json::Value = serde_json::from_str(&result_text(&bot_comment)).unwrap();
+        assert_eq!(bc_json["comment"]["author_type"], "bot");
+        assert_eq!(bc_json["comment"]["author_id"], bot_a.id);
+        assert_eq!(bc_json["comment"]["author_name"], bot_a.name);
+
+        // Verify IssuesUpdated emitted.
+        let mut saw_issues_updated = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, JarvisStateChange::IssuesUpdated) {
+                saw_issues_updated = true;
+            }
+        }
+        assert!(saw_issues_updated, "comment action must emit IssuesUpdated");
+
+        // Titled coding session posts a comment using `comment` field alias.
+        let sess_comment = issues_tool
+            .execute(
+                &mk_call(
+                    "cm2",
+                    "space_issues",
+                    json!({
+                        "action": "comment",
+                        "issue_id": "#1",
+                        "comment": "Implemented storage layer."
+                    }),
+                ),
+                &ctx_sess,
+            )
+            .await
+            .unwrap();
+        assert!(!sess_comment.is_error, "{}", result_text(&sess_comment));
+        let sc_json: serde_json::Value = serde_json::from_str(&result_text(&sess_comment)).unwrap();
+        assert_eq!(sc_json["comment"]["author_type"], "session");
+        assert_eq!(sc_json["comment"]["author_id"], sess_a.id);
+        assert_eq!(sc_json["comment"]["author_name"], "Auth Refactor");
+
+        // Untitled coding session posts a comment using `add_comment` alias -> falls back to `Session <short_id>`.
+        let untitled_comment = issues_tool
+            .execute(
+                &mk_call(
+                    "cm3",
+                    "space_issues",
+                    json!({
+                        "action": "add_comment",
+                        "issue_id": "#1",
+                        "body": "Verified tests."
+                    }),
+                ),
+                &ctx_untitled,
+            )
+            .await
+            .unwrap();
+        assert!(!untitled_comment.is_error, "{}", result_text(&untitled_comment));
+        let uc_json: serde_json::Value =
+            serde_json::from_str(&result_text(&untitled_comment)).unwrap();
+        let expected_short: String = sess_a_untitled.id.chars().take(8).collect();
+        assert_eq!(uc_json["comment"]["author_type"], "session");
+        assert_eq!(uc_json["comment"]["author_name"], format!("Session {expected_short}"));
+
+        // `list_comments` returns all 3 comments in chronological order.
+        let listed = issues_tool
+            .execute(
+                &mk_call("lc1", "space_issues", json!({ "action": "list_comments", "issue_id": "#1" })),
+                &ctx_sess,
+            )
+            .await
+            .unwrap();
+        assert!(!listed.is_error, "{}", result_text(&listed));
+        let listed_json: serde_json::Value = serde_json::from_str(&result_text(&listed)).unwrap();
+        let comments = listed_json["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 3);
+        assert_eq!(comments[0]["author_type"], "bot");
+        assert_eq!(comments[1]["author_type"], "session");
+        assert_eq!(comments[1]["author_name"], "Auth Refactor");
+        assert_eq!(comments[2]["body"], "Verified tests.");
+
+        // `get` includes the same chronological `comments` array.
+        let got = issues_tool
+            .execute(
+                &mk_call("g1", "space_issues", json!({ "action": "get", "issue_id": "#1" })),
+                &ctx_sess,
+            )
+            .await
+            .unwrap();
+        assert!(!got.is_error, "{}", result_text(&got));
+        let got_json: serde_json::Value = serde_json::from_str(&result_text(&got)).unwrap();
+        assert_eq!(got_json["issue"]["comments"].as_array().unwrap().len(), 3);
+
+        // Regular session can update, move, and delete its own space's issue.
+        let mv = issues_tool
+            .execute(
+                &mk_call("m1", "space_issues", json!({ "action": "move", "issue_id": "#1", "status": "review" })),
+                &ctx_sess,
+            )
+            .await
+            .unwrap();
+        assert!(!mv.is_error, "{}", result_text(&mv));
+        let del = issues_tool
+            .execute(
+                &mk_call("d1", "space_issues", json!({ "action": "delete", "issue_id": "#1" })),
+                &ctx_sess,
+            )
+            .await
+            .unwrap();
+        assert!(!del.is_error, "{}", result_text(&del));
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);
