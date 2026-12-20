@@ -309,12 +309,14 @@ impl ModelProvider for AnthropicProvider {
                                     };
                                 }
                                 if let Some(u) = parsed.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
-                                    output_tokens = u;
+                                    if u > 0 {
+                                        output_tokens = u;
+                                    }
                                 }
-                                if let Some(cr) = parsed.pointer("/usage/cache_read_input_tokens").and_then(|v| v.as_u64()) {
+                                if let Some(cr) = parsed.pointer("/usage/cache_read_input_tokens").and_then(|v| v.as_u64()).filter(|&v| v > 0) {
                                     cache_read_tokens = Some(cr);
                                 }
-                                if let Some(cw) = parsed.pointer("/usage/cache_creation_input_tokens").and_then(|v| v.as_u64()) {
+                                if let Some(cw) = parsed.pointer("/usage/cache_creation_input_tokens").and_then(|v| v.as_u64()).filter(|&v| v > 0) {
                                     cache_write_tokens = Some(cw);
                                 }
                             }

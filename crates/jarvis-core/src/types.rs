@@ -207,6 +207,33 @@ pub struct Usage {
     pub cache_write_tokens: Option<u64>,
 }
 
+impl Usage {
+    /// Returns `true` when all token counters are zero (e.g. an empty placeholder SSE usage chunk).
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_tokens.unwrap_or(0) == 0
+            && self.cache_write_tokens.unwrap_or(0) == 0
+    }
+
+    /// Merge a later streaming `Usage` update into `self` without clobbering non-zero
+    /// values with zeros from partial SSE chunks.
+    pub fn merge(&mut self, other: Usage) {
+        if other.input_tokens > 0 {
+            self.input_tokens = other.input_tokens;
+        }
+        if other.output_tokens > 0 {
+            self.output_tokens = other.output_tokens;
+        }
+        if let Some(cr) = other.cache_read_tokens.filter(|&v| v > 0) {
+            self.cache_read_tokens = Some(cr);
+        }
+        if let Some(cw) = other.cache_write_tokens.filter(|&v| v > 0) {
+            self.cache_write_tokens = Some(cw);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageAttachment {
     pub id: String,
@@ -1266,5 +1293,36 @@ mod inbox_tests {
             WorkingHoursTransition::NoChange
         );
         assert_eq!(last, None);
+    }
+
+    #[test]
+    fn usage_is_empty_and_merge_preserves_nonzero_fields() {
+        let zero = Usage::default();
+        assert!(zero.is_empty());
+
+        let mut u = Usage {
+            input_tokens: 42_000,
+            output_tokens: 0,
+            cache_read_tokens: Some(30_000),
+            cache_write_tokens: None,
+        };
+        assert!(!u.is_empty());
+
+        // Partial later chunk omits input_tokens and cache_read_tokens (sends 0 / None)
+        u.merge(Usage {
+            input_tokens: 0,
+            output_tokens: 850,
+            cache_read_tokens: None,
+            cache_write_tokens: Some(1_200),
+        });
+        assert_eq!(u.input_tokens, 42_000);
+        assert_eq!(u.output_tokens, 850);
+        assert_eq!(u.cache_read_tokens, Some(30_000));
+        assert_eq!(u.cache_write_tokens, Some(1_200));
+
+        // Empty chunk does not clobber anything
+        u.merge(Usage::default());
+        assert_eq!(u.input_tokens, 42_000);
+        assert_eq!(u.output_tokens, 850);
     }
 }

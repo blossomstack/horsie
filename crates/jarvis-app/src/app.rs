@@ -15624,7 +15624,7 @@ impl JarvisApp {
                             .gap_2()
                             .flex_shrink_0()
                             .when_some(session_usage, |el, (provider_id, model_id, u)| {
-                                let ctx_pct = u.context_ratio().map(|r| (r * 100.0).round() as u64);
+                                let ctx_pct_label = u.context_pct_label();
                                 let ctx_color = match u.context_ratio() {
                                     Some(r) if r >= 0.90 => gpui::Hsla::from(rgb(0xf85149)),
                                     Some(r) if r >= 0.70 => gpui::Hsla::from(rgb(0xd29922)),
@@ -15635,11 +15635,11 @@ impl JarvisApp {
                                     Some(r) if r >= 0.70 => gpui::Hsla::from(rgb(0xd29922)),
                                     _ => gpui::Hsla::from(rgb(0x3fb950)),
                                 };
-                                let btn_label = match (ctx_pct, u.estimated_cost_usd) {
+                                let btn_label = match (ctx_pct_label.as_deref(), u.estimated_cost_usd) {
                                     (Some(pct), Some(cost)) if u.has_usage() => {
-                                        format!("Ctx {pct}% · {}", format_usd(cost))
+                                        format!("Ctx {pct} · {}", format_usd(cost))
                                     }
-                                    (Some(pct), _) => format!("Ctx {pct}%"),
+                                    (Some(pct), _) => format!("Ctx {pct}"),
                                     (None, Some(cost)) => format_usd(cost),
                                     (None, None) if u.has_usage() => {
                                         format!("{} tok", format_token_count(u.total_input_tokens + u.total_output_tokens))
@@ -15648,9 +15648,9 @@ impl JarvisApp {
                                 };
                                 let ctx_detail = match u.context_window {
                                     Some(win) if u.has_usage() => {
-                                        let pct = ctx_pct.unwrap_or(0);
+                                        let pct = ctx_pct_label.as_deref().unwrap_or("0%");
                                         format!(
-                                            "{} / {} ({pct}%)",
+                                            "{} / {} ({pct})",
                                             format_token_count(u.context_used),
                                             format_token_count(win)
                                         )

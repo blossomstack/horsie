@@ -40,6 +40,24 @@ impl SessionUsageSummary {
         Some(self.context_used as f64 / win as f64)
     }
 
+    /// Human-readable context-window percentage label (e.g. `"0%"`, `"<1%"`, `"54%"`).
+    ///
+    /// Returns `None` when `context_window` is unknown (`None` or `0`).
+    /// Displays `"<1%"` instead of `"0%"` when `context_used > 0` but rounds below `1%`
+    /// (common on 1M-token models during early turns).
+    pub fn context_pct_label(&self) -> Option<String> {
+        let ratio = self.context_ratio()?;
+        if self.context_used == 0 {
+            return Some("0%".to_string());
+        }
+        let rounded = (ratio * 100.0).round() as u64;
+        if rounded == 0 {
+            Some("<1%".to_string())
+        } else {
+            Some(format!("{rounded}%"))
+        }
+    }
+
     pub fn cache_hit_pct(&self) -> Option<u8> {
         if self.total_input_tokens == 0 || self.total_cache_read_tokens == 0 {
             return None;
@@ -66,8 +84,13 @@ pub fn summarize_session_usage(
         let Some(u) = &msg.usage else {
             continue;
         };
+        if u.is_empty() {
+            continue;
+        }
         summary.turns_with_usage += 1;
-        summary.context_used = u.input_tokens;
+        if u.input_tokens > 0 {
+            summary.context_used = u.input_tokens;
+        }
         summary.total_input_tokens = summary.total_input_tokens.saturating_add(u.input_tokens);
         summary.total_output_tokens = summary.total_output_tokens.saturating_add(u.output_tokens);
         summary.total_cache_read_tokens = summary
@@ -432,6 +455,83 @@ mod tests {
         // total = $0.249
         let cost = summary.estimated_cost_usd.expect("cost should be known");
         assert!((cost - 0.249).abs() < 1e-6, "got {cost}");
+    }
+
+    #[test]
+    fn zero_usage_interrupted_turn_does_not_wipe_context_used() {
+        let msgs = vec![
+            assistant_msg_with_usage(Usage {
+                input_tokens: 542_247,
+                output_tokens: 2_126,
+                cache_read_tokens: Some(539_826),
+                cache_write_tokens: None,
+            }),
+            // Interrupted turn that persisted an empty 0/0 usage payload
+            assistant_msg_with_usage(Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            }),
+            // Partial turn with output tokens only
+            assistant_msg_with_usage(Usage {
+                input_tokens: 0,
+                output_tokens: 150,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            }),
+        ];
+
+        let summary = summarize_session_usage(&msgs, "vertex", "gemini-4-neon", Some(1_000_000));
+        assert_eq!(summary.context_used, 542_247);
+        assert_eq!(summary.turns_with_usage, 2);
+        assert_eq!(summary.context_pct_label().as_deref(), Some("54%"));
+        assert_eq!(summary.total_output_tokens, 2_276);
+    }
+
+    #[test]
+    fn context_pct_label_shows_lt_1_pct_for_small_nonzero_usage() {
+        let empty = summarize_session_usage(&[], "vertex", "gemini-4-neon", Some(1_000_000));
+        assert_eq!(empty.context_pct_label().as_deref(), Some("0%"));
+
+        let small = summarize_session_usage(
+            &[assistant_msg_with_usage(Usage {
+                input_tokens: 4_537,
+                output_tokens: 180,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            })],
+            "vertex",
+            "gemini-4-neon",
+            Some(1_000_000),
+        );
+        assert_eq!(small.context_pct_label().as_deref(), Some("<1%"));
+
+        let one_pct = summarize_session_usage(
+            &[assistant_msg_with_usage(Usage {
+                input_tokens: 5_000,
+                output_tokens: 100,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            })],
+            "vertex",
+            "gemini-4-neon",
+            Some(1_000_000),
+        );
+        assert_eq!(one_pct.context_pct_label().as_deref(), Some("1%"));
+
+        let unknown_win = summarize_session_usage(
+            &[assistant_msg_with_usage(Usage {
+                input_tokens: 4_537,
+                output_tokens: 180,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            })],
+            "custom",
+            "local-model",
+            None,
+        );
+        assert_eq!(unknown_win.context_pct_label(), None);
     }
 
     #[test]

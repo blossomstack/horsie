@@ -286,12 +286,15 @@ impl ModelProvider for OpenAiCompatibleProvider {
                                 .or_else(|| usage.get("cached_tokens").and_then(|v| v.as_u64()))
                                 .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
                                 .filter(|&v| v > 0);
-                            let _ = tx.send(Ok(ModelStreamEvent::Usage(Usage {
+                            let u = Usage {
                                 input_tokens,
                                 output_tokens,
                                 cache_read_tokens,
                                 cache_write_tokens: None,
-                            }))).await;
+                            };
+                            if !u.is_empty() {
+                                let _ = tx.send(Ok(ModelStreamEvent::Usage(u))).await;
+                            }
                         }
 
                         if let Some(choices) = parsed.get("choices").and_then(|c| c.as_array()) {

@@ -379,7 +379,12 @@ impl Agent {
                                 }
                                 ModelStreamEvent::ToolCallEnd { .. } => {}
                                 ModelStreamEvent::Usage(u) => {
-                                    usage = Some(u);
+                                    if !u.is_empty() {
+                                        match &mut usage {
+                                            Some(existing) => existing.merge(u),
+                                            None => usage = Some(u),
+                                        }
+                                    }
                                 }
                                 ModelStreamEvent::Done { stop_reason: sr } => {
                                     stop_reason = sr;
@@ -1758,5 +1763,151 @@ mod tests {
         ));
         assert_eq!(DEFAULT_MAX_STEPS, 1_000_000);
         assert_eq!(agent.max_steps, 1_000_000);
+    }
+
+    struct UsageStreamProvider {
+        events: Vec<Result<ModelStreamEvent>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for UsageStreamProvider {
+        fn id(&self) -> &str {
+            "usage-test"
+        }
+        fn name(&self) -> &str {
+            "Usage Test"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![]
+        }
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ModelEventStream> {
+            let items: Vec<Result<ModelStreamEvent>> = self
+                .events
+                .iter()
+                .map(|r| match r {
+                    Ok(ev) => Ok(ev.clone()),
+                    Err(AgentError::Interrupted) => Err(AgentError::Interrupted),
+                    Err(other) => Err(AgentError::Provider(other.to_string())),
+                })
+                .collect();
+            Ok(Box::pin(stream::iter(items)))
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_usage_merges_partial_chunks_without_clobbering_input_tokens() {
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(UsageStreamProvider {
+            events: vec![
+                Ok(ModelStreamEvent::Usage(Usage::default())),
+                Ok(ModelStreamEvent::TextDelta("hello".to_string())),
+                Ok(ModelStreamEvent::Usage(Usage {
+                    input_tokens: 123_456,
+                    output_tokens: 0,
+                    cache_read_tokens: Some(100_000),
+                    cache_write_tokens: None,
+                })),
+                // Later chunk omits input_tokens and reports only output_tokens
+                Ok(ModelStreamEvent::Usage(Usage {
+                    input_tokens: 0,
+                    output_tokens: 321,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                })),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ],
+        }));
+
+        let agent = Agent::new(ExtensionHost::new(ToolRegistry::new(), providers));
+        let mut history = Vec::new();
+        let cfg = AgentRunConfig {
+            session_id: "sess-usage-merge".to_string(),
+            provider_id: "usage-test".to_string(),
+            model_id: "test-model".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Ask,
+            unattended: false,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        };
+
+        let stop = agent
+            .run_turn(
+                &cfg,
+                &mut history,
+                vec![ContentBlock::Text {
+                    text: "hi".to_string(),
+                }],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn should succeed");
+        assert_eq!(stop, StopReason::EndTurn);
+        let asst = history.last().expect("assistant message appended");
+        assert_eq!(
+            asst.usage,
+            Some(Usage {
+                input_tokens: 123_456,
+                output_tokens: 321,
+                cache_read_tokens: Some(100_000),
+                cache_write_tokens: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_with_only_empty_usage_keeps_usage_none() {
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(UsageStreamProvider {
+            events: vec![
+                Ok(ModelStreamEvent::Usage(Usage::default())),
+                Ok(ModelStreamEvent::TextDelta("partial".to_string())),
+                Err(AgentError::Interrupted),
+            ],
+        }));
+
+        let agent = Agent::new(ExtensionHost::new(ToolRegistry::new(), providers));
+        let mut history = Vec::new();
+        let cfg = AgentRunConfig {
+            session_id: "sess-usage-interrupt".to_string(),
+            provider_id: "usage-test".to_string(),
+            model_id: "test-model".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Ask,
+            unattended: false,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        };
+
+        let stop = agent
+            .run_turn(
+                &cfg,
+                &mut history,
+                vec![ContentBlock::Text {
+                    text: "hi".to_string(),
+                }],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("interrupted turn returns StopReason::Interrupted");
+        assert_eq!(stop, StopReason::Interrupted);
+        let asst = history.last().expect("partial assistant message appended");
+        assert_eq!(asst.usage, None);
     }
 }
