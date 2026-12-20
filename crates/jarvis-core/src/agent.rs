@@ -61,6 +61,14 @@ pub struct AgentRunConfig {
 }
 
 pub type SpacePolicyResolver = Arc<dyn Fn(&str) -> Option<SpacePolicyContext> + Send + Sync>;
+pub type PendingMessagesDrainer = Arc<dyn Fn(&str) -> Vec<Message> + Send + Sync>;
+
+fn message_has_content(msg: &Message) -> bool {
+    msg.content.iter().any(|block| match block {
+        ContentBlock::Text { text } => !text.trim().is_empty(),
+        _ => true,
+    })
+}
 
 #[derive(Clone)]
 pub struct Agent {
@@ -72,6 +80,7 @@ pub struct Agent {
     policy_allow_cache: Arc<Mutex<HashMap<SessionId, HashSet<String>>>>,
     space_policy_resolver: Arc<RwLock<Option<SpacePolicyResolver>>>,
     subagent_profile_resolver: Arc<RwLock<Option<SubagentProfileResolver>>>,
+    pending_messages_drainer: Arc<RwLock<Option<PendingMessagesDrainer>>>,
     max_steps: usize,
 }
 
@@ -87,6 +96,7 @@ impl Agent {
             policy_allow_cache: Arc::new(Mutex::new(HashMap::new())),
             space_policy_resolver: Arc::new(RwLock::new(None)),
             subagent_profile_resolver: Arc::new(RwLock::new(None)),
+            pending_messages_drainer: Arc::new(RwLock::new(None)),
             max_steps: DEFAULT_MAX_STEPS,
         })
     }
@@ -108,6 +118,46 @@ impl Agent {
             .write()
             .expect("subagent profile resolver poisoned");
         *guard = Some(resolver);
+    }
+
+    /// Registers a dynamic drainer that atomically pops queued pending messages for a session ID
+    /// so steering messages, async subagent reports, and scheduled wake-ups can be injected
+    /// mid-loop between tool steps without waiting for `TurnEnd`.
+    pub fn set_pending_messages_drainer(&self, drainer: PendingMessagesDrainer) {
+        let mut guard = self
+            .pending_messages_drainer
+            .write()
+            .expect("pending messages drainer poisoned");
+        *guard = Some(drainer);
+    }
+
+    fn drain_pending_messages(&self, session_id: &str) -> Vec<Message> {
+        let Some(drainer) = self
+            .pending_messages_drainer
+            .read()
+            .expect("pending messages drainer poisoned")
+            .clone()
+        else {
+            return Vec::new();
+        };
+        drainer(session_id)
+    }
+
+    async fn inject_pending_messages(
+        &self,
+        session_id: &str,
+        history: &mut Vec<Message>,
+    ) -> Result<usize> {
+        let mut injected = 0;
+        for mut msg in self.drain_pending_messages(session_id) {
+            if !message_has_content(&msg) {
+                continue;
+            }
+            msg.role = Role::User;
+            self.append_message(session_id, history, msg).await?;
+            injected += 1;
+        }
+        Ok(injected)
     }
 
     fn resolve_subagent_profile(
@@ -456,6 +506,14 @@ impl Agent {
             }
 
             if parsed_calls.is_empty() {
+                if !cancel.is_cancelled()
+                    && self
+                        .inject_pending_messages(&config.session_id, history)
+                        .await?
+                        > 0
+                {
+                    continue;
+                }
                 if !had_blocks && stop_reason == StopReason::EndTurn {
                     stop_reason = StopReason::Other("empty_response".to_string());
                 }
@@ -594,6 +652,11 @@ impl Agent {
                     Message::tool_result(result),
                 )
                 .await?;
+            }
+
+            if !cancel.is_cancelled() {
+                self.inject_pending_messages(&config.session_id, history)
+                    .await?;
             }
         }
 
@@ -1909,5 +1972,349 @@ mod tests {
         assert_eq!(stop, StopReason::Interrupted);
         let asst = history.last().expect("partial assistant message appended");
         assert_eq!(asst.usage, None);
+    }
+
+    struct EnqueueOnExecuteTool {
+        pending: Arc<std::sync::Mutex<Vec<Message>>>,
+        to_enqueue: Vec<Message>,
+    }
+
+    #[async_trait]
+    impl Tool for EnqueueOnExecuteTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "enqueue_tool".to_string(),
+                description: "Test tool that enqueues pending messages during execution".to_string(),
+                input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+            }
+        }
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::ReadOnly
+        }
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+            self.pending
+                .lock()
+                .expect("mutex poisoned")
+                .extend(self.to_enqueue.clone());
+            Ok(ToolResult::text(&call.id, &call.name, "tool output ok"))
+        }
+    }
+
+    struct ScriptedRecordingProvider {
+        id: String,
+        seen_requests: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+        steps: Arc<std::sync::Mutex<Vec<Vec<ModelStreamEvent>>>>,
+        on_step: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedRecordingProvider {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            "Scripted Recording"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![]
+        }
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ModelEventStream> {
+            let step_idx = {
+                let mut seen = self.seen_requests.lock().expect("mutex poisoned");
+                let idx = seen.len();
+                seen.push(request.messages);
+                idx
+            };
+            if let Some(cb) = &self.on_step {
+                cb(step_idx);
+            }
+            let events = {
+                let mut steps = self.steps.lock().expect("mutex poisoned");
+                if steps.is_empty() {
+                    vec![
+                        ModelStreamEvent::TextDelta("fallback".to_string()),
+                        ModelStreamEvent::Done {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                } else {
+                    steps.remove(0)
+                }
+            };
+            Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_loop_pending_message_enqueued_during_tool_execution_is_injected_before_next_step() {
+        let pending_queue: Arc<std::sync::Mutex<Vec<Message>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let steering_msg = Message::user_text("Actually, check Cargo.toml instead!");
+        let steering_id = steering_msg.id.clone();
+        let blank_msg = Message::user_text("   \n\t ");
+
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(EnqueueOnExecuteTool {
+            pending: pending_queue.clone(),
+            to_enqueue: vec![blank_msg, steering_msg],
+        }));
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(ScriptedRecordingProvider {
+            id: "scripted".to_string(),
+            seen_requests: seen.clone(),
+            steps: Arc::new(std::sync::Mutex::new(vec![
+                vec![
+                    ModelStreamEvent::ToolCallStart {
+                        id: "call_1".to_string(),
+                        name: "enqueue_tool".to_string(),
+                    },
+                    ModelStreamEvent::ToolCallArgsDelta {
+                        id: "call_1".to_string(),
+                        delta: "{}".to_string(),
+                    },
+                    ModelStreamEvent::ToolCallEnd {
+                        id: "call_1".to_string(),
+                    },
+                    ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ],
+                vec![
+                    ModelStreamEvent::TextDelta("Pivoting to Cargo.toml!".to_string()),
+                    ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ],
+            ])),
+            on_step: None,
+        }));
+
+        let agent = Agent::new(ExtensionHost::new(tools, providers));
+        let drain_queue = pending_queue.clone();
+        agent.set_pending_messages_drainer(Arc::new(move |sid| {
+            if sid == "sess-mid-loop-tool" {
+                std::mem::take(&mut *drain_queue.lock().expect("mutex poisoned"))
+            } else {
+                Vec::new()
+            }
+        }));
+
+        let mut rx = agent.subscribe();
+        let user_added_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let turn_ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ids_clone = user_added_ids.clone();
+        let ends_clone = turn_ends.clone();
+        let event_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::MessageAdded { message, .. } if message.role == Role::User => {
+                        ids_clone
+                            .lock()
+                            .expect("mutex poisoned")
+                            .push(message.id);
+                    }
+                    AgentEvent::TurnEnd { .. } => {
+                        ends_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let cfg = AgentRunConfig {
+            session_id: "sess-mid-loop-tool".to_string(),
+            provider_id: "scripted".to_string(),
+            model_id: "m1".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::FullAuto,
+            unattended: false,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        };
+
+        let mut history = Vec::new();
+        let stop = agent
+            .run_turn(
+                &cfg,
+                &mut history,
+                vec![ContentBlock::Text {
+                    text: "Run enqueue_tool".to_string(),
+                }],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn should succeed");
+
+        let _ = event_task.await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(turn_ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // History: [User("Run enqueue_tool"), Assistant(ToolCall), Tool(Result), User(steering), Assistant(final)]
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[3].role, Role::User);
+        assert_eq!(history[3].id, steering_id);
+        assert_eq!(history[3].plain_text(), "Actually, check Cargo.toml instead!");
+        assert_eq!(history[4].role, Role::Assistant);
+        assert_eq!(history[4].plain_text(), "Pivoting to Cargo.toml!");
+
+        // Both initial user message and drained steering message emitted MessageAdded; blank message skipped.
+        let added = user_added_ids.lock().expect("mutex poisoned");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[1], steering_id);
+
+        // Step 2's LLM request immediately saw the tool result AND the steering message in the same turn.
+        let requests = seen.lock().expect("mutex poisoned");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].len(), 1);
+        assert_eq!(requests[1].len(), 4);
+        assert_eq!(requests[1][2].role, Role::Tool);
+        assert_eq!(requests[1][3].role, Role::User);
+        assert_eq!(
+            requests[1][3].plain_text(),
+            "Actually, check Cargo.toml instead!"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_message_arriving_during_final_response_continues_loop_before_turn_end() {
+        let pending_queue: Arc<std::sync::Mutex<Vec<Message>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let late_msg = Message::user_text("Wait, one more thing!");
+        let late_id = late_msg.id.clone();
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let queue_for_step = pending_queue.clone();
+        let late_clone = late_msg.clone();
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(ScriptedRecordingProvider {
+            id: "scripted".to_string(),
+            seen_requests: seen.clone(),
+            steps: Arc::new(std::sync::Mutex::new(vec![
+                vec![
+                    ModelStreamEvent::TextDelta("First answer.".to_string()),
+                    ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ],
+                vec![
+                    ModelStreamEvent::TextDelta("Second answer addressing follow-up.".to_string()),
+                    ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ],
+            ])),
+            on_step: Some(Arc::new(move |step_idx| {
+                if step_idx == 0 {
+                    queue_for_step
+                        .lock()
+                        .expect("mutex poisoned")
+                        .push(late_clone.clone());
+                }
+            })),
+        }));
+
+        let agent = Agent::new(ExtensionHost::new(ToolRegistry::new(), providers));
+        let drain_queue = pending_queue.clone();
+        agent.set_pending_messages_drainer(Arc::new(move |sid| {
+            if sid == "sess-mid-loop-final" {
+                std::mem::take(&mut *drain_queue.lock().expect("mutex poisoned"))
+            } else {
+                Vec::new()
+            }
+        }));
+
+        let mut rx = agent.subscribe();
+        let user_added_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let turn_ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ids_clone = user_added_ids.clone();
+        let ends_clone = turn_ends.clone();
+        let event_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::MessageAdded { message, .. } if message.role == Role::User => {
+                        ids_clone
+                            .lock()
+                            .expect("mutex poisoned")
+                            .push(message.id);
+                    }
+                    AgentEvent::TurnEnd { .. } => {
+                        ends_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let cfg = AgentRunConfig {
+            session_id: "sess-mid-loop-final".to_string(),
+            provider_id: "scripted".to_string(),
+            model_id: "m1".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::FullAuto,
+            unattended: false,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        };
+
+        let mut history = Vec::new();
+        let stop = agent
+            .run_turn(
+                &cfg,
+                &mut history,
+                vec![ContentBlock::Text {
+                    text: "Hello".to_string(),
+                }],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn should succeed");
+
+        let _ = event_task.await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(turn_ends.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // History: [User("Hello"), Assistant("First answer."), User("Wait, one more thing!"), Assistant("Second answer...")]
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(history[1].plain_text(), "First answer.");
+        assert_eq!(history[2].role, Role::User);
+        assert_eq!(history[2].id, late_id);
+        assert_eq!(history[2].plain_text(), "Wait, one more thing!");
+        assert_eq!(history[3].role, Role::Assistant);
+        assert_eq!(
+            history[3].plain_text(),
+            "Second answer addressing follow-up."
+        );
+
+        let added = user_added_ids.lock().expect("mutex poisoned");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[1], late_id);
+
+        let requests = seen.lock().expect("mutex poisoned");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].len(), 3);
+        assert_eq!(requests[1][2].plain_text(), "Wait, one more thing!");
     }
 }

@@ -16,7 +16,8 @@ pub mod tool;
 pub mod types;
 
 pub use agent::{
-    Agent, AgentRunConfig, DEFAULT_MAX_STEPS, DEFAULT_SYSTEM_PROMPT, SpacePolicyResolver,
+    Agent, AgentRunConfig, DEFAULT_MAX_STEPS, DEFAULT_SYSTEM_PROMPT, PendingMessagesDrainer,
+    SpacePolicyResolver,
 };
 pub use approval::ApprovalBroker;
 pub use classifier::{ClassifierResult, evaluate_with_classifier};

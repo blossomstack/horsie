@@ -749,7 +749,7 @@ fn encode_vertex_contents(messages: &[Message]) -> Vec<Value> {
                     // separate them with a brief model ack so turn alternation stays valid.
                     out.push(json!({
                         "role": "model",
-                        "parts": [{ "text": "(Interrupted by user.)" }],
+                        "parts": [{ "text": "(Tool results received.)" }],
                     }));
                     last_was_tool_response = false;
                 }
@@ -1387,6 +1387,42 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("<attachment name=\"app.log\">"));
+    }
+
+    #[test]
+    fn mid_loop_user_message_after_tool_result_separates_with_neutral_model_ack() {
+        let messages = vec![
+            Message::user_text("inspect the repo"),
+            Message::assistant(vec![ContentBlock::ToolCall(ToolCall {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: json!({ "path": "Cargo.toml" }),
+                provider_meta: BTreeMap::new(),
+            })]),
+            Message::tool_result(ToolResult::text("call_1", "read", "ok")),
+            Message::user_text("Actually check README.md instead."),
+        ];
+
+        let encoded = encode_vertex_contents(&messages);
+        let roles: Vec<&str> = encoded
+            .iter()
+            .filter_map(|v| v.get("role").and_then(|r| r.as_str()))
+            .collect();
+        assert_eq!(roles, vec!["user", "model", "user", "model", "user"]);
+
+        let tool_parts = encoded[2]["parts"].as_array().unwrap();
+        assert_eq!(tool_parts.len(), 1);
+        assert!(tool_parts[0].get("functionResponse").is_some());
+
+        assert_eq!(encoded[3]["role"], "model");
+        assert_eq!(encoded[3]["parts"][0]["text"], "(Tool results received.)");
+
+        let steering_parts = encoded[4]["parts"].as_array().unwrap();
+        assert_eq!(steering_parts.len(), 1);
+        assert_eq!(
+            steering_parts[0]["text"],
+            "Actually check README.md instead."
+        );
     }
 }
 

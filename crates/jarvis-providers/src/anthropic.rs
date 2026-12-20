@@ -624,4 +624,32 @@ mod tests {
             .unwrap()
             .contains("<attachment name=\"app.log\">"));
     }
+
+    #[test]
+    fn mid_loop_user_message_after_tool_result_merges_into_user_turn() {
+        let messages = vec![
+            Message::user_text("inspect the repo"),
+            Message::assistant(vec![ContentBlock::ToolCall(jarvis_core::ToolCall {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: json!({ "path": "Cargo.toml" }),
+                provider_meta: std::collections::BTreeMap::new(),
+            })]),
+            Message::tool_result(jarvis_core::ToolResult::text("call_1", "read", "ok")),
+            Message::user_text("Actually check README.md instead."),
+        ];
+
+        let encoded = encode_anthropic_messages(&messages);
+        assert_eq!(encoded.len(), 3);
+        assert_eq!(encoded[0]["role"], "user");
+        assert_eq!(encoded[1]["role"], "assistant");
+        assert_eq!(encoded[2]["role"], "user");
+
+        let blocks = encoded[2]["content"].as_array().expect("content array");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(blocks[0]["tool_use_id"], "call_1");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "Actually check README.md instead.");
+    }
 }

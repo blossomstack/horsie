@@ -220,6 +220,12 @@ fn main() {
     agent.set_subagent_profile_resolver(Arc::new(move |session_id, agent_name| {
         resolve_session_subagent_profile(&subagent_store, session_id, agent_name)
     }));
+    let pending_store = store.clone();
+    agent.set_pending_messages_drainer(Arc::new(move |session_id| {
+        pending_store
+            .drain_pending_messages(session_id)
+            .unwrap_or_default()
+    }));
 
     let app = gpui_kit::application().with_assets(JarvisAssets);
     app.on_reopen(|_cx| {

@@ -715,4 +715,28 @@ mod tests {
             .unwrap()
             .contains("<attachment name=\"app.log\">"));
     }
+
+    #[test]
+    fn mid_loop_user_message_after_tool_result_encodes_tool_then_user() {
+        let messages = vec![
+            Message::user_text("inspect the repo"),
+            Message::assistant(vec![ContentBlock::ToolCall(jarvis_core::ToolCall {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: json!({ "path": "Cargo.toml" }),
+                provider_meta: std::collections::BTreeMap::new(),
+            })]),
+            Message::tool_result(jarvis_core::ToolResult::text("call_1", "read", "ok")),
+            Message::user_text("Actually check README.md instead."),
+        ];
+
+        let encoded = encode_openai_messages(None, &messages);
+        assert_eq!(encoded.len(), 4);
+        assert_eq!(encoded[0]["role"], "user");
+        assert_eq!(encoded[1]["role"], "assistant");
+        assert_eq!(encoded[2]["role"], "tool");
+        assert_eq!(encoded[2]["tool_call_id"], "call_1");
+        assert_eq!(encoded[3]["role"], "user");
+        assert_eq!(encoded[3]["content"], json!("Actually check README.md instead."));
+    }
 }

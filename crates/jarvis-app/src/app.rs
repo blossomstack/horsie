@@ -7471,6 +7471,9 @@ impl JarvisApp {
                 if let Some(run) = self.session_runs.get_mut(&session_id) {
                     run.live_thinking.clear();
                     run.live_text.clear();
+                    if message.role == Role::User {
+                        run.pending_messages.retain(|m| m.id != message.id);
+                    }
                 }
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     if !self.messages.iter().any(|m| m.id == message.id) {
