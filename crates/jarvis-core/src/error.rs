@@ -5,6 +5,9 @@ pub enum AgentError {
     #[error("provider not found: {0}")]
     ProviderNotFound(String),
 
+    #[error("runtime not found: {0}")]
+    RuntimeNotFound(String),
+
     #[error("tool not found: {0}")]
     ToolNotFound(String),
 

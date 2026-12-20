@@ -1371,6 +1371,10 @@ impl Tool for JarvisBotsTool {
                         "type": "string",
                         "description": "Updated root memory/index.md contents (for update)."
                     },
+                    "runtime_id": {
+                        "type": "string",
+                        "description": "Optional agent runtime ID for the bot (defaults to 'native')."
+                    },
                     "provider_id": {
                         "type": "string",
                         "description": "Model provider ID (e.g. 'vertex', 'openai', 'anthropic')."
@@ -1441,6 +1445,7 @@ impl Tool for JarvisBotsTool {
                                 "session_id": b.session_id,
                                 "name": b.name,
                                 "icon": b.icon,
+                                "runtime_id": b.runtime_id,
                                 "provider_id": b.provider_id,
                                 "model_id": b.model_id,
                                 "thinking_level": thinking_level_str(b.thinking_level),
@@ -1558,11 +1563,21 @@ impl Tool for JarvisBotsTool {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                match self.admin.store.create_bot(
+                let runtime_id = call
+                    .arguments
+                    .get("runtime_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(jarvis_core::NATIVE_RUNTIME_ID)
+                    .to_string();
+
+                match self.admin.store.create_bot_with_runtime(
                     &space_id,
                     name,
                     icon,
                     initial_prompt,
+                    runtime_id,
                     provider_id,
                     model_id,
                     thinking_level,
@@ -1581,6 +1596,7 @@ impl Tool for JarvisBotsTool {
                                     "session_id": bot.session_id,
                                     "name": bot.name,
                                     "icon": bot.icon,
+                                    "runtime_id": bot.runtime_id,
                                     "provider_id": bot.provider_id,
                                     "model_id": bot.model_id,
                                     "thinking_level": thinking_level_str(bot.thinking_level),
@@ -1712,6 +1728,7 @@ impl Tool for JarvisBotsTool {
                                 "space_id": bot.space_id,
                                 "name": bot.name,
                                 "icon": bot.icon,
+                                "runtime_id": bot.runtime_id,
                                 "provider_id": bot.provider_id,
                                 "model_id": bot.model_id,
                                 "paused": bot.paused,
@@ -1730,6 +1747,11 @@ impl Tool for JarvisBotsTool {
                     if let Some(ic) = call.arguments.get("icon").and_then(|v| v.as_str()) {
                         if !ic.trim().is_empty() {
                             bot.icon = ic.trim().to_string();
+                        }
+                    }
+                    if let Some(rt) = call.arguments.get("runtime_id").and_then(|v| v.as_str()) {
+                        if !rt.trim().is_empty() {
+                            bot.runtime_id = rt.trim().to_string();
                         }
                     }
                     if let Some(p) = call.arguments.get("provider_id").and_then(|v| v.as_str()) {
@@ -1793,6 +1815,7 @@ impl Tool for JarvisBotsTool {
                             "space_id": bot.space_id,
                             "name": bot.name,
                             "icon": bot.icon,
+                            "runtime_id": bot.runtime_id,
                             "provider_id": bot.provider_id,
                             "model_id": bot.model_id,
                             "paused": bot.paused,
@@ -1823,13 +1846,13 @@ impl Tool for JarvisSessionsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "jarvis_sessions".to_string(),
-            description: "Manage chat sessions in any space: list, create, archive, open in UI, or delete.".to_string(),
+            description: "Manage chat sessions in any space: list, get, create, archive, open in UI, or delete.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "create", "archive", "open", "delete"]
+                        "enum": ["list", "get", "create", "archive", "open", "delete"]
                     },
                     "space_id": {
                         "type": "string",
@@ -1837,7 +1860,7 @@ impl Tool for JarvisSessionsTool {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Target session ID (required for archive, open, delete)."
+                        "description": "Target session ID (required for get, archive, open, delete)."
                     },
                     "title": {
                         "type": "string",
@@ -1846,6 +1869,10 @@ impl Tool for JarvisSessionsTool {
                     "project_id": {
                         "type": "string",
                         "description": "Optional project ID to associate with the session."
+                    },
+                    "runtime_id": {
+                        "type": "string",
+                        "description": "Optional agent runtime ID for the session (defaults to 'native')."
                     },
                     "provider_id": {
                         "type": "string",
@@ -1907,6 +1934,7 @@ impl Tool for JarvisSessionsTool {
                             "space_id": s.space_id,
                             "project_id": s.project_id,
                             "title": s.title,
+                            "runtime_id": s.runtime_id,
                             "provider_id": s.provider_id,
                             "model_id": s.model_id,
                             "working_dir": s.working_dir.display().to_string(),
@@ -1919,6 +1947,48 @@ impl Tool for JarvisSessionsTool {
                     &call.id,
                     &call.name,
                     serde_json::to_string_pretty(&json!({ "sessions": items })).unwrap_or_default(),
+                ))
+            }
+            "get" => {
+                let sid = call
+                    .arguments
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if sid.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'session_id' parameter.",
+                    ));
+                }
+                let Some(sess) = self.admin.store.get_session(sid).ok().flatten() else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Session '{sid}' not found."),
+                    ));
+                };
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&json!({
+                        "session": {
+                            "id": sess.id,
+                            "space_id": sess.space_id,
+                            "project_id": sess.project_id,
+                            "title": sess.title,
+                            "runtime_id": sess.runtime_id,
+                            "provider_id": sess.provider_id,
+                            "model_id": sess.model_id,
+                            "working_dir": sess.working_dir.display().to_string(),
+                            "message_count": sess.message_count,
+                            "archived": sess.archived_at.is_some(),
+                            "updated_at": sess.updated_at.to_rfc3339(),
+                        }
+                    }))
+                    .unwrap_or_default(),
                 ))
             }
             "create" => {
@@ -2001,10 +2071,20 @@ impl Tool for JarvisSessionsTool {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                match self.admin.store.create_session_in_space(
+                let runtime_id = call
+                    .arguments
+                    .get("runtime_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(jarvis_core::NATIVE_RUNTIME_ID)
+                    .to_string();
+
+                match self.admin.store.create_session_in_space_with_runtime(
                     &space_id,
                     project_id,
                     Some(title.to_string()),
+                    runtime_id,
                     provider_id,
                     model_id,
                     working_dir,
@@ -2043,6 +2123,7 @@ impl Tool for JarvisSessionsTool {
                                     "space_id": sess.space_id,
                                     "project_id": sess.project_id,
                                     "title": sess.title,
+                                    "runtime_id": sess.runtime_id,
                                     "provider_id": sess.provider_id,
                                     "model_id": sess.model_id,
                                     "working_dir": sess.working_dir.display().to_string(),
@@ -2592,6 +2673,139 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn jarvis_sessions_and_bots_runtime_id_round_trips() {
+        let (dir, admin, host) = make_test_ctx("runtime_id");
+        let sessions_tool = host.tools.get("jarvis_sessions").unwrap();
+        let bots_tool = host.tools.get("jarvis_bots").unwrap();
+        let tctx = dummy_tool_ctx(BUILTIN_JARVIS_SESSION_ID);
+
+        // 1. jarvis_sessions create without runtime_id -> "native"
+        let res_def = sessions_tool
+            .execute(
+                &ToolCall {
+                    id: "s1".into(),
+                    name: "jarvis_sessions".into(),
+                    arguments: json!({"action": "create", "title": "Default Session"}),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res_def.is_error, "{}", res_def.text_summary());
+        let v_def: Value = serde_json::from_str(&res_def.text_summary()).unwrap();
+        assert_eq!(v_def["session"]["runtime_id"], "native");
+
+        // 2. jarvis_sessions create with explicit runtime_id
+        let res_ext = sessions_tool
+            .execute(
+                &ToolCall {
+                    id: "s2".into(),
+                    name: "jarvis_sessions".into(),
+                    arguments: json!({
+                        "action": "create",
+                        "title": "Claude Session",
+                        "runtime_id": "claude-code"
+                    }),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res_ext.is_error, "{}", res_ext.text_summary());
+        let v_ext: Value = serde_json::from_str(&res_ext.text_summary()).unwrap();
+        let ext_sid = v_ext["session"]["id"].as_str().unwrap().to_string();
+        assert_eq!(v_ext["session"]["runtime_id"], "claude-code");
+
+        // 3. jarvis_sessions get returns runtime_id
+        let res_get = sessions_tool
+            .execute(
+                &ToolCall {
+                    id: "s3".into(),
+                    name: "jarvis_sessions".into(),
+                    arguments: json!({"action": "get", "session_id": ext_sid}),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res_get.is_error, "{}", res_get.text_summary());
+        let v_get: Value = serde_json::from_str(&res_get.text_summary()).unwrap();
+        assert_eq!(v_get["session"]["runtime_id"], "claude-code");
+
+        // 4. jarvis_sessions list returns runtime_id
+        let res_list = sessions_tool
+            .execute(
+                &ToolCall {
+                    id: "s4".into(),
+                    name: "jarvis_sessions".into(),
+                    arguments: json!({"action": "list"}),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res_list.is_error, "{}", res_list.text_summary());
+        let v_list: Value = serde_json::from_str(&res_list.text_summary()).unwrap();
+        let found = v_list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"].as_str() == Some(ext_sid.as_str()))
+            .expect("session should appear in list");
+        assert_eq!(found["runtime_id"], "claude-code");
+
+        // 5. jarvis_bots create + update + list round-trip runtime_id
+        let bot_space = admin.store.create_space("Bot RT Space").unwrap();
+        let res_bot = bots_tool
+            .execute(
+                &ToolCall {
+                    id: "b1".into(),
+                    name: "jarvis_bots".into(),
+                    arguments: json!({
+                        "action": "create",
+                        "space_id": bot_space.id,
+                        "name": "Ext Bot",
+                        "runtime_id": "claude-code"
+                    }),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res_bot.is_error, "{}", res_bot.text_summary());
+        let v_bot: Value = serde_json::from_str(&res_bot.text_summary()).unwrap();
+        let bot_id = v_bot["bot"]["id"].as_str().unwrap().to_string();
+        assert_eq!(v_bot["bot"]["runtime_id"], "claude-code");
+
+        let res_bot_upd = bots_tool
+            .execute(
+                &ToolCall {
+                    id: "b2".into(),
+                    name: "jarvis_bots".into(),
+                    arguments: json!({
+                        "action": "update",
+                        "bot_id": bot_id,
+                        "runtime_id": "native"
+                    }),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res_bot_upd.is_error, "{}", res_bot_upd.text_summary());
+        let v_bot_upd: Value = serde_json::from_str(&res_bot_upd.text_summary()).unwrap();
+        assert_eq!(v_bot_upd["bot"]["runtime_id"], "native");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

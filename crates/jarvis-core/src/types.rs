@@ -566,6 +566,10 @@ pub struct ProjectMeta {
     pub created_at: DateTime<Utc>,
 }
 
+fn default_runtime_id() -> String {
+    crate::runtime::NATIVE_RUNTIME_ID.to_string()
+}
+
 /// Session index row persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -580,6 +584,10 @@ pub struct SessionMeta {
     pub title: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default = "default_runtime_id")]
+    pub runtime_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
     pub provider_id: String,
     pub model_id: String,
     pub working_dir: PathBuf,
@@ -853,6 +861,8 @@ pub struct BotMeta {
     pub session_id: SessionId,
     pub name: String,
     pub icon: String,
+    #[serde(default = "default_runtime_id")]
+    pub runtime_id: String,
     pub provider_id: String,
     pub model_id: String,
     pub thinking_level: ThinkingLevel,

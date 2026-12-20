@@ -10,6 +10,7 @@ pub mod paths;
 pub mod policy;
 pub mod provider;
 pub mod question;
+pub mod runtime;
 pub mod subagent;
 pub mod title;
 pub mod tool;
@@ -47,6 +48,10 @@ pub use provider::{
     ProviderRegistry,
 };
 pub use question::QuestionBroker;
+pub use runtime::{
+    AgentRuntime, NATIVE_RUNTIME_ID, NativeAgentRuntime, RuntimeCapabilities, RuntimeInfo,
+    RuntimeRegistry, TurnConfig,
+};
 pub use subagent::{
     DEFAULT_MAX_SUBAGENTS_PER_SESSION, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT,
     SUBAGENT_TOOL_NAME, SubagentExecutor, SubagentOutcome, SubagentProfile,

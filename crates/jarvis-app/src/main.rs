@@ -20,7 +20,10 @@ use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use space_bot_tools::SpaceBotExtension;
-use jarvis_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
+use jarvis_core::{
+    Agent, ExtensionHost, MetricsStore, NativeAgentRuntime, ProviderRegistry, RuntimeRegistry,
+    ToolRegistry,
+};
 use jarvis_extensions::{
     ComputerControlExtension, CoreToolsExtension, MetricsExtension, PluginHooksExtension,
     ProjectContextExtension, ScheduleExtension, SessionStore, SessionStoreExtension,
@@ -211,7 +214,7 @@ fn main() {
         .register_extension(Arc::new(PluginHooksExtension::new(store.clone())))
         .expect("failed to register PluginHooksExtension");
 
-    let agent = Agent::new(extensions);
+    let agent = Agent::new(extensions.clone());
     let policy_store = store.clone();
     agent.set_space_policy_resolver(Arc::new(move |session_id| {
         Some(policy_store.space_policy_for_session(session_id))
@@ -226,6 +229,9 @@ fn main() {
             .drain_pending_messages(session_id)
             .unwrap_or_default()
     }));
+
+    let native_runtime = NativeAgentRuntime::new(agent);
+    let runtimes = RuntimeRegistry::new(native_runtime);
 
     let app = gpui_kit::application().with_assets(JarvisAssets);
     app.on_reopen(|_cx| {
@@ -250,7 +256,8 @@ fn main() {
         Theme::change(mode, None, cx);
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
-        let agent = agent.clone();
+        let runtimes = runtimes.clone();
+        let extensions = extensions.clone();
         let store = store.clone();
         let metrics = metrics.clone();
         let data_dir = data_dir.clone();
@@ -292,7 +299,8 @@ fn main() {
                     .expect("tray receiver should only be consumed once");
                 cx.new(|cx| {
                     JarvisApp::new(
-                        agent,
+                        runtimes,
+                        extensions,
                         store,
                         metrics,
                         data_dir,
