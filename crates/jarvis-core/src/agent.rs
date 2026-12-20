@@ -36,6 +36,7 @@ Use the available tools to inspect files, run commands, edit code, and ask clari
 For multi-step tasks, briefly narrate what you're about to do and share concise progress updates between major steps so the user can follow along. \
 Be direct, accurate, and show file paths clearly when working with files.";
 
+pub const DEFAULT_MAX_STEPS: usize = 1_000_000;
 pub const MAX_CONSECUTIVE_POLICY_DENIALS: usize = 3;
 pub const MAX_TOTAL_POLICY_DENIALS: usize = 5;
 
@@ -86,7 +87,7 @@ impl Agent {
             policy_allow_cache: Arc::new(Mutex::new(HashMap::new())),
             space_policy_resolver: Arc::new(RwLock::new(None)),
             subagent_profile_resolver: Arc::new(RwLock::new(None)),
-            max_steps: 100,
+            max_steps: DEFAULT_MAX_STEPS,
         })
     }
 
@@ -1500,5 +1501,15 @@ mod tests {
         assert_eq!(requests[0][0].plain_text(), "[Scheduled wake-up: Daily Check (s1)]\nCheck status");
         assert_eq!(requests[0][1].plain_text(), "Hey, also check the build");
         assert_eq!(requests[0][2].plain_text(), "[Bot Inbox Digest: 1 new notification]\nCI failed");
+    }
+
+    #[test]
+    fn default_max_steps_is_one_million() {
+        let agent = Agent::new(ExtensionHost::new(
+            ToolRegistry::new(),
+            ProviderRegistry::new(),
+        ));
+        assert_eq!(DEFAULT_MAX_STEPS, 1_000_000);
+        assert_eq!(agent.max_steps, 1_000_000);
     }
 }

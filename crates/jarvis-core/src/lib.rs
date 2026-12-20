@@ -15,7 +15,9 @@ pub mod title;
 pub mod tool;
 pub mod types;
 
-pub use agent::{Agent, AgentRunConfig, DEFAULT_SYSTEM_PROMPT, SpacePolicyResolver};
+pub use agent::{
+    Agent, AgentRunConfig, DEFAULT_MAX_STEPS, DEFAULT_SYSTEM_PROMPT, SpacePolicyResolver,
+};
 pub use approval::ApprovalBroker;
 pub use classifier::{ClassifierResult, evaluate_with_classifier};
 pub use deep_link::{IssueRef, JARVIS_LINK_SCHEME, JarvisLink, JarvisLinkError};

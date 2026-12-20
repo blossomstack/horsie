@@ -7568,23 +7568,14 @@ impl JarvisApp {
                         }
                     }
                 }
-                let stop_notice = match &stop_reason {
-                    StopReason::MaxTokens => Some((
-                        "Stopped: model reached maximum output token limit (MAX_TOKENS)."
-                            .to_string(),
-                        true,
-                    )),
-                    StopReason::Other(reason) => {
-                        Some((format!("Stopped unexpectedly: {reason}"), true))
-                    }
-                    _ => None,
-                };
+                let stop_notice = turn_end_failure_notice(&stop_reason);
+                let failure_to_notify = stop_notice.clone();
                 if let Some(notice) = stop_notice {
                     if active_id.as_deref() == Some(session_id.as_str()) {
                         should_auto_scroll = true;
                     }
                     let run = self.session_runs.entry(session_id.clone()).or_default();
-                    run.notices.push(notice);
+                    run.notices.push((notice, true));
                     run.is_running = false;
                     run.cancel_token = None;
                     run.live_running_tool = None;
@@ -7608,7 +7599,9 @@ impl JarvisApp {
                 {
                     self.refresh_stats_summary();
                 }
-                if !matches!(
+                if let Some(failure_msg) = failure_to_notify {
+                    self.notify_space_session_failed(&session_id, &failure_msg, cx);
+                } else if !matches!(
                     stop_reason,
                     StopReason::Interrupted
                         | StopReason::Error
@@ -19220,6 +19213,24 @@ fn extract_session_finish_snippet_from_messages(messages: &[Message]) -> String 
         .unwrap_or_default()
 }
 
+/// Returns the user-visible failure notice for non-error `TurnEnd` stop reasons that should
+/// also notify the space bot with `session_failed`.
+///
+/// `StopReason::Error` returns `None` because `AgentEvent::Error` is always emitted before
+/// `TurnEnd` and already triggers `notify_space_session_failed`.
+fn turn_end_failure_notice(stop_reason: &StopReason) -> Option<String> {
+    match stop_reason {
+        StopReason::MaxTokens => {
+            Some("Stopped: model reached maximum output token limit (MAX_TOKENS).".to_string())
+        }
+        StopReason::Other(reason) => Some(format!("Stopped unexpectedly: {reason}")),
+        StopReason::EndTurn
+        | StopReason::ToolUse
+        | StopReason::Interrupted
+        | StopReason::Error => None,
+    }
+}
+
 /// Formats the `session_finished` Bot Inbox notification body cleanly for both single-line
 /// and multi-line assistant summaries.
 fn format_session_finish_body(session_title: &str, session_id: &str, summary: &str) -> String {
@@ -20061,6 +20072,80 @@ fn main() {
             multi,
             "Session 'Build' (id: sess-1) completed its turn.\nSummary:\nLine 1\n\nLine 2"
         );
+    }
+
+    #[test]
+    fn turn_end_failure_notice_covers_all_stop_reasons() {
+        use super::turn_end_failure_notice;
+        use jarvis_core::StopReason;
+
+        assert_eq!(
+            turn_end_failure_notice(&StopReason::MaxTokens),
+            Some("Stopped: model reached maximum output token limit (MAX_TOKENS).".to_string())
+        );
+        assert_eq!(
+            turn_end_failure_notice(&StopReason::Other("max_steps_reached (100)".to_string())),
+            Some("Stopped unexpectedly: max_steps_reached (100)".to_string())
+        );
+        assert_eq!(turn_end_failure_notice(&StopReason::EndTurn), None);
+        assert_eq!(turn_end_failure_notice(&StopReason::ToolUse), None);
+        assert_eq!(turn_end_failure_notice(&StopReason::Interrupted), None);
+        assert_eq!(turn_end_failure_notice(&StopReason::Error), None);
+    }
+
+    #[test]
+    fn turn_end_failure_enqueues_urgent_session_failed_event_for_space_bot() {
+        use super::{enqueue_space_session_event, turn_end_failure_notice};
+        use jarvis_core::{InboxSeverity, StopReason, ThinkingLevel};
+
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-turn-end-fail-{}",
+            jarvis_core::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = jarvis_extensions::SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Demo").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, "mock", "mock-1", ThinkingLevel::Medium, dir.clone())
+            .unwrap();
+        let session = store
+            .create_session_in_space(
+                &space.id,
+                None,
+                Some("Fix bug".to_string()),
+                "mock",
+                "mock-1",
+                dir.clone(),
+            )
+            .unwrap();
+
+        let failure_msg =
+            turn_end_failure_notice(&StopReason::Other("max_steps_reached (100)".to_string()))
+                .expect("expected failure notice");
+        let enqueued = enqueue_space_session_event(
+            &store,
+            &session,
+            "session_failed",
+            InboxSeverity::Urgent,
+            &format!("Session failed: {}", session.title),
+            &format!(
+                "Session '{}' (id: {}) failed with an error:\n{}",
+                session.title, session.id, failure_msg
+            ),
+            serde_json::json!({ "error": failure_msg }),
+        )
+        .expect("expected urgent session_failed inbox message for space bot");
+
+        assert_eq!(enqueued.bot_id, bot.id);
+        assert_eq!(enqueued.event_type, "session_failed");
+        assert_eq!(enqueued.severity, InboxSeverity::Urgent);
+        assert!(enqueued.body.contains("Stopped unexpectedly: max_steps_reached (100)"));
+
+        let unread = store.list_bot_inbox_messages(&bot.id, true, 10).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].id, enqueued.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn make_test_schedule(
