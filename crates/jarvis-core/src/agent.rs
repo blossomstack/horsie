@@ -11,8 +11,8 @@ use crate::provider::{ModelRequest, ModelStreamEvent};
 use crate::question::QuestionBroker;
 use crate::subagent::{
     DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT, SUBAGENT_TOOL_NAME,
-    SubagentExecutor, SubagentOutcome, SubagentProfile, SubagentProfileResolver, SubagentRequest,
-    SubagentTracker,
+    SubagentExecutor, SubagentOutcome, SubagentProfile, SubagentProfileResolver, SubagentRecord,
+    SubagentRequest, SubagentSpawned, SubagentStatus, SubagentTracker,
 };
 use crate::tool::{ToolContext, ToolRisk};
 use crate::types::{
@@ -875,16 +875,14 @@ impl Agent {
         Ok(StopReason::Interrupted)
     }
 
-    /// Runs a subagent as a full session (persisted via hooks, streaming normal `AgentEvent`s
-    /// under its own `subagent_id`), while enforcing the parent session's `max_subagents` cap
-    /// and excluding `subagent` and `ask_user` tools.
-    pub async fn run_subagent(
+    async fn prepare_subagent(
         &self,
         parent_config: &AgentRunConfig,
         tool_call_id: &str,
         req: SubagentRequest,
+        is_async: bool,
         cancel: CancellationToken,
-    ) -> Result<SubagentOutcome> {
+    ) -> Result<PreparedSubagent> {
         // Resolve optional named custom subagent profile (`agents/*.md`) before acquiring a slot.
         let resolved_profile = if let Some(ref agent_name) = req.agent {
             let trimmed = agent_name.trim();
@@ -972,7 +970,7 @@ impl Agent {
             project_id: None,
             parent_session_id: Some(parent_config.session_id.clone()),
             parent_tool_call_id: Some(tool_call_id.to_string()),
-            title,
+            title: title.clone(),
             created_at: now,
             updated_at: now,
             provider_id: provider_id.clone(),
@@ -986,6 +984,22 @@ impl Agent {
         for hook in self.extensions.hooks() {
             hook.on_session_created(&meta).await?;
         }
+
+        self.subagents.register_run(
+            SubagentRecord {
+                subagent_id: subagent_id.clone(),
+                parent_session_id: parent_config.session_id.clone(),
+                tool_call_id: tool_call_id.to_string(),
+                title: title.clone(),
+                status: SubagentStatus::Running,
+                is_async,
+                steps: 0,
+                stop_reason: None,
+                summary: None,
+                error: None,
+            },
+            cancel.clone(),
+        );
 
         self.emit(AgentEvent::SubagentStarted {
             session_id: parent_config.session_id.clone(),
@@ -1013,34 +1027,49 @@ impl Agent {
             allowed_tools,
         };
 
+        Ok(PreparedSubagent {
+            parent_session_id: parent_config.session_id.clone(),
+            subagent_id,
+            tool_call_id: tool_call_id.to_string(),
+            title,
+            task: req.task,
+            sub_config,
+            max_steps,
+            used,
+            limit,
+            cancel,
+        })
+    }
+
+    /// Runs a subagent synchronously (blocking until finished) as a full session (persisted via
+    /// hooks, streaming normal `AgentEvent`s under its own `subagent_id`), while enforcing the
+    /// parent session's `max_subagents` cap and excluding `subagent` and `ask_user` tools.
+    pub async fn run_subagent(
+        &self,
+        parent_config: &AgentRunConfig,
+        tool_call_id: &str,
+        req: SubagentRequest,
+        cancel: CancellationToken,
+    ) -> Result<SubagentOutcome> {
+        let sub_cancel = cancel.child_token();
+        let prepared = self
+            .prepare_subagent(parent_config, tool_call_id, req, false, sub_cancel)
+            .await?;
+
         let mut history = Vec::new();
         let result = self
             .run_turn_internal(
-                &sub_config,
+                &prepared.sub_config,
                 &mut history,
-                vec![Message::user_text(req.task)],
-                cancel,
+                vec![Message::user_text(prepared.task)],
+                prepared.cancel,
                 true,
-                Some(max_steps),
+                Some(prepared.max_steps),
             )
             .await;
 
         match result {
             Ok(stop_reason) => {
-                self.emit(AgentEvent::SubagentFinished {
-                    session_id: parent_config.session_id.clone(),
-                    subagent_id: subagent_id.clone(),
-                    tool_call_id: tool_call_id.to_string(),
-                    stop_reason: stop_reason.clone(),
-                    used,
-                    limit,
-                })
-                .await;
-
-                if stop_reason == StopReason::Interrupted {
-                    return Err(AgentError::Interrupted);
-                }
-
                 let steps = history
                     .iter()
                     .filter(|m| m.role == Role::Assistant)
@@ -1053,35 +1082,220 @@ impl Agent {
                     .map(|m| m.plain_text())
                     .find(|t| !t.trim().is_empty())
                     .unwrap_or_default();
+                let status = match stop_reason {
+                    StopReason::Interrupted => SubagentStatus::Cancelled,
+                    StopReason::Error => SubagentStatus::Failed,
+                    _ => SubagentStatus::Completed,
+                };
+                self.subagents.mark_finished(
+                    &prepared.subagent_id,
+                    status,
+                    steps,
+                    stop_reason.clone(),
+                    Some(summary.clone()),
+                    None,
+                );
+                self.emit(AgentEvent::SubagentFinished {
+                    session_id: prepared.parent_session_id,
+                    subagent_id: prepared.subagent_id.clone(),
+                    tool_call_id: prepared.tool_call_id,
+                    title: prepared.title,
+                    summary: summary.clone(),
+                    stop_reason: stop_reason.clone(),
+                    steps,
+                    used: prepared.used,
+                    limit: prepared.limit,
+                    is_async: false,
+                })
+                .await;
+
+                if stop_reason == StopReason::Interrupted {
+                    return Err(AgentError::Interrupted);
+                }
 
                 Ok(SubagentOutcome {
-                    subagent_id,
+                    subagent_id: prepared.subagent_id,
                     summary,
                     stop_reason,
                     steps,
-                    session_subagents_used: used,
-                    session_subagents_limit: limit,
+                    session_subagents_used: prepared.used,
+                    session_subagents_limit: prepared.limit,
                 })
             }
             Err(err) => {
-                let sr = if matches!(err, AgentError::Interrupted) {
-                    StopReason::Interrupted
+                let (sr, status, err_text) = if matches!(err, AgentError::Interrupted) {
+                    (StopReason::Interrupted, SubagentStatus::Cancelled, None)
                 } else {
-                    StopReason::Error
+                    (
+                        StopReason::Error,
+                        SubagentStatus::Failed,
+                        Some(err.to_string()),
+                    )
                 };
+                let steps = history
+                    .iter()
+                    .filter(|m| m.role == Role::Assistant)
+                    .count();
+                self.subagents.mark_finished(
+                    &prepared.subagent_id,
+                    status,
+                    steps,
+                    sr.clone(),
+                    None,
+                    err_text.clone(),
+                );
                 self.emit(AgentEvent::SubagentFinished {
-                    session_id: parent_config.session_id.clone(),
-                    subagent_id,
-                    tool_call_id: tool_call_id.to_string(),
+                    session_id: prepared.parent_session_id,
+                    subagent_id: prepared.subagent_id,
+                    tool_call_id: prepared.tool_call_id,
+                    title: prepared.title,
+                    summary: err_text.unwrap_or_default(),
                     stop_reason: sr,
-                    used,
-                    limit,
+                    steps,
+                    used: prepared.used,
+                    limit: prepared.limit,
+                    is_async: false,
                 })
                 .await;
                 Err(err)
             }
         }
     }
+
+    /// Spawns an asynchronous subagent in a background `tokio::spawn` task with its own
+    /// independent `CancellationToken` (surviving normal parent turn completion, while still
+    /// cancellable via `action: "cancel"` or `subagents.cancel_parent_subagents(parent_id)`).
+    /// Immediately returns metadata so the parent turn is not blocked.
+    pub async fn spawn_subagent(
+        &self,
+        parent_config: &AgentRunConfig,
+        tool_call_id: &str,
+        req: SubagentRequest,
+    ) -> Result<SubagentSpawned> {
+        let independent_cancel = CancellationToken::new();
+        let prepared = self
+            .prepare_subagent(parent_config, tool_call_id, req, true, independent_cancel)
+            .await?;
+
+        let spawned = SubagentSpawned {
+            subagent_id: prepared.subagent_id.clone(),
+            status: SubagentStatus::Running,
+            title: prepared.title.clone(),
+            session_subagents_used: prepared.used,
+            session_subagents_limit: prepared.limit,
+        };
+
+        let agent = self.clone();
+        tokio::spawn(async move {
+            let mut history = Vec::new();
+            let result = agent
+                .run_turn_internal(
+                    &prepared.sub_config,
+                    &mut history,
+                    vec![Message::user_text(prepared.task)],
+                    prepared.cancel,
+                    true,
+                    Some(prepared.max_steps),
+                )
+                .await;
+
+            match result {
+                Ok(stop_reason) => {
+                    let steps = history
+                        .iter()
+                        .filter(|m| m.role == Role::Assistant)
+                        .count()
+                        .max(1);
+                    let summary = history
+                        .iter()
+                        .rev()
+                        .filter(|m| m.role == Role::Assistant)
+                        .map(|m| m.plain_text())
+                        .find(|t| !t.trim().is_empty())
+                        .unwrap_or_default();
+                    let status = match stop_reason {
+                        StopReason::Interrupted => SubagentStatus::Cancelled,
+                        StopReason::Error => SubagentStatus::Failed,
+                        _ => SubagentStatus::Completed,
+                    };
+                    agent.subagents.mark_finished(
+                        &prepared.subagent_id,
+                        status,
+                        steps,
+                        stop_reason.clone(),
+                        Some(summary.clone()),
+                        None,
+                    );
+                    agent
+                        .emit(AgentEvent::SubagentFinished {
+                            session_id: prepared.parent_session_id,
+                            subagent_id: prepared.subagent_id,
+                            tool_call_id: prepared.tool_call_id,
+                            title: prepared.title,
+                            summary,
+                            stop_reason,
+                            steps,
+                            used: prepared.used,
+                            limit: prepared.limit,
+                            is_async: true,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let (sr, status, err_text) = if matches!(err, AgentError::Interrupted) {
+                        (StopReason::Interrupted, SubagentStatus::Cancelled, None)
+                    } else {
+                        (
+                            StopReason::Error,
+                            SubagentStatus::Failed,
+                            Some(err.to_string()),
+                        )
+                    };
+                    let steps = history
+                        .iter()
+                        .filter(|m| m.role == Role::Assistant)
+                        .count();
+                    agent.subagents.mark_finished(
+                        &prepared.subagent_id,
+                        status,
+                        steps,
+                        sr.clone(),
+                        None,
+                        err_text.clone(),
+                    );
+                    agent
+                        .emit(AgentEvent::SubagentFinished {
+                            session_id: prepared.parent_session_id,
+                            subagent_id: prepared.subagent_id,
+                            tool_call_id: prepared.tool_call_id,
+                            title: prepared.title,
+                            summary: err_text.unwrap_or_default(),
+                            stop_reason: sr,
+                            steps,
+                            used: prepared.used,
+                            limit: prepared.limit,
+                            is_async: true,
+                        })
+                        .await;
+                }
+            }
+        });
+
+        Ok(spawned)
+    }
+}
+
+struct PreparedSubagent {
+    parent_session_id: SessionId,
+    subagent_id: String,
+    tool_call_id: String,
+    title: String,
+    task: String,
+    sub_config: AgentRunConfig,
+    max_steps: usize,
+    used: usize,
+    limit: usize,
+    cancel: CancellationToken,
 }
 
 fn tool_matches_allowlist(tool_name: &str, allowlist: &[String]) -> bool {
@@ -1106,6 +1320,34 @@ impl SubagentExecutor for SessionSubagentExecutor {
         self.agent
             .run_subagent(&self.parent_config, tool_call_id, req, self.cancel.clone())
             .await
+    }
+
+    async fn spawn_subagent(
+        &self,
+        tool_call_id: &str,
+        req: SubagentRequest,
+    ) -> Result<SubagentSpawned> {
+        self.agent
+            .spawn_subagent(&self.parent_config, tool_call_id, req)
+            .await
+    }
+
+    fn subagent_status(&self, subagent_id: &str) -> Option<SubagentRecord> {
+        self.agent
+            .subagents
+            .get_status(&self.parent_config.session_id, subagent_id)
+    }
+
+    fn list_subagents(&self) -> Vec<SubagentRecord> {
+        self.agent
+            .subagents
+            .list_for_parent(&self.parent_config.session_id)
+    }
+
+    fn cancel_subagent(&self, subagent_id: &str) -> Option<(SubagentRecord, bool)> {
+        self.agent
+            .subagents
+            .cancel_subagent(&self.parent_config.session_id, subagent_id)
     }
 
     fn session_usage(&self) -> (usize, usize) {

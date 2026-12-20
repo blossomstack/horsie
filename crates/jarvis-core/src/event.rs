@@ -40,9 +40,13 @@ pub enum AgentEvent {
         session_id: SessionId,
         subagent_id: String,
         tool_call_id: ToolCallId,
+        title: String,
+        summary: String,
         stop_reason: StopReason,
+        steps: usize,
         used: usize,
         limit: usize,
+        is_async: bool,
     },
     QuestionAsked {
         request: QuestionRequest,

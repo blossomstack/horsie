@@ -49,7 +49,8 @@ pub use question::QuestionBroker;
 pub use subagent::{
     DEFAULT_MAX_SUBAGENTS_PER_SESSION, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT,
     SUBAGENT_TOOL_NAME, SubagentExecutor, SubagentOutcome, SubagentProfile,
-    SubagentProfileResolver, SubagentRequest, SubagentTracker,
+    SubagentProfileResolver, SubagentRecord, SubagentRequest, SubagentSpawned, SubagentStatus,
+    SubagentTracker,
 };
 pub use title::{TitleKind, generate_title, sanitize_generated_title};
 pub use tool::{Tool, ToolContext, ToolDefinition, ToolRegistry, ToolRisk};

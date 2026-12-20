@@ -781,11 +781,32 @@ pub fn tool_call_brief(name: &str, arguments_json: &str) -> String {
             };
             return compact_preview(&text, 72);
         }
+        if name == "subagent" {
+            let action = val
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("spawn");
+            let text = match action {
+                "status" => match val.get("subagent_id").and_then(|v| v.as_str()) {
+                    Some(id) if !id.trim().is_empty() => format!("status: {id}"),
+                    _ => "status (all)".to_string(),
+                },
+                "cancel" => match val.get("subagent_id").and_then(|v| v.as_str()) {
+                    Some(id) if !id.trim().is_empty() => format!("cancel: {id}"),
+                    _ => "cancel".to_string(),
+                },
+                _ => val
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(arguments_json)
+                    .to_string(),
+            };
+            return compact_preview(&text, 72);
+        }
         let key = match name {
             "bash_stop" => Some("job_id"),
             "read" | "write" | "edit" => Some("path"),
             "ask_user" => Some("prompt"),
-            "subagent" => Some("task"),
             _ => None,
         };
         if let Some(k) = key {

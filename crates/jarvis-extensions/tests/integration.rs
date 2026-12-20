@@ -795,7 +795,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
                         }));
                         evs.push(Ok(ModelStreamEvent::ToolCallArgsDelta {
                             id: cid,
-                            delta: format!(r#"{{"task":"Inspect notes #{i}"}}"#),
+                            delta: format!(r#"{{"task":"Inspect notes #{i}","wait":true}}"#),
                         }));
                     }
                     evs.push(Ok(ModelStreamEvent::Done {
@@ -2655,7 +2655,8 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
                         id: "tc-sub-1".to_string(),
                         delta: serde_json::json!({
                             "agent": "auditor",
-                            "task": "Audit the repo"
+                            "task": "Audit the repo",
+                            "wait": true
                         })
                         .to_string(),
                     }),
@@ -3057,6 +3058,437 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
     assert!(!root_bot_prompt.contains(&alpha_space_custom.display().to_string()));
     assert!(!root_bot_prompt.contains(&bot_alpha_custom.display().to_string()));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
+    use jarvis_core::{
+        AgentEvent, ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest,
+        ModelStreamEvent, SUBAGENT_TOOL_NAME, new_id,
+    };
+    use std::sync::Mutex;
+    use tokio::sync::watch;
+
+    /// Scripted provider where subagents block on a `watch` gate (or hang until cancelled)
+    /// and the parent dispatches commands (`spawn-async <label>`, `status <id>`, `status-all`,
+    /// `cancel <id>`).
+    struct AsyncSubagentMockProvider {
+        gate_rx: watch::Receiver<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for AsyncSubagentMockProvider {
+        fn id(&self) -> &str {
+            "mock-async-subagent"
+        }
+        fn name(&self) -> &str {
+            "Mock Async Subagent"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![ModelInfo {
+                id: "mock-v1".to_string(),
+                name: "Mock v1".to_string(),
+                provider_id: "mock-async-subagent".to_string(),
+                context_window: Some(32_000),
+                capabilities: ModelCapabilities {
+                    tool_use: true,
+                    thinking: false,
+                    vision: false,
+                    streaming: true,
+                },
+            }]
+        }
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> jarvis_core::Result<ModelEventStream> {
+            let is_subagent = request
+                .system_prompt
+                .as_deref()
+                .map(|p| p.contains("focused Jarvis subagent"))
+                .unwrap_or(false);
+
+            let last_msg = request.messages.last().unwrap();
+            let last_text = last_msg.plain_text();
+
+            if is_subagent {
+                if last_text.contains("HANG_FOREVER") {
+                    // Stream that never completes unless cancelled by the agent loop's select!
+                    let stream = futures::stream::pending();
+                    return Ok(Box::pin(stream));
+                }
+                let gate_rx = self.gate_rx.clone();
+                let task_text = last_text.clone();
+                let s = futures::stream::unfold(
+                    (Some(gate_rx), task_text, 0u8),
+                    |(gate_opt, task_text, step)| async move {
+                        match step {
+                            0 => {
+                                if let Some(mut rx) = gate_opt {
+                                    let _ = rx.wait_for(|v| *v).await;
+                                }
+                                Some((
+                                    Ok(ModelStreamEvent::TextDelta(format!(
+                                        "Async result for: {task_text}"
+                                    ))),
+                                    (None, task_text, 1),
+                                ))
+                            }
+                            1 => Some((
+                                Ok(ModelStreamEvent::Done {
+                                    stop_reason: StopReason::EndTurn,
+                                }),
+                                (None, task_text, 2),
+                            )),
+                            _ => None,
+                        }
+                    },
+                );
+                return Ok(Box::pin(s));
+            }
+
+            // Parent agent scripting
+            let events: Vec<jarvis_core::Result<ModelStreamEvent>> =
+                if let Some(task) = last_text.strip_prefix("spawn-async ") {
+                    let cid = format!("tc-spawn-{}", new_id());
+                    vec![
+                        Ok(ModelStreamEvent::ToolCallStart {
+                            id: cid.clone(),
+                            name: SUBAGENT_TOOL_NAME.to_string(),
+                        }),
+                        Ok(ModelStreamEvent::ToolCallArgsDelta {
+                            id: cid,
+                            delta: serde_json::json!({ "task": task }).to_string(),
+                        }),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::ToolUse,
+                        }),
+                    ]
+                } else if let Some(sub_id) = last_text.strip_prefix("status ") {
+                    let cid = format!("tc-status-{}", new_id());
+                    vec![
+                        Ok(ModelStreamEvent::ToolCallStart {
+                            id: cid.clone(),
+                            name: SUBAGENT_TOOL_NAME.to_string(),
+                        }),
+                        Ok(ModelStreamEvent::ToolCallArgsDelta {
+                            id: cid,
+                            delta: serde_json::json!({
+                                "action": "status",
+                                "subagent_id": sub_id.trim()
+                            })
+                            .to_string(),
+                        }),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::ToolUse,
+                        }),
+                    ]
+                } else if last_text == "status-all" {
+                    let cid = format!("tc-status-all-{}", new_id());
+                    vec![
+                        Ok(ModelStreamEvent::ToolCallStart {
+                            id: cid.clone(),
+                            name: SUBAGENT_TOOL_NAME.to_string(),
+                        }),
+                        Ok(ModelStreamEvent::ToolCallArgsDelta {
+                            id: cid,
+                            delta: serde_json::json!({ "action": "status" }).to_string(),
+                        }),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::ToolUse,
+                        }),
+                    ]
+                } else if let Some(sub_id) = last_text.strip_prefix("cancel ") {
+                    let cid = format!("tc-cancel-{}", new_id());
+                    vec![
+                        Ok(ModelStreamEvent::ToolCallStart {
+                            id: cid.clone(),
+                            name: SUBAGENT_TOOL_NAME.to_string(),
+                        }),
+                        Ok(ModelStreamEvent::ToolCallArgsDelta {
+                            id: cid,
+                            delta: serde_json::json!({
+                                "action": "cancel",
+                                "subagent_id": sub_id.trim()
+                            })
+                            .to_string(),
+                        }),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::ToolUse,
+                        }),
+                    ]
+                } else {
+                    // Echo the latest tool result directly as assistant text
+                    let last_result = request
+                        .messages
+                        .iter()
+                        .rev()
+                        .flat_map(|m| m.content.iter())
+                        .find_map(|b| match b {
+                            ContentBlock::ToolResult(r) => Some(r.text_summary()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    vec![
+                        Ok(ModelStreamEvent::TextDelta(last_result)),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::EndTurn,
+                        }),
+                    ]
+                };
+
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    let dir = temp_dir("async-subagent");
+    let store = SessionStore::open(&dir).unwrap();
+    let (gate_tx, gate_rx) = watch::channel(false);
+
+    let tools = ToolRegistry::new();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(AsyncSubagentMockProvider { gate_rx }));
+
+    let host = ExtensionHost::new(tools, providers);
+    host.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+        .unwrap();
+    host.register_extension(Arc::new(CoreToolsExtension))
+        .unwrap();
+
+    let agent = Agent::new(host);
+    let session = store
+        .create_session(None, "mock-async-subagent", "mock-v1", dir.clone())
+        .unwrap();
+
+    let finished_events: Arc<Mutex<Vec<(String, String, StopReason, bool)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let finished_events_clone = finished_events.clone();
+    let mut rx = agent.subscribe();
+    let listener = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let AgentEvent::SubagentFinished {
+                subagent_id,
+                summary,
+                stop_reason,
+                is_async,
+                ..
+            } = ev
+            {
+                finished_events_clone
+                    .lock()
+                    .unwrap()
+                    .push((subagent_id, summary, stop_reason, is_async));
+            }
+        }
+    });
+
+    let config = AgentRunConfig {
+        session_id: session.id.clone(),
+        provider_id: "mock-async-subagent".to_string(),
+        model_id: "mock-v1".to_string(),
+        working_dir: dir.clone(),
+        system_prompt: None,
+        max_tokens: None,
+        temperature: None,
+        thinking_level: None,
+        max_subagents: 4,
+        permission_mode: PermissionMode::Auto,
+        unattended: false,
+        classifier: ClassifierConfig::default(),
+        allowed_tools: None,
+    };
+
+    // 1. Default `subagent` spawn returns immediately (`status: "running"`) even while gate is locked.
+    let mut history = Vec::new();
+    let stop = agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: "spawn-async Background task A".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let spawn_json: serde_json::Value =
+        serde_json::from_str(&history.last().unwrap().plain_text()).unwrap();
+    let sub1_id = spawn_json["subagent_id"].as_str().unwrap().to_string();
+    assert_eq!(spawn_json["status"].as_str(), Some("running"));
+    assert_eq!(spawn_json["title"].as_str(), Some("Background task A"));
+    assert_eq!(spawn_json["session_subagents_used"].as_u64(), Some(1));
+    assert_eq!(spawn_json["session_subagents_limit"].as_u64(), Some(4));
+
+    // Parent turn has finished, yet the async subagent is STILL running in the background.
+    assert!(agent.subagents.has_running_subagents(&session.id));
+
+    // 2. `action: "status"` for single subagent_id shows `running` and does NOT consume budget.
+    agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: format!("status {sub1_id}"),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status_running: serde_json::Value =
+        serde_json::from_str(&history.last().unwrap().plain_text()).unwrap();
+    assert_eq!(status_running["status"].as_str(), Some("running"));
+    assert_eq!(agent.subagents.count(&session.id), 1);
+
+    // Release gate so subagent 1 finishes in the background.
+    let _ = gate_tx.send(true);
+
+    // Poll until background subagent finishes.
+    for _ in 0..50 {
+        if !agent.subagents.has_running_subagents(&session.id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!agent.subagents.has_running_subagents(&session.id));
+
+    // 3. `action: "status"` now shows `completed` with summary; listing all also includes it.
+    agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: format!("status {sub1_id}"),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status_done: serde_json::Value =
+        serde_json::from_str(&history.last().unwrap().plain_text()).unwrap();
+    assert_eq!(status_done["status"].as_str(), Some("completed"));
+    assert!(
+        status_done["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Async result for: Background task A")
+    );
+
+    agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: "status-all".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status_all: serde_json::Value =
+        serde_json::from_str(&history.last().unwrap().plain_text()).unwrap();
+    assert_eq!(status_all["subagents"].as_array().unwrap().len(), 1);
+    assert_eq!(status_all["session_subagents_used"].as_u64(), Some(1));
+
+    // Verify async SubagentFinished event was emitted with summary and is_async = true.
+    {
+        let evs = finished_events.lock().unwrap();
+        assert!(evs.iter().any(|(id, summary, sr, is_async)| {
+            id == &sub1_id
+                && summary.contains("Async result for: Background task A")
+                && *sr == StopReason::EndTurn
+                && *is_async
+        }));
+    }
+
+    // 4. Spawn a long-running async subagent and cancel it via `action: "cancel"`.
+    agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: "spawn-async HANG_FOREVER task B".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let spawn2: serde_json::Value =
+        serde_json::from_str(&history.last().unwrap().plain_text()).unwrap();
+    let sub2_id = spawn2["subagent_id"].as_str().unwrap().to_string();
+    assert_eq!(spawn2["status"].as_str(), Some("running"));
+
+    agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: format!("cancel {sub2_id}"),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let cancel_json: serde_json::Value =
+        serde_json::from_str(&history.last().unwrap().plain_text()).unwrap();
+    assert_eq!(cancel_json["subagent_id"].as_str(), Some(sub2_id.as_str()));
+    assert_eq!(cancel_json["status"].as_str(), Some("cancelled"));
+    assert_eq!(cancel_json["cancelled"].as_bool(), Some(true));
+
+    // Wait briefly for the cancelled background task to emit its Interrupted finish event.
+    for _ in 0..50 {
+        let saw_cancel_ev = finished_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _, sr, _)| id == &sub2_id && *sr == StopReason::Interrupted);
+        if saw_cancel_ev {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        finished_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _, sr, is_async)| {
+                id == &sub2_id && *sr == StopReason::Interrupted && *is_async
+            })
+    );
+
+    // 5. Spawn two hanging async subagents and cancel all via `cancel_parent_subagents`.
+    agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: "spawn-async HANG_FOREVER task C".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    agent
+        .run_turn(
+            &config,
+            &mut history,
+            vec![ContentBlock::Text {
+                text: "spawn-async HANG_FOREVER task D".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(agent.subagents.has_running_subagents(&session.id));
+    let cancelled_count = agent.subagents.cancel_parent_subagents(&session.id);
+    assert_eq!(cancelled_count, 2);
+    assert!(!agent.subagents.has_running_subagents(&session.id));
+
+    listener.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

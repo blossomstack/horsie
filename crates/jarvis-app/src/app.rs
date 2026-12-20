@@ -3848,6 +3848,8 @@ impl JarvisApp {
             .unwrap_or(false);
         if self.is_session_running(&session_id) || self.session_runs.contains_key(&session_id) {
             self.interrupt_session_by_id(&session_id, cx);
+        } else {
+            self.agent.subagents.cancel_parent_subagents(&session_id);
         }
         self.session_runs.remove(&session_id);
         self.session_drafts.remove(&session_id);
@@ -6356,6 +6358,69 @@ impl JarvisApp {
         }
     }
 
+    fn handle_async_subagent_finished(
+        &mut self,
+        parent_session_id: &str,
+        subagent_id: &str,
+        title: &str,
+        summary: &str,
+        stop_reason: &StopReason,
+        steps: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.store.get_session(parent_session_id).ok().flatten();
+        let parent_exists = session.is_some();
+        let parent_archived = session
+            .as_ref()
+            .map(|s| s.archived_at.is_some())
+            .unwrap_or(false);
+        let parent_running = self.is_session_running(parent_session_id);
+
+        let route = decide_async_subagent_parent_route(
+            parent_exists,
+            parent_archived,
+            stop_reason,
+            parent_running,
+        );
+        if route == AsyncSubagentParentRoute::Ignore {
+            return;
+        }
+        let Some(session) = session else {
+            return;
+        };
+
+        let text =
+            format_subagent_completion_message(subagent_id, title, stop_reason, steps, summary);
+        let blocks = vec![ContentBlock::Text { text }];
+
+        match route {
+            AsyncSubagentParentRoute::Ignore => {}
+            AsyncSubagentParentRoute::EnqueuePending => {
+                let queued_msg = Message::new(Role::User, blocks);
+                if self
+                    .store
+                    .enqueue_pending_message(&session.id, &queued_msg)
+                    .is_ok()
+                {
+                    self.session_runs
+                        .entry(session.id)
+                        .or_default()
+                        .pending_messages
+                        .push(queued_msg);
+                    cx.notify();
+                }
+            }
+            AsyncSubagentParentRoute::StartImmediateTurn => {
+                self.start_turn_for_session_inner(
+                    &session.id,
+                    vec![Message::new(Role::User, blocks)],
+                    true,
+                    cx,
+                );
+            }
+        }
+    }
+
     fn deliver_bot_inbox_wakeup(&mut self, wakeup: BotInboxWakeup, cx: &mut Context<Self>) {
         let Ok(Some(session)) = self.store.get_session(&wakeup.bot.session_id) else {
             return;
@@ -6749,6 +6814,7 @@ impl JarvisApp {
         }
         self.agent.question_broker.cancel_session(session_id);
         self.agent.approval_broker.cancel_session(session_id);
+        self.agent.subagents.cancel_parent_subagents(session_id);
         cx.notify();
     }
 
@@ -7485,10 +7551,34 @@ impl JarvisApp {
                     self.refresh_active_bot_inbox();
                 }
             }
-            AgentEvent::SubagentStarted { session_id, .. }
-            | AgentEvent::SubagentFinished { session_id, .. } => {
+            AgentEvent::SubagentStarted { session_id, .. } => {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
+                }
+            }
+            AgentEvent::SubagentFinished {
+                session_id,
+                subagent_id,
+                title,
+                summary,
+                stop_reason,
+                steps,
+                is_async,
+                ..
+            } => {
+                if active_id.as_deref() == Some(session_id.as_str()) {
+                    should_auto_scroll = true;
+                }
+                if is_async {
+                    self.handle_async_subagent_finished(
+                        &session_id,
+                        &subagent_id,
+                        &title,
+                        &summary,
+                        &stop_reason,
+                        steps,
+                        cx,
+                    );
                 }
             }
             AgentEvent::QuestionAsked { request } => {
@@ -10582,7 +10672,15 @@ impl JarvisApp {
                         let tc_open = self.expanded_items.contains(&tc_key);
                         let tc_toggle = tc_key.clone();
                         let brief = tool_call_brief(&tc.name, &tc.arguments);
-                        let is_subagent_call = tc.name == SUBAGENT_TOOL_NAME;
+                        let is_subagent_call = tc.name == SUBAGENT_TOOL_NAME
+                            && serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("action")
+                                        .and_then(|a| a.as_str())
+                                        .map(|a| a.eq_ignore_ascii_case("spawn"))
+                                })
+                                .unwrap_or(true);
                         let subagent_tc_id = tc.id.clone();
 
                         let mut tc_box = div()
@@ -17274,6 +17372,8 @@ impl JarvisApp {
                     || self.session_runs.contains_key(&session_id)
                 {
                     self.interrupt_session_by_id(&session_id, cx);
+                } else {
+                    self.agent.subagents.cancel_parent_subagents(&session_id);
                 }
                 self.session_runs.remove(&session_id);
                 self.session_drafts.remove(&session_id);
@@ -19265,6 +19365,51 @@ fn turn_end_failure_notice(stop_reason: &StopReason) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncSubagentParentRoute {
+    Ignore,
+    EnqueuePending,
+    StartImmediateTurn,
+}
+
+fn decide_async_subagent_parent_route(
+    parent_exists: bool,
+    parent_archived: bool,
+    stop_reason: &StopReason,
+    parent_is_running: bool,
+) -> AsyncSubagentParentRoute {
+    if !parent_exists || parent_archived || *stop_reason == StopReason::Interrupted {
+        return AsyncSubagentParentRoute::Ignore;
+    }
+    if parent_is_running {
+        AsyncSubagentParentRoute::EnqueuePending
+    } else {
+        AsyncSubagentParentRoute::StartImmediateTurn
+    }
+}
+
+fn format_subagent_completion_message(
+    subagent_id: &str,
+    title: &str,
+    stop_reason: &StopReason,
+    steps: usize,
+    summary: &str,
+) -> String {
+    let status = match stop_reason {
+        StopReason::EndTurn | StopReason::ToolUse | StopReason::MaxTokens => "completed",
+        StopReason::Error | StopReason::Other(_) => "failed",
+        StopReason::Interrupted => "cancelled",
+    };
+    let body = if summary.trim().is_empty() {
+        "(subagent finished without text output)"
+    } else {
+        summary.trim()
+    };
+    format!(
+        "[Subagent {status}: \"{title}\" ({subagent_id}) | stop_reason: {stop_reason:?} | steps: {steps}]\n{body}"
+    )
+}
+
 /// Formats the `session_finished` Bot Inbox notification body cleanly for both single-line
 /// and multi-line assistant summaries.
 fn format_session_finish_body(session_title: &str, session_id: &str, summary: &str) -> String {
@@ -20863,5 +21008,84 @@ fn main() {
             out,
             "Link [#Jarvis/50](jarvis://issue/Jarvis/50), [Jarvis#49](jarvis://issue/Jarvis/49), [#OtherSpace/5](jarvis://issue/OtherSpace/5), [#My Space/1](jarvis://issue/My%20Space/1), and [#My/1](jarvis://issue/My/1) — but leave PR #49 and #5 alone."
         );
+    }
+
+    #[test]
+    fn async_subagent_parent_route_and_message_formatting() {
+        use super::{
+            AsyncSubagentParentRoute, decide_async_subagent_parent_route,
+            format_subagent_completion_message,
+        };
+        use jarvis_core::StopReason;
+
+        // Missing or archived parent -> Ignore
+        assert_eq!(
+            decide_async_subagent_parent_route(false, false, &StopReason::EndTurn, false),
+            AsyncSubagentParentRoute::Ignore
+        );
+        assert_eq!(
+            decide_async_subagent_parent_route(true, true, &StopReason::EndTurn, false),
+            AsyncSubagentParentRoute::Ignore
+        );
+        // Explicitly cancelled subagent -> Ignore
+        assert_eq!(
+            decide_async_subagent_parent_route(true, false, &StopReason::Interrupted, false),
+            AsyncSubagentParentRoute::Ignore
+        );
+        assert_eq!(
+            decide_async_subagent_parent_route(true, false, &StopReason::Interrupted, true),
+            AsyncSubagentParentRoute::Ignore
+        );
+        // Running parent -> EnqueuePending
+        assert_eq!(
+            decide_async_subagent_parent_route(true, false, &StopReason::EndTurn, true),
+            AsyncSubagentParentRoute::EnqueuePending
+        );
+        assert_eq!(
+            decide_async_subagent_parent_route(true, false, &StopReason::Error, true),
+            AsyncSubagentParentRoute::EnqueuePending
+        );
+        // Idle parent -> StartImmediateTurn
+        assert_eq!(
+            decide_async_subagent_parent_route(true, false, &StopReason::EndTurn, false),
+            AsyncSubagentParentRoute::StartImmediateTurn
+        );
+        assert_eq!(
+            decide_async_subagent_parent_route(true, false, &StopReason::Error, false),
+            AsyncSubagentParentRoute::StartImmediateTurn
+        );
+
+        let completed_msg = format_subagent_completion_message(
+            "sub-123",
+            "Inspect tests",
+            &StopReason::EndTurn,
+            3,
+            "All 42 tests passed.",
+        );
+        assert!(completed_msg.contains("Subagent completed"));
+        assert!(completed_msg.contains("Inspect tests"));
+        assert!(completed_msg.contains("sub-123"));
+        assert!(completed_msg.contains("EndTurn"));
+        assert!(completed_msg.contains("steps: 3"));
+        assert!(completed_msg.contains("All 42 tests passed."));
+
+        let failed_msg = format_subagent_completion_message(
+            "sub-456",
+            "Build project",
+            &StopReason::Error,
+            1,
+            "provider timeout",
+        );
+        assert!(failed_msg.contains("Subagent failed"));
+        assert!(failed_msg.contains("provider timeout"));
+
+        let empty_msg = format_subagent_completion_message(
+            "sub-789",
+            "Silent task",
+            &StopReason::EndTurn,
+            1,
+            "   ",
+        );
+        assert!(empty_msg.contains("(subagent finished without text output)"));
     }
 }

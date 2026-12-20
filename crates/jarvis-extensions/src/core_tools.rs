@@ -794,14 +794,27 @@ impl Tool for SubagentTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: SUBAGENT_TOOL_NAME.to_string(),
-            description: "Spawn an isolated subagent to handle a focused subtask (e.g., inspecting files, running checks, or making targeted edits) and return its summary. Subject to the session's max subagent limit."
+            description: "Spawn and manage isolated subagents for focused subtasks (e.g., inspecting files, running checks, or making targeted edits). Asynchronous by default: `action: \"spawn\"` launches the subagent in the background, immediately returns its `subagent_id` (`status: \"running\"`), and automatically delivers a completion report back to this session when finished. Pass `wait: true` to block until completion, `action: \"status\"` to inspect one or all subagents, or `action: \"cancel\"` to cancel a running subagent. Subject to the session's max subagent limit."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["spawn", "status", "cancel"],
+                        "description": "Operation to perform (default: \"spawn\")."
+                    },
                     "task": {
                         "type": "string",
-                        "description": "Clear description of the subtask for the subagent to complete."
+                        "description": "Clear description of the subtask for the subagent to complete (required for action=\"spawn\")."
+                    },
+                    "subagent_id": {
+                        "type": "string",
+                        "description": "Target subagent ID (optional for action=\"status\" — omit to list all subagents in this session; required for action=\"cancel\")."
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "If true on action=\"spawn\", run synchronously and block until the subagent finishes (default: false — runs asynchronously in the background)."
                     },
                     "agent": {
                         "type": "string",
@@ -826,28 +839,18 @@ impl Tool for SubagentTool {
                     "max_steps": {
                         "type": "integer",
                         "description": "Optional maximum number of tool/model steps for the subagent (default 30)."
+                    },
+                    "allowed_tools": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of tool names the subagent is permitted to call."
                     }
-                },
-                "required": ["task"]
+                }
             }),
         }
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
-        let Some(task) = call
-            .arguments
-            .get("task")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(ToolResult::error(
-                &call.id,
-                SUBAGENT_TOOL_NAME,
-                "Missing required argument: task",
-            ));
-        };
-
         let Some(executor) = ctx.subagent_executor.as_ref() else {
             return Ok(ToolResult::error(
                 &call.id,
@@ -856,76 +859,204 @@ impl Tool for SubagentTool {
             ));
         };
 
-        let agent = call
+        let action = call
             .arguments
-            .get("agent")
-            .or_else(|| call.arguments.get("profile"))
+            .get("action")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let system_prompt = call
-            .arguments
-            .get("system_prompt")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let provider_id = call
-            .arguments
-            .get("provider_id")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let model_id = call
-            .arguments
-            .get("model_id")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let working_dir = call
-            .arguments
-            .get("working_dir")
-            .and_then(|v| v.as_str())
-            .map(|p| resolve_path(&ctx.working_dir, p));
-        let max_steps = call
-            .arguments
-            .get("max_steps")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
+            .unwrap_or("spawn");
 
-        let req = SubagentRequest {
-            task: task.to_string(),
-            agent,
-            system_prompt,
-            provider_id,
-            model_id,
-            working_dir,
-            max_steps,
-            allowed_tools: None,
-        };
+        match action {
+            "status" => {
+                let subagent_id = call
+                    .arguments
+                    .get("subagent_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
 
-        match executor.run_subagent(&call.id, req).await {
-            Ok(outcome) => {
-                let body = if outcome.summary.trim().is_empty() {
-                    "(subagent finished without text output)".to_string()
+                if let Some(id) = subagent_id {
+                    let Some(record) = executor.subagent_status(id) else {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            SUBAGENT_TOOL_NAME,
+                            format!("Unknown subagent_id '{id}' for this session."),
+                        ));
+                    };
+                    let body = serde_json::to_string_pretty(&record)
+                        .unwrap_or_else(|_| format!("{record:?}"));
+                    Ok(ToolResult::text(&call.id, SUBAGENT_TOOL_NAME, body))
                 } else {
-                    outcome.summary.trim().to_string()
-                };
-                let footer = format!(
-                    "[subagent {} | steps: {} | session subagents: {}/{}]",
-                    outcome.subagent_id,
-                    outcome.steps,
-                    outcome.session_subagents_used,
-                    outcome.session_subagents_limit,
-                );
-                Ok(ToolResult::text(
-                    &call.id,
-                    SUBAGENT_TOOL_NAME,
-                    format!("{body}\n\n{footer}"),
-                ))
+                    let records = executor.list_subagents();
+                    let (used, limit) = executor.session_usage();
+                    let payload = json!({
+                        "subagents": records,
+                        "session_subagents_used": used,
+                        "session_subagents_limit": limit,
+                    });
+                    let body = serde_json::to_string_pretty(&payload)
+                        .unwrap_or_else(|_| payload.to_string());
+                    Ok(ToolResult::text(&call.id, SUBAGENT_TOOL_NAME, body))
+                }
             }
-            Err(AgentError::Interrupted) => Err(AgentError::Interrupted),
-            Err(err) => Ok(ToolResult::error(
+            "cancel" => {
+                let Some(subagent_id) = call
+                    .arguments
+                    .get("subagent_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        SUBAGENT_TOOL_NAME,
+                        "Missing required argument: subagent_id",
+                    ));
+                };
+
+                let Some((record, was_running)) = executor.cancel_subagent(subagent_id) else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        SUBAGENT_TOOL_NAME,
+                        format!("Unknown subagent_id '{subagent_id}' for this session."),
+                    ));
+                };
+                let payload = json!({
+                    "subagent_id": record.subagent_id,
+                    "title": record.title,
+                    "status": record.status,
+                    "cancelled": was_running,
+                });
+                let body = serde_json::to_string_pretty(&payload)
+                    .unwrap_or_else(|_| payload.to_string());
+                Ok(ToolResult::text(&call.id, SUBAGENT_TOOL_NAME, body))
+            }
+            "spawn" => {
+                let Some(task) = call
+                    .arguments
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        SUBAGENT_TOOL_NAME,
+                        "Missing required argument: task",
+                    ));
+                };
+
+                let wait = call
+                    .arguments
+                    .get("wait")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let agent = call
+                    .arguments
+                    .get("agent")
+                    .or_else(|| call.arguments.get("profile"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let system_prompt = call
+                    .arguments
+                    .get("system_prompt")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let provider_id = call
+                    .arguments
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let model_id = call
+                    .arguments
+                    .get("model_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let working_dir = call
+                    .arguments
+                    .get("working_dir")
+                    .and_then(|v| v.as_str())
+                    .map(|p| resolve_path(&ctx.working_dir, p));
+                let max_steps = call
+                    .arguments
+                    .get("max_steps")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let allowed_tools = call
+                    .arguments
+                    .get("allowed_tools")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty());
+
+                let req = SubagentRequest {
+                    task: task.to_string(),
+                    agent,
+                    system_prompt,
+                    provider_id,
+                    model_id,
+                    working_dir,
+                    max_steps,
+                    allowed_tools,
+                };
+
+                if wait {
+                    match executor.run_subagent(&call.id, req).await {
+                        Ok(outcome) => {
+                            let body = if outcome.summary.trim().is_empty() {
+                                "(subagent finished without text output)".to_string()
+                            } else {
+                                outcome.summary.trim().to_string()
+                            };
+                            let footer = format!(
+                                "[subagent {} | steps: {} | session subagents: {}/{}]",
+                                outcome.subagent_id,
+                                outcome.steps,
+                                outcome.session_subagents_used,
+                                outcome.session_subagents_limit,
+                            );
+                            Ok(ToolResult::text(
+                                &call.id,
+                                SUBAGENT_TOOL_NAME,
+                                format!("{body}\n\n{footer}"),
+                            ))
+                        }
+                        Err(AgentError::Interrupted) => Err(AgentError::Interrupted),
+                        Err(err) => Ok(ToolResult::error(
+                            &call.id,
+                            SUBAGENT_TOOL_NAME,
+                            err.to_string(),
+                        )),
+                    }
+                } else {
+                    match executor.spawn_subagent(&call.id, req).await {
+                        Ok(spawned) => {
+                            let body = serde_json::to_string_pretty(&spawned)
+                                .unwrap_or_else(|_| format!("{spawned:?}"));
+                            Ok(ToolResult::text(&call.id, SUBAGENT_TOOL_NAME, body))
+                        }
+                        Err(AgentError::Interrupted) => Err(AgentError::Interrupted),
+                        Err(err) => Ok(ToolResult::error(
+                            &call.id,
+                            SUBAGENT_TOOL_NAME,
+                            err.to_string(),
+                        )),
+                    }
+                }
+            }
+            other => Ok(ToolResult::error(
                 &call.id,
                 SUBAGENT_TOOL_NAME,
-                err.to_string(),
+                format!("Invalid action '{other}'. Expected one of: spawn, status, cancel."),
             )),
         }
     }
