@@ -810,6 +810,10 @@ impl Tool for SpaceSessionsTool {
                                 format!("Failed to archive session: {e}"),
                             ));
                         }
+                        let _ = self.admin.store.drain_pending_messages(&sess.id);
+                        self.admin.emit(JarvisStateChange::CancelSession {
+                            session_id: sess.id.clone(),
+                        });
                         self.admin.emit(JarvisStateChange::SessionsUpdated);
                         Ok(ToolResult::text(
                             &call.id,
@@ -829,6 +833,10 @@ impl Tool for SpaceSessionsTool {
                                 format!("Failed to delete session: {e}"),
                             ));
                         }
+                        let _ = self.admin.store.drain_pending_messages(&sess.id);
+                        self.admin.emit(JarvisStateChange::CancelSession {
+                            session_id: sess.id.clone(),
+                        });
                         self.admin.emit(JarvisStateChange::SessionsUpdated);
                         Ok(ToolResult::text(
                             &call.id,
@@ -2925,6 +2933,126 @@ mod tests {
                 forbidden.display()
             );
         }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[tokio::test]
+    async fn space_sessions_archive_and_delete_emit_cancel_session_and_drain_pending() {
+        let (data_dir, project_dir, store, host, mut rx) = make_test_env("sb_cancel_session");
+        let space = store.create_space("Cancel Space").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "vertex",
+                "gemini-2.5-pro",
+                jarvis_core::ThinkingLevel::Off,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let tool = host.tools.get("space_sessions").unwrap();
+        let tctx = tool_ctx(&bot.session_id, project_dir.clone());
+
+        let s_archive = store
+            .create_session_in_space(
+                &space.id,
+                None,
+                Some("To Archive".into()),
+                "vertex",
+                "gemini-2.5-pro",
+                project_dir.clone(),
+            )
+            .unwrap();
+        store
+            .enqueue_pending_message(
+                &s_archive.id,
+                &jarvis_core::Message::new(
+                    jarvis_core::Role::User,
+                    vec![jarvis_core::ContentBlock::Text {
+                        text: "queued before archive".into(),
+                    }],
+                ),
+            )
+            .unwrap();
+
+        let res = tool
+            .execute(
+                &mk_call(
+                    "arch",
+                    "space_sessions",
+                    json!({"action": "archive", "session_id": s_archive.id}),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+
+        let mut saw_cancel_archive = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, JarvisStateChange::CancelSession { ref session_id } if session_id == &s_archive.id)
+            {
+                saw_cancel_archive = true;
+            }
+        }
+        assert!(saw_cancel_archive, "expected CancelSession for archive");
+        assert!(
+            store
+                .drain_pending_messages(&s_archive.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        let s_delete = store
+            .create_session_in_space(
+                &space.id,
+                None,
+                Some("To Delete".into()),
+                "vertex",
+                "gemini-2.5-pro",
+                project_dir.clone(),
+            )
+            .unwrap();
+        store
+            .enqueue_pending_message(
+                &s_delete.id,
+                &jarvis_core::Message::new(
+                    jarvis_core::Role::User,
+                    vec![jarvis_core::ContentBlock::Text {
+                        text: "queued before delete".into(),
+                    }],
+                ),
+            )
+            .unwrap();
+
+        let res = tool
+            .execute(
+                &mk_call(
+                    "del",
+                    "space_sessions",
+                    json!({"action": "delete", "session_id": s_delete.id}),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+
+        let mut saw_cancel_delete = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, JarvisStateChange::CancelSession { ref session_id } if session_id == &s_delete.id)
+            {
+                saw_cancel_delete = true;
+            }
+        }
+        assert!(saw_cancel_delete, "expected CancelSession for delete");
+        assert!(
+            store
+                .drain_pending_messages(&s_delete.id)
+                .unwrap()
+                .is_empty()
+        );
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);

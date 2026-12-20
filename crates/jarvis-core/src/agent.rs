@@ -549,7 +549,12 @@ impl Agent {
                                     events: self.events.clone(),
                                     subagent_executor,
                                 };
-                                match tool.execute(&call, &tool_ctx).await {
+                                let exec_result = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => Err(AgentError::Interrupted),
+                                    res = tool.execute(&call, &tool_ctx) => res,
+                                };
+                                match exec_result {
                                     Ok(res) => res,
                                     Err(AgentError::Interrupted) => {
                                         return self.handle_interrupt(&config.session_id).await;

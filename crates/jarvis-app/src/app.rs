@@ -3846,11 +3846,12 @@ impl JarvisApp {
             .as_ref()
             .map(|s| s.id == session_id)
             .unwrap_or(false);
-        if self.is_session_running(&session_id) {
+        if self.is_session_running(&session_id) || self.session_runs.contains_key(&session_id) {
             self.interrupt_session_by_id(&session_id, cx);
         }
         self.session_runs.remove(&session_id);
         self.session_drafts.remove(&session_id);
+        let _ = self.store.drain_pending_messages(&session_id);
         let _ = self.store.archive_session(&session_id);
         self.refresh_sessions();
         if deleting_active {
@@ -6194,6 +6195,9 @@ impl JarvisApp {
         else {
             return;
         };
+        if session.archived_at.is_some() {
+            return;
+        }
 
         let bot_meta = self.store.get_bot_by_session_id(&session.id).ok().flatten();
         if let Some(ref bot) = bot_meta {
@@ -6740,9 +6744,11 @@ impl JarvisApp {
             run.is_running = false;
             run.live_running_tool = None;
             run.pending_question = None;
+            run.pending_approval = None;
             run.selected_question_options.clear();
         }
         self.agent.question_broker.cancel_session(session_id);
+        self.agent.approval_broker.cancel_session(session_id);
         cx.notify();
     }
 
@@ -17257,6 +17263,34 @@ impl JarvisApp {
             JarvisStateChange::SessionsUpdated => {
                 self.refresh_sessions();
                 cx.notify();
+            }
+            JarvisStateChange::CancelSession { session_id } => {
+                let cancelling_active = self
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.id == session_id)
+                    .unwrap_or(false);
+                if self.is_session_running(&session_id)
+                    || self.session_runs.contains_key(&session_id)
+                {
+                    self.interrupt_session_by_id(&session_id, cx);
+                }
+                self.session_runs.remove(&session_id);
+                self.session_drafts.remove(&session_id);
+                let _ = self.store.drain_pending_messages(&session_id);
+                self.refresh_sessions();
+                if cancelling_active {
+                    self.active_session = None;
+                    if let Some(first) = self.sessions.first().cloned() {
+                        self.select_session(first.id, window, cx);
+                    } else {
+                        self.messages.clear();
+                        self.load_active_session_draft(window, cx);
+                        cx.notify();
+                    }
+                } else {
+                    cx.notify();
+                }
             }
             JarvisStateChange::OpenSession {
                 space_id,

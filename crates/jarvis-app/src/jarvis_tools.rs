@@ -25,6 +25,7 @@ pub enum JarvisStateChange {
     BotsUpdated,
     OpenBot { space_id: String, bot_id: String },
     SessionsUpdated,
+    CancelSession { session_id: String },
     OpenSession { space_id: String, session_id: String },
     SendSessionMessage {
         space_id: String,
@@ -2109,6 +2110,10 @@ impl Tool for JarvisSessionsTool {
                     }
                     "archive" => match self.admin.store.archive_session(&sess.id) {
                         Ok(()) => {
+                            let _ = self.admin.store.drain_pending_messages(&sess.id);
+                            self.admin.emit(JarvisStateChange::CancelSession {
+                                session_id: sess.id.clone(),
+                            });
                             self.admin.emit(JarvisStateChange::SessionsUpdated);
                             Ok(ToolResult::text(
                                 &call.id,
@@ -2125,6 +2130,10 @@ impl Tool for JarvisSessionsTool {
                     },
                     "delete" => match self.admin.store.delete_session(&sess.id) {
                         Ok(()) => {
+                            let _ = self.admin.store.drain_pending_messages(&sess.id);
+                            self.admin.emit(JarvisStateChange::CancelSession {
+                                session_id: sess.id.clone(),
+                            });
                             self.admin.emit(JarvisStateChange::SessionsUpdated);
                             Ok(ToolResult::text(
                                 &call.id,
@@ -2465,6 +2474,124 @@ mod tests {
         let reloaded = AppSettings::load(&dir);
         assert_eq!(reloaded.theme, "light");
         assert_eq!(reloaded.thinking_level, ThinkingLevel::High);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn jarvis_sessions_archive_and_delete_emit_cancel_session_and_drain_pending() {
+        let (dir, admin, host) = make_test_ctx("cancel_session");
+        let mut rx = admin.changes_tx.subscribe();
+        let tctx = dummy_tool_ctx(BUILTIN_JARVIS_SESSION_ID);
+        let sessions_tool = host.tools.get("jarvis_sessions").unwrap();
+
+        let s_archive = admin
+            .store
+            .create_session_in_space(
+                DEFAULT_SPACE_ID,
+                None,
+                Some("To Archive".into()),
+                "openai",
+                "gpt-4.1",
+                dir.clone(),
+            )
+            .unwrap();
+        admin
+            .store
+            .enqueue_pending_message(
+                &s_archive.id,
+                &jarvis_core::Message::new(
+                    jarvis_core::Role::User,
+                    vec![jarvis_core::ContentBlock::Text {
+                        text: "queued before archive".into(),
+                    }],
+                ),
+            )
+            .unwrap();
+
+        let res = sessions_tool
+            .execute(
+                &ToolCall {
+                    id: "arch".into(),
+                    name: "jarvis_sessions".into(),
+                    arguments: json!({"action": "archive", "session_id": s_archive.id}),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+
+        let mut saw_cancel_archive = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, JarvisStateChange::CancelSession { ref session_id } if session_id == &s_archive.id)
+            {
+                saw_cancel_archive = true;
+            }
+        }
+        assert!(saw_cancel_archive, "expected CancelSession for archive");
+        assert!(
+            admin
+                .store
+                .drain_pending_messages(&s_archive.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        let s_delete = admin
+            .store
+            .create_session_in_space(
+                DEFAULT_SPACE_ID,
+                None,
+                Some("To Delete".into()),
+                "openai",
+                "gpt-4.1",
+                dir.clone(),
+            )
+            .unwrap();
+        admin
+            .store
+            .enqueue_pending_message(
+                &s_delete.id,
+                &jarvis_core::Message::new(
+                    jarvis_core::Role::User,
+                    vec![jarvis_core::ContentBlock::Text {
+                        text: "queued before delete".into(),
+                    }],
+                ),
+            )
+            .unwrap();
+
+        let res = sessions_tool
+            .execute(
+                &ToolCall {
+                    id: "del".into(),
+                    name: "jarvis_sessions".into(),
+                    arguments: json!({"action": "delete", "session_id": s_delete.id}),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+
+        let mut saw_cancel_delete = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, JarvisStateChange::CancelSession { ref session_id } if session_id == &s_delete.id)
+            {
+                saw_cancel_delete = true;
+            }
+        }
+        assert!(saw_cancel_delete, "expected CancelSession for delete");
+        assert!(
+            admin
+                .store
+                .drain_pending_messages(&s_delete.id)
+                .unwrap()
+                .is_empty()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

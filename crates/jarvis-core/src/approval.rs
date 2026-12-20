@@ -148,3 +148,63 @@ impl ApprovalBroker {
         guard.remove(approval_id);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::PolicyDecisionSource;
+
+    #[tokio::test]
+    async fn cancel_session_only_cancels_matching_session() {
+        let broker = ApprovalBroker::new();
+        let (events, _rx) = broadcast::channel(16);
+
+        let req_a = ApprovalRequest {
+            id: "appr-a".into(),
+            session_id: "sess-a".into(),
+            tool_call_id: "call-a".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "echo a"}),
+            reason: "needs approval".into(),
+            source: PolicyDecisionSource::Rule,
+        };
+        let req_b = ApprovalRequest {
+            id: "appr-b".into(),
+            session_id: "sess-b".into(),
+            tool_call_id: "call-b".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "echo b"}),
+            reason: "needs approval".into(),
+            source: PolicyDecisionSource::Rule,
+        };
+
+        let broker_a = broker.clone();
+        let events_a = events.clone();
+        let task_a = tokio::spawn(async move {
+            broker_a
+                .request(req_a, &events_a, CancellationToken::new())
+                .await
+        });
+
+        let broker_b = broker.clone();
+        let events_b = events.clone();
+        let task_b = tokio::spawn(async move {
+            broker_b
+                .request(req_b, &events_b, CancellationToken::new())
+                .await
+        });
+
+        // Give both tasks a moment to register their pending approvals.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        broker.cancel_session("sess-a");
+
+        let res_a = task_a.await.unwrap();
+        assert!(matches!(res_a, Err(AgentError::Interrupted)));
+
+        assert!(broker.submit("appr-b", ApprovalDecision::AllowOnce));
+        let res_b = task_b.await.unwrap();
+        assert!(matches!(res_b, Ok(ApprovalDecision::AllowOnce)));
+    }
+}
