@@ -167,20 +167,118 @@ impl Tool for WriteTool {
 
 struct EditTool;
 
+struct EditHunk<'a> {
+    old_text: &'a str,
+    new_text: &'a str,
+    replace_all: bool,
+}
+
+fn parse_edit_hunks<'a>(args: &'a serde_json::Value) -> std::result::Result<(Vec<EditHunk<'a>>, bool), String> {
+    let has_edits = args.get("edits").is_some();
+    let has_single = args.get("old_text").is_some() || args.get("new_text").is_some();
+
+    if has_edits && has_single {
+        return Err(
+            "Provide either top-level old_text/new_text or edits, not both".to_string(),
+        );
+    }
+
+    if has_edits {
+        let Some(arr) = args.get("edits").and_then(|v| v.as_array()) else {
+            return Err("Invalid argument: edits must be an array".to_string());
+        };
+        if arr.is_empty() {
+            return Err("Invalid argument: edits array must not be empty".to_string());
+        }
+        let mut hunks = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return Err(format!("Edit hunk {idx}: must be an object"));
+            };
+            let Some(old_text) = obj.get("old_text").and_then(|v| v.as_str()) else {
+                return Err(format!("Edit hunk {idx}: missing required string field old_text"));
+            };
+            let Some(new_text) = obj.get("new_text").and_then(|v| v.as_str()) else {
+                return Err(format!("Edit hunk {idx}: missing required string field new_text"));
+            };
+            let replace_all = match obj.get("replace_all") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("Edit hunk {idx}: replace_all must be a boolean"))?,
+            };
+            if old_text.is_empty() {
+                return Err(format!("Edit hunk {idx}: old_text must not be empty"));
+            }
+            hunks.push(EditHunk {
+                old_text,
+                new_text,
+                replace_all,
+            });
+        }
+        return Ok((hunks, true));
+    }
+
+    if !has_single {
+        return Err(
+            "Missing required arguments: provide either old_text/new_text or edits".to_string(),
+        );
+    }
+
+    let Some(old_text) = args.get("old_text").and_then(|v| v.as_str()) else {
+        return Err("Missing required argument: old_text".to_string());
+    };
+    let Some(new_text) = args.get("new_text").and_then(|v| v.as_str()) else {
+        return Err("Missing required argument: new_text".to_string());
+    };
+    let replace_all = match args.get("replace_all") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "Invalid argument: replace_all must be a boolean".to_string())?,
+    };
+    if old_text.is_empty() {
+        return Err("old_text must not be empty".to_string());
+    }
+
+    Ok((
+        vec![EditHunk {
+            old_text,
+            new_text,
+            replace_all,
+        }],
+        false,
+    ))
+}
+
 #[async_trait]
 impl Tool for EditTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "edit".to_string(),
-            description: "Replace an exact unique text snippet in a file.".to_string(),
+            description: "Replace exact text in a file. Pass old_text and new_text for a single edit, or edits[] to apply multiple hunks atomically (all-or-nothing). Set replace_all to true to replace every occurrence.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "old_text": { "type": "string" },
-                    "new_text": { "type": "string" }
+                    "old_text": { "type": "string", "description": "Exact text to replace (single-hunk mode)" },
+                    "new_text": { "type": "string", "description": "Replacement text (single-hunk mode)" },
+                    "replace_all": { "type": "boolean", "description": "Replace all occurrences of old_text instead of requiring a unique match (default: false)" },
+                    "edits": {
+                        "type": "array",
+                        "description": "Multiple edits applied atomically in order (all-or-nothing). Mutually exclusive with top-level old_text/new_text.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": { "type": "string" },
+                                "new_text": { "type": "string" },
+                                "replace_all": { "type": "boolean", "description": "Replace all occurrences of old_text (default: false)" }
+                            },
+                            "required": ["old_text", "new_text"]
+                        }
+                    }
                 },
-                "required": ["path", "old_text", "new_text"]
+                "required": ["path"]
             }),
         }
     }
@@ -189,11 +287,9 @@ impl Tool for EditTool {
         let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) else {
             return Ok(ToolResult::error(&call.id, "edit", "Missing required argument: path"));
         };
-        let Some(old_text) = call.arguments.get("old_text").and_then(|v| v.as_str()) else {
-            return Ok(ToolResult::error(&call.id, "edit", "Missing required argument: old_text"));
-        };
-        let Some(new_text) = call.arguments.get("new_text").and_then(|v| v.as_str()) else {
-            return Ok(ToolResult::error(&call.id, "edit", "Missing required argument: new_text"));
+        let (hunks, multi_mode) = match parse_edit_hunks(&call.arguments) {
+            Ok(parsed) => parsed,
+            Err(msg) => return Ok(ToolResult::error(&call.id, "edit", msg)),
         };
 
         let path = resolve_path(&ctx.working_dir, path_str);
@@ -208,29 +304,60 @@ impl Tool for EditTool {
             }
         };
 
-        let count = original.matches(old_text).count();
-        if count == 0 {
-            return Ok(ToolResult::error(
-                &call.id,
-                "edit",
-                "old_text not found in file",
-            ));
-        }
-        if count > 1 {
-            return Ok(ToolResult::error(
-                &call.id,
-                "edit",
-                format!("old_text matched {count} times; provide more surrounding context"),
-            ));
+        let mut updated = original;
+        let mut total_replacements = 0usize;
+        for (idx, hunk) in hunks.iter().enumerate() {
+            let count = updated.matches(hunk.old_text).count();
+            if count == 0 {
+                let msg = if multi_mode {
+                    format!("Edit hunk {idx}: old_text not found in file")
+                } else {
+                    "old_text not found in file".to_string()
+                };
+                return Ok(ToolResult::error(&call.id, "edit", msg));
+            }
+            if count > 1 && !hunk.replace_all {
+                let msg = if multi_mode {
+                    format!(
+                        "Edit hunk {idx}: old_text matched {count} times; provide more surrounding context or set replace_all: true"
+                    )
+                } else {
+                    format!(
+                        "old_text matched {count} times; provide more surrounding context or set replace_all: true"
+                    )
+                };
+                return Ok(ToolResult::error(&call.id, "edit", msg));
+            }
+            if hunk.replace_all {
+                updated = updated.replace(hunk.old_text, hunk.new_text);
+                total_replacements += count;
+            } else {
+                updated = updated.replacen(hunk.old_text, hunk.new_text, 1);
+                total_replacements += 1;
+            }
         }
 
-        let updated = original.replacen(old_text, new_text, 1);
+        let summary = if hunks.len() == 1 {
+            if total_replacements == 1 {
+                format!("Updated {} (1 replacement)", path.display())
+            } else {
+                format!("Updated {} ({total_replacements} replacements)", path.display())
+            }
+        } else {
+            let rep_word = if total_replacements == 1 {
+                "replacement"
+            } else {
+                "replacements"
+            };
+            format!(
+                "Updated {} ({} hunks, {total_replacements} {rep_word})",
+                path.display(),
+                hunks.len()
+            )
+        };
+
         match tokio::fs::write(&path, updated).await {
-            Ok(()) => Ok(ToolResult::text(
-                &call.id,
-                "edit",
-                format!("Updated {}", path.display()),
-            )),
+            Ok(()) => Ok(ToolResult::text(&call.id, "edit", summary)),
             Err(e) => Ok(ToolResult::error(
                 &call.id,
                 "edit",
@@ -801,5 +928,299 @@ impl Tool for SubagentTool {
                 err.to_string(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jarvis_core::QuestionBroker;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    fn test_ctx(dir: &Path) -> ToolContext {
+        let (tx, _) = broadcast::channel(8);
+        ToolContext {
+            session_id: "test-session".to_string(),
+            working_dir: dir.to_path_buf(),
+            cancel: CancellationToken::new(),
+            question_broker: QuestionBroker::new(),
+            events: tx,
+            subagent_executor: None,
+        }
+    }
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jarvis_edit_tool_test_{name}_{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn edit_call(args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: format!("call_{}", new_id()),
+            name: "edit".to_string(),
+            arguments: args,
+            provider_meta: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn single_hunk_success_not_found_and_ambiguous() {
+        let dir = make_temp_dir("single");
+        let file = dir.join("sample.txt");
+        tokio::fs::write(&file, "alpha beta alpha\ngamma\n").await.unwrap();
+        let ctx = test_ctx(&dir);
+        let tool = EditTool;
+
+        // Success
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "old_text": "gamma",
+                    "new_text": "delta"
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "unexpected error: {}", res.text_summary());
+        assert!(res.text_summary().contains("1 replacement"));
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            "alpha beta alpha\ndelta\n"
+        );
+
+        // Not found
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "old_text": "missing",
+                    "new_text": "x"
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("not found"));
+
+        // Ambiguous
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "old_text": "alpha",
+                    "new_text": "omega"
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("matched 2 times"));
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            "alpha beta alpha\ndelta\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_hunk_replace_all() {
+        let dir = make_temp_dir("replace_all");
+        let file = dir.join("sample.txt");
+        tokio::fs::write(&file, "foo bar foo baz foo\n").await.unwrap();
+        let ctx = test_ctx(&dir);
+        let tool = EditTool;
+
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "old_text": "foo",
+                    "new_text": "qux",
+                    "replace_all": true
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "unexpected error: {}", res.text_summary());
+        assert!(res.text_summary().contains("3 replacements"));
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            "qux bar qux baz qux\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_hunk_edits_mixed_replace_all() {
+        let dir = make_temp_dir("multi");
+        let file = dir.join("sample.txt");
+        tokio::fs::write(&file, "fn old() { old_var + old_var }\nlet unique = 1;\n")
+            .await
+            .unwrap();
+        let ctx = test_ctx(&dir);
+        let tool = EditTool;
+
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "edits": [
+                        { "old_text": "let unique = 1;", "new_text": "let unique = 42;" },
+                        { "old_text": "old_var", "new_text": "new_var", "replace_all": true }
+                    ]
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "unexpected error: {}", res.text_summary());
+        assert!(res.text_summary().contains("2 hunks"));
+        assert!(res.text_summary().contains("3 replacements"));
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            "fn old() { new_var + new_var }\nlet unique = 42;\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_hunk_atomicity_leaves_file_unchanged_on_failure() {
+        let dir = make_temp_dir("atomic");
+        let file = dir.join("sample.txt");
+        let original = "one\ntwo\ndup dup\n";
+        tokio::fs::write(&file, original).await.unwrap();
+        let ctx = test_ctx(&dir);
+        let tool = EditTool;
+
+        // Second hunk not found
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "edits": [
+                        { "old_text": "one", "new_text": "ONE" },
+                        { "old_text": "nope", "new_text": "NOPE" }
+                    ]
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("hunk 1"));
+        assert!(res.text_summary().contains("not found"));
+        assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), original);
+
+        // Second hunk ambiguous
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "edits": [
+                        { "old_text": "one", "new_text": "ONE" },
+                        { "old_text": "dup", "new_text": "DUP" }
+                    ]
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("hunk 1"));
+        assert!(res.text_summary().contains("matched 2 times"));
+        assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), original);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_arg_combinations_and_empty_old_text() {
+        let dir = make_temp_dir("invalid");
+        let file = dir.join("sample.txt");
+        tokio::fs::write(&file, "hello\n").await.unwrap();
+        let ctx = test_ctx(&dir);
+        let tool = EditTool;
+
+        // Neither old_text/new_text nor edits
+        let res = tool
+            .execute(&edit_call(json!({ "path": "sample.txt" })), &ctx)
+            .await
+            .unwrap();
+        assert!(res.is_error);
+
+        // Empty edits array
+        let res = tool
+            .execute(
+                &edit_call(json!({ "path": "sample.txt", "edits": [] })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("empty"));
+
+        // Both edits and old_text/new_text
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "old_text": "hello",
+                    "new_text": "world",
+                    "edits": [{ "old_text": "hello", "new_text": "world" }]
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("not both"));
+
+        // Empty old_text (single hunk)
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "old_text": "",
+                    "new_text": "world"
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("must not be empty"));
+
+        // Empty old_text (multi hunk)
+        let res = tool
+            .execute(
+                &edit_call(json!({
+                    "path": "sample.txt",
+                    "edits": [
+                        { "old_text": "hello", "new_text": "hi" },
+                        { "old_text": "", "new_text": "x" }
+                    ]
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error);
+        assert!(res.text_summary().contains("hunk 1"));
+        assert!(res.text_summary().contains("must not be empty"));
+
+        // File untouched
+        assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "hello\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
