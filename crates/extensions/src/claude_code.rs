@@ -128,7 +128,10 @@ impl ClaudeCodeRuntime {
             .clone();
         match handler {
             Some(h) => h(session_id),
-            None => tracing::warn!(session_id, "claude CLI woke up but no wake-up handler is set"),
+            None => tracing::warn!(
+                session_id,
+                "claude CLI woke up but no wake-up handler is set"
+            ),
         }
     }
 
@@ -1173,8 +1176,12 @@ impl AgentRuntime for ClaudeCodeRuntime {
                 delta: note.clone(),
             })
             .await;
-            self.append_and_persist_message(&session_id, history, Message::assistant(vec![ContentBlock::Text { text: note }]))
-                .await;
+            self.append_and_persist_message(
+                &session_id,
+                history,
+                Message::assistant(vec![ContentBlock::Text { text: note }]),
+            )
+            .await;
             self.park(&session_id, cli, ext_cfg.background_task_timeout());
             self.emit(AgentEvent::TurnEnd {
                 session_id,
@@ -2204,7 +2211,11 @@ log("exit.log", "clean")
         assert_eq!(stop, StopReason::EndTurn);
         assert_eq!(count_events(&mut rx, is_turn_end), 1);
         assert_eq!(message_texts(&store, &session_id).last().unwrap(), "done");
-        assert_eq!(read_log(&dir, "exit.log"), "clean\n", "CLI exits on stdin EOF");
+        assert_eq!(
+            read_log(&dir, "exit.log"),
+            "clean\n",
+            "CLI exits on stdin EOF"
+        );
         assert_eq!(read_log(&dir, "pids.log").lines().count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2230,7 +2241,10 @@ time.sleep(60)
         let started = std::time::Instant::now();
         let stop = run_turn(&runtime, &cfg, vec![Message::user_text("Start a server")]).await;
         assert_eq!(stop, StopReason::EndTurn);
-        assert!(started.elapsed() < Duration::from_secs(5), "turn ends at idle");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "turn ends at idle"
+        );
 
         let notice = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2418,7 +2432,10 @@ for _ in sys.stdin:
         let stop = run_turn(&runtime, &cfg, vec![Message::user_text("hi")]).await;
         assert_eq!(stop, StopReason::Error);
         assert_eq!(count_events(&mut rx, is_turn_end), 1);
-        assert_eq!(message_texts(&store, &session_id).last().unwrap(), "recovered");
+        assert_eq!(
+            message_texts(&store, &session_id).last().unwrap(),
+            "recovered"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2444,7 +2461,10 @@ log("exit.log", "clean")
         let started = std::time::Instant::now();
         let stop = run_turn(&runtime, &cfg, vec![Message::user_text("hi")]).await;
         assert_eq!(stop, StopReason::EndTurn);
-        assert!(started.elapsed() < Duration::from_secs(4), "no wait for a later idle");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "no wait for a later idle"
+        );
         assert_eq!(count_events(&mut rx, is_turn_end), 1);
         assert_eq!(message_texts(&store, &session_id), ["hi", "legacy"]);
         assert_eq!(read_log(&dir, "exit.log"), "clean\n");

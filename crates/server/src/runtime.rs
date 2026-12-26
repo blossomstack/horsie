@@ -778,7 +778,9 @@ impl ServerState {
         let sid = session_id.to_string();
         let space_id = sess.space_id.clone();
         tokio::spawn(async move {
-            state.run_session_loop(sid, space_id, vec![user_msg], unattended, cancel_token).await;
+            state
+                .run_session_loop(sid, space_id, vec![user_msg], unattended, cancel_token)
+                .await;
         });
 
         Ok((message_id, false))

@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use ti_api::{common, settings};
+use ti_core::ThinkingLevel;
 use ti_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
 
@@ -159,6 +160,11 @@ impl Api {
 
     async fn new_claude_code_session(&self) -> String {
         let space = self.post("spaces", json!({ "name": "Work" })).await;
+        self.new_claude_code_session_in(space["id"].as_str().unwrap())
+            .await
+    }
+
+    async fn new_claude_code_session_in(&self, space_id: &str) -> String {
         let target = serde_json::to_value(common::AgentTarget::ClaudeCode(
             common::ClaudeCodeAgentTarget::new(None),
         ))
@@ -166,7 +172,7 @@ impl Api {
         let session = self
             .post(
                 "sessions",
-                json!({ "spaceId": space["id"], "title": "CC", "target": target }),
+                json!({ "spaceId": space_id, "title": "CC", "target": target }),
             )
             .await;
         session["id"].as_str().unwrap().to_string()
@@ -218,6 +224,22 @@ impl Api {
     }
 }
 
+/// Bodies of the manager's `session_finished` inbox events about `session_id`.
+fn finished_reports(api: &Api, bot_id: &str, session_id: &str) -> Vec<String> {
+    api.handle
+        .state
+        .store
+        .list_bot_inbox_messages(bot_id, false, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.event_type == "session_finished")
+        .filter(|m| {
+            serde_json::from_str::<Value>(&m.metadata_json).unwrap()["session_id"] == session_id
+        })
+        .map(|m| m.body)
+        .collect()
+}
+
 fn pids(bin_dir: &Path) -> Vec<String> {
     std::fs::read_to_string(bin_dir.join("pids.log"))
         .unwrap_or_default()
@@ -253,9 +275,55 @@ async fn background_task_keeps_the_cli_and_its_finish_runs_a_new_turn() {
     let texts = api.wait_idle_with_last(&session_id, "done").await;
     assert_eq!(
         texts,
-        ["start", "STARTED", NOTE, "status?", "got: status?", NOTE, "done"]
+        [
+            "start",
+            "STARTED",
+            NOTE,
+            "status?",
+            "got: status?",
+            NOTE,
+            "done"
+        ]
     );
     assert_eq!(pids(&bin.0).len(), 1, "one CLI process for every turn");
+
+    api.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn wake_up_turn_reports_a_second_session_finished_to_the_manager() {
+    let data = TempDir::new("ti-cc-bg-inbox-data");
+    let bin = TempDir::new("ti-cc-bg-inbox-bin");
+    let api = Api::start(&data.0).await;
+    api.use_fake_claude(&bin.0).await;
+    let space = api.post("spaces", json!({ "name": "Work" })).await;
+    let space_id = space["id"].as_str().unwrap();
+    let bot = api
+        .handle
+        .state
+        .store
+        .ensure_space_bot(space_id, ThinkingLevel::Medium)
+        .expect("manager bot");
+    let session_id = api.new_claude_code_session_in(space_id).await;
+
+    api.say(&session_id, "start").await;
+    api.wait_idle_with_last(&session_id, NOTE).await;
+    let reports = finished_reports(&api, &bot.id, &session_id);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].contains("background task still running"),
+        "{}",
+        reports[0]
+    );
+
+    std::fs::write(bin.0.join("RELEASE"), "").unwrap();
+    api.wait_idle_with_last(&session_id, "done").await;
+    let reports = finished_reports(&api, &bot.id, &session_id);
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert!(
+        reports.iter().any(|b| b.contains("Summary: done")),
+        "{reports:?}"
+    );
 
     api.handle.shutdown().await.expect("shutdown");
 }
