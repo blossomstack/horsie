@@ -126,6 +126,7 @@ mod tests {
             Some(common::ThinkingLevel::High),
             vec!["anthropic/claude-opus-4-6".to_string()],
             vec![],
+            Some(600),
         );
         let ext_json = serde_json::to_value(&ext_cfg).expect("serialize ExternalAgentConfig");
         assert_eq!(ext_json["defaultThinkingLevel"], "High");
@@ -140,10 +141,12 @@ mod tests {
             None,
             vec![],
             vec![],
+            None,
         );
         let ext_none_json =
             serde_json::to_value(&ext_none).expect("serialize ExternalAgentConfig without defaults");
         assert!(ext_none_json.get("defaultThinkingLevel").is_none());
+        assert!(ext_none_json.get("backgroundTaskTimeoutSecs").is_none());
 
         // SendMessageRequest with optional message_id round-trip & skip_if_none
         let send_with_id = sessions::SendMessageRequest::new(

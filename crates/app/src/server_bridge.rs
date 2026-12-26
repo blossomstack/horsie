@@ -434,6 +434,7 @@ pub fn to_api_external_agent_config(v: &ExternalAgentConfig) -> settings::Extern
         v.default_thinking_level.map(to_api_thinking_level),
         v.models.clone(),
         v.extra_args.clone(),
+        v.background_task_timeout_secs,
     )
 }
 

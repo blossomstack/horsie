@@ -774,6 +774,7 @@ pub fn to_api_external_agent_config(v: &ExternalAgentConfig) -> settings::Extern
         v.default_thinking_level.map(to_api_thinking_level),
         v.models.clone(),
         v.extra_args.clone(),
+        v.background_task_timeout_secs,
     )
 }
 
@@ -785,6 +786,7 @@ pub fn from_api_external_agent_config(v: &settings::ExternalAgentConfig) -> Exte
         default_thinking_level: v.default_thinking_level.clone().map(from_api_thinking_level),
         models: v.models.clone(),
         extra_args: v.extra_args.clone(),
+        background_task_timeout_secs: v.background_task_timeout_secs,
     }
 }
 

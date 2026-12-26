@@ -16,18 +16,23 @@ use ti_core::{
     Usage, new_id,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 /// Live resolver for `ExternalAgentsConfig.claude_code` so Settings changes take effect immediately.
 pub type ExternalAgentConfigResolver = Arc<dyn Fn() -> ExternalAgentConfig + Send + Sync>;
+
+/// Called when a kept-alive CLI starts work on its own (e.g. a background task finished), so the
+/// host starts a turn for the session (`run_turn_with_messages` with no messages). Must not block.
+pub type CliWakeupHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// External [`AgentRuntime`] backed by the locally installed `claude` CLI (`stream-json`).
 pub struct ClaudeCodeRuntime {
@@ -39,6 +44,10 @@ pub struct ClaudeCodeRuntime {
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
     events: broadcast::Sender<AgentEvent>,
     active_cancels: Mutex<HashMap<String, CancellationToken>>,
+    /// CLIs kept alive between turns because background tasks are still running.
+    parked: Mutex<HashMap<String, ParkedCli>>,
+    wakeup_handler: RwLock<Option<CliWakeupHandler>>,
+    me: Weak<Self>,
 }
 
 impl ClaudeCodeRuntime {
@@ -48,7 +57,7 @@ impl ClaudeCodeRuntime {
         config_resolver: ExternalAgentConfigResolver,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(2048);
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             store,
             extensions: agent.extensions.clone(),
             question_broker: agent.question_broker.clone(),
@@ -57,6 +66,9 @@ impl ClaudeCodeRuntime {
             pending_messages_drainer: RwLock::new(None),
             events,
             active_cancels: Mutex::new(HashMap::new()),
+            parked: Mutex::new(HashMap::new()),
+            wakeup_handler: RwLock::new(None),
+            me: me.clone(),
         })
     }
 
@@ -66,6 +78,58 @@ impl ClaudeCodeRuntime {
             .write()
             .expect("pending messages drainer lock poisoned");
         *guard = Some(drainer);
+    }
+
+    pub fn set_wakeup_handler(&self, handler: CliWakeupHandler) {
+        *self
+            .wakeup_handler
+            .write()
+            .expect("wakeup handler lock poisoned") = Some(handler);
+    }
+
+    /// Keeps `cli` alive after its turn, watched until it wakes up, exits, or idles past `max_idle`.
+    fn park(&self, session_id: &str, cli: LiveCli, max_idle: Duration) {
+        let stop = CancellationToken::new();
+        // Inserted under the lock so a wake-up can't race ahead of the entry.
+        let mut parked = self.parked.lock().expect("parked mutex poisoned");
+        let task = tokio::spawn(watch_parked_cli(
+            self.me.clone(),
+            session_id.to_string(),
+            cli,
+            stop.clone(),
+            max_idle,
+        ));
+        parked.insert(session_id.to_string(), ParkedCli { stop, task });
+    }
+
+    /// Takes the session's kept-alive CLI, if it's still running.
+    async fn take_parked(&self, session_id: &str) -> Option<LiveCli> {
+        let entry = self
+            .parked
+            .lock()
+            .expect("parked mutex poisoned")
+            .remove(session_id)?;
+        entry.stop.cancel();
+        entry.task.await.ok().flatten()
+    }
+
+    fn forget_parked(&self, session_id: &str) {
+        self.parked
+            .lock()
+            .expect("parked mutex poisoned")
+            .remove(session_id);
+    }
+
+    fn wake(&self, session_id: &str) {
+        let handler = self
+            .wakeup_handler
+            .read()
+            .expect("wakeup handler lock poisoned")
+            .clone();
+        match handler {
+            Some(h) => h(session_id),
+            None => tracing::warn!(session_id, "claude CLI woke up but no wake-up handler is set"),
+        }
     }
 
     fn drain_pending_messages(&self, session_id: &str) -> Vec<Message> {
@@ -102,6 +166,169 @@ impl ClaudeCodeRuntime {
             message: msg,
         })
         .await;
+    }
+
+    /// Starts a `claude` process for `session_id`, with Ti's MCP bridge and session flags.
+    async fn spawn_cli(
+        &self,
+        config: &AgentRunConfig,
+        ext_cfg: &ExternalAgentConfig,
+        session_id: &str,
+        turn_cancel: &CancellationToken,
+    ) -> Result<LiveCli> {
+        // Prepare space/bot-scoped system prompt & Ti Agent workspace/bot tools via ExtensionHost hooks.
+        let prepared = prepare_bridge_context(
+            &self.extensions,
+            &session_id,
+            config.system_prompt.clone(),
+            config.allowed_tools.as_deref(),
+        )
+        .await?;
+
+        let tool_ctx = ToolContext {
+            session_id: session_id.to_string(),
+            working_dir: config.working_dir.clone(),
+            cancel: turn_cancel.clone(),
+            question_broker: self.question_broker.clone(),
+            events: self.events.clone(),
+            subagent_executor: None,
+        };
+
+        let mcp_bridge = if !prepared.bridge_tools.is_empty() {
+            // Claude Code's own permission mode decides every call; ti adds no rules.
+            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, None).await?)
+        } else {
+            None
+        };
+
+        // Resolve binary path, model, existing external_session_id, memory dirs, plugin dirs.
+        let binary = resolve_cli_binary(&ext_cfg.binary_path, "claude")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                if ext_cfg.binary_path.trim().is_empty() {
+                    "claude".to_string()
+                } else {
+                    ext_cfg.binary_path.trim().to_string()
+                }
+            });
+        let model = self.resolve_model(config, ext_cfg);
+        let existing_external_id = self
+            .store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.external_session_id)
+            .filter(|s| !s.trim().is_empty());
+
+        let mut cmd = Command::new(&binary);
+        cmd.current_dir(&config.working_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // Read per spawn so a fresh sign-in applies without a restart.
+        if let Some(token) = crate::claude_code_auth::load_token(self.store.data_dir()) {
+            cmd.env(crate::claude_code_auth::CLAUDE_CODE_OAUTH_TOKEN_ENV, token);
+        }
+
+        // Emits `system/session_state_changed`, the CLI's own "turn is over" signal; a `result`
+        // alone doesn't mean idle while background tasks or queued input remain. Undocumented;
+        // first seen in Claude Code 2.1.325 (older CLIs ignore it, see `IdleTracker`).
+        cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
+
+        cmd.arg("-p")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--input-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--include-partial-messages")
+            // Echoes each stdin message (`isReplay`) once the CLI takes it, so an `idle` that
+            // races a just-written message isn't mistaken for the end of the turn.
+            .arg("--replay-user-messages");
+
+        if let Some(ref m) = model {
+            cmd.arg("--model").arg(m);
+        }
+        let effective_thinking = config.thinking_level.or(ext_cfg.default_thinking_level);
+        for arg in thinking_cli_args(effective_thinking) {
+            cmd.arg(arg);
+        }
+        if let Some(ref ext_id) = existing_external_id {
+            cmd.arg("--resume").arg(ext_id);
+        }
+        if let Some(ref sp) = prepared.system_prompt
+            && !sp.trim().is_empty()
+        {
+            cmd.arg("--append-system-prompt").arg(sp);
+        }
+        for dir in self.collect_additional_dirs(session_id) {
+            cmd.arg("--add-dir").arg(dir);
+        }
+        for plugin_dir in self.collect_plugin_dirs(session_id) {
+            cmd.arg("--plugin-dir").arg(plugin_dir);
+        }
+        if let Some(ref bridge) = mcp_bridge {
+            cmd.arg("--mcp-config").arg(bridge.config_path());
+            if let Some(allowed) = bridge_allowed_tools(bridge.tool_names()) {
+                cmd.arg("--allowedTools").arg(allowed);
+            }
+        }
+
+        let perm_mode = map_permission_mode(config.permission_mode, config.unattended);
+        cmd.arg("--permission-mode").arg(perm_mode);
+
+        for arg in &ext_cfg.extra_args {
+            let trimmed = arg.trim();
+            if !trimmed.is_empty() {
+                cmd.arg(trimmed);
+            }
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            AgentError::Provider(format!(
+                "Failed to spawn Claude Code CLI ('{binary}'): {err}. Check Settings → Models → External Agents."
+            ))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AgentError::Provider("failed to capture claude stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AgentError::Provider("failed to capture claude stdout".into()))?;
+        let stderr = child.stderr.take();
+
+        // Drain stderr concurrently so the child never blocks on stderr pipe buffer.
+        let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf = stderr_lines.clone();
+        let stderr_task = tokio::spawn(async move {
+            if let Some(err_stream) = stderr {
+                let mut reader = BufReader::new(err_stream).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let mut guard = stderr_buf.lock().expect("stderr_buf poisoned");
+                    if guard.len() >= 50 {
+                        guard.remove(0);
+                    }
+                    guard.push(line);
+                }
+            }
+        });
+
+        Ok(LiveCli {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+            buffered: VecDeque::new(),
+            stderr_lines,
+            stderr_task,
+            mcp_bridge,
+            tool_names_by_id: HashMap::new(),
+            external_id: existing_external_id,
+            idle: IdleTracker::default(),
+        })
     }
 
     fn resolve_model(&self, config: &AgentRunConfig, ext_cfg: &ExternalAgentConfig) -> Option<String> {
@@ -311,6 +538,24 @@ impl AgentRuntime for ClaudeCodeRuntime {
         }
         self.question_broker.cancel_session(session_id);
         self.approval_broker.cancel_session(session_id);
+        if let Some(cli) = self.take_parked(session_id).await {
+            cli.kill().await;
+        }
+    }
+
+    async fn shutdown(&self) {
+        let sessions: Vec<String> = self
+            .parked
+            .lock()
+            .expect("parked mutex poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        for session_id in sessions {
+            if let Some(cli) = self.take_parked(&session_id).await {
+                cli.kill().await;
+            }
+        }
     }
 
     async fn run_turn_with_messages(
@@ -332,6 +577,13 @@ impl AgentRuntime for ClaudeCodeRuntime {
             })
             .await;
             return Err(AgentError::Provider(msg));
+        }
+
+        // A CLI kept alive with background tasks takes the next turn: a user message goes to
+        // its stdin, and a wake-up turn (no message) reads what it does on its own.
+        let parked = self.take_parked(&session_id).await;
+        if parked.is_none() && user_messages.is_empty() {
+            return Ok(StopReason::EndTurn);
         }
 
         let turn_cancel = cancel.child_token();
@@ -358,163 +610,34 @@ impl AgentRuntime for ClaudeCodeRuntime {
                 .await;
         }
 
-        // Prepare space/bot-scoped system prompt & Ti Agent workspace/bot tools via ExtensionHost hooks.
-        let prepared = prepare_bridge_context(
-            &self.extensions,
-            &session_id,
-            config.system_prompt.clone(),
-            config.allowed_tools.as_deref(),
-        )
-        .await?;
-
-        let tool_ctx = ToolContext {
-            session_id: session_id.clone(),
-            working_dir: config.working_dir.clone(),
-            cancel: turn_cancel.clone(),
-            question_broker: self.question_broker.clone(),
-            events: self.events.clone(),
-            subagent_executor: None,
-        };
-
-        let mcp_bridge = if !prepared.bridge_tools.is_empty() {
-            // Claude Code's own permission mode decides every call; ti adds no rules.
-            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, None).await?)
-        } else {
-            None
-        };
-
-        // Resolve binary path, model, existing external_session_id, memory dirs, plugin dirs.
-        let binary = resolve_cli_binary(&ext_cfg.binary_path, "claude")
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| {
-                if ext_cfg.binary_path.trim().is_empty() {
-                    "claude".to_string()
-                } else {
-                    ext_cfg.binary_path.trim().to_string()
+        let mut cli = match parked {
+            Some(cli) => cli,
+            None => match self
+                .spawn_cli(config, &ext_cfg, &session_id, &turn_cancel)
+                .await
+            {
+                Ok(cli) => cli,
+                Err(err) => {
+                    self.emit(AgentEvent::Error {
+                        session_id: session_id.clone(),
+                        message: err.to_string(),
+                    })
+                    .await;
+                    self.emit(AgentEvent::TurnEnd {
+                        session_id: session_id.clone(),
+                        stop_reason: StopReason::Error,
+                    })
+                    .await;
+                    return Err(err);
                 }
-            });
-        let model = self.resolve_model(config, &ext_cfg);
-        let existing_external_id = self
-            .store
-            .get_session(&session_id)
-            .ok()
-            .flatten()
-            .and_then(|s| s.external_session_id)
-            .filter(|s| !s.trim().is_empty());
+            },
+        };
 
-        let mut cmd = Command::new(&binary);
-        cmd.current_dir(&config.working_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        // Read per spawn so a fresh sign-in applies without a restart.
-        if let Some(token) = crate::claude_code_auth::load_token(self.store.data_dir()) {
-            cmd.env(crate::claude_code_auth::CLAUDE_CODE_OAUTH_TOKEN_ENV, token);
-        }
-
-        // Emits `system/session_state_changed`, the CLI's own "turn is over" signal; a `result`
-        // alone doesn't mean idle while background tasks or queued input remain.
-        cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
-
-        cmd.arg("-p")
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--input-format")
-            .arg("stream-json")
-            .arg("--verbose")
-            .arg("--include-partial-messages");
-
-        if let Some(ref m) = model {
-            cmd.arg("--model").arg(m);
-        }
-        let effective_thinking = config.thinking_level.or(ext_cfg.default_thinking_level);
-        for arg in thinking_cli_args(effective_thinking) {
-            cmd.arg(arg);
-        }
-        if let Some(ref ext_id) = existing_external_id {
-            cmd.arg("--resume").arg(ext_id);
-        }
-        if let Some(ref sp) = prepared.system_prompt
-            && !sp.trim().is_empty()
+        if !user_messages.is_empty()
+            && let Err(err) = cli.send_user_messages(&user_messages).await
         {
-            cmd.arg("--append-system-prompt").arg(sp);
-        }
-        for dir in self.collect_additional_dirs(&session_id) {
-            cmd.arg("--add-dir").arg(dir);
-        }
-        for plugin_dir in self.collect_plugin_dirs(&session_id) {
-            cmd.arg("--plugin-dir").arg(plugin_dir);
-        }
-        if let Some(ref bridge) = mcp_bridge {
-            cmd.arg("--mcp-config").arg(bridge.config_path());
-            if let Some(allowed) = bridge_allowed_tools(bridge.tool_names()) {
-                cmd.arg("--allowedTools").arg(allowed);
-            }
-        }
-
-        let perm_mode = map_permission_mode(config.permission_mode, config.unattended);
-        cmd.arg("--permission-mode").arg(perm_mode);
-
-        for arg in &ext_cfg.extra_args {
-            let trimmed = arg.trim();
-            if !trimmed.is_empty() {
-                cmd.arg(trimmed);
-            }
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                let msg = format!(
-                    "Failed to spawn Claude Code CLI ('{binary}'): {err}. Check Settings → Models → External Agents."
-                );
-                self.emit(AgentEvent::Error {
-                    session_id: session_id.clone(),
-                    message: msg.clone(),
-                })
-                .await;
-                self.emit(AgentEvent::TurnEnd {
-                    session_id: session_id.clone(),
-                    stop_reason: StopReason::Error,
-                })
-                .await;
-                return Err(AgentError::Provider(msg));
-            }
-        };
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AgentError::Provider("failed to capture claude stdin".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AgentError::Provider("failed to capture claude stdout".into()))?;
-        let stderr = child.stderr.take();
-
-        // Drain stderr concurrently so the child never blocks on stderr pipe buffer.
-        let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let stderr_buf = stderr_lines.clone();
-        let mut stderr_task = tokio::spawn(async move {
-            if let Some(err_stream) = stderr {
-                let mut reader = BufReader::new(err_stream).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let mut guard = stderr_buf.lock().expect("stderr_buf poisoned");
-                    if guard.len() >= 50 {
-                        guard.remove(0);
-                    }
-                    guard.push(line);
-                }
-            }
-        });
-
-        // Send initial user turn over stream-json stdin.
-        let initial_payload = encode_user_messages_stream_json(&user_messages);
-        if let Err(err) = write_ndjson_line(&mut stdin, &initial_payload).await {
             let msg = format!("Failed to write prompt to Claude Code stdin: {err}");
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            cli.kill().await;
             self.emit(AgentEvent::Error {
                 session_id: session_id.clone(),
                 message: msg.clone(),
@@ -528,42 +651,33 @@ impl AgentRuntime for ClaudeCodeRuntime {
             return Err(AgentError::Provider(msg));
         }
 
-        let mut stdout_lines = BufReader::new(stdout).lines();
         let mut pending_assistant: Option<PendingAssistantMessage> = None;
-        let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
-        let mut persisted_external_id: Option<String> = existing_external_id;
         let mut saw_stream_deltas_for_msg = false;
         let mut emitted_any_assistant_msg = false;
         let mut got_result = false;
         let mut final_stop_reason = StopReason::EndTurn;
+        // Any error `result` makes the whole turn an error, even if a later one succeeds.
+        let mut turn_had_error = false;
         let mut interrupted = false;
-        // CLIs that emit `session_state_changed` end the turn on `idle` with no background
-        // tasks left; older ones end it at the first `result`.
-        let mut idle_tracker = IdleTracker::default();
-        let mut steer_poll = tokio::time::interval(STEER_POLL_INTERVAL);
-        steer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut park = false;
+        let LiveCli {
+            stdin,
+            stdout: stdout_lines,
+            buffered,
+            tool_names_by_id,
+            external_id: persisted_external_id,
+            idle: idle_tracker,
+            ..
+        } = &mut cli;
 
         loop {
-            let next_line = tokio::select! {
+            let next_line = if let Some(line) = buffered.pop_front() {
+                line
+            } else {
+                tokio::select! {
                 _ = turn_cancel.cancelled() => {
                     interrupted = true;
                     break;
-                }
-                // Idle but waiting on background tasks: hand new user messages to the CLI.
-                // Only written while idle, so the CLI's next state event is `running`.
-                _ = steer_poll.tick(), if idle_tracker.idle => {
-                    let steered = self.drain_pending_messages(&session_id);
-                    if !steered.is_empty() {
-                        for m in &steered {
-                            self.append_and_persist_message(&session_id, history, m.clone())
-                                .await;
-                        }
-                        let payload = encode_user_messages_stream_json(&steered);
-                        if write_ndjson_line(&mut stdin, &payload).await.is_ok() {
-                            idle_tracker.idle = false;
-                        }
-                    }
-                    continue;
                 }
                 res = stdout_lines.next_line() => {
                     match res {
@@ -574,6 +688,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
                             break;
                         }
                     }
+                }
                 }
             };
 
@@ -596,7 +711,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
                 .filter(|s| !s.trim().is_empty())
                 && persisted_external_id.as_deref() != Some(ext_sid)
             {
-                persisted_external_id = Some(ext_sid.to_string());
+                *persisted_external_id = Some(ext_sid.to_string());
                 let _ = self
                     .store
                     .set_session_external_id(&session_id, Some(ext_sid));
@@ -607,19 +722,23 @@ impl AgentRuntime for ClaudeCodeRuntime {
                 "system" => {
                     // `init` session_id already persisted above.
                     if idle_tracker.observe(&event) {
+                        // Messages queued in Ti go to the CLI before the turn can end.
                         let steered = self.drain_pending_messages(&session_id);
-                        if steered.is_empty() {
-                            break;
+                        if !steered.is_empty() {
+                            for m in &steered {
+                                self.append_and_persist_message(&session_id, history, m.clone())
+                                    .await;
+                            }
+                            if write_user_messages(stdin, idle_tracker, &steered)
+                                .await
+                                .is_ok()
+                            {
+                                continue;
+                            }
                         }
-                        for m in &steered {
-                            self.append_and_persist_message(&session_id, history, m.clone())
-                                .await;
-                        }
-                        let payload = encode_user_messages_stream_json(&steered);
-                        if write_ndjson_line(&mut stdin, &payload).await.is_err() {
-                            break;
-                        }
-                        idle_tracker.idle = false;
+                        // Background tasks left: keep the CLI alive and end this Ti turn.
+                        park = idle_tracker.background_tasks > 0;
+                        break;
                     }
                 }
                 "stream_event" => {
@@ -777,6 +896,11 @@ impl AgentRuntime for ClaudeCodeRuntime {
                     saw_stream_deltas_for_msg = false;
                 }
                 "user" => {
+                    // Echo of a message Ti wrote (`--replay-user-messages`): already persisted.
+                    if event.get("isReplay").and_then(Value::as_bool) == Some(true) {
+                        idle_tracker.note_replay();
+                        continue;
+                    }
                     // Flush any pending assistant message before tool results.
                     if let Some(prev) = pending_assistant.take()
                         && !prev.is_empty()
@@ -836,8 +960,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
                             self.append_and_persist_message(&session_id, history, m.clone())
                                 .await;
                         }
-                        let payload = encode_user_messages_stream_json(&steered);
-                        let _ = write_ndjson_line(&mut stdin, &payload).await;
+                        let _ = write_user_messages(stdin, idle_tracker, &steered).await;
                     }
                 }
                 "control_request" => {
@@ -908,7 +1031,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
                             }
                         };
 
-                        if let Err(err) = write_ndjson_line(&mut stdin, &control_resp).await {
+                        if let Err(err) = write_ndjson_line(stdin, &control_resp).await {
                             tracing::warn!(
                                 session_id = %session_id,
                                 error = %err,
@@ -973,11 +1096,14 @@ impl AgentRuntime for ClaudeCodeRuntime {
                             message: err_msg,
                         })
                         .await;
-                        final_stop_reason = StopReason::Error;
+                        turn_had_error = true;
                     } else {
                         final_stop_reason = map_stop_reason(
                             event.get("stop_reason").and_then(Value::as_str),
                         );
+                    }
+                    if turn_had_error {
+                        final_stop_reason = StopReason::Error;
                     }
 
                     got_result = true;
@@ -995,8 +1121,10 @@ impl AgentRuntime for ClaudeCodeRuntime {
                             self.append_and_persist_message(&session_id, history, m.clone())
                                 .await;
                         }
-                        let payload = encode_user_messages_stream_json(&steered);
-                        if write_ndjson_line(&mut stdin, &payload).await.is_ok() {
+                        if write_user_messages(stdin, idle_tracker, &steered)
+                            .await
+                            .is_ok()
+                        {
                             continue;
                         }
                     }
@@ -1016,14 +1144,8 @@ impl AgentRuntime for ClaudeCodeRuntime {
                 .await;
         }
 
-        // Close stdin so Claude Code exits cleanly.
-        drop(stdin);
-
         if interrupted || turn_cancel.is_cancelled() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            drop(mcp_bridge);
-            stderr_task.abort();
+            cli.kill().await;
             for hook in self.extensions.hooks() {
                 let _ = hook.on_interrupted(&session_id).await;
             }
@@ -1038,6 +1160,40 @@ impl AgentRuntime for ClaudeCodeRuntime {
             .await;
             return Ok(StopReason::Interrupted);
         }
+
+        if park {
+            let tasks = cli.idle.background_tasks;
+            let note = format!(
+                "_{tasks} background task{} still running. This session continues when {} done._",
+                if tasks == 1 { "" } else { "s" },
+                if tasks == 1 { "it is" } else { "they are" },
+            );
+            self.emit(AgentEvent::TextDelta {
+                session_id: session_id.clone(),
+                delta: note.clone(),
+            })
+            .await;
+            self.append_and_persist_message(&session_id, history, Message::assistant(vec![ContentBlock::Text { text: note }]))
+                .await;
+            self.park(&session_id, cli, ext_cfg.background_task_timeout());
+            self.emit(AgentEvent::TurnEnd {
+                session_id,
+                stop_reason: final_stop_reason.clone(),
+            })
+            .await;
+            return Ok(final_stop_reason);
+        }
+
+        // Close stdin so Claude Code exits cleanly.
+        let LiveCli {
+            mut child,
+            stdin,
+            stderr_lines,
+            mut stderr_task,
+            mcp_bridge,
+            ..
+        } = cli;
+        drop(stdin);
 
         // Wait briefly for graceful exit, then kill/reap if it lingers.
         let exit_status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -1099,23 +1255,24 @@ impl AgentRuntime for ClaudeCodeRuntime {
     }
 }
 
-/// How often Ti's pending queue is checked while the CLI idles on background tasks.
-const STEER_POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Tracks when the CLI is truly idle, from its `system` events. `session_state_changed: idle`
-/// fires after queued input is drained and background agents finish, but not while background
-/// Bash runs, so `background_tasks_changed` is tracked too. When a task finishes, the CLI goes
-/// `running` again to handle its notification.
+/// Tracks when the CLI is idle, from its `system` events. Needs `session_state_changed`, which
+/// Claude Code emits with `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` (seen from 2.1.325); without
+/// it the turn ends at the first `result`, as before. `idle` fires after queued input is drained
+/// and background agents finish, but not while background Bash runs, so `background_tasks_changed`
+/// is tracked too. When a task finishes, the CLI goes `running` again for its notification.
 #[derive(Debug, Default)]
 struct IdleTracker {
     has_state_events: bool,
     seen_running: bool,
     idle: bool,
     background_tasks: usize,
+    /// Messages written to stdin that the CLI hasn't echoed back (`isReplay`) yet.
+    unechoed: usize,
 }
 
 impl IdleTracker {
-    /// Applies a `system` event; returns true when the turn is over (idle, no background tasks).
+    /// Applies a `system` event; true when the CLI is idle with no input outstanding. The caller
+    /// checks `background_tasks` to tell a finished turn from one waiting on background work.
     fn observe(&mut self, event: &Value) -> bool {
         match event.get("subtype").and_then(Value::as_str) {
             Some("session_state_changed") => {
@@ -1140,7 +1297,129 @@ impl IdleTracker {
             }
             _ => return false,
         }
-        self.idle && self.seen_running && self.background_tasks == 0
+        self.idle && self.seen_running && self.unechoed == 0
+    }
+
+    fn note_written(&mut self) {
+        self.unechoed += 1;
+    }
+
+    fn note_replay(&mut self) {
+        self.unechoed = self.unechoed.saturating_sub(1);
+    }
+}
+
+/// A running `claude` process and its stream state; it can outlive one Ti turn.
+struct LiveCli {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    /// Lines read while parked, handled before reading stdout again.
+    buffered: VecDeque<String>,
+    stderr_lines: Arc<Mutex<Vec<String>>>,
+    stderr_task: JoinHandle<()>,
+    mcp_bridge: Option<LocalMcpBridge>,
+    tool_names_by_id: HashMap<String, String>,
+    external_id: Option<String>,
+    idle: IdleTracker,
+}
+
+impl LiveCli {
+    async fn send_user_messages(&mut self, messages: &[Message]) -> std::io::Result<()> {
+        write_user_messages(&mut self.stdin, &mut self.idle, messages).await
+    }
+
+    async fn kill(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        self.stderr_task.abort();
+        if let Some(bridge) = self.mcp_bridge.take() {
+            bridge.shutdown().await;
+        }
+    }
+}
+
+struct ParkedCli {
+    stop: CancellationToken,
+    task: JoinHandle<Option<LiveCli>>,
+}
+
+async fn write_user_messages(
+    stdin: &mut ChildStdin,
+    idle: &mut IdleTracker,
+    messages: &[Message],
+) -> std::io::Result<()> {
+    write_ndjson_line(stdin, &encode_user_messages_stream_json(messages)).await?;
+    idle.note_written();
+    Ok(())
+}
+
+/// Watches a parked CLI. Returns it when taken (`stop`) or when it starts a turn on its own
+/// (after asking the host for a wake-up turn); kills it on exit or after `max_idle`.
+async fn watch_parked_cli(
+    runtime: Weak<ClaudeCodeRuntime>,
+    session_id: String,
+    mut cli: LiveCli,
+    stop: CancellationToken,
+    max_idle: Duration,
+) -> Option<LiveCli> {
+    let deadline = tokio::time::sleep(max_idle);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return Some(cli),
+            _ = &mut deadline => {
+                let tasks = cli.idle.background_tasks;
+                cli.kill().await;
+                if let Some(rt) = runtime.upgrade() {
+                    rt.forget_parked(&session_id);
+                    rt.emit(AgentEvent::Error {
+                        session_id: session_id.clone(),
+                        message: format!(
+                            "Stopped Claude Code after {} idle with {tasks} background task{} still running.",
+                            format_duration(max_idle),
+                            if tasks == 1 { "" } else { "s" },
+                        ),
+                    })
+                    .await;
+                }
+                return None;
+            }
+            res = cli.stdout.next_line() => match res {
+                Ok(Some(line)) => {
+                    let woke = serde_json::from_str::<Value>(line.trim()).is_ok_and(|ev| {
+                        ev.get("subtype").and_then(Value::as_str) == Some("session_state_changed")
+                            && ev.get("state").and_then(Value::as_str) != Some("idle")
+                    });
+                    cli.buffered.push_back(line);
+                    if woke {
+                        if let Some(rt) = runtime.upgrade() {
+                            rt.wake(&session_id);
+                        }
+                        return Some(cli);
+                    }
+                }
+                _ => {
+                    tracing::info!(session_id = %session_id, "parked claude CLI exited");
+                    cli.kill().await;
+                    if let Some(rt) = runtime.upgrade() {
+                        rt.forget_parked(&session_id);
+                    }
+                    return None;
+                }
+            },
+        }
+    }
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 && secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -1571,6 +1850,7 @@ mod tests {
     use crate::session_store::SessionStoreExtension;
     use ti_core::{ClassifierConfig, ProviderRegistry, ToolRegistry};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     #[test]
     fn only_ask_user_is_pre_allowed() {
@@ -1606,6 +1886,14 @@ mod tests {
         dir: &PathBuf,
         binary_path: PathBuf,
     ) -> (Arc<SessionStore>, Arc<ClaudeCodeRuntime>, String) {
+        build_runtime_with_timeout(dir, binary_path, None)
+    }
+
+    fn build_runtime_with_timeout(
+        dir: &PathBuf,
+        binary_path: PathBuf,
+        background_task_timeout_secs: Option<u64>,
+    ) -> (Arc<SessionStore>, Arc<ClaudeCodeRuntime>, String) {
         let store = SessionStore::open(dir).expect("open store");
         let extensions = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
         extensions
@@ -1629,6 +1917,7 @@ mod tests {
             default_thinking_level: None,
             models: vec!["sonnet".to_string()],
             extra_args: Vec::new(),
+            background_task_timeout_secs,
         });
 
         let runtime = ClaudeCodeRuntime::new(
@@ -1762,99 +2051,407 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ext-42",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn claude_code_runtime_waits_for_idle_past_background_tasks() {
-        let dir = make_temp_dir("ti-cc-bg");
-        let exit_marker = dir.join("exited.log");
-        // Mirrors real CLI output: `idle` fires while background Bash still runs, then the
-        // task notification starts another turn. A user message is steered in while idle.
-        let script = format!(
-            r#"#!/usr/bin/env python3
-import json, sys, time
+    /// Helpers for fake CLIs that speak the session-state protocol (see `IdleTracker`).
+    const FAKE_CLI_PRELUDE: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
 
 def emit(obj):
     print(json.dumps(obj), flush=True)
 
 def state(s):
-    emit({{"type":"system","subtype":"session_state_changed","state":s}})
+    emit({"type": "system", "subtype": "session_state_changed", "state": s})
 
-def say(mid, text, idx):
-    emit({{"type":"assistant","message":{{"id":mid,"content":[{{"type":"text","text":text}}]}}}})
-    emit({{"type":"result","subtype":"success","session_id":"cc-bg-1","stop_reason":"end_turn","is_error":False,"result":text,"result_index":idx}})
+def tasks(n):
+    emit({"type": "system", "subtype": "background_tasks_changed",
+          "tasks": [{"task_id": "t%d" % i, "task_type": "local_bash"} for i in range(n)]})
 
-_ = sys.stdin.readline()
-state("running")
-emit({{"type":"system","subtype":"init","session_id":"cc-bg-1"}})
-emit({{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"t1","task_type":"local_bash"}}]}})
-say("msg_1", "STARTED", 0)
-state("idle")
-steer = json.loads(sys.stdin.readline())
-state("running")
-say("msg_2", "got: " + steer["message"]["content"], 1)
-state("idle")
-time.sleep(0.5)
-emit({{"type":"system","subtype":"task_notification","task_id":"t1","status":"completed"}})
-emit({{"type":"system","subtype":"background_tasks_changed","tasks":[]}})
-state("running")
-say("msg_3", "done", 2)
-state("idle")
-for _ in sys.stdin:
-    pass
-with open({exit_marker:?}, "w") as f:
-    f.write("clean")
-"#
-        );
-        let mock_bin = write_executable_script(&dir, "mock-claude-bg.py", &script);
-        let (store, runtime, session_id) = build_runtime(&dir, mock_bin);
-        let queued = Arc::new(Mutex::new(vec![Message::user_text("continue?")]));
-        let queued_drain = queued.clone();
-        runtime.set_pending_messages_drainer(Arc::new(move |_| {
-            std::mem::take(&mut *queued_drain.lock().unwrap())
-        }));
+def say(text):
+    emit({"type": "assistant", "message": {"id": "m%d" % time.time_ns(),
+          "content": [{"type": "text", "text": text}]}})
+    emit({"type": "result", "subtype": "success", "session_id": "cc-fake", "stop_reason": "end_turn",
+          "is_error": False, "result": text})
 
-        let mut rx = runtime.event_sender().subscribe();
-        let cfg = make_run_config(&session_id, &dir);
-        let mut history = Vec::new();
-        let stop = runtime
-            .run_turn_with_messages(
-                &cfg,
-                &mut history,
-                vec![Message::user_text("Start a background task")],
-                CancellationToken::new(),
-            )
-            .await
-            .expect("turn succeeds");
-        assert_eq!(stop, StopReason::EndTurn);
+def fail(text):
+    emit({"type": "result", "subtype": "error_during_execution", "session_id": "cc-fake",
+          "is_error": True, "result": text})
 
-        let mut turn_ends = 0;
-        while let Ok(ev) = rx.try_recv() {
-            if matches!(ev, AgentEvent::TurnEnd { .. }) {
-                turn_ends += 1;
-            }
-        }
-        assert_eq!(turn_ends, 1);
+def read_user():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    msg = json.loads(line)["message"]
+    emit({"type": "user", "isReplay": True, "message": msg})
+    return msg["content"]
 
-        let texts: Vec<String> = store
-            .load_messages(&session_id)
+def log(name, text):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "a") as f:
+        f.write(text + "\n")
+
+log("pids.log", str(os.getpid()))
+"#;
+
+    fn write_fake_cli(dir: &PathBuf, name: &str, body: &str) -> PathBuf {
+        write_executable_script(dir, name, &format!("{FAKE_CLI_PRELUDE}{body}"))
+    }
+
+    fn read_log(dir: &Path, name: &str) -> String {
+        std::fs::read_to_string(dir.join(name)).unwrap_or_default()
+    }
+
+    fn message_texts(store: &SessionStore, session_id: &str) -> Vec<String> {
+        store
+            .load_messages(session_id)
             .expect("load messages")
             .iter()
             .map(|m| m.plain_text())
-            .collect();
+            .collect()
+    }
+
+    fn count_events(
+        rx: &mut broadcast::Receiver<AgentEvent>,
+        pred: impl Fn(&AgentEvent) -> bool,
+    ) -> usize {
+        let mut n = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if pred(&ev) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn is_turn_end(ev: &AgentEvent) -> bool {
+        matches!(ev, AgentEvent::TurnEnd { .. })
+    }
+
+    fn process_alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Wake-ups go to a channel; the test runs the wake-up turn itself, as the server would.
+    fn wakeup_channel(runtime: &ClaudeCodeRuntime) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        runtime.set_wakeup_handler(Arc::new(move |sid| {
+            let _ = tx.send(sid.to_string());
+        }));
+        rx
+    }
+
+    async fn run_turn(
+        runtime: &ClaudeCodeRuntime,
+        cfg: &AgentRunConfig,
+        messages: Vec<Message>,
+    ) -> StopReason {
+        let mut history = Vec::new();
+        runtime
+            .run_turn_with_messages(cfg, &mut history, messages, CancellationToken::new())
+            .await
+            .expect("turn succeeds")
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_keeps_cli_with_background_task_and_resumes_on_wakeup() {
+        let dir = make_temp_dir("ti-cc-bg");
+        // Real CLI order: `idle` fires while background Bash runs; when the task finishes the
+        // CLI goes `running` on its own for the notification.
+        let script = r#"
+read_user()
+state("running")
+emit({"type": "system", "subtype": "init", "session_id": "cc-fake"})
+tasks(1)
+say("STARTED")
+state("idle")
+time.sleep(0.5)
+emit({"type": "system", "subtype": "task_notification", "task_id": "t0", "status": "completed"})
+tasks(0)
+state("running")
+say("done")
+state("idle")
+for _ in sys.stdin:
+    pass
+log("exit.log", "clean")
+"#;
+        let bin = write_fake_cli(&dir, "fake-claude-bg.py", script);
+        let (store, runtime, session_id) = build_runtime(&dir, bin);
+        let mut wakeups = wakeup_channel(&runtime);
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+
+        let stop = run_turn(&runtime, &cfg, vec![Message::user_text("Start a task")]).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(count_events(&mut rx, is_turn_end), 1);
         assert_eq!(
-            texts,
+            message_texts(&store, &session_id),
             [
-                "Start a background task",
+                "Start a task",
                 "STARTED",
-                "continue?",
-                "got: continue?",
-                "done"
+                "_1 background task still running. This session continues when it is done._"
             ]
         );
+        let pid = read_log(&dir, "pids.log");
+        assert!(process_alive(&pid), "CLI is kept alive while its task runs");
+
+        let woken = tokio::time::timeout(Duration::from_secs(5), wakeups.recv())
+            .await
+            .expect("wake-up arrives")
+            .expect("wake-up sent");
+        assert_eq!(woken, session_id);
+        let stop = run_turn(&runtime, &cfg, Vec::new()).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(count_events(&mut rx, is_turn_end), 1);
+        assert_eq!(message_texts(&store, &session_id).last().unwrap(), "done");
+        assert_eq!(read_log(&dir, "exit.log"), "clean\n", "CLI exits on stdin EOF");
+        assert_eq!(read_log(&dir, "pids.log").lines().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_stops_cli_idle_past_background_task_timeout() {
+        let dir = make_temp_dir("ti-cc-bg-cap");
+        let script = r#"
+read_user()
+state("running")
+tasks(1)
+say("serving")
+state("idle")
+time.sleep(60)
+"#;
+        let bin = write_fake_cli(&dir, "fake-claude-forever.py", script);
+        let (_store, runtime, session_id) = build_runtime_with_timeout(&dir, bin, Some(1));
+        let _wakeups = wakeup_channel(&runtime);
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+
+        let started = std::time::Instant::now();
+        let stop = run_turn(&runtime, &cfg, vec![Message::user_text("Start a server")]).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(started.elapsed() < Duration::from_secs(5), "turn ends at idle");
+
+        let notice = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(AgentEvent::Error { message, .. }) = rx.recv().await {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("timeout notice");
         assert_eq!(
-            std::fs::read_to_string(&exit_marker).ok().as_deref(),
-            Some("clean"),
-            "CLI should exit on stdin EOF, not be killed"
+            notice,
+            "Stopped Claude Code after 1s idle with 1 background task still running."
         );
+        assert!(!process_alive(&read_log(&dir, "pids.log")));
+        assert!(runtime.take_parked(&session_id).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_sends_user_message_to_kept_alive_cli_and_interrupt_kills_it() {
+        let dir = make_temp_dir("ti-cc-bg-reuse");
+        let script = r#"
+read_user()
+state("running")
+tasks(1)
+say("STARTED")
+state("idle")
+while True:
+    text = read_user()
+    state("running")
+    say("got: " + text)
+    state("idle")
+"#;
+        let bin = write_fake_cli(&dir, "fake-claude-reuse.py", script);
+        let (store, runtime, session_id) = build_runtime(&dir, bin);
+        let _wakeups = wakeup_channel(&runtime);
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+
+        run_turn(&runtime, &cfg, vec![Message::user_text("Start a task")]).await;
+        let stop = run_turn(&runtime, &cfg, vec![Message::user_text("status?")]).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(count_events(&mut rx, is_turn_end), 2);
+        let texts = message_texts(&store, &session_id);
+        assert_eq!(&texts[3..5], ["status?", "got: status?"]);
+        let pids = read_log(&dir, "pids.log");
+        assert_eq!(pids.lines().count(), 1, "same CLI process for both turns");
+
+        // Stop / archive / delete reach the runtime through `cancel_session_resources`.
+        runtime.cancel_session_resources(&session_id).await;
+        assert!(!process_alive(&pids));
+        assert!(runtime.take_parked(&session_id).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_shutdown_kills_kept_alive_cli() {
+        let dir = make_temp_dir("ti-cc-bg-shutdown");
+        let script = r#"
+read_user()
+state("running")
+tasks(2)
+say("STARTED")
+state("idle")
+time.sleep(60)
+"#;
+        let bin = write_fake_cli(&dir, "fake-claude-shutdown.py", script);
+        let (store, runtime, session_id) = build_runtime(&dir, bin);
+        let cfg = make_run_config(&session_id, &dir);
+
+        run_turn(&runtime, &cfg, vec![Message::user_text("Start tasks")]).await;
+        assert_eq!(
+            message_texts(&store, &session_id).last().unwrap(),
+            "_2 background tasks still running. This session continues when they are done._"
+        );
+        let pid = read_log(&dir, "pids.log");
+        assert!(process_alive(&pid));
+        runtime.shutdown().await;
+        assert!(!process_alive(&pid));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_steers_queued_message_at_final_idle() {
+        let dir = make_temp_dir("ti-cc-steer-idle");
+        let script = r#"
+read_user()
+state("running")
+say("first")
+state("idle")
+text = read_user()
+state("running")
+say("got: " + text)
+state("idle")
+for _ in sys.stdin:
+    pass
+log("exit.log", "clean")
+"#;
+        let bin = write_fake_cli(&dir, "fake-claude-steer.py", script);
+        let (store, runtime, session_id) = build_runtime(&dir, bin);
+        let queued = Arc::new(Mutex::new(vec![Message::user_text("continue?")]));
+        let drain = queued.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |_| {
+            std::mem::take(&mut *drain.lock().unwrap())
+        }));
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+
+        let stop = run_turn(&runtime, &cfg, vec![Message::user_text("hi")]).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(count_events(&mut rx, is_turn_end), 1);
+        assert_eq!(
+            message_texts(&store, &session_id),
+            ["hi", "first", "continue?", "got: continue?"]
+        );
+        assert_eq!(read_log(&dir, "exit.log"), "clean\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_waits_for_message_written_before_a_racing_idle() {
+        let dir = make_temp_dir("ti-cc-steer-race");
+        // Ti steers mid-turn at the tool result, but the CLI finishes and goes idle before it
+        // reads that line; the idle must not end the turn until the message is echoed.
+        let script = r#"
+read_user()
+state("running")
+emit({"type": "assistant", "message": {"id": "m1", "content": [
+    {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "true"}}]}})
+emit({"type": "user", "message": {"role": "user", "content": [
+    {"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}})
+time.sleep(0.3)
+say("first")
+state("idle")
+text = read_user()
+state("running")
+say("got: " + text)
+state("idle")
+for _ in sys.stdin:
+    pass
+"#;
+        let bin = write_fake_cli(&dir, "fake-claude-race.py", script);
+        let (store, runtime, session_id) = build_runtime(&dir, bin);
+        let queued = Arc::new(Mutex::new(vec![Message::user_text("also this")]));
+        let drain = queued.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |_| {
+            std::mem::take(&mut *drain.lock().unwrap())
+        }));
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+
+        let stop = run_turn(&runtime, &cfg, vec![Message::user_text("hi")]).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(count_events(&mut rx, is_turn_end), 1);
+        assert_eq!(
+            message_texts(&store, &session_id).last().unwrap(),
+            "got: also this"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_turn_with_any_error_result_is_an_error() {
+        let dir = make_temp_dir("ti-cc-err-then-ok");
+        let script = r#"
+read_user()
+state("running")
+fail("API error")
+say("recovered")
+state("idle")
+for _ in sys.stdin:
+    pass
+"#;
+        let bin = write_fake_cli(&dir, "fake-claude-err.py", script);
+        let (store, runtime, session_id) = build_runtime(&dir, bin);
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+
+        let stop = run_turn(&runtime, &cfg, vec![Message::user_text("hi")]).await;
+        assert_eq!(stop, StopReason::Error);
+        assert_eq!(count_events(&mut rx, is_turn_end), 1);
+        assert_eq!(message_texts(&store, &session_id).last().unwrap(), "recovered");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_without_state_events_ends_turn_at_first_result() {
+        let dir = make_temp_dir("ti-cc-legacy");
+        // A CLI older than 2.1.325 ignores the env var and sends no `session_state_changed`.
+        let script = r#"
+log("env.log", os.environ.get("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "") + " " + " ".join(sys.argv[1:]))
+read_user()
+tasks(1)
+say("legacy")
+for _ in sys.stdin:
+    pass
+log("exit.log", "clean")
+"#;
+        let bin = write_fake_cli(&dir, "fake-claude-legacy.py", script);
+        let (store, runtime, session_id) = build_runtime(&dir, bin);
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+
+        let started = std::time::Instant::now();
+        let stop = run_turn(&runtime, &cfg, vec![Message::user_text("hi")]).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(started.elapsed() < Duration::from_secs(4), "no wait for a later idle");
+        assert_eq!(count_events(&mut rx, is_turn_end), 1);
+        assert_eq!(message_texts(&store, &session_id), ["hi", "legacy"]);
+        assert_eq!(read_log(&dir, "exit.log"), "clean\n");
+        let env = read_log(&dir, "env.log");
+        assert!(env.starts_with("1 "), "env var set: {env}");
+        assert!(env.contains("--replay-user-messages"), "{env}");
+        assert!(runtime.take_parked(&session_id).await.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
