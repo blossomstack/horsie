@@ -535,18 +535,18 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
     assert_eq!(forked.title, "Coding Chat (Fork)");
     assert_eq!(forked.message_count, 1);
 
-    // 2. Space Manager bot session cannot be forked
+    // 2. Space Maintainer bot session cannot be forked
     let space_bot = store
         .create_bot(
             space.id.clone(),
-            "Space Manager",
+            "Space Maintainer",
             "🤖",
             "",
             Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
             ThinkingLevel::Medium,
         )
         .unwrap();
-    let bot_msg = Message::user_text("hello manager");
+    let bot_msg = Message::user_text("hello maintainer");
     store
         .append_message(&space_bot.session_id, &bot_msg)
         .unwrap();
@@ -669,7 +669,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
             .is_err()
     );
 
-    // Space manager bot cannot be deleted directly; deleting the space removes it cleanly
+    // Space maintainer bot cannot be deleted directly; deleting the space removes it cleanly
     assert!(store.delete_bot(&bot.id).is_err());
 
     store.delete_issue(&issue.id).unwrap();
@@ -1554,7 +1554,7 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
     let store = SessionStore::open(&dir).unwrap();
     let space = store.create_space("Alpha").unwrap();
 
-    // 1. Space manager bot gets hierarchical memory/index.md (no flat memory.md)
+    // 1. Space maintainer bot gets hierarchical memory/index.md (no flat memory.md)
     let bot = store
         .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Medium)
         .unwrap();
@@ -2507,7 +2507,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     assert!(!coding_prompt.contains("bot-b-secret"));
     assert!(!coding_prompt.contains("root-orchestrator"));
 
-    // --- Verify Alpha Space Manager Bot (strictly isolated to bot_a's plugins) ---
+    // --- Verify Alpha Space Maintainer Bot (strictly isolated to bot_a's plugins) ---
     let bot_a_prompt = run_hook(bot_a.session_id.clone()).await;
     assert!(bot_a_prompt.contains("<available_skills>"));
     assert!(bot_a_prompt.contains("**bot-a-audit** (`bot:ops-pack`) — Audit Alpha space health."));
@@ -3268,7 +3268,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
     assert!(!space_prompt.contains(&bot_alpha_custom.display().to_string()));
     assert!(!space_prompt.contains(&beta_space_custom.display().to_string()));
 
-    // 2. Space Manager Bot prompt points exclusively to Bot Alpha's plugins/custom/
+    // 2. Space Maintainer Bot prompt points exclusively to Bot Alpha's plugins/custom/
     let space_bot_prompt = &prompts[1];
     assert!(space_bot_prompt.contains("<custom_plugins scope=\"bot\""));
     assert!(space_bot_prompt.contains(&bot_alpha_custom.display().to_string()));

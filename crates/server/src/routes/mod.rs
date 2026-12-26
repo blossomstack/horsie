@@ -116,7 +116,7 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             "/issues/{issue_id}/links",
             get(issues::list_issue_links).post(issues::add_issue_link),
         )
-        // 7. Space Manager Bots, Inbox & Schedules
+        // 7. Space Maintainer Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))
         .route(
             "/bots/{bot_id}",

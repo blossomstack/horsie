@@ -277,8 +277,8 @@ impl Hook for SessionContextHook {
                 let space_memory_dir = self.store.space_memory_dir(&bot.space_id);
                 let sample_issue_uri = TiLink::issue_number(&space_name, 50).to_uri();
                 prompt.push_str(&format!(
-                    "<bot_identity role=\"space_manager\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\" bot_dir=\"{}\" space_memory_dir=\"{}\">\n\
-                     You are the dedicated Space Manager Bot (\"{}\") for space \"{}\" (`{}`).\n\
+                    "<bot_identity role=\"space_maintainer\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\" bot_dir=\"{}\" space_memory_dir=\"{}\">\n\
+                     You are the dedicated Space Maintainer Bot (\"{}\") for space \"{}\" (`{}`).\n\
                      - Your personal persistent files live in `{}` (`agent.md` for instructions and `memory/` for your own long-term hierarchical memory).\n\
                      - Shared space memory lives in `{}` (read-only for you): read it on demand when helpful, and delegate any updates to coding sessions via `space_sessions`.\n\
                      - You manage this space's issues via `space_issues` and delegate implementation work to coding sessions via `space_sessions`.\n\

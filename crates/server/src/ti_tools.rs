@@ -2017,7 +2017,7 @@ mod tests {
                 .read(|s| s.openai.models.contains(&"gpt-4.1".to_string()))
         );
 
-        // New space automatically has its one-and-only Space Manager Bot;
+        // New space automatically has its one-and-only Space Maintainer Bot;
         // creating a second bot is rejected, while updating the existing space bot succeeds.
         assert_eq!(admin.store.list_bots_in_space(&space_id).unwrap().len(), 1);
         let space_bot = admin.store.get_space_bot(&space_id).unwrap().unwrap();
@@ -2049,7 +2049,7 @@ mod tests {
                     arguments: json!({
                         "action": "update",
                         "bot_id": space_bot.id,
-                        "name": "R&D Manager",
+                        "name": "R&D Maintainer",
                         "icon": "🔍"
                     }),
                     provider_meta: Default::default(),
@@ -2061,7 +2061,7 @@ mod tests {
         assert!(!res.is_error, "{}", res.text_summary());
         assert_eq!(
             admin.store.get_space_bot(&space_id).unwrap().unwrap().name,
-            "R&D Manager"
+            "R&D Maintainer"
         );
 
         // Create a session in the new space
@@ -2268,7 +2268,7 @@ mod tests {
                     arguments: json!({
                         "action": "create",
                         "space_id": space.id,
-                        "name": "CC Manager",
+                        "name": "CC Maintainer",
                         "target": { "type": "claude_code", "model": "opus" }
                     }),
                     provider_meta: Default::default(),

@@ -158,7 +158,7 @@ impl Hook for SpaceBotGateHook {
             });
         } else if resolve_space_caller(&self.store, session_id).is_some() {
             // Regular coding sessions in a non-root space get `space_issues`,
-            // while `space_sessions` remains strictly reserved for Space Manager bots.
+            // while `space_sessions` remains strictly reserved for Space Maintainer bots.
             request.tools.retain(|t| t.name != "space_sessions");
         } else {
             // Root Ti Agent bot and non-space sessions do not get space tools.
@@ -175,7 +175,7 @@ impl Hook for SpaceBotGateHook {
         let Some(bot) = resolve_space_bot(&self.store, session_id) else {
             if call.name == "space_sessions" {
                 return Ok(HookAction::Block(
-                    "Space session management is only available to a space's manager bot."
+                    "Space session management is only available to a space's maintainer bot."
                         .to_string(),
                 ));
             }
@@ -193,13 +193,13 @@ impl Hook for SpaceBotGateHook {
         match call.name.as_str() {
             SUBAGENT_TOOL_NAME => {
                 return Ok(HookAction::Block(
-                    "Space Manager Bot cannot spawn subagents. Delegate tasks to coding sessions using `space_sessions`."
+                    "Space Maintainer Bot cannot spawn subagents. Delegate tasks to coding sessions using `space_sessions`."
                         .to_string(),
                 ));
             }
             "bash_output" | "bash_stop" => {
                 return Ok(HookAction::Block(
-                    "Background bash jobs are not available to the Space Manager Bot. Delegate execution tasks to a coding session via `space_sessions`."
+                    "Background bash jobs are not available to the Space Maintainer Bot. Delegate execution tasks to a coding session via `space_sessions`."
                         .to_string(),
                 ));
             }
@@ -213,7 +213,7 @@ impl Hook for SpaceBotGateHook {
                 let allowed = is_within_dir(&resolved, &bot.bot_dir);
                 if !allowed {
                     return Ok(HookAction::Block(format!(
-                        "Space Manager Bot has read-only access to the workspace and space memory, and cannot modify '{}'. \
+                        "Space Maintainer Bot has read-only access to the workspace and space memory, and cannot modify '{}'. \
                          You may only write to your own bot directory ({}). \
                          Delegate workspace changes and space memory updates to a coding session via `space_sessions`.",
                         resolved.display(),
@@ -226,7 +226,7 @@ impl Hook for SpaceBotGateHook {
                     && !is_within_dir(&resolved, &bot_custom_plugins_dir)
                 {
                     return Ok(HookAction::Block(format!(
-                        "Space Manager Bot may only write plugin files inside its own custom plugins directory ({}), not '{}'.",
+                        "Space Maintainer Bot may only write plugin files inside its own custom plugins directory ({}), not '{}'.",
                         bot_custom_plugins_dir.display(),
                         resolved.display(),
                     )));
@@ -237,7 +237,7 @@ impl Hook for SpaceBotGateHook {
                     let resolved = resolve_path(&self.store.workspace_dir(&bot.space_id), path_str);
                     if is_other_space_or_bot_path(&self.store, &bot, &resolved) {
                         return Ok(HookAction::Block(
-                            "Access denied: Space Manager Bot cannot read files belonging to other spaces or bots."
+                            "Access denied: Space Maintainer Bot cannot read files belonging to other spaces or bots."
                                 .to_string(),
                         ));
                     }
@@ -251,7 +251,7 @@ impl Hook for SpaceBotGateHook {
                     .unwrap_or(false)
                 {
                     return Ok(HookAction::Block(
-                        "Space Manager Bot cannot run background shell commands. Delegate execution tasks to a coding session via `space_sessions`."
+                        "Space Maintainer Bot cannot run background shell commands. Delegate execution tasks to a coding session via `space_sessions`."
                             .to_string(),
                     ));
                 }
@@ -262,7 +262,7 @@ impl Hook for SpaceBotGateHook {
                     .unwrap_or("");
                 if !is_read_only_bash_command(raw_cmd, &self.store.workspace_dir(&bot.space_id)) {
                     return Ok(HookAction::Block(
-                        "Space Manager Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                        "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
                             .to_string(),
                     ));
                 }
@@ -272,7 +272,7 @@ impl Hook for SpaceBotGateHook {
                         let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), token);
                         if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
                             return Ok(HookAction::Block(
-                                "Access denied: Space Manager Bot cannot access files belonging to other spaces or bots."
+                                "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
                                     .to_string(),
                             ));
                         }
@@ -356,7 +356,7 @@ impl Tool for SpaceSessionsTool {
             return Ok(ToolResult::error(
                 &call.id,
                 &call.name,
-                "Only a space's manager bot can call `space_sessions`.",
+                "Only a space's maintainer bot can call `space_sessions`.",
             ));
         };
         let space_id = bot.space_id.clone();
@@ -1387,7 +1387,7 @@ impl Extension for SpaceBotExtension {
     }
 
     fn name(&self) -> &str {
-        "Space Manager Bot Tools & Isolation"
+        "Space Maintainer Bot Tools & Isolation"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
@@ -2561,7 +2561,7 @@ mod tests {
                     json!({
                         "action": "comment",
                         "issue_id": "#1",
-                        "body": "Triaged by **Space Manager**."
+                        "body": "Triaged by **Space Maintainer**."
                     }),
                 ),
                 &ctx_bot,

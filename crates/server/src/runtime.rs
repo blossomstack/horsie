@@ -141,7 +141,7 @@ pub struct ServerState {
     resume_requests: Arc<Mutex<HashSet<String>>>,
     pub session_thinking_levels: Arc<Mutex<HashMap<String, ThinkingLevel>>>,
     /// Running sessions cancelled by archiving or deleting them (by a user or a bot tool); their
-    /// interrupted turn is not reported to the manager. See [`Self::cancel_without_report`].
+    /// interrupted turn is not reported to the maintainer. See [`Self::cancel_without_report`].
     pub unreported_cancels: Arc<Mutex<HashSet<String>>>,
     pub claude_code_sign_in: ClaudeCodeSignIn,
     /// The Claude Code runtime, for its kept-alive CLIs (also registered in `runtimes`).
@@ -637,7 +637,7 @@ impl ServerState {
     }
 
     /// Interrupts a running session (archive / delete) without reporting the interrupted turn to
-    /// the space's manager bot.
+    /// the space's maintainer bot.
     pub fn cancel_without_report(&self, session_id: &str) -> bool {
         self.mark_unreported_cancel(session_id);
         self.interrupt_session(session_id)
@@ -1094,7 +1094,7 @@ impl ServerState {
         } else {
             self.emit_sessions_updated(Some(space_id), Some(session_id));
         }
-        // Only now, so a manager woken by these sees the session idle and can message it.
+        // Only now, so a maintainer woken by these sees the session idle and can message it.
         for msg in reports {
             self.deliver_bot_inbox_event(Some(msg));
         }
@@ -1111,7 +1111,7 @@ impl ServerState {
             .map(|(text, _)| text)
     }
 
-    /// Queues a finished / interrupted / failed turn in the space's manager bot's inbox, skipping
+    /// Queues a finished / interrupted / failed turn in the space's maintainer bot's inbox, skipping
     /// bot, subagent, and root-space sessions, archive / delete cancels, and turns cut off by
     /// server shutdown. The caller delivers it with [`Self::deliver_bot_inbox_event`].
     fn record_session_turn_outcome(
@@ -1189,7 +1189,7 @@ impl ServerState {
         let state = self.clone();
         let shutdown = self.shutdown.clone();
 
-        // Emit `app_started` inbox events once on server startup so unpaused Space Manager Bots
+        // Emit `app_started` inbox events once on server startup so unpaused Space Maintainer Bots
         // wake up immediately and resume pending work.
         self.emit_app_started_events();
         self.process_bot_inbox_wakeups(Utc::now());
@@ -1229,7 +1229,7 @@ impl ServerState {
         });
     }
 
-    /// Enqueues an `app_started` inbox event for every non-root, unpaused Space Manager Bot
+    /// Enqueues an `app_started` inbox event for every non-root, unpaused Space Maintainer Bot
     /// (respecting `muted_event_types` via `enqueue_bot_inbox_message`), emits `BotInboxUpdated`,
     /// and returns the list of `(space_id, bot_id)` pairs that received the event.
     pub fn emit_app_started_events(&self) -> Vec<(String, String)> {

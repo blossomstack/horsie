@@ -194,7 +194,7 @@ pub fn claim_due_digest_wakeups(store: &SessionStore, now: DateTime<Utc>) -> Vec
     wakeups
 }
 
-/// Enqueues a space coding session lifecycle event into that space's Space Manager bot inbox.
+/// Enqueues a space coding session lifecycle event into that space's Space Maintainer bot inbox.
 ///
 /// Skips bot sessions, subagent sessions (`parent_session_id.is_some()`), and root-space sessions.
 pub fn enqueue_space_session_event(
@@ -244,11 +244,11 @@ pub fn enqueue_space_session_event(
         .flatten()
 }
 
-/// Longest final-message summary carried in a `session_finished` body; the manager can read the
+/// Longest final-message summary carried in a `session_finished` body; the maintainer can read the
 /// full session with `space_sessions` if it needs more.
 pub const SESSION_FINISH_SUMMARY_MAX_CHARS: usize = 2000;
 
-/// How a space session's turn ended, as reported to the Space Manager bot's inbox.
+/// How a space session's turn ended, as reported to the Space Maintainer bot's inbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTurnOutcome {
     Finished,
@@ -323,7 +323,7 @@ pub fn format_session_finish_body(session_title: &str, session_id: &str, summary
 }
 
 /// Enqueues `session_finished` (Info), `session_interrupted` (Info, a user pressed Stop), or
-/// `session_failed` (Urgent) for a space session's turn into the Space Manager bot's inbox.
+/// `session_failed` (Urgent) for a space session's turn into the Space Maintainer bot's inbox.
 /// Same skips as [`enqueue_space_session_event`].
 pub fn enqueue_session_turn_outcome(
     store: &SessionStore,
@@ -413,9 +413,9 @@ pub fn enqueue_bot_schedule_fired(
         .flatten()
 }
 
-/// Enqueues a user-initiated issue lifecycle event into that space's Space Manager bot inbox.
+/// Enqueues a user-initiated issue lifecycle event into that space's Space Maintainer bot inbox.
 ///
-/// Skips root-space issues and returns `None` if the space has no manager bot or the bot is paused.
+/// Skips root-space issues and returns `None` if the space has no maintainer bot or the bot is paused.
 pub fn enqueue_space_issue_event(
     store: &SessionStore,
     issue: &IssueMeta,
@@ -711,10 +711,10 @@ impl AppStartedMetadata {
     }
 }
 
-/// Enqueues an `app_started` inbox event to every Space Manager Bot's inbox so bots can
+/// Enqueues an `app_started` inbox event to every Space Maintainer Bot's inbox so bots can
 /// immediately resume pending work on Ti Agent startup.
 ///
-/// Only targets Space Manager Bots (visible spaces returned by `store.list_spaces()`, never the
+/// Only targets Space Maintainer Bots (visible spaces returned by `store.list_spaces()`, never the
 /// hidden root space / built-in Ti Agent bot).
 ///
 /// Uses `InboxSeverity::Urgent` so bots wake immediately under default `BotInboxSettings`
@@ -1288,7 +1288,7 @@ mod tests {
         }
         assert!(blocked);
 
-        // Space Manager bot & built-in Ti Agent bot both retain `bot_inbox`
+        // Space Maintainer bot & built-in Ti Agent bot both retain `bot_inbox`
         for bot_sess in [
             &space_bot.session_id,
             &BUILTIN_TI_SESSION_ID.to_string(),
@@ -1802,7 +1802,7 @@ mod tests {
             "Implemented Feature X",
             json!({}),
         )
-        .expect("regular coding session should enqueue to Space Manager bot inbox");
+        .expect("regular coding session should enqueue to Space Maintainer bot inbox");
         assert_eq!(msg.bot_id, space_bot.id);
         assert_eq!(msg.event_type, "session_finished");
 
@@ -1810,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_app_started_events_targets_all_space_manager_bots_only() {
+    fn enqueue_app_started_events_targets_all_space_maintainer_bots_only() {
         let dir = temp_dir("app_started_all_bots");
         let store = SessionStore::open(&dir).unwrap();
         let ti_bot = store
@@ -1853,7 +1853,7 @@ mod tests {
                 .is_empty()
         );
 
-        // Verify payload & metadata for one Space Manager bot
+        // Verify payload & metadata for one Space Maintainer bot
         let bot_a_msgs = store.list_bot_inbox_messages(&bot_a.id, true, 10).unwrap();
         assert_eq!(bot_a_msgs.len(), 1);
         let msg = &bot_a_msgs[0];

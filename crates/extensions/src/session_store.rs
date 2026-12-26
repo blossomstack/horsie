@@ -34,6 +34,41 @@ pub fn is_space_bot(bot: &BotMeta) -> bool {
 }
 
 pub const FIRST_SPACE_NAME: &str = "Main";
+/// Suffix of default space bot names before the role became "Maintainer" (#TiAgent/18).
+const LEGACY_ROLE_NAME_SUFFIX: &str = " Manager";
+
+/// Rewrites the template lines of a space bot `agent.md` written before the role rename
+/// (#TiAgent/18): a first line `# <Space> Manager` and the line
+/// `You are the dedicated Space Manager Bot for "<Space>".`. Every other line is kept as is.
+/// Returns `None` when nothing needs to change.
+fn migrate_agent_md_to_maintainer(content: &str) -> Option<String> {
+    const LEGACY_INTRO: &str = "You are the dedicated Space Manager Bot for \"";
+    let mut changed = false;
+    let lines: Vec<String> = content
+        .split('\n')
+        .enumerate()
+        .map(|(i, line)| {
+            if i == 0 {
+                if let Some(label) = line
+                    .strip_prefix("# ")
+                    .and_then(|l| l.strip_suffix(LEGACY_ROLE_NAME_SUFFIX))
+                {
+                    changed = true;
+                    return format!("# {label} Maintainer");
+                }
+            }
+            if let Some(rest) = line.strip_prefix(LEGACY_INTRO) {
+                if rest.ends_with("\".") {
+                    changed = true;
+                    return format!("You are the dedicated Space Maintainer Bot for \"{rest}");
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    changed.then(|| lines.join("\n"))
+}
+
 const SPACE_ID_LEN: usize = 8;
 const SPACE_ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -563,7 +598,100 @@ impl SessionStore {
             }
         }
 
+        store.migrate_space_bots_to_maintainer();
+
         Ok(store)
+    }
+
+    /// One-time, idempotent rename of the space bot role from "Manager" to "Maintainer"
+    /// (#TiAgent/18). Renames default bot names (`"<Space> Manager"`), the template lines of each
+    /// space bot's `agent.md` (header and "You are the dedicated Space … Bot" line), and the header
+    /// of its memory index. Any other line, including user edits, is left untouched.
+    fn migrate_space_bots_to_maintainer(&self) {
+        let bots = match self.list_all_bots() {
+            Ok(bots) => bots,
+            Err(err) => {
+                tracing::warn!(error = %err, "maintainer rename: failed to list bots");
+                return;
+            }
+        };
+        for mut bot in bots {
+            if bot.space_id == ROOT_SPACE_ID || bot.id != space_bot_id(&bot.space_id) {
+                continue;
+            }
+
+            let agent_md_path = bot.bot_dir.join("agent.md");
+            if let Ok(content) = std::fs::read_to_string(&agent_md_path) {
+                if let Some(migrated) = migrate_agent_md_to_maintainer(&content) {
+                    let is_default = self
+                        .get_space(&bot.space_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| migrated == Self::default_space_bot_agent_md(&s.name));
+                    match std::fs::write(&agent_md_path, migrated) {
+                        Ok(()) => tracing::info!(
+                            bot_id = %bot.id,
+                            path = %agent_md_path.display(),
+                            default_template = is_default,
+                            "maintainer rename: migrated agent.md template lines"
+                        ),
+                        Err(err) => tracing::warn!(
+                            bot_id = %bot.id,
+                            error = %err,
+                            "maintainer rename: failed to write agent.md"
+                        ),
+                    }
+                }
+            }
+
+            let Some(prefix) = bot.name.strip_suffix(LEGACY_ROLE_NAME_SUFFIX) else {
+                continue;
+            };
+            let old_name = bot.name.clone();
+            bot.name = format!("{prefix} Maintainer");
+            if let Err(err) = self.update_bot(&bot) {
+                tracing::warn!(bot_id = %bot.id, error = %err, "maintainer rename: failed to rename bot");
+                continue;
+            }
+            tracing::info!(bot_id = %bot.id, from = %old_name, to = %bot.name, "maintainer rename: renamed bot");
+
+            let index_path = self.bot_memory_index_path(&bot.id);
+            if let Ok(content) = std::fs::read_to_string(&index_path) {
+                let old_lines = [
+                    format!("# Bot Memory Index — {old_name}"),
+                    format!("Root memory index for bot `{old_name}`."),
+                ];
+                let new_lines = [
+                    format!("# Bot Memory Index — {}", bot.name),
+                    format!("Root memory index for bot `{}`.", bot.name),
+                ];
+                let mut changed = false;
+                let migrated: Vec<&str> = content
+                    .split('\n')
+                    .map(|line| match old_lines.iter().position(|old| old == line) {
+                        Some(i) => {
+                            changed = true;
+                            new_lines[i].as_str()
+                        }
+                        None => line,
+                    })
+                    .collect();
+                if changed {
+                    match std::fs::write(&index_path, migrated.join("\n")) {
+                        Ok(()) => tracing::info!(
+                            bot_id = %bot.id,
+                            path = %index_path.display(),
+                            "maintainer rename: migrated memory index header"
+                        ),
+                        Err(err) => tracing::warn!(
+                            bot_id = %bot.id,
+                            error = %err,
+                            "maintainer rename: failed to write memory index"
+                        ),
+                    }
+                }
+            }
+        }
     }
 
     pub fn default_data_dir() -> PathBuf {
@@ -2326,7 +2454,7 @@ impl SessionStore {
         let space_id = space_id.into();
         if space_id != ROOT_SPACE_ID && !self.list_bots_in_space(&space_id)?.is_empty() {
             return Err(AgentError::Storage(
-                "Each space can only have one bot (the space manager bot).".to_string(),
+                "Each space can only have one bot (the space maintainer bot).".to_string(),
             ));
         }
         let name = {
@@ -2794,7 +2922,7 @@ impl SessionStore {
         Ok(self.list_bots_in_space(space_id)?.into_iter().next())
     }
 
-    /// Ensure the single Space Manager Bot exists for `space_id`, created following the defaults.
+    /// Ensure the single Space Maintainer Bot exists for `space_id`, created following the defaults.
     /// Idempotent: returns the existing bot if one already exists in this space.
     pub fn ensure_space_bot(
         &self,
@@ -2803,7 +2931,7 @@ impl SessionStore {
     ) -> Result<BotMeta> {
         if space_id == ROOT_SPACE_ID {
             return Err(AgentError::Storage(
-                "Cannot create a space manager bot in the hidden root space".to_string(),
+                "Cannot create a space maintainer bot in the hidden root space".to_string(),
             ));
         }
         let space = self.get_space(space_id)?.ok_or_else(|| {
@@ -2824,9 +2952,9 @@ impl SessionStore {
         let session_id = space_bot_session_id(space_id);
         let space_name = space.name.trim();
         let name = if space_name.is_empty() {
-            "Space Manager".to_string()
+            "Space Maintainer".to_string()
         } else {
-            format!("{space_name} Manager")
+            format!("{space_name} Maintainer")
         };
         let icon = "🧭".to_string();
         let (provider_id, model_id, target_json) = Self::bot_target_columns(None)?;
@@ -2923,8 +3051,8 @@ impl SessionStore {
             space_name.trim()
         };
         format!(
-            "# {label} Manager\n\n\
-             You are the dedicated Space Manager Bot for \"{label}\".\n\
+            "# {label} Maintainer\n\n\
+             You are the dedicated Space Maintainer Bot for \"{label}\".\n\
              You are the user's primary collaborator for planning, organizing, and coordinating work in this space.\n\n\
              ## Responsibilities\n\
              - Discuss goals, architecture, and execution plans with the user.\n\
@@ -2947,7 +3075,7 @@ impl SessionStore {
         if let Some(ref b) = bot {
             if b.space_id != ROOT_SPACE_ID {
                 return Err(AgentError::Storage(
-                    "Cannot delete a space's manager bot; delete the space instead.".to_string(),
+                    "Cannot delete a space's maintainer bot; delete the space instead.".to_string(),
                 ));
             }
         }
@@ -4923,6 +5051,85 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn reopening_migrates_manager_bots_to_maintainer_and_keeps_user_edits() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ti-store-maintainer-mig-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let customized_legacy = "# Beta Manager\n\n\
+             You are the dedicated Space Manager Bot for \"Beta\".\n\
+             Always answer in French.\n\
+             Escalate budget questions to the Engineering Manager.\n";
+        let (alpha_bot, beta_bot) = {
+            let store = SessionStore::open(&dir).unwrap();
+            let alpha = store.create_space("Alpha").unwrap();
+            let beta = store.create_space("Beta").unwrap();
+            let mut alpha_bot = store
+                .ensure_space_bot(&alpha.id, ThinkingLevel::Medium)
+                .unwrap();
+            let mut beta_bot = store
+                .ensure_space_bot(&beta.id, ThinkingLevel::Medium)
+                .unwrap();
+
+            // Put both bots back in their pre-rename state.
+            alpha_bot.name = "Alpha Manager".to_string();
+            store.update_bot(&alpha_bot).unwrap();
+            beta_bot.name = "Beta Manager".to_string();
+            store.update_bot(&beta_bot).unwrap();
+            let legacy_default = SessionStore::default_space_bot_agent_md("Alpha")
+                .replace("# Alpha Maintainer", "# Alpha Manager")
+                .replace("Space Maintainer Bot", "Space Manager Bot");
+            assert_ne!(
+                legacy_default,
+                SessionStore::default_space_bot_agent_md("Alpha")
+            );
+            std::fs::write(alpha_bot.bot_dir.join("agent.md"), legacy_default).unwrap();
+            std::fs::write(beta_bot.bot_dir.join("agent.md"), customized_legacy).unwrap();
+            std::fs::write(
+                store.bot_memory_index_path(&alpha_bot.id),
+                SessionStore::default_bot_memory_index("Alpha Manager"),
+            )
+            .unwrap();
+            (alpha_bot, beta_bot)
+        };
+
+        let check = || {
+            let store = SessionStore::open(&dir).unwrap();
+            let alpha = store.get_bot(&alpha_bot.id).unwrap().unwrap();
+            let beta = store.get_bot(&beta_bot.id).unwrap().unwrap();
+            assert_eq!(alpha.name, "Alpha Maintainer");
+            assert_eq!(beta.name, "Beta Maintainer");
+            assert_eq!(
+                store.get_session(&alpha.session_id).unwrap().unwrap().title,
+                "Alpha Maintainer"
+            );
+            assert_eq!(
+                std::fs::read_to_string(alpha.bot_dir.join("agent.md")).unwrap(),
+                SessionStore::default_space_bot_agent_md("Alpha")
+            );
+            assert_eq!(
+                std::fs::read_to_string(beta.bot_dir.join("agent.md")).unwrap(),
+                "# Beta Maintainer\n\n\
+                 You are the dedicated Space Maintainer Bot for \"Beta\".\n\
+                 Always answer in French.\n\
+                 Escalate budget questions to the Engineering Manager.\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(store.bot_memory_index_path(&alpha.id)).unwrap(),
+                SessionStore::default_bot_memory_index("Alpha Maintainer")
+            );
+        };
+        check();
+        // Idempotent: a second start changes nothing.
+        check();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn update_session_title_persists_new_title() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -5577,7 +5784,7 @@ mod tests {
                 &issue.id,
                 "bot",
                 Some("bot-1"),
-                "Space Manager",
+                "Space Maintainer",
                 "Bot triage note with **Markdown**",
             )
             .unwrap();
@@ -5605,7 +5812,7 @@ mod tests {
         assert_eq!(listed[1].id, c2.id);
         assert_eq!(listed[1].author_type, "bot");
         assert_eq!(listed[1].author_id.as_deref(), Some("bot-1"));
-        assert_eq!(listed[1].author_name, "Space Manager");
+        assert_eq!(listed[1].author_name, "Space Maintainer");
 
         assert_eq!(listed[2].id, c3.id);
         assert_eq!(listed[2].author_type, "session");
@@ -5755,7 +5962,7 @@ mod tests {
         let bot = store
             .create_bot(
                 &space_a.id,
-                "Space Manager",
+                "Space Maintainer",
                 "🤖",
                 "Manage space",
                 Some(ti_core::AgentTarget::native("demo", "demo-v1")),
