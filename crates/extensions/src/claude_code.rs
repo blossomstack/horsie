@@ -413,6 +413,10 @@ impl AgentRuntime for ClaudeCodeRuntime {
             cmd.env(crate::claude_code_auth::CLAUDE_CODE_OAUTH_TOKEN_ENV, token);
         }
 
+        // Emits `system/session_state_changed`, the CLI's own "turn is over" signal; a `result`
+        // alone doesn't mean idle while background tasks or queued input remain.
+        cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
+
         cmd.arg("-p")
             .arg("--output-format")
             .arg("stream-json")
@@ -533,12 +537,33 @@ impl AgentRuntime for ClaudeCodeRuntime {
         let mut got_result = false;
         let mut final_stop_reason = StopReason::EndTurn;
         let mut interrupted = false;
+        // CLIs that emit `session_state_changed` end the turn on `idle` with no background
+        // tasks left; older ones end it at the first `result`.
+        let mut idle_tracker = IdleTracker::default();
+        let mut steer_poll = tokio::time::interval(STEER_POLL_INTERVAL);
+        steer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let next_line = tokio::select! {
                 _ = turn_cancel.cancelled() => {
                     interrupted = true;
                     break;
+                }
+                // Idle but waiting on background tasks: hand new user messages to the CLI.
+                // Only written while idle, so the CLI's next state event is `running`.
+                _ = steer_poll.tick(), if idle_tracker.idle => {
+                    let steered = self.drain_pending_messages(&session_id);
+                    if !steered.is_empty() {
+                        for m in &steered {
+                            self.append_and_persist_message(&session_id, history, m.clone())
+                                .await;
+                        }
+                        let payload = encode_user_messages_stream_json(&steered);
+                        if write_ndjson_line(&mut stdin, &payload).await.is_ok() {
+                            idle_tracker.idle = false;
+                        }
+                    }
+                    continue;
                 }
                 res = stdout_lines.next_line() => {
                     match res {
@@ -581,6 +606,21 @@ impl AgentRuntime for ClaudeCodeRuntime {
             match ev_type {
                 "system" => {
                     // `init` session_id already persisted above.
+                    if idle_tracker.observe(&event) {
+                        let steered = self.drain_pending_messages(&session_id);
+                        if steered.is_empty() {
+                            break;
+                        }
+                        for m in &steered {
+                            self.append_and_persist_message(&session_id, history, m.clone())
+                                .await;
+                        }
+                        let payload = encode_user_messages_stream_json(&steered);
+                        if write_ndjson_line(&mut stdin, &payload).await.is_err() {
+                            break;
+                        }
+                        idle_tracker.idle = false;
+                    }
                 }
                 "stream_event" => {
                     if let Some(inner) = event.get("event") {
@@ -940,6 +980,14 @@ impl AgentRuntime for ClaudeCodeRuntime {
                         );
                     }
 
+                    got_result = true;
+                    emitted_any_assistant_msg = false;
+                    if idle_tracker.has_state_events {
+                        // Background tasks or queued input may still produce more turns;
+                        // wait for `idle` (steering is forwarded there).
+                        continue;
+                    }
+
                     // If steering messages arrived before turn completion, continue in the same CLI process.
                     let steered = self.drain_pending_messages(&session_id);
                     if !steered.is_empty() && !is_error {
@@ -949,12 +997,10 @@ impl AgentRuntime for ClaudeCodeRuntime {
                         }
                         let payload = encode_user_messages_stream_json(&steered);
                         if write_ndjson_line(&mut stdin, &payload).await.is_ok() {
-                            emitted_any_assistant_msg = false;
                             continue;
                         }
                     }
 
-                    got_result = true;
                     break;
                 }
                 _ => {}
@@ -1050,6 +1096,51 @@ impl AgentRuntime for ClaudeCodeRuntime {
         .await;
 
         Ok(final_stop_reason)
+    }
+}
+
+/// How often Ti's pending queue is checked while the CLI idles on background tasks.
+const STEER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Tracks when the CLI is truly idle, from its `system` events. `session_state_changed: idle`
+/// fires after queued input is drained and background agents finish, but not while background
+/// Bash runs, so `background_tasks_changed` is tracked too. When a task finishes, the CLI goes
+/// `running` again to handle its notification.
+#[derive(Debug, Default)]
+struct IdleTracker {
+    has_state_events: bool,
+    seen_running: bool,
+    idle: bool,
+    background_tasks: usize,
+}
+
+impl IdleTracker {
+    /// Applies a `system` event; returns true when the turn is over (idle, no background tasks).
+    fn observe(&mut self, event: &Value) -> bool {
+        match event.get("subtype").and_then(Value::as_str) {
+            Some("session_state_changed") => {
+                self.has_state_events = true;
+                match event.get("state").and_then(Value::as_str) {
+                    Some("idle") => self.idle = true,
+                    Some(_) => {
+                        self.idle = false;
+                        self.seen_running = true;
+                        return false;
+                    }
+                    None => return false,
+                }
+            }
+            Some("background_tasks_changed") => {
+                self.background_tasks = event
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                // Tasks emptying while idle means a notification turn is about to start.
+                return false;
+            }
+            _ => return false,
+        }
+        self.idle && self.seen_running && self.background_tasks == 0
     }
 }
 
@@ -1667,6 +1758,103 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ext-42",
         assert_eq!(lines.len(), 2);
         assert!(!lines[0].contains("--resume"));
         assert!(lines[1].contains("--resume cc-ext-42"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_waits_for_idle_past_background_tasks() {
+        let dir = make_temp_dir("ti-cc-bg");
+        let exit_marker = dir.join("exited.log");
+        // Mirrors real CLI output: `idle` fires while background Bash still runs, then the
+        // task notification starts another turn. A user message is steered in while idle.
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys, time
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+def state(s):
+    emit({{"type":"system","subtype":"session_state_changed","state":s}})
+
+def say(mid, text, idx):
+    emit({{"type":"assistant","message":{{"id":mid,"content":[{{"type":"text","text":text}}]}}}})
+    emit({{"type":"result","subtype":"success","session_id":"cc-bg-1","stop_reason":"end_turn","is_error":False,"result":text,"result_index":idx}})
+
+_ = sys.stdin.readline()
+state("running")
+emit({{"type":"system","subtype":"init","session_id":"cc-bg-1"}})
+emit({{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"t1","task_type":"local_bash"}}]}})
+say("msg_1", "STARTED", 0)
+state("idle")
+steer = json.loads(sys.stdin.readline())
+state("running")
+say("msg_2", "got: " + steer["message"]["content"], 1)
+state("idle")
+time.sleep(0.5)
+emit({{"type":"system","subtype":"task_notification","task_id":"t1","status":"completed"}})
+emit({{"type":"system","subtype":"background_tasks_changed","tasks":[]}})
+state("running")
+say("msg_3", "done", 2)
+state("idle")
+for _ in sys.stdin:
+    pass
+with open({exit_marker:?}, "w") as f:
+    f.write("clean")
+"#
+        );
+        let mock_bin = write_executable_script(&dir, "mock-claude-bg.py", &script);
+        let (store, runtime, session_id) = build_runtime(&dir, mock_bin);
+        let queued = Arc::new(Mutex::new(vec![Message::user_text("continue?")]));
+        let queued_drain = queued.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |_| {
+            std::mem::take(&mut *queued_drain.lock().unwrap())
+        }));
+
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Start a background task")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn succeeds");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let mut turn_ends = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::TurnEnd { .. }) {
+                turn_ends += 1;
+            }
+        }
+        assert_eq!(turn_ends, 1);
+
+        let texts: Vec<String> = store
+            .load_messages(&session_id)
+            .expect("load messages")
+            .iter()
+            .map(|m| m.plain_text())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Start a background task",
+                "STARTED",
+                "continue?",
+                "got: continue?",
+                "done"
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exit_marker).ok().as_deref(),
+            Some("clean"),
+            "CLI should exit on stdin EOF, not be killed"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
