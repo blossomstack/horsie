@@ -133,6 +133,10 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         )
         .route("/providers", get(settings::list_providers))
         .route(
+            "/external-agents/probe",
+            get(settings::probe_external_agents).post(settings::probe_external_agents),
+        )
+        .route(
             "/spaces/{space_id}/plugins",
             get(settings::list_space_plugins),
         )

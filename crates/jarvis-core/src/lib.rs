@@ -50,7 +50,8 @@ pub use provider::{
 };
 pub use question::QuestionBroker;
 pub use runtime::{
-    AgentRuntime, NativeAgentRuntime, RuntimeCapabilities, RuntimeInfo, RuntimeRegistry,
+    AgentRuntime, NativeAgentRuntime, RuntimeCapabilities, RuntimeInfo, RuntimeProbeInfo,
+    RuntimeRegistry,
 };
 pub use subagent::{
     DEFAULT_MAX_SUBAGENTS_PER_SESSION, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT,

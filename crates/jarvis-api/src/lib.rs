@@ -93,6 +93,29 @@ mod tests {
         let decoded_cc: common::AgentTarget =
             serde_json::from_value(cc_json).expect("deserialize cc target");
         assert_eq!(decoded_cc, target_cc);
+
+        let probe = settings::RuntimeProbeInfo::new(
+            "claude_code".to_string(),
+            true,
+            Some("/Users/demo/.local/bin/claude".to_string()),
+            Some("2.1.354".to_string()),
+            vec!["sonnet".to_string(), "opus".to_string()],
+            Some("sonnet".to_string()),
+            None,
+        );
+        let probe_resp = settings::ProbeExternalAgentsResponse::new(vec![probe]);
+        let probe_json = serde_json::to_value(&probe_resp).expect("serialize probe response");
+        assert_eq!(probe_json["runtimes"][0]["runtimeId"], "claude_code");
+        assert_eq!(probe_json["runtimes"][0]["available"], true);
+        assert_eq!(
+            probe_json["runtimes"][0]["resolvedBinaryPath"],
+            "/Users/demo/.local/bin/claude"
+        );
+        assert_eq!(probe_json["runtimes"][0]["version"], "2.1.354");
+        assert!(probe_json["runtimes"][0].get("error").is_none());
+        let decoded_probe: settings::ProbeExternalAgentsResponse =
+            serde_json::from_value(probe_json).expect("deserialize probe response");
+        assert_eq!(decoded_probe, probe_resp);
     }
 
     #[test]
@@ -131,6 +154,12 @@ mod tests {
         assert!(out_dir.join("jarvis/issues/Issue.swift").exists());
         assert!(out_dir.join("jarvis/bots/Bot.swift").exists());
         assert!(out_dir.join("jarvis/settings/Settings.swift").exists());
+        assert!(out_dir.join("jarvis/settings/RuntimeProbeInfo.swift").exists());
+        assert!(
+            out_dir
+                .join("jarvis/settings/ProbeExternalAgentsResponse.swift")
+                .exists()
+        );
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }

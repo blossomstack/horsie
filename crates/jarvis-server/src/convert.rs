@@ -747,6 +747,18 @@ pub fn to_api_external_agents_config(v: &ExternalAgentsConfig) -> settings::Exte
     )
 }
 
+pub fn to_api_runtime_probe_info(v: &jarvis_core::RuntimeProbeInfo) -> settings::RuntimeProbeInfo {
+    settings::RuntimeProbeInfo::new(
+        v.runtime_id.clone(),
+        v.available,
+        v.resolved_binary_path.clone(),
+        v.version.clone(),
+        v.discovered_models.clone(),
+        v.default_model.clone(),
+        v.error.clone(),
+    )
+}
+
 pub fn from_api_external_agents_config(v: &settings::ExternalAgentsConfig) -> ExternalAgentsConfig {
     ExternalAgentsConfig {
         claude_code: from_api_external_agent_config(&v.claude_code),

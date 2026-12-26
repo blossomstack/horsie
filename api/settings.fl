@@ -33,6 +33,24 @@ struct ExternalAgentsConfig {
     pi: ExternalAgentConfig,
 }
 
+struct RuntimeProbeInfo {
+    runtime_id: String,
+    available: bool,
+    #[skip_if_none]
+    resolved_binary_path: Option<String>,
+    #[skip_if_none]
+    version: Option<String>,
+    discovered_models: Vec<String>,
+    #[skip_if_none]
+    default_model: Option<String>,
+    #[skip_if_none]
+    error: Option<String>,
+}
+
+struct ProbeExternalAgentsResponse {
+    runtimes: Vec<RuntimeProbeInfo>,
+}
+
 struct Settings {
     theme: String,
     thinking_level: ThinkingLevel,

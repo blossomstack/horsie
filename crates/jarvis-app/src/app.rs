@@ -14,9 +14,10 @@ use crate::quick_switcher::{
     register_keybindings as register_quick_switcher_keybindings,
 };
 use crate::server_bridge::{
-    self, ClientEvent, from_api_bot, from_api_issue, from_api_session, from_api_space,
-    to_api_agent_target, to_api_approval_decision, to_api_external_agents_config,
-    to_api_issue_status, to_api_permission_mode, to_api_thinking_level, to_api_title_model_config,
+    self, ClientEvent, from_api_bot, from_api_issue, from_api_runtime_probe_info,
+    from_api_session, from_api_space, to_api_agent_target, to_api_approval_decision,
+    to_api_external_agents_config, to_api_issue_status, to_api_permission_mode,
+    to_api_thinking_level, to_api_title_model_config,
 };
 use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use crate::settings_ui::{
@@ -728,7 +729,7 @@ impl SettingsTab {
             Self::General => "Appearance, global hotkey, session archiving, subagent limits, and local storage",
             Self::ServerConnection => "Switch between the local auto-managed daemon and a remote Jarvis server",
             Self::NativeAgent => "Direct LLM API providers powering Jarvis's built-in agent loop (Vertex AI, OpenAI-compatible, Anthropic)",
-            Self::ExternalAgents => "Configure external CLI agent runtimes (Claude Code and Pi Agent) with binary paths and model lists",
+            Self::ExternalAgents => "Auto-detect local CLI runtimes (Claude Code and Pi Agent), inspect versions, and pick default models",
             Self::ClassifierAndUtility => "Lightweight Native models for Auto-mode safety classification and automatic title generation",
             Self::Spaces => "Active space defaults, space memory, Computer Control permissions, and space plugins & MCP",
             Self::Projects => "Manage local project folders available to spaces and coding sessions",
@@ -1192,6 +1193,10 @@ pub struct JarvisApp {
     title_model: TitleModelConfig,
     default_target: Option<AgentTarget>,
     external_agents: ExternalAgentsConfig,
+    external_agent_probes: HashMap<String, jarvis_core::RuntimeProbeInfo>,
+    external_agents_probing: bool,
+    cc_advanced_expanded: bool,
+    pi_advanced_expanded: bool,
     archive_retention_days: u32,
     max_subagents_per_session: usize,
 
@@ -1333,11 +1338,9 @@ pub struct JarvisApp {
     title_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     bot_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     cc_binary_path_input: Entity<InputState>,
-    cc_default_model_input: Entity<InputState>,
-    cc_models_input: Entity<InputState>,
+    cc_extra_args_input: Entity<InputState>,
     pi_binary_path_input: Entity<InputState>,
-    pi_default_model_input: Entity<InputState>,
-    pi_models_input: Entity<InputState>,
+    pi_extra_args_input: Entity<InputState>,
     vertex_discovered_models: Vec<String>,
     vertex_discovery_started: bool,
     openai_discovered_models: Vec<String>,
@@ -1785,42 +1788,44 @@ impl JarvisApp {
         });
 
         let cc_binary_path_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("claude");
-            input.set_value(initial_external_agents.claude_code.binary_path.clone(), window, cx);
-            input
-        });
-        let cc_default_model_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("sonnet");
-            if let Some(ref m) = initial_external_agents.claude_code.default_model {
-                input.set_value(m.clone(), window, cx);
+            let mut input = InputState::new(window, cx).placeholder("Auto-detect (claude)");
+            let bin = initial_external_agents.claude_code.binary_path.trim();
+            if !bin.is_empty() && bin != "claude" {
+                input.set_value(bin.to_string(), window, cx);
             }
             input
         });
-        let cc_models_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("sonnet, opus, haiku");
-            input.set_value(
-                initial_external_agents.claude_code.models.join(", "),
-                window,
-                cx,
-            );
+        let cc_extra_args_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder("Optional flags, e.g. --verbose");
+            if !initial_external_agents.claude_code.extra_args.is_empty() {
+                input.set_value(
+                    initial_external_agents.claude_code.extra_args.join(" "),
+                    window,
+                    cx,
+                );
+            }
             input
         });
 
         let pi_binary_path_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("pi");
-            input.set_value(initial_external_agents.pi.binary_path.clone(), window, cx);
-            input
-        });
-        let pi_default_model_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("optional default model");
-            if let Some(ref m) = initial_external_agents.pi.default_model {
-                input.set_value(m.clone(), window, cx);
+            let mut input = InputState::new(window, cx).placeholder("Auto-detect (pi)");
+            let bin = initial_external_agents.pi.binary_path.trim();
+            if !bin.is_empty() && bin != "pi" {
+                input.set_value(bin.to_string(), window, cx);
             }
             input
         });
-        let pi_models_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("e.g. pi-pro, pi-fast");
-            input.set_value(initial_external_agents.pi.models.join(", "), window, cx);
+        let pi_extra_args_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder("Optional flags, e.g. --verbose");
+            if !initial_external_agents.pi.extra_args.is_empty() {
+                input.set_value(
+                    initial_external_agents.pi.extra_args.join(" "),
+                    window,
+                    cx,
+                );
+            }
             input
         });
 
@@ -2725,6 +2730,10 @@ impl JarvisApp {
             title_model: initial_title_model,
             default_target: initial_default_target,
             external_agents: initial_external_agents,
+            external_agent_probes: HashMap::new(),
+            external_agents_probing: false,
+            cc_advanced_expanded: false,
+            pi_advanced_expanded: false,
             archive_retention_days: initial_archive_retention_days,
             max_subagents_per_session: initial_max_subagents_per_session,
             spaces,
@@ -2837,11 +2846,9 @@ impl JarvisApp {
             title_model_select,
             bot_model_select,
             cc_binary_path_input,
-            cc_default_model_input,
-            cc_models_input,
+            cc_extra_args_input,
             pi_binary_path_input,
-            pi_default_model_input,
-            pi_models_input,
+            pi_extra_args_input,
             vertex_discovered_models: Vec::new(),
             vertex_discovery_started: false,
             openai_discovered_models: Vec::new(),
@@ -2917,6 +2924,7 @@ impl JarvisApp {
         app.maybe_start_vertex_discovery(window, cx);
         app.maybe_start_openai_discovery(window, cx);
         app.maybe_start_custom_openai_discovery(window, cx);
+        app.probe_external_agents(cx);
         app.emit_app_started_events(cx);
         app.refresh_active_bot_schedules();
         app.refresh_active_bot_inbox();
@@ -6606,12 +6614,110 @@ impl JarvisApp {
         }
     }
 
-    fn parse_comma_models(raw: &str) -> Vec<String> {
-        raw.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect()
+    fn parse_extra_args(raw: &str) -> Vec<String> {
+        raw.split_whitespace().map(String::from).collect()
+    }
+
+    fn available_external_models(&self, runtime_id: &str) -> Vec<String> {
+        let mut models = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Some(probe) = self.external_agent_probes.get(runtime_id) {
+            for m in &probe.discovered_models {
+                let trimmed = m.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    models.push(trimmed.to_string());
+                }
+            }
+        }
+
+        let configured: &[String] = match runtime_id {
+            jarvis_core::RUNTIME_CLAUDE_CODE => &self.external_agents.claude_code.models,
+            jarvis_core::RUNTIME_PI => &self.external_agents.pi.models,
+            _ => &[],
+        };
+        for m in configured {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                models.push(trimmed.to_string());
+            }
+        }
+
+        if models.is_empty() && runtime_id == jarvis_core::RUNTIME_CLAUDE_CODE {
+            models = vec![
+                "sonnet".to_string(),
+                "opus".to_string(),
+                "haiku".to_string(),
+            ];
+        }
+
+        models
+    }
+
+    fn probe_external_agents(&mut self, cx: &mut Context<Self>) {
+        if self.external_agents_probing {
+            return;
+        }
+        self.external_agents_probing = true;
+        cx.notify();
+
+        let cc_bin = self.cc_binary_path_input.read(cx).value().trim().to_string();
+        self.external_agents.claude_code.binary_path = if cc_bin.is_empty() {
+            "claude".to_string()
+        } else {
+            cc_bin
+        };
+        if let Ok(mut guard) = self.claude_code_config.write() {
+            *guard = self.external_agents.claude_code.clone();
+        }
+
+        let pi_bin = self.pi_binary_path_input.read(cx).value().trim().to_string();
+        self.external_agents.pi.binary_path = if pi_bin.is_empty() {
+            "pi".to_string()
+        } else {
+            pi_bin
+        };
+        if let Ok(mut guard) = self.pi_config.write() {
+            *guard = self.external_agents.pi.clone();
+        }
+
+        let (tx, mut rx) = futures_mpsc::unbounded::<Vec<jarvis_core::RuntimeProbeInfo>>();
+        let runtimes = self.runtimes.clone();
+        let remote_client = if self.server_config.mode == ServerMode::Remote {
+            self.server_client.clone()
+        } else {
+            None
+        };
+
+        self.runtime.spawn(async move {
+            let probes = if let Some(client) = remote_client {
+                match client.probe_external_agents().await {
+                    Ok(list) => list.into_iter().map(from_api_runtime_probe_info).collect(),
+                    Err(_) => runtimes.probe_all().await,
+                }
+            } else {
+                runtimes.probe_all().await
+            };
+            let _ = tx.unbounded_send(probes);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let probes = rx.next().await;
+            let _ = this.update(cx, |app, cx| {
+                app.external_agents_probing = false;
+                if let Some(list) = probes {
+                    for probe in list {
+                        if probe.runtime_id == jarvis_core::RUNTIME_NATIVE {
+                            continue;
+                        }
+                        app.external_agent_probes
+                            .insert(probe.runtime_id.clone(), probe);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn persist_all_settings(&mut self, cx: &mut Context<Self>) {
@@ -6694,14 +6800,8 @@ impl JarvisApp {
         } else {
             cc_bin
         };
-        let cc_def = self.cc_default_model_input.read(cx).value().trim().to_string();
-        self.external_agents.claude_code.default_model = if cc_def.is_empty() {
-            None
-        } else {
-            Some(cc_def)
-        };
-        self.external_agents.claude_code.models =
-            Self::parse_comma_models(&self.cc_models_input.read(cx).value());
+        self.external_agents.claude_code.extra_args =
+            Self::parse_extra_args(&self.cc_extra_args_input.read(cx).value());
         if let Ok(mut guard) = self.claude_code_config.write() {
             *guard = self.external_agents.claude_code.clone();
         }
@@ -6712,14 +6812,8 @@ impl JarvisApp {
         } else {
             pi_bin
         };
-        let pi_def = self.pi_default_model_input.read(cx).value().trim().to_string();
-        self.external_agents.pi.default_model = if pi_def.is_empty() {
-            None
-        } else {
-            Some(pi_def)
-        };
-        self.external_agents.pi.models =
-            Self::parse_comma_models(&self.pi_models_input.read(cx).value());
+        self.external_agents.pi.extra_args =
+            Self::parse_extra_args(&self.pi_extra_args_input.read(cx).value());
         if let Ok(mut guard) = self.pi_config.write() {
             *guard = self.external_agents.pi.clone();
         }
@@ -9623,10 +9717,12 @@ impl JarvisApp {
             SettingsTab::Stats => {
                 self.refresh_stats_summary();
             }
+            SettingsTab::ExternalAgents => {
+                self.probe_external_agents(cx);
+            }
             SettingsTab::General
             | SettingsTab::ServerConnection
             | SettingsTab::NativeAgent
-            | SettingsTab::ExternalAgents
             | SettingsTab::ClassifierAndUtility => {}
         }
         cx.notify();
@@ -9795,13 +9891,42 @@ impl JarvisApp {
                 .label("Save")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.persist_all_settings(cx);
+                    if this.settings_tab == SettingsTab::ExternalAgents {
+                        this.probe_external_agents(cx);
+                    }
                 }))
                 .into_any_element();
+
+            let header_action = if active_tab == SettingsTab::ExternalAgents {
+                let is_probing = self.external_agents_probing;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("detect-external-agents-btn")
+                            .outline()
+                            .small()
+                            .disabled(is_probing)
+                            .label(if is_probing {
+                                "Probing..."
+                            } else {
+                                "Detect / Refresh"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.probe_external_agents(cx);
+                            })),
+                    )
+                    .child(save_btn)
+                    .into_any_element()
+            } else {
+                save_btn
+            };
 
             let mut page_children: Vec<AnyElement> = vec![settings_page_header(
                 active_tab.label(),
                 active_tab.subtitle(),
-                Some(save_btn),
+                Some(header_action),
                 &theme,
             )];
 
@@ -10045,6 +10170,82 @@ impl JarvisApp {
         let theme = cx.theme().clone();
         let cc_enabled = self.external_agents.claude_code.enabled;
         let pi_enabled = self.external_agents.pi.enabled;
+        let is_probing = self.external_agents_probing;
+
+        let cc_probe = self
+            .external_agent_probes
+            .get(jarvis_core::RUNTIME_CLAUDE_CODE)
+            .cloned();
+        let pi_probe = self
+            .external_agent_probes
+            .get(jarvis_core::RUNTIME_PI)
+            .cloned();
+
+        let probe_badge = |probe: &Option<jarvis_core::RuntimeProbeInfo>| -> AnyElement {
+            let (label, tone) = match probe {
+                None if is_probing => ("Probing...".to_string(), StatusBadgeTone::Muted),
+                None => ("Not checked".to_string(), StatusBadgeTone::Muted),
+                Some(p) if p.available => {
+                    let text = match p.version.as_deref().filter(|v| !v.is_empty()) {
+                        Some(v) => format!("Installed · v{v}"),
+                        None => "Installed".to_string(),
+                    };
+                    (text, StatusBadgeTone::Success)
+                }
+                Some(_) => ("Not found".to_string(), StatusBadgeTone::Muted),
+            };
+            settings_status_badge(label, tone, &theme).into_any_element()
+        };
+
+        let probe_meta_line = |probe: &Option<jarvis_core::RuntimeProbeInfo>| -> AnyElement {
+            match probe {
+                None if is_probing => div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Detecting local CLI binary and available models...")
+                    .into_any_element(),
+                Some(p) if p.available => {
+                    let path_text = p
+                        .resolved_binary_path
+                        .as_deref()
+                        .unwrap_or("Detected on PATH");
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Binary:")
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_color(theme.foreground.opacity(0.85))
+                                .child(path_text.to_string()),
+                        )
+                        .into_any_element()
+                }
+                Some(p) => {
+                    let err_text = p
+                        .error
+                        .as_deref()
+                        .unwrap_or("CLI binary not found in PATH or common install locations.");
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(err_text.to_string())
+                        .into_any_element()
+                }
+                None => div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Click Detect / Refresh to scan local CLI installation.")
+                    .into_any_element(),
+            }
+        };
+
+        let cc_models = self.available_external_models(jarvis_core::RUNTIME_CLAUDE_CODE);
+        let cc_selected_default = self.external_agents.claude_code.default_model.clone();
+        let cc_advanced = self.cc_advanced_expanded;
 
         let cc_card = settings_section_card(
             "Claude Code",
@@ -10054,15 +10255,7 @@ impl JarvisApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(settings_status_badge(
-                        if cc_enabled { "Enabled" } else { "Disabled" },
-                        if cc_enabled {
-                            StatusBadgeTone::Success
-                        } else {
-                            StatusBadgeTone::Muted
-                        },
-                        &theme,
-                    ))
+                    .child(probe_badge(&cc_probe))
                     .child(
                         Button::new("toggle-claude-code-enabled-btn")
                             .outline()
@@ -10082,40 +10275,106 @@ impl JarvisApp {
                 .flex()
                 .flex_col()
                 .gap_3()
+                .child(probe_meta_line(&cc_probe))
                 .child(
                     div()
                         .w_full()
                         .flex()
-                        .gap_3()
+                        .flex_col()
+                        .gap_1p5()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("CLI Binary Path"),
-                                )
-                                .child(Input::new(&self.cc_binary_path_input).small()),
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "Default Model · {} available",
+                                    cc_models.len()
+                                )),
                         )
                         .child(
                             div()
-                                .w(px(200.0))
-                                .flex_shrink_0()
                                 .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child({
+                                    let is_sel = cc_selected_default.is_none();
                                     div()
+                                        .id("settings-cc-default-model-auto")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Default Model"),
-                                )
-                                .child(Input::new(&self.cc_default_model_input).small()),
+                                        .font_weight(if is_sel {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .bg(if is_sel {
+                                            theme.background
+                                        } else {
+                                            theme.secondary
+                                        })
+                                        .text_color(if is_sel {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            theme.primary
+                                        } else {
+                                            theme.border
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.external_agents.claude_code.default_model = None;
+                                            this.persist_all_settings(cx);
+                                            cx.notify();
+                                        }))
+                                        .child("CLI Default")
+                                })
+                                .children(cc_models.into_iter().map(|m| {
+                                    let is_sel =
+                                        cc_selected_default.as_deref() == Some(m.as_str());
+                                    let m_click = m.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-cc-default-model-{m}"
+                                        )))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(if is_sel {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .bg(if is_sel {
+                                            theme.background
+                                        } else {
+                                            theme.secondary
+                                        })
+                                        .text_color(if is_sel {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            theme.primary
+                                        } else {
+                                            theme.border
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.external_agents.claude_code.default_model =
+                                                Some(m_click.clone());
+                                            this.persist_all_settings(cx);
+                                            cx.notify();
+                                        }))
+                                        .child(m)
+                                })),
                         ),
                 )
                 .child(
@@ -10123,36 +10382,86 @@ impl JarvisApp {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_2()
                         .child(
                             div()
+                                .id("toggle-cc-advanced-btn")
+                                .cursor_pointer()
                                 .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
-                                .child("Available Models (comma-separated)"),
+                                .hover(|s| s.text_color(theme.foreground))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cc_advanced_expanded = !this.cc_advanced_expanded;
+                                    cx.notify();
+                                }))
+                                .child(if cc_advanced {
+                                    "▾ Advanced (Binary Path Override & Extra Args)"
+                                } else {
+                                    "▸ Advanced (Binary Path Override & Extra Args)"
+                                }),
                         )
-                        .child(Input::new(&self.cc_models_input).small()),
+                        .when(cc_advanced, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(theme.secondary.opacity(0.5))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Binary Path Override (leave blank to auto-detect)"),
+                                            )
+                                            .child(Input::new(&self.cc_binary_path_input).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Extra CLI Arguments"),
+                                            )
+                                            .child(Input::new(&self.cc_extra_args_input).small()),
+                                    ),
+                            )
+                        }),
                 )
                 .into_any_element(),
             &theme,
         );
 
+        let pi_models = self.available_external_models(jarvis_core::RUNTIME_PI);
+        let pi_selected_default = self.external_agents.pi.default_model.clone();
+        let pi_advanced = self.pi_advanced_expanded;
+
         let pi_card = settings_section_card(
             "Pi Agent",
-            Some("Pi CLI agent runtime with configurable binary path and model roster.".into()),
+            Some("Pi CLI agent runtime with automatic version and model catalog discovery.".into()),
             Some(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(settings_status_badge(
-                        if pi_enabled { "Enabled" } else { "Disabled" },
-                        if pi_enabled {
-                            StatusBadgeTone::Success
-                        } else {
-                            StatusBadgeTone::Muted
-                        },
-                        &theme,
-                    ))
+                    .child(probe_badge(&pi_probe))
                     .child(
                         Button::new("toggle-pi-agent-enabled-btn")
                             .outline()
@@ -10171,40 +10480,114 @@ impl JarvisApp {
                 .flex()
                 .flex_col()
                 .gap_3()
+                .child(probe_meta_line(&pi_probe))
                 .child(
                     div()
                         .w_full()
                         .flex()
-                        .gap_3()
+                        .flex_col()
+                        .gap_1p5()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("CLI Binary Path"),
-                                )
-                                .child(Input::new(&self.pi_binary_path_input).small()),
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if pi_models.is_empty() {
+                                    "Default Model · No models discovered yet".to_string()
+                                } else {
+                                    format!(
+                                        "Default Model · {} models detected",
+                                        pi_models.len()
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .w(px(200.0))
-                                .flex_shrink_0()
+                                .id("settings-pi-models-list")
+                                .w_full()
+                                .max_h(px(156.0))
+                                .overflow_y_scroll()
                                 .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child({
+                                    let is_sel = pi_selected_default.is_none();
                                     div()
+                                        .id("settings-pi-default-model-auto")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Default Model"),
-                                )
-                                .child(Input::new(&self.pi_default_model_input).small()),
+                                        .font_weight(if is_sel {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .bg(if is_sel {
+                                            theme.background
+                                        } else {
+                                            theme.secondary
+                                        })
+                                        .text_color(if is_sel {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            theme.primary
+                                        } else {
+                                            theme.border
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.external_agents.pi.default_model = None;
+                                            this.persist_all_settings(cx);
+                                            cx.notify();
+                                        }))
+                                        .child("CLI Default")
+                                })
+                                .children(pi_models.into_iter().map(|m| {
+                                    let is_sel =
+                                        pi_selected_default.as_deref() == Some(m.as_str());
+                                    let m_click = m.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-pi-default-model-{m}"
+                                        )))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(if is_sel {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .bg(if is_sel {
+                                            theme.background
+                                        } else {
+                                            theme.secondary
+                                        })
+                                        .text_color(if is_sel {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            theme.primary
+                                        } else {
+                                            theme.border
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.external_agents.pi.default_model =
+                                                Some(m_click.clone());
+                                            this.persist_all_settings(cx);
+                                            cx.notify();
+                                        }))
+                                        .child(m)
+                                })),
                         ),
                 )
                 .child(
@@ -10212,14 +10595,68 @@ impl JarvisApp {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_2()
                         .child(
                             div()
+                                .id("toggle-pi-advanced-btn")
+                                .cursor_pointer()
                                 .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
-                                .child("Available Models (comma-separated)"),
+                                .hover(|s| s.text_color(theme.foreground))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pi_advanced_expanded = !this.pi_advanced_expanded;
+                                    cx.notify();
+                                }))
+                                .child(if pi_advanced {
+                                    "▾ Advanced (Binary Path Override & Extra Args)"
+                                } else {
+                                    "▸ Advanced (Binary Path Override & Extra Args)"
+                                }),
                         )
-                        .child(Input::new(&self.pi_models_input).small()),
+                        .when(pi_advanced, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(theme.secondary.opacity(0.5))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Binary Path Override (leave blank to auto-detect)"),
+                                            )
+                                            .child(Input::new(&self.pi_binary_path_input).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Extra CLI Arguments"),
+                                            )
+                                            .child(Input::new(&self.pi_extra_args_input).small()),
+                                    ),
+                            )
+                        }),
                 )
                 .into_any_element(),
             &theme,
@@ -14290,12 +14727,8 @@ impl JarvisApp {
                 let is_cc = matches!(bot_target, AgentTarget::ClaudeCode { .. });
                 let is_pi = matches!(bot_target, AgentTarget::Pi { .. });
 
-                let cc_models: Vec<String> = if self.external_agents.claude_code.models.is_empty() {
-                    vec!["sonnet".to_string(), "opus".to_string(), "haiku".to_string()]
-                } else {
-                    self.external_agents.claude_code.models.clone()
-                };
-                let pi_models: Vec<String> = self.external_agents.pi.models.clone();
+                let cc_models = self.available_external_models(jarvis_core::RUNTIME_CLAUDE_CODE);
+                let pi_models = self.available_external_models(jarvis_core::RUNTIME_PI);
                 let cc_default = self.external_agents.claude_code.default_model.clone();
                 let pi_default = self.external_agents.pi.default_model.clone();
                 let (default_native_p, default_native_m) =
@@ -14538,6 +14971,9 @@ impl JarvisApp {
                                         )
                                         .child(
                                             div()
+                                                .id("bot-pi-models-scroll")
+                                                .max_h(px(140.0))
+                                                .overflow_y_scroll()
                                                 .flex()
                                                 .flex_wrap()
                                                 .gap_1p5()
@@ -18454,18 +18890,11 @@ impl JarvisApp {
                                         let cc_def =
                                             self.external_agents.claude_code.default_model.clone();
                                         let pi_def = self.external_agents.pi.default_model.clone();
-                                        let cc_models: Vec<String> =
-                                            if self.external_agents.claude_code.models.is_empty() {
-                                                vec![
-                                                    "sonnet".to_string(),
-                                                    "opus".to_string(),
-                                                    "haiku".to_string(),
-                                                ]
-                                            } else {
-                                                self.external_agents.claude_code.models.clone()
-                                            };
-                                        let pi_models: Vec<String> =
-                                            self.external_agents.pi.models.clone();
+                                        let cc_models = self.available_external_models(
+                                            jarvis_core::RUNTIME_CLAUDE_CODE,
+                                        );
+                                        let pi_models =
+                                            self.available_external_models(jarvis_core::RUNTIME_PI);
 
                                         let rt_pill = |id: &'static str,
                                                        label: &'static str,
@@ -18746,6 +19175,9 @@ impl JarvisApp {
                                                         )
                                                         .child(
                                                             div()
+                                                                .id("session-pi-models-scroll")
+                                                                .max_h(px(140.0))
+                                                                .overflow_y_scroll()
                                                                 .flex()
                                                                 .flex_wrap()
                                                                 .gap_1p5()

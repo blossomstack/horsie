@@ -26,8 +26,9 @@ use jarvis_api::sessions::{
     SendMessageResponse, Session, SessionListResponse, SessionUsageSummary, UpdateSessionRequest,
 };
 use jarvis_api::settings::{
-    McpServerListResponse, McpServerSnapshot, PluginInfo, PluginListResponse, ProviderInfo,
-    ProviderListResponse, SetPluginEnabledRequest, Settings, UpdateSettingsRequest,
+    McpServerListResponse, McpServerSnapshot, PluginInfo, PluginListResponse,
+    ProbeExternalAgentsResponse, ProviderInfo, ProviderListResponse, RuntimeProbeInfo,
+    SetPluginEnabledRequest, Settings, UpdateSettingsRequest,
 };
 use jarvis_api::spaces::{
     CreateProjectRequest, CreateSpaceRequest, Project, ProjectListResponse, Space,
@@ -633,6 +634,12 @@ impl JarvisClient {
     pub async fn list_providers(&self) -> ClientResult<Vec<ProviderInfo>> {
         let resp: ProviderListResponse = self.get_json(&["providers"], &[]).await?;
         Ok(resp.providers)
+    }
+
+    pub async fn probe_external_agents(&self) -> ClientResult<Vec<RuntimeProbeInfo>> {
+        let resp: ProbeExternalAgentsResponse =
+            self.get_json(&["external-agents", "probe"], &[]).await?;
+        Ok(resp.runtimes)
     }
 
     pub async fn list_space_plugins(&self, space_id: &str) -> ClientResult<Vec<PluginInfo>> {

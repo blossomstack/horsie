@@ -1,4 +1,7 @@
 use crate::claude_code::ExternalAgentConfigResolver;
+use crate::cli_probe::{
+    CLI_PROBE_TIMEOUT, parse_pi_list_models, parse_pi_version, resolve_cli_binary, run_cli_capture,
+};
 use crate::mcp_bridge::{LocalMcpBridge, prepare_bridge_context};
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
@@ -8,7 +11,7 @@ use jarvis_core::{
     ApprovalRequest, ContentBlock, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionAnswer, QuestionBroker,
     QuestionOption, QuestionRequest, RUNTIME_PI, Result, Role, RuntimeCapabilities, RuntimeInfo,
-    StopReason, ThinkingLevel, ToolCall, ToolContext, ToolResult, Usage, new_id,
+    RuntimeProbeInfo, StopReason, ThinkingLevel, ToolCall, ToolContext, ToolResult, Usage, new_id,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -357,6 +360,63 @@ impl AgentRuntime for PiAgentRuntime {
         Some(self.approval_broker.clone())
     }
 
+    async fn probe(&self) -> RuntimeProbeInfo {
+        let ext_cfg = (self.config_resolver)();
+        let configured_default = ext_cfg
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let Some(binary_path) = resolve_cli_binary(&ext_cfg.binary_path, "pi") else {
+            return RuntimeProbeInfo {
+                runtime_id: RUNTIME_PI.to_string(),
+                available: false,
+                resolved_binary_path: None,
+                version: None,
+                discovered_models: Vec::new(),
+                default_model: configured_default,
+                error: Some(
+                    "Pi CLI ('pi') not found in PATH or common install locations.".to_string(),
+                ),
+            };
+        };
+
+        let resolved_str = binary_path.to_string_lossy().into_owned();
+        let (ver_res, models_res) = tokio::join!(
+            run_cli_capture(&binary_path, &["--version"], CLI_PROBE_TIMEOUT),
+            run_cli_capture(&binary_path, &["--list-models"], CLI_PROBE_TIMEOUT),
+        );
+
+        let discovered_models = match &models_res {
+            Ok(out) => parse_pi_list_models(out),
+            Err(_) => Vec::new(),
+        };
+        let default_model = configured_default.or_else(|| discovered_models.first().cloned());
+
+        match ver_res {
+            Ok(ver_out) => RuntimeProbeInfo {
+                runtime_id: RUNTIME_PI.to_string(),
+                available: true,
+                resolved_binary_path: Some(resolved_str),
+                version: parse_pi_version(&ver_out),
+                discovered_models,
+                default_model,
+                error: models_res.err(),
+            },
+            Err(err) => RuntimeProbeInfo {
+                runtime_id: RUNTIME_PI.to_string(),
+                available: false,
+                resolved_binary_path: Some(resolved_str),
+                version: None,
+                discovered_models,
+                default_model,
+                error: Some(err),
+            },
+        }
+    }
+
     async fn cancel_session_resources(&self, session_id: &str) {
         if let Ok(guard) = self.active_cancels.lock()
             && let Some(token) = guard.get(session_id)
@@ -441,11 +501,15 @@ impl AgentRuntime for PiAgentRuntime {
             None
         };
 
-        let binary = if ext_cfg.binary_path.trim().is_empty() {
-            "pi".to_string()
-        } else {
-            ext_cfg.binary_path.trim().to_string()
-        };
+        let binary = resolve_cli_binary(&ext_cfg.binary_path, "pi")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                if ext_cfg.binary_path.trim().is_empty() {
+                    "pi".to_string()
+                } else {
+                    ext_cfg.binary_path.trim().to_string()
+                }
+            });
         let model = self.resolve_model(config, &ext_cfg);
         let existing_external_id = self
             .store

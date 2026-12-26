@@ -62,6 +62,18 @@ pub struct RuntimeInfo {
     pub capabilities: RuntimeCapabilities,
 }
 
+/// Result of probing an [`AgentRuntime`] for local availability, version, and models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeProbeInfo {
+    pub runtime_id: String,
+    pub available: bool,
+    pub resolved_binary_path: Option<String>,
+    pub version: Option<String>,
+    pub discovered_models: Vec<String>,
+    pub default_model: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Polymorphic execution backend for an [`AgentTarget`] variant.
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
@@ -99,6 +111,19 @@ pub trait AgentRuntime: Send + Sync {
     /// Optional interactive approval broker exposed by this runtime.
     fn approval_broker(&self) -> Option<Arc<ApprovalBroker>> {
         None
+    }
+
+    /// Probes this runtime for availability, resolved CLI binary path, version, and models.
+    async fn probe(&self) -> RuntimeProbeInfo {
+        RuntimeProbeInfo {
+            runtime_id: self.id().to_string(),
+            available: true,
+            resolved_binary_path: None,
+            version: None,
+            discovered_models: Vec::new(),
+            default_model: None,
+            error: None,
+        }
     }
 }
 
@@ -273,6 +298,57 @@ impl RuntimeRegistry {
             rt.cancel_session_resources(session_id).await;
         }
     }
+
+    /// Concurrently probes all registered runtimes with a per-runtime timeout so probing never blocks.
+    pub async fn probe_all(&self) -> Vec<RuntimeProbeInfo> {
+        const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let runtimes: Vec<Arc<dyn AgentRuntime>> = self
+            .runtimes
+            .read()
+            .expect("runtime registry poisoned")
+            .values()
+            .cloned()
+            .collect();
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for rt in runtimes {
+            join_set.spawn(async move {
+                let id = rt.id().to_string();
+                match tokio::time::timeout(PROBE_TIMEOUT, rt.probe()).await {
+                    Ok(info) => info,
+                    Err(_) => RuntimeProbeInfo {
+                        runtime_id: id,
+                        available: false,
+                        resolved_binary_path: None,
+                        version: None,
+                        discovered_models: Vec::new(),
+                        default_model: None,
+                        error: Some(format!(
+                            "Runtime probe timed out after {}s.",
+                            PROBE_TIMEOUT.as_secs()
+                        )),
+                    },
+                }
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(info) = res {
+                results.push(info);
+            }
+        }
+
+        results.sort_by(|a, b| {
+            let a_native = a.runtime_id == RUNTIME_NATIVE;
+            let b_native = b.runtime_id == RUNTIME_NATIVE;
+            b_native
+                .cmp(&a_native)
+                .then_with(|| a.runtime_id.cmp(&b.runtime_id))
+        });
+        results
+    }
 }
 
 #[cfg(test)]
@@ -392,5 +468,20 @@ mod tests {
             .err()
             .expect("pi not registered");
         assert!(err.to_string().contains("Phase 3"));
+    }
+
+    #[tokio::test]
+    async fn runtime_registry_probe_all_runs_concurrently_and_sorts_native_first() {
+        let registry = RuntimeRegistry::new();
+        registry.register(StubRuntime::new(RUNTIME_PI));
+        registry.register(StubRuntime::new(RUNTIME_CLAUDE_CODE));
+        registry.register(StubRuntime::new(RUNTIME_NATIVE));
+
+        let probes = registry.probe_all().await;
+        assert_eq!(probes.len(), 3);
+        assert_eq!(probes[0].runtime_id, RUNTIME_NATIVE);
+        assert_eq!(probes[1].runtime_id, RUNTIME_CLAUDE_CODE);
+        assert_eq!(probes[2].runtime_id, RUNTIME_PI);
+        assert!(probes.iter().all(|p| p.available));
     }
 }

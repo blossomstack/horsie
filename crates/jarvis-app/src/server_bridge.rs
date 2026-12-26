@@ -353,6 +353,20 @@ pub fn to_api_external_agents_config(v: &ExternalAgentsConfig) -> settings::Exte
     )
 }
 
+pub fn from_api_runtime_probe_info(
+    v: settings::RuntimeProbeInfo,
+) -> jarvis_core::RuntimeProbeInfo {
+    jarvis_core::RuntimeProbeInfo {
+        runtime_id: v.runtime_id,
+        available: v.available,
+        resolved_binary_path: v.resolved_binary_path,
+        version: v.version,
+        discovered_models: v.discovered_models,
+        default_model: v.default_model,
+        error: v.error,
+    }
+}
+
 pub fn from_api_session(v: sessions::Session) -> SessionMeta {
     SessionMeta {
         id: v.id,

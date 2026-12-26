@@ -1,3 +1,7 @@
+use crate::cli_probe::{
+    CLI_PROBE_TIMEOUT, discover_local_claude_models, parse_claude_version, resolve_cli_binary,
+    run_cli_capture,
+};
 use crate::mcp_bridge::{LocalMcpBridge, prepare_bridge_context};
 use crate::plugins::discover_plugins;
 use crate::session_store::{ROOT_SPACE_ID, SessionStore};
@@ -8,7 +12,7 @@ use jarvis_core::{
     ApprovalRequest, ContentBlock, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionAnswer, QuestionBroker,
     QuestionOption, QuestionRequest, RUNTIME_CLAUDE_CODE, Result, Role, RuntimeCapabilities,
-    RuntimeInfo, StopReason, ToolCall, ToolContext, ToolResult, Usage, new_id,
+    RuntimeInfo, RuntimeProbeInfo, StopReason, ToolCall, ToolContext, ToolResult, Usage, new_id,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -249,6 +253,56 @@ impl AgentRuntime for ClaudeCodeRuntime {
         Some(self.approval_broker.clone())
     }
 
+    async fn probe(&self) -> RuntimeProbeInfo {
+        let ext_cfg = (self.config_resolver)();
+        let (discovered_models, settings_default) = discover_local_claude_models();
+        let default_model = ext_cfg
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(settings_default)
+            .or_else(|| Some("sonnet".to_string()));
+
+        let Some(binary_path) = resolve_cli_binary(&ext_cfg.binary_path, "claude") else {
+            return RuntimeProbeInfo {
+                runtime_id: RUNTIME_CLAUDE_CODE.to_string(),
+                available: false,
+                resolved_binary_path: None,
+                version: None,
+                discovered_models,
+                default_model,
+                error: Some(
+                    "Claude Code CLI ('claude') not found in PATH or common install locations."
+                        .to_string(),
+                ),
+            };
+        };
+
+        let resolved_str = binary_path.to_string_lossy().into_owned();
+        match run_cli_capture(&binary_path, &["--version"], CLI_PROBE_TIMEOUT).await {
+            Ok(out) => RuntimeProbeInfo {
+                runtime_id: RUNTIME_CLAUDE_CODE.to_string(),
+                available: true,
+                resolved_binary_path: Some(resolved_str),
+                version: parse_claude_version(&out),
+                discovered_models,
+                default_model,
+                error: None,
+            },
+            Err(err) => RuntimeProbeInfo {
+                runtime_id: RUNTIME_CLAUDE_CODE.to_string(),
+                available: false,
+                resolved_binary_path: Some(resolved_str),
+                version: None,
+                discovered_models,
+                default_model,
+                error: Some(err),
+            },
+        }
+    }
+
     async fn cancel_session_resources(&self, session_id: &str) {
         if let Ok(guard) = self.active_cancels.lock()
             && let Some(token) = guard.get(session_id)
@@ -329,11 +383,15 @@ impl AgentRuntime for ClaudeCodeRuntime {
         };
 
         // Resolve binary path, model, existing external_session_id, memory dirs, plugin dirs.
-        let binary = if ext_cfg.binary_path.trim().is_empty() {
-            "claude".to_string()
-        } else {
-            ext_cfg.binary_path.trim().to_string()
-        };
+        let binary = resolve_cli_binary(&ext_cfg.binary_path, "claude")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                if ext_cfg.binary_path.trim().is_empty() {
+                    "claude".to_string()
+                } else {
+                    ext_cfg.binary_path.trim().to_string()
+                }
+            });
         let model = self.resolve_model(config, &ext_cfg);
         let existing_external_id = self
             .store

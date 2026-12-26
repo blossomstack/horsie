@@ -1,15 +1,16 @@
 use crate::convert::{
     from_api_agent_target, from_api_classifier_config, from_api_external_agents_config,
     from_api_permission_mode, from_api_thinking_level, from_api_title_model_config,
-    to_api_mcp_snapshot, to_api_model_info, to_api_plugin_info, to_api_settings,
+    to_api_mcp_snapshot, to_api_model_info, to_api_plugin_info, to_api_runtime_probe_info,
+    to_api_settings,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, State};
 use jarvis_api::settings::{
-    McpServerListResponse, PluginListResponse, ProviderInfo, ProviderListResponse,
-    SetPluginEnabledRequest, Settings, UpdateSettingsRequest,
+    McpServerListResponse, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
+    ProviderListResponse, SetPluginEnabledRequest, Settings, UpdateSettingsRequest,
 };
 use jarvis_extensions::{
     discover_plugins, mcp_bot_scope_id, mcp_space_scope_id, set_plugin_enabled,
@@ -79,6 +80,20 @@ pub async fn list_providers(
         })
         .collect();
     Ok(Json(ProviderListResponse::new(providers)))
+}
+
+pub async fn probe_external_agents(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<ProbeExternalAgentsResponse>> {
+    let probes = state
+        .runtimes
+        .probe_all()
+        .await
+        .into_iter()
+        .filter(|p| p.runtime_id != jarvis_core::RUNTIME_NATIVE)
+        .map(|p| to_api_runtime_probe_info(&p))
+        .collect();
+    Ok(Json(ProbeExternalAgentsResponse::new(probes)))
 }
 
 pub async fn list_space_plugins(

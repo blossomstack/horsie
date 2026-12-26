@@ -1,5 +1,6 @@
 pub mod background_jobs;
 pub mod claude_code;
+pub mod cli_probe;
 pub mod computer_control;
 pub mod core_tools;
 pub mod mcp;
@@ -14,6 +15,12 @@ pub mod skills;
 
 pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
 pub use claude_code::{ClaudeCodeRuntime, ExternalAgentConfigResolver, map_permission_mode};
+pub use cli_probe::{
+    CLAUDE_CODE_STANDARD_MODELS, CLI_PROBE_TIMEOUT, common_cli_search_dirs,
+    discover_claude_models_from_settings, discover_local_claude_models, parse_claude_version,
+    parse_pi_list_models, parse_pi_version, resolve_cli_binary, resolve_cli_binary_with,
+    run_cli_capture,
+};
 pub use computer_control::{
     ComputerControlAction, ComputerControlExtension, ComputerControlPermissions,
     ComputerControlTool, DisplayInfo, EnableComputerControlOutcome, ImageOutputFormat,
