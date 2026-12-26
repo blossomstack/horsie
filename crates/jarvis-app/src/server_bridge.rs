@@ -1,0 +1,487 @@
+//! Bridge between `jarvis-client` (Fluorite HTTP/SSE API) and `jarvis-app` desktop UI types.
+
+use chrono::{DateTime, Utc};
+use futures::channel::mpsc as futures_mpsc;
+use jarvis_api::{bots, common, events, issues, sessions, spaces};
+use jarvis_client::{ConnectionState, JarvisClient, StreamItem};
+use jarvis_core::{
+    AgentEvent, ApprovalDecision, ApprovalRequest, BotMeta, BotWorkingHours, ContentBlock,
+    FileAttachment, ImageAttachment, IssueComment, IssueMeta, IssueSessionLink, IssueStatus,
+    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, QuestionAnswer,
+    QuestionOption, QuestionRequest, Role, SessionMeta, SpaceMeta, StopReason, ThinkingLevel,
+    ToolCall, ToolResult, Usage,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+/// Events delivered from the `JarvisClient` SSE background task to the GPUI main thread.
+#[derive(Debug, Clone)]
+pub enum ClientEvent {
+    ConnectionState(ConnectionState),
+    Agent(AgentEvent),
+    StateChange(events::ServerEvent),
+}
+
+/// Starts a background SSE subscription task on `runtime` and forwards events into a
+/// `futures::channel::mpsc::UnboundedReceiver` suitable for GPUI's foreground executor.
+pub fn start_sse_bridge(
+    runtime: &Arc<tokio::runtime::Runtime>,
+    client: JarvisClient,
+) -> (futures_mpsc::UnboundedReceiver<ClientEvent>, CancellationToken) {
+    let (tx, rx) = futures_mpsc::unbounded();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+
+    runtime.spawn(async move {
+        let mut sub = match client.subscribe_events(None, None) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = tx.unbounded_send(ClientEvent::ConnectionState(
+                    ConnectionState::Disconnected {
+                        reason: err.to_string(),
+                    },
+                ));
+                return;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                _ = task_cancel.cancelled() => {
+                    sub.close();
+                    break;
+                }
+                item = sub.recv() => {
+                    match item {
+                        Some(StreamItem::State(st)) => {
+                            if tx.unbounded_send(ClientEvent::ConnectionState(st)).is_err() {
+                                sub.close();
+                                break;
+                            }
+                        }
+                        Some(StreamItem::Event(ev)) => {
+                            let mapped = match from_api_server_event(ev) {
+                                Ok(agent_ev) => ClientEvent::Agent(agent_ev),
+                                Err(state_ev) => ClientEvent::StateChange(state_ev),
+                            };
+                            if tx.unbounded_send(mapped).is_err() {
+                                sub.close();
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+
+    (rx, cancel)
+}
+
+fn parse_dt(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+pub fn to_api_thinking_level(v: ThinkingLevel) -> common::ThinkingLevel {
+    match v {
+        ThinkingLevel::Off => common::ThinkingLevel::Off,
+        ThinkingLevel::Low => common::ThinkingLevel::Low,
+        ThinkingLevel::Medium => common::ThinkingLevel::Medium,
+        ThinkingLevel::High => common::ThinkingLevel::High,
+    }
+}
+
+pub fn from_api_thinking_level(v: common::ThinkingLevel) -> ThinkingLevel {
+    match v {
+        common::ThinkingLevel::Off => ThinkingLevel::Off,
+        common::ThinkingLevel::Low => ThinkingLevel::Low,
+        common::ThinkingLevel::Medium => ThinkingLevel::Medium,
+        common::ThinkingLevel::High => ThinkingLevel::High,
+    }
+}
+
+pub fn to_api_permission_mode(v: PermissionMode) -> common::PermissionMode {
+    match v {
+        PermissionMode::Ask => common::PermissionMode::Ask,
+        PermissionMode::Auto => common::PermissionMode::Auto,
+        PermissionMode::Plan => common::PermissionMode::Plan,
+        PermissionMode::FullAuto => common::PermissionMode::FullAuto,
+    }
+}
+
+pub fn to_api_issue_status(v: IssueStatus) -> issues::IssueStatus {
+    match v {
+        IssueStatus::Todo => issues::IssueStatus::Todo,
+        IssueStatus::InProgress => issues::IssueStatus::InProgress,
+        IssueStatus::Review => issues::IssueStatus::Review,
+        IssueStatus::Done => issues::IssueStatus::Done,
+    }
+}
+
+pub fn from_api_issue_status(v: issues::IssueStatus) -> IssueStatus {
+    match v {
+        issues::IssueStatus::Todo => IssueStatus::Todo,
+        issues::IssueStatus::InProgress => IssueStatus::InProgress,
+        issues::IssueStatus::Review => IssueStatus::Review,
+        issues::IssueStatus::Done => IssueStatus::Done,
+    }
+}
+
+pub fn to_api_approval_decision(v: &ApprovalDecision) -> events::ApprovalDecision {
+    match v {
+        ApprovalDecision::AllowOnce => events::ApprovalDecision::AllowOnce,
+        ApprovalDecision::AllowForSession => events::ApprovalDecision::AllowForSession,
+        ApprovalDecision::Deny(reason) => events::ApprovalDecision::Deny(reason.clone()),
+    }
+}
+
+pub fn from_api_approval_decision(v: events::ApprovalDecision) -> ApprovalDecision {
+    match v {
+        events::ApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
+        events::ApprovalDecision::AllowForSession => ApprovalDecision::AllowForSession,
+        events::ApprovalDecision::Deny(reason) => ApprovalDecision::Deny(reason),
+    }
+}
+
+fn from_api_policy_source(v: common::PolicyDecisionSource) -> PolicyDecisionSource {
+    match v {
+        common::PolicyDecisionSource::Rule => PolicyDecisionSource::Rule,
+        common::PolicyDecisionSource::Classifier => PolicyDecisionSource::Classifier,
+        common::PolicyDecisionSource::User => PolicyDecisionSource::User,
+        common::PolicyDecisionSource::CircuitBreaker => PolicyDecisionSource::CircuitBreaker,
+    }
+}
+
+fn from_api_policy_verdict(v: common::PolicyVerdict) -> PolicyVerdict {
+    match v {
+        common::PolicyVerdict::Allow => PolicyVerdict::Allow,
+        common::PolicyVerdict::AskUser => PolicyVerdict::AskUser,
+        common::PolicyVerdict::Deny => PolicyVerdict::Deny,
+    }
+}
+
+fn from_api_role(v: common::Role) -> Role {
+    match v {
+        common::Role::System => Role::System,
+        common::Role::User => Role::User,
+        common::Role::Assistant => Role::Assistant,
+        common::Role::Tool => Role::Tool,
+    }
+}
+
+fn from_api_stop_reason(v: common::StopReason) -> StopReason {
+    match v {
+        common::StopReason::EndTurn => StopReason::EndTurn,
+        common::StopReason::ToolUse => StopReason::ToolUse,
+        common::StopReason::MaxTokens => StopReason::MaxTokens,
+        common::StopReason::Interrupted => StopReason::Interrupted,
+        common::StopReason::Error => StopReason::Error,
+        common::StopReason::Other(s) => StopReason::Other(s),
+    }
+}
+
+fn from_api_usage(v: common::Usage) -> Usage {
+    Usage {
+        input_tokens: v.input_tokens,
+        output_tokens: v.output_tokens,
+        cache_read_tokens: v.cache_read_tokens,
+        cache_write_tokens: v.cache_write_tokens,
+    }
+}
+
+fn from_api_tool_call(v: sessions::ToolCall) -> ToolCall {
+    ToolCall {
+        id: v.id,
+        name: v.name,
+        arguments: v.arguments,
+        provider_meta: Default::default(),
+    }
+}
+
+fn from_api_tool_result(v: sessions::ToolResult) -> ToolResult {
+    ToolResult {
+        tool_call_id: v.tool_call_id,
+        tool_name: v.tool_name,
+        content: v.content.into_iter().map(from_api_content_block).collect(),
+        is_error: v.is_error,
+    }
+}
+
+fn from_api_question_option(v: sessions::QuestionOption) -> QuestionOption {
+    QuestionOption {
+        id: v.id,
+        label: v.label,
+        description: v.description,
+    }
+}
+
+fn from_api_question_request(v: sessions::QuestionRequest) -> QuestionRequest {
+    QuestionRequest {
+        id: v.id,
+        session_id: v.session_id,
+        tool_call_id: v.tool_call_id,
+        prompt: v.prompt,
+        options: v.options.into_iter().map(from_api_question_option).collect(),
+        allow_multiple: v.allow_multiple,
+        allow_freeform: v.allow_freeform,
+    }
+}
+
+fn from_api_question_answer(v: sessions::QuestionAnswer) -> QuestionAnswer {
+    QuestionAnswer {
+        question_id: v.question_id,
+        selected_options: v.selected_options,
+        freeform_text: v.freeform_text,
+        declined: v.declined,
+    }
+}
+
+fn from_api_content_block(v: sessions::ContentBlock) -> ContentBlock {
+    match v {
+        sessions::ContentBlock::Text(b) => ContentBlock::Text { text: b.text },
+        sessions::ContentBlock::Thinking(b) => ContentBlock::Thinking {
+            text: b.text,
+            signature: b.signature,
+        },
+        sessions::ContentBlock::Image(i) => ContentBlock::Image(ImageAttachment {
+            id: i.id,
+            media_type: i.media_type,
+            data_base64: i.data_base64,
+            filename: i.filename,
+            source_path: i.source_path.map(PathBuf::from),
+        }),
+        sessions::ContentBlock::File(f) => ContentBlock::File(FileAttachment {
+            id: f.id,
+            filename: f.filename,
+            media_type: f.media_type,
+            size_bytes: f.size_bytes,
+            source_path: f.source_path.map(PathBuf::from),
+            text_content: f.text_content,
+            data_base64: f.data_base64,
+        }),
+        sessions::ContentBlock::ToolCall(tc) => ContentBlock::ToolCall(from_api_tool_call(tc)),
+        sessions::ContentBlock::ToolResult(tr) => {
+            ContentBlock::ToolResult(from_api_tool_result(tr))
+        }
+        sessions::ContentBlock::Question(q) => {
+            ContentBlock::Question(from_api_question_request(q))
+        }
+        sessions::ContentBlock::QuestionAnswer(a) => {
+            ContentBlock::QuestionAnswer(from_api_question_answer(a))
+        }
+    }
+}
+
+pub fn from_api_message(v: sessions::Message) -> Message {
+    Message {
+        id: v.id,
+        role: from_api_role(v.role),
+        content: v.content.into_iter().map(from_api_content_block).collect(),
+        created_at: parse_dt(&v.created_at),
+        usage: v.usage.map(from_api_usage),
+        stop_reason: v.stop_reason.map(from_api_stop_reason),
+        provider_meta: Default::default(),
+    }
+}
+
+pub fn from_api_space(v: spaces::Space) -> SpaceMeta {
+    SpaceMeta {
+        id: v.id,
+        name: v.name,
+        created_at: parse_dt(&v.created_at),
+        default_provider_id: v.default_provider_id,
+        default_model_id: v.default_model_id,
+        default_thinking_level: v.default_thinking_level.map(from_api_thinking_level),
+        default_project_id: v.default_project_id,
+        computer_control_enabled: v.computer_control_enabled,
+        computer_control_allowed_apps: v.computer_control_allowed_apps,
+    }
+}
+
+pub fn from_api_session(v: sessions::Session) -> SessionMeta {
+    SessionMeta {
+        id: v.id,
+        space_id: v.space_id,
+        project_id: v.project_id,
+        parent_session_id: v.parent_session_id,
+        parent_tool_call_id: v.parent_tool_call_id,
+        title: v.title,
+        created_at: parse_dt(&v.created_at),
+        updated_at: parse_dt(&v.updated_at),
+        provider_id: v.provider_id,
+        model_id: v.model_id,
+        working_dir: PathBuf::from(v.working_dir),
+        jsonl_path: PathBuf::new(),
+        message_count: v.message_count as usize,
+        archived_at: v.archived_at.as_deref().map(parse_dt),
+    }
+}
+
+pub fn from_api_issue(v: issues::Issue) -> IssueMeta {
+    IssueMeta {
+        id: v.id,
+        space_id: v.space_id,
+        number: v.number,
+        title: v.title,
+        description: v.description,
+        status: from_api_issue_status(v.status),
+        position: v.position,
+        assigned_bot_id: v.assigned_bot_id,
+        image_paths: v.image_paths.into_iter().map(PathBuf::from).collect(),
+        created_at: parse_dt(&v.created_at),
+        updated_at: parse_dt(&v.updated_at),
+    }
+}
+
+#[allow(dead_code)]
+pub fn from_api_issue_comment(v: issues::IssueComment) -> IssueComment {
+    IssueComment {
+        id: v.id,
+        issue_id: v.issue_id,
+        author_type: v.author_type,
+        author_id: v.author_id,
+        author_name: v.author_name,
+        body: v.body,
+        created_at: parse_dt(&v.created_at),
+    }
+}
+
+#[allow(dead_code)]
+pub fn from_api_issue_link(v: issues::IssueSessionLink) -> IssueSessionLink {
+    IssueSessionLink {
+        id: v.id,
+        issue_id: v.issue_id,
+        session_id: v.session_id,
+        is_bot: v.is_bot,
+        session_title: v.session_title,
+        session_archived: v.session_archived,
+        message_id: v.message_id,
+        source_kind: v.source_kind,
+        snippet: v.snippet,
+        created_at: parse_dt(&v.created_at),
+    }
+}
+
+pub fn from_api_bot(v: bots::Bot) -> BotMeta {
+    BotMeta {
+        id: v.id,
+        space_id: v.space_id,
+        name: v.name,
+        icon: v.icon,
+        session_id: v.session_id,
+        bot_dir: PathBuf::from(v.bot_dir),
+        provider_id: v.provider_id,
+        model_id: v.model_id,
+        thinking_level: from_api_thinking_level(v.thinking_level),
+        working_dir: PathBuf::from(v.working_dir),
+        auto_compact_threshold: v.auto_compact_threshold as usize,
+        paused: v.paused,
+        working_hours: BotWorkingHours {
+            enabled: v.working_hours.enabled,
+            start_at: v.working_hours.start_at,
+            end_at: v.working_hours.end_at,
+            days: v.working_hours.days.into_iter().map(|d| d as u8).collect(),
+        },
+        created_at: parse_dt(&v.created_at),
+        updated_at: parse_dt(&v.updated_at),
+    }
+}
+
+/// Converts a `jarvis_api::events::ServerEvent` into `Ok(AgentEvent)` for turn/broker events,
+/// or `Err(ServerEvent)` for state-invalidation events (`SpacesUpdated`, `IssuesUpdated`, etc.).
+pub fn from_api_server_event(
+    event: events::ServerEvent,
+) -> Result<AgentEvent, events::ServerEvent> {
+    match event {
+        events::ServerEvent::TurnStart(e) => Ok(AgentEvent::TurnStart {
+            session_id: e.session_id,
+        }),
+        events::ServerEvent::MessageAdded(e) => Ok(AgentEvent::MessageAdded {
+            session_id: e.session_id,
+            message: from_api_message(e.message),
+        }),
+        events::ServerEvent::ThinkingDelta(e) => Ok(AgentEvent::ThinkingDelta {
+            session_id: e.session_id,
+            delta: e.delta,
+        }),
+        events::ServerEvent::TextDelta(e) => Ok(AgentEvent::TextDelta {
+            session_id: e.session_id,
+            delta: e.delta,
+        }),
+        events::ServerEvent::ToolCallStarted(e) => Ok(AgentEvent::ToolCallStarted {
+            session_id: e.session_id,
+            call: from_api_tool_call(e.call),
+        }),
+        events::ServerEvent::ToolCallFinished(e) => Ok(AgentEvent::ToolCallFinished {
+            session_id: e.session_id,
+            result: from_api_tool_result(e.result),
+        }),
+        events::ServerEvent::SubagentStarted(e) => Ok(AgentEvent::SubagentStarted {
+            session_id: e.session_id,
+            subagent_id: e.subagent_id,
+            tool_call_id: e.tool_call_id,
+            task: e.task,
+            used: e.used as usize,
+            limit: e.limit as usize,
+        }),
+        events::ServerEvent::SubagentFinished(e) => Ok(AgentEvent::SubagentFinished {
+            session_id: e.session_id,
+            subagent_id: e.subagent_id,
+            tool_call_id: e.tool_call_id,
+            title: e.title,
+            summary: e.summary,
+            stop_reason: from_api_stop_reason(e.stop_reason),
+            steps: e.steps as usize,
+            used: e.used as usize,
+            limit: e.limit as usize,
+            is_async: e.is_async,
+        }),
+        events::ServerEvent::QuestionAsked(e) => Ok(AgentEvent::QuestionAsked {
+            request: from_api_question_request(e.request),
+        }),
+        events::ServerEvent::QuestionAnswered(e) => Ok(AgentEvent::QuestionAnswered {
+            session_id: e.session_id,
+            answer: from_api_question_answer(e.answer),
+        }),
+        events::ServerEvent::ApprovalRequested(e) => Ok(AgentEvent::ApprovalRequested {
+            request: ApprovalRequest {
+                id: e.request.id,
+                session_id: e.request.session_id,
+                tool_call_id: e.request.tool_call_id,
+                tool_name: e.request.tool_name,
+                arguments: e.request.arguments,
+                reason: e.request.reason,
+                source: from_api_policy_source(e.request.source),
+            },
+        }),
+        events::ServerEvent::ApprovalResolved(e) => Ok(AgentEvent::ApprovalResolved {
+            session_id: e.session_id,
+            approval_id: e.approval_id,
+            decision: from_api_approval_decision(e.decision),
+        }),
+        events::ServerEvent::ToolPolicyEvaluated(e) => Ok(AgentEvent::ToolPolicyEvaluated {
+            session_id: e.session_id,
+            tool_call_id: e.tool_call_id,
+            tool_name: e.tool_name,
+            verdict: from_api_policy_verdict(e.verdict),
+            source: from_api_policy_source(e.source),
+            reason: e.reason,
+        }),
+        events::ServerEvent::Interrupted(e) => Ok(AgentEvent::Interrupted {
+            session_id: e.session_id,
+        }),
+        events::ServerEvent::TurnEnd(e) => Ok(AgentEvent::TurnEnd {
+            session_id: e.session_id,
+            stop_reason: from_api_stop_reason(e.stop_reason),
+        }),
+        events::ServerEvent::Error(e) => Ok(AgentEvent::Error {
+            session_id: e.session_id,
+            message: e.message,
+        }),
+        state_change => Err(state_change),
+    }
+}

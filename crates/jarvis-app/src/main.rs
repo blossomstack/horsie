@@ -5,6 +5,7 @@ mod bot_inbox_tool;
 mod issue_autocomplete;
 mod jarvis_tools;
 mod quick_switcher;
+mod server_bridge;
 mod settings;
 mod space_bot_tools;
 mod stats_view;
@@ -21,6 +22,7 @@ use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use space_bot_tools::SpaceBotExtension;
+use jarvis_client::JarvisClient;
 use jarvis_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
 use jarvis_extensions::{
     ComputerControlExtension, CoreToolsExtension, McpManager, MetricsExtension,
@@ -29,9 +31,12 @@ use jarvis_extensions::{
     resolve_session_subagent_profile,
 };
 use jarvis_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
-use settings::AppSettings;
+use jarvis_server::runtime::ServerState;
+use jarvis_server::settings::ServerSettings;
+use jarvis_server::{ServerConfig, ServerHandle, start_server_with_state};
+use settings::{AppSettings, ServerMode};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const BRAIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg>"#;
 const JARVIS_ICON_SVG: &[u8] = include_bytes!("../assets/jarvis-icon.svg");
@@ -145,6 +150,7 @@ fn main() {
     let initial_archive_retention_days = app_settings.archive_retention_days;
     let initial_max_subagents_per_session = app_settings.max_subagents_per_session;
     let initial_global_hotkey = app_settings.global_hotkey;
+    let initial_server_config = app_settings.server.clone();
 
     let tools = ToolRegistry::new();
     let providers = ProviderRegistry::new();
@@ -213,7 +219,7 @@ fn main() {
         .register_extension(Arc::new(PluginHooksExtension::new(store.clone())))
         .expect("failed to register PluginHooksExtension");
 
-    let agent = Agent::new(extensions);
+    let agent = Agent::new(extensions.clone());
     let policy_store = store.clone();
     agent.set_space_policy_resolver(Arc::new(move |session_id| {
         Some(policy_store.space_policy_for_session(session_id))
@@ -231,7 +237,64 @@ fn main() {
     let mcp_manager = McpManager::new(store.clone());
     agent.set_session_tool_provider(mcp_manager.clone());
 
+    // Start local in-process loopback jarvis-server in Local mode (default),
+    // or connect directly to remote_url in Remote mode.
+    let local_server_handle: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
+    let initial_client: Option<JarvisClient> = match initial_server_config.mode {
+        ServerMode::Local => {
+            let server_settings = ServerSettings::load(&data_dir);
+            let ephemeral_token = format!("jvs_local_{}", uuid::Uuid::new_v4().simple());
+            let srv_cfg = ServerConfig::local_ephemeral(data_dir.clone(), Some(ephemeral_token));
+            let res = runtime.block_on(async {
+                let server_state = ServerState::from_shared_components(
+                    data_dir.clone(),
+                    store.clone(),
+                    metrics.clone(),
+                    mcp_manager.clone(),
+                    providers.clone(),
+                    extensions.clone(),
+                    agent.clone(),
+                    server_settings,
+                    false,
+                );
+                start_server_with_state(srv_cfg, server_state).await
+            });
+            match res {
+                Ok(handle) => {
+                    let base_url = handle.base_url();
+                    let tok = handle.token().map(str::to_string);
+                    tracing::info!(url = %base_url, "started local embedded jarvis-server");
+                    *local_server_handle.lock().expect("local_server lock") = Some(handle);
+                    JarvisClient::new(&base_url, tok).ok()
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to start local embedded jarvis-server");
+                    None
+                }
+            }
+        }
+        ServerMode::Remote => {
+            let url = initial_server_config.remote_url.trim();
+            if url.is_empty() {
+                tracing::warn!("remote server mode selected with empty URL");
+                None
+            } else {
+                match JarvisClient::new(url, initial_server_config.remote_token.clone()) {
+                    Ok(c) => {
+                        tracing::info!(url = %c.base_url(), "configured remote jarvis-server client");
+                        Some(c)
+                    }
+                    Err(err) => {
+                        tracing::warn!(url = %url, error = %err, "invalid remote jarvis-server URL");
+                        None
+                    }
+                }
+            }
+        }
+    };
+
     let mcp_manager_exit = mcp_manager.clone();
+    let local_server_exit = local_server_handle.clone();
     let runtime_exit = runtime.clone();
 
     let app = gpui_kit::application().with_assets(JarvisAssets);
@@ -241,12 +304,22 @@ fn main() {
     app.run(move |cx: &mut App| {
             gpui_kit::init(cx);
             let quit_mcp = mcp_manager.clone();
+            let quit_srv = local_server_handle.clone();
             let quit_rt = runtime.clone();
             cx.on_app_quit(move |_cx| {
                 let mcp = quit_mcp.clone();
+                let srv = quit_srv.clone();
                 let rt = quit_rt.clone();
                 async move {
-                    let _ = rt.spawn(async move { mcp.stop_all().await }).await;
+                    let handle = srv.lock().ok().and_then(|mut g| g.take());
+                    let _ = rt
+                        .spawn(async move {
+                            if let Some(h) = handle {
+                                let _ = h.shutdown().await;
+                            }
+                            mcp.stop_all().await;
+                        })
+                        .await;
                 }
             })
             .detach();
@@ -282,6 +355,9 @@ fn main() {
         let initial_theme = initial_theme.clone();
         let initial_classifier = initial_classifier.clone();
         let initial_space_id = initial_space_id.clone();
+        let initial_server_config = initial_server_config.clone();
+        let initial_client = initial_client.clone();
+        let local_server_handle = local_server_handle.clone();
         let state_changes_tx = state_changes_tx.clone();
 
         let mut titlebar = TitleBar::title_bar_options();
@@ -331,6 +407,9 @@ fn main() {
                         initial_archive_retention_days,
                         initial_max_subagents_per_session,
                         initial_global_hotkey,
+                        initial_server_config,
+                        initial_client,
+                        local_server_handle,
                         tray_rx,
                         window,
                         cx,
@@ -342,5 +421,8 @@ fn main() {
 
         cx.activate(true);
     });
+    if let Some(handle) = local_server_exit.lock().ok().and_then(|mut g| g.take()) {
+        let _ = runtime_exit.block_on(handle.shutdown());
+    }
     runtime_exit.block_on(mcp_manager_exit.stop_all());
 }

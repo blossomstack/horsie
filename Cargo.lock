@@ -3904,9 +3904,12 @@ dependencies = [
  "chrono",
  "futures",
  "gpui-kit",
+ "jarvis-api",
+ "jarvis-client",
  "jarvis-core",
  "jarvis-extensions",
  "jarvis-providers",
+ "jarvis-server",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -3916,6 +3919,25 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "jarvis-client"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "jarvis-api",
+ "jarvis-core",
+ "jarvis-server",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

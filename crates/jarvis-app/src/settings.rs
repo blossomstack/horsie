@@ -20,6 +20,36 @@ fn default_max_subagents_per_session() -> usize {
     DEFAULT_MAX_SUBAGENTS_PER_SESSION
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerMode {
+    /// Automatically starts and connects to an in-process loopback `jarvis-server`.
+    #[default]
+    Local,
+    /// Connects to an external/remote `jarvis-server` over HTTP/SSE.
+    Remote,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConnectionConfig {
+    #[serde(default)]
+    pub mode: ServerMode,
+    #[serde(default)]
+    pub remote_url: String,
+    #[serde(default)]
+    pub remote_token: Option<String>,
+}
+
+impl Default for ServerConnectionConfig {
+    fn default() -> Self {
+        Self {
+            mode: ServerMode::Local,
+            remote_url: String::new(),
+            remote_token: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_theme")]
@@ -46,6 +76,8 @@ pub struct AppSettings {
     pub custom_openai: Vec<OpenAiConfig>,
     #[serde(default)]
     pub anthropic: AnthropicConfig,
+    #[serde(default)]
+    pub server: ServerConnectionConfig,
 }
 
 impl Default for AppSettings {
@@ -63,6 +95,7 @@ impl Default for AppSettings {
             openai: OpenAiConfig::default(),
             custom_openai: Vec::new(),
             anthropic: AnthropicConfig::default(),
+            server: ServerConnectionConfig::default(),
         }
     }
 }
@@ -172,5 +205,44 @@ mod tests {
         assert_eq!(loaded.custom_openai[0].models, vec!["qwen2.5-coder:32b"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trips_server_connection_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-settings-server-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.server.mode, ServerMode::Local);
+        assert!(settings.server.remote_url.is_empty());
+        assert_eq!(settings.server.remote_token, None);
+
+        settings.server = ServerConnectionConfig {
+            mode: ServerMode::Remote,
+            remote_url: "http://100.64.0.10:7420".to_string(),
+            remote_token: Some("jvs_secret_token".to_string()),
+        };
+        settings.save(&dir).expect("save settings");
+
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(loaded.server.mode, ServerMode::Remote);
+        assert_eq!(loaded.server.remote_url, "http://100.64.0.10:7420");
+        assert_eq!(
+            loaded.server.remote_token.as_deref(),
+            Some("jvs_secret_token")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_server_connection_config_defaults_to_local() {
+        let raw = r#"{"theme":"dark","archive_retention_days":15}"#;
+        let parsed: AppSettings = serde_json::from_str(raw).expect("parse legacy settings");
+        assert_eq!(parsed.server, ServerConnectionConfig::default());
+        assert_eq!(parsed.server.mode, ServerMode::Local);
     }
 }

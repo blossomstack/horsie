@@ -27,7 +27,7 @@ pub struct ServerState {
     pub data_dir: PathBuf,
     pub started_at: Instant,
     pub store: Arc<SessionStore>,
-    pub metrics: Arc<SqliteMetricsStore>,
+    pub metrics: Arc<dyn MetricsStore>,
     pub mcp_manager: Arc<McpManager>,
     pub providers: Arc<ProviderRegistry>,
     pub extensions: Arc<ExtensionHost>,
@@ -45,7 +45,7 @@ impl ServerState {
         let settings = ServerSettings::load(&data_dir);
 
         let store = SessionStore::open(&data_dir)?;
-        let metrics = SqliteMetricsStore::open_in_data_dir(&data_dir)?;
+        let metrics: Arc<dyn MetricsStore> = SqliteMetricsStore::open_in_data_dir(&data_dir)?;
         store.set_metrics_store(metrics.clone());
 
         let tools = ToolRegistry::new();
@@ -61,7 +61,7 @@ impl ServerState {
         let cost_estimator = Arc::new(|_: &str, _: &str, _: u64, _: u64, _: u64, _: u64| None);
         extensions.register_extension(Arc::new(MetricsExtension::new(
             store.clone(),
-            metrics.clone() as Arc<dyn MetricsStore>,
+            metrics.clone(),
             cost_estimator,
         )))?;
 
@@ -90,6 +90,34 @@ impl ServerState {
         }
         agent.set_session_tool_provider(mcp_manager.clone());
 
+        Ok(Self::from_shared_components(
+            data_dir,
+            store,
+            metrics,
+            mcp_manager,
+            providers,
+            extensions,
+            agent,
+            settings,
+            true,
+        ))
+    }
+
+    /// Builds a [`ServerState`] backed by caller-owned shared runtime components
+    /// (used by desktop Local Auto-Managed Server Mode so SQLite, MCP, and desktop
+    /// extensions such as `computer_control` are shared with zero duplication).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_shared_components(
+        data_dir: PathBuf,
+        store: Arc<SessionStore>,
+        metrics: Arc<dyn MetricsStore>,
+        mcp_manager: Arc<McpManager>,
+        providers: Arc<ProviderRegistry>,
+        extensions: Arc<ExtensionHost>,
+        agent: Arc<Agent>,
+        settings: ServerSettings,
+        spawn_background_loops: bool,
+    ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(4096);
         let shutdown = CancellationToken::new();
 
@@ -110,9 +138,11 @@ impl ServerState {
         });
 
         state.spawn_agent_event_bridge();
-        state.spawn_background_loops();
+        if spawn_background_loops {
+            state.spawn_background_loops();
+        }
 
-        Ok(state)
+        state
     }
 
     pub fn emit_state_change(&self, event: ServerEvent) {

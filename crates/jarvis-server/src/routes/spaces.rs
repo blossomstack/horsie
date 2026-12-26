@@ -12,7 +12,7 @@ use jarvis_api::spaces::{
     SpaceListResponse, SpacePermissions, StatsSummary, UpdateSpacePermissionsRequest,
     UpdateSpaceRequest,
 };
-use jarvis_core::{MetricsQuery, MetricsStore, MetricsTimeRange};
+use jarvis_core::{MetricsQuery, MetricsTimeRange};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;

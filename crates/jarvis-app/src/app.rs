@@ -13,7 +13,11 @@ use crate::quick_switcher::{
     QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherWindow,
     register_keybindings as register_quick_switcher_keybindings,
 };
-use crate::settings::AppSettings;
+use crate::server_bridge::{
+    self, ClientEvent, from_api_bot, from_api_issue, from_api_session, from_api_space,
+    to_api_approval_decision, to_api_issue_status, to_api_permission_mode, to_api_thinking_level,
+};
+use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use crate::stats_view::{StatsViewCallbacks, render_stats_view};
 use crate::system_tray::{
     GlobalHotkeyPreset, TrayCommand, activate_app_only, allow_quit, hide_main_windows,
@@ -34,6 +38,15 @@ use base64::Engine as _;
 use chrono::{DateTime, Local, Utc};
 use futures::StreamExt;
 use futures::channel::mpsc as futures_mpsc;
+use jarvis_api::events::{SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest};
+use jarvis_api::issues::{CreateIssueCommentRequest, CreateIssueRequest};
+use jarvis_api::sessions::{CreateSessionRequest, SendMessageRequest};
+use jarvis_api::settings::UpdateSettingsRequest;
+use jarvis_api::spaces::CreateSpaceRequest;
+use jarvis_client::{ConnectionState, JarvisClient};
+use jarvis_server::runtime::ServerState;
+use jarvis_server::settings::ServerSettings;
+use jarvis_server::{ServerConfig, ServerHandle, start_server_with_state};
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
     FocusHandle, ImageFormat, KeyBinding, ListAlignment, ListOffset, ListState, Menu,
@@ -1273,6 +1286,16 @@ pub struct JarvisApp {
     max_subagents_per_session_input: Entity<InputState>,
     settings_feedback: Option<String>,
 
+    // Server Connection (Local Auto-Managed or Remote jarvis-server over HTTP/SSE)
+    server_config: ServerConnectionConfig,
+    server_client: Option<JarvisClient>,
+    local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
+    server_connection_state: ConnectionState,
+    sse_cancel: Option<CancellationToken>,
+    server_remote_url_input: Entity<InputState>,
+    server_remote_token_input: Entity<InputState>,
+    server_test_status: Option<(String, bool)>,
+
     // Floating Quick Switcher (Global Hotkey / Menu Bar)
     floating_quick_switcher_window: Option<AnyWindowHandle>,
     quick_switcher_select_tx: futures_mpsc::UnboundedSender<QuickSwitchTarget>,
@@ -1391,6 +1414,9 @@ impl JarvisApp {
         initial_archive_retention_days: u32,
         initial_max_subagents_per_session: usize,
         initial_global_hotkey: GlobalHotkeyPreset,
+        initial_server_config: ServerConnectionConfig,
+        initial_client: Option<JarvisClient>,
+        local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
         mut tray_rx: futures_mpsc::UnboundedReceiver<TrayCommand>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2029,31 +2055,51 @@ impl JarvisApp {
             },
         );
 
-        // Bridge broadcast AgentEvents from Tokio -> GPUI foreground executor
-        let (ev_tx, mut ev_rx) = futures_mpsc::unbounded::<AgentEvent>();
-        let mut broadcast_rx = agent.subscribe();
-        runtime.spawn(async move {
-            loop {
-                match broadcast_rx.recv().await {
-                    Ok(ev) => {
-                        if ev_tx.unbounded_send(ev).is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
+        // Bridge SSE ServerEvents from JarvisClient (HTTP/SSE) -> GPUI foreground executor
+        let server_remote_url_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("http://100.x.y.z:7420");
+            if !initial_server_config.remote_url.is_empty() {
+                s.set_value(initial_server_config.remote_url.clone(), window, cx);
             }
+            s
+        });
+        let server_remote_token_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Bearer token (optional for local)")
+                .masked(true);
+            if let Some(ref tok) = initial_server_config.remote_token {
+                s.set_value(tok.clone(), window, cx);
+            }
+            s
         });
 
-        cx.spawn(async move |this, cx| {
-            while let Some(ev) = ev_rx.next().await {
-                let _ = this.update(cx, |app, cx| {
-                    app.handle_agent_event(ev, cx);
-                });
-            }
-        })
-        .detach();
+        let (initial_sse_cancel, initial_connection_state) =
+            if let Some(ref client) = initial_client {
+                let (mut sse_rx, sse_cancel) =
+                    server_bridge::start_sse_bridge(&runtime, client.clone());
+                cx.spawn(async move |this, cx| {
+                    while let Some(ev) = sse_rx.next().await {
+                        let _ = this.update(cx, |app, cx| {
+                            app.handle_client_event(ev, cx);
+                        });
+                    }
+                })
+                .detach();
+                (
+                    Some(sse_cancel),
+                    ConnectionState::Reconnecting {
+                        attempt: 0,
+                        reason: "Connecting…".to_string(),
+                    },
+                )
+            } else {
+                (
+                    None,
+                    ConnectionState::Disconnected {
+                        reason: "No server URL configured".to_string(),
+                    },
+                )
+            };
 
         let mut initial_session_runs = HashMap::new();
         if let Some(ref s) = active_session {
@@ -2553,6 +2599,14 @@ impl JarvisApp {
             archive_retention_days_input,
             max_subagents_per_session_input,
             settings_feedback: None,
+            server_config: initial_server_config,
+            server_client: initial_client,
+            local_server_handle,
+            server_connection_state: initial_connection_state,
+            sse_cancel: initial_sse_cancel,
+            server_remote_url_input,
+            server_remote_token_input,
+            server_test_status: None,
             floating_quick_switcher_window: None,
             quick_switcher_select_tx,
             last_tray_running_count: 0,
@@ -3452,10 +3506,21 @@ impl JarvisApp {
     }
 
     fn refresh_sessions(&mut self) {
-        self.sessions = self
-            .store
-            .list_sessions_in_space(&self.active_space_id)
-            .unwrap_or_default();
+        self.sessions = if self.server_config.mode == ServerMode::Remote {
+            self.server_client
+                .as_ref()
+                .and_then(|c| {
+                    self.runtime
+                        .block_on(c.list_sessions(Some(&self.active_space_id), false))
+                        .ok()
+                })
+                .map(|list| list.into_iter().map(from_api_session).collect())
+                .unwrap_or_default()
+        } else {
+            self.store
+                .list_sessions_in_space(&self.active_space_id)
+                .unwrap_or_default()
+        };
         if let Some(active) = &self.active_session {
             if let Some(updated) = self.sessions.iter().find(|s| s.id == active.id) {
                 self.active_session = Some(updated.clone());
@@ -3692,7 +3757,15 @@ impl JarvisApp {
         if name.is_empty() {
             return;
         }
-        if let Ok(space) = self.store.create_space(name) {
+        let created_space = if let Some(ref client) = self.server_client {
+            self.runtime
+                .block_on(client.create_space(&CreateSpaceRequest::new(name.clone())))
+                .ok()
+                .map(from_api_space)
+        } else {
+            self.store.create_space(name).ok()
+        };
+        if let Some(space) = created_space {
             self.new_space_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             let _ = self.ensure_space_bot_for(&space.id);
@@ -3951,7 +4024,11 @@ impl JarvisApp {
         self.session_runs.remove(&session_id);
         self.session_drafts.remove(&session_id);
         let _ = self.store.drain_pending_messages(&session_id);
-        let _ = self.store.archive_session(&session_id);
+        if let Some(ref client) = self.server_client {
+            let _ = self.runtime.block_on(client.archive_session(&session_id));
+        } else {
+            let _ = self.store.archive_session(&session_id);
+        }
         self.refresh_sessions();
         if deleting_active {
             self.active_session = None;
@@ -4014,20 +4091,42 @@ impl JarvisApp {
     // ---- Bots & Issues Methods ----
 
     fn refresh_bots(&mut self) {
-        self.bots = self
-            .store
-            .list_bots_in_space(&self.active_space_id)
-            .unwrap_or_default();
+        self.bots = if self.server_config.mode == ServerMode::Remote {
+            self.server_client
+                .as_ref()
+                .and_then(|c| {
+                    self.runtime
+                        .block_on(c.list_bots(Some(&self.active_space_id)))
+                        .ok()
+                })
+                .map(|list| list.into_iter().map(from_api_bot).collect())
+                .unwrap_or_default()
+        } else {
+            self.store
+                .list_bots_in_space(&self.active_space_id)
+                .unwrap_or_default()
+        };
         if let Some(ref active) = self.active_bot {
             self.active_bot = self.bots.iter().find(|b| b.id == active.id).cloned();
         }
     }
 
     fn refresh_issues(&mut self) {
-        self.issues = self
-            .store
-            .list_issues_in_space(&self.active_space_id)
-            .unwrap_or_default();
+        self.issues = if self.server_config.mode == ServerMode::Remote {
+            self.server_client
+                .as_ref()
+                .and_then(|c| {
+                    self.runtime
+                        .block_on(c.list_space_issues(&self.active_space_id, None))
+                        .ok()
+                })
+                .map(|list| list.into_iter().map(from_api_issue).collect())
+                .unwrap_or_default()
+        } else {
+            self.store
+                .list_issues_in_space(&self.active_space_id)
+                .unwrap_or_default()
+        };
         self.all_space_issue_numbers = self
             .store
             .list_all_space_issue_numbers()
@@ -5376,13 +5475,29 @@ impl JarvisApp {
         if title.is_empty() {
             return;
         }
-        if let Ok(issue) = self.store.create_issue(
-            self.active_space_id.clone(),
-            title,
-            "",
-            IssueStatus::Todo,
-            None,
-        ) {
+        let created_issue = if let Some(ref client) = self.server_client {
+            let req = CreateIssueRequest::new(
+                title.clone(),
+                Some(String::new()),
+                Some(to_api_issue_status(IssueStatus::Todo)),
+                None,
+            );
+            self.runtime
+                .block_on(client.create_space_issue(&self.active_space_id, &req))
+                .ok()
+                .map(from_api_issue)
+        } else {
+            self.store
+                .create_issue(
+                    self.active_space_id.clone(),
+                    title,
+                    "",
+                    IssueStatus::Todo,
+                    None,
+                )
+                .ok()
+        };
+        if let Some(issue) = created_issue {
             self.new_issue_title_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.refresh_issues();
@@ -5421,11 +5536,22 @@ impl JarvisApp {
         if body.is_empty() {
             return;
         }
-        if self
-            .store
-            .add_issue_comment(&issue_id, "user", None, "You", body)
-            .is_ok()
-        {
+        let comment_ok = if let Some(ref client) = self.server_client {
+            let req = CreateIssueCommentRequest::new(
+                body.clone(),
+                Some("user".to_string()),
+                None,
+                Some("You".to_string()),
+            );
+            self.runtime
+                .block_on(client.add_issue_comment(&issue_id, &req))
+                .is_ok()
+        } else {
+            self.store
+                .add_issue_comment(&issue_id, "user", None, "You", body)
+                .is_ok()
+        };
+        if comment_ok {
             self.issue_comment_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.refresh_selected_issue_comments();
@@ -6010,7 +6136,11 @@ impl JarvisApp {
             .find(|i| i.id == issue_id)
             .cloned()
             .or_else(|| self.store.get_issue(&issue_id).ok().flatten());
-        let deleted_ok = self.store.delete_issue(&issue_id).is_ok();
+        let deleted_ok = if let Some(ref client) = self.server_client {
+            self.runtime.block_on(client.delete_issue(&issue_id)).is_ok()
+        } else {
+            self.store.delete_issue(&issue_id).is_ok()
+        };
         if self.selected_issue_id.as_deref() == Some(issue_id.as_str()) {
             self.selected_issue_id = None;
             self.selected_issue_comments.clear();
@@ -6204,7 +6334,24 @@ impl JarvisApp {
             openai: oa_cfg,
             custom_openai: custom_openai_cfgs,
             anthropic: an_cfg,
+            server: self.server_config.clone(),
         };
+        if let Some(client) = self.server_client.clone() {
+            let req = UpdateSettingsRequest::new(
+                Some(self.theme_mode.clone()),
+                Some(to_api_thinking_level(self.thinking_level)),
+                Some(to_api_permission_mode(self.permission_mode)),
+                None,
+                Some(self.active_space_id.clone()),
+                Some(self.archive_retention_days),
+                Some(self.max_subagents_per_session as u64),
+            );
+            self.runtime.spawn(async move {
+                if let Err(err) = client.update_settings(&req).await {
+                    tracing::warn!(error = %err, "failed to sync settings to jarvis-server");
+                }
+            });
+        }
         let _ = self
             .store
             .purge_expired_archived_sessions(self.archive_retention_days);
@@ -6817,24 +6964,46 @@ impl JarvisApp {
             allowed_tools: None,
         };
 
-        let agent = self.agent.clone();
-        let mut history = self.store.load_messages(&session.id).unwrap_or_else(|_| {
-            if self
-                .active_session
-                .as_ref()
-                .map(|s| s.id == session.id)
-                .unwrap_or(false)
-            {
-                self.messages.clone()
-            } else {
-                Vec::new()
+        let single_plain_text = if user_messages.len() == 1
+            && user_messages[0].content.len() == 1
+            && matches!(user_messages[0].content[0], ContentBlock::Text { .. })
+        {
+            match &user_messages[0].content[0] {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
             }
-        });
-        self.runtime.spawn(async move {
-            let _ = agent
-                .run_turn_with_messages(&config, &mut history, user_messages, cancel)
-                .await;
-        });
+        } else {
+            None
+        };
+
+        if let (Some(client), Some(text)) = (self.server_client.clone(), single_plain_text) {
+            let sid = session.id.clone();
+            let req = SendMessageRequest::new(text, thinking_level.map(to_api_thinking_level));
+            self.runtime.spawn(async move {
+                if let Err(err) = client.send_message(&sid, &req).await {
+                    tracing::error!(session_id = %sid, error = %err, "jarvis-client send_message failed");
+                }
+            });
+        } else {
+            let agent = self.agent.clone();
+            let mut history = self.store.load_messages(&session.id).unwrap_or_else(|_| {
+                if self
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.id == session.id)
+                    .unwrap_or(false)
+                {
+                    self.messages.clone()
+                } else {
+                    Vec::new()
+                }
+            });
+            self.runtime.spawn(async move {
+                let _ = agent
+                    .run_turn_with_messages(&config, &mut history, user_messages, cancel)
+                    .await;
+            });
+        }
 
         if self
             .active_session
@@ -7386,6 +7555,12 @@ impl JarvisApp {
         self.agent.question_broker.cancel_session(session_id);
         self.agent.approval_broker.cancel_session(session_id);
         self.agent.subagents.cancel_parent_subagents(session_id);
+        if let Some(client) = self.server_client.clone() {
+            let sid = session_id.to_string();
+            self.runtime.spawn(async move {
+                let _ = client.interrupt_session(&sid).await;
+            });
+        }
         cx.notify();
     }
 
@@ -7445,9 +7620,19 @@ impl JarvisApp {
         };
         self.question_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.agent
-            .question_broker
-            .submit_answer(QuestionAnswer::declined(req.id));
+        if let Some(client) = self.server_client.clone() {
+            let req_id = req.id.clone();
+            let payload = SubmitQuestionAnswerRequest::new(Vec::new(), None, true);
+            self.runtime.spawn(async move {
+                if let Err(err) = client.submit_question_answer(&req_id, &payload).await {
+                    tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer (decline) failed");
+                }
+            });
+        } else {
+            self.agent
+                .question_broker
+                .submit_answer(QuestionAnswer::declined(req.id));
+        }
         cx.notify();
     }
 
@@ -7464,7 +7649,17 @@ impl JarvisApp {
         else {
             return;
         };
-        self.agent.approval_broker.submit(&req.id, decision);
+        if let Some(client) = self.server_client.clone() {
+            let req_id = req.id.clone();
+            let payload = SubmitApprovalDecisionRequest::new(to_api_approval_decision(&decision));
+            self.runtime.spawn(async move {
+                if let Err(err) = client.submit_approval_decision(&req_id, &payload).await {
+                    tracing::warn!(request_id = %req_id, error = %err, "submit_approval_decision failed");
+                }
+            });
+        } else {
+            self.agent.approval_broker.submit(&req.id, decision);
+        }
         cx.notify();
     }
 
@@ -7486,17 +7681,28 @@ impl JarvisApp {
         self.question_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
-        let answer = QuestionAnswer {
-            question_id: req.id,
-            selected_options: selected,
-            freeform_text: if freeform.is_empty() {
-                None
-            } else {
-                Some(freeform)
-            },
-            declined: false,
+        let freeform_opt = if freeform.is_empty() {
+            None
+        } else {
+            Some(freeform)
         };
-        self.agent.question_broker.submit_answer(answer);
+        if let Some(client) = self.server_client.clone() {
+            let req_id = req.id.clone();
+            let payload = SubmitQuestionAnswerRequest::new(selected, freeform_opt, false);
+            self.runtime.spawn(async move {
+                if let Err(err) = client.submit_question_answer(&req_id, &payload).await {
+                    tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer failed");
+                }
+            });
+        } else {
+            let answer = QuestionAnswer {
+                question_id: req.id,
+                selected_options: selected,
+                freeform_text: freeform_opt,
+                declined: false,
+            };
+            self.agent.question_broker.submit_answer(answer);
+        }
         cx.notify();
     }
 
@@ -8017,6 +8223,240 @@ impl JarvisApp {
         self.resizing_subagent_panel = false;
         self.prune_idle_session_runs();
         cx.notify();
+    }
+
+    fn active_server_url(&self) -> String {
+        if let Some(ref client) = self.server_client {
+            return client.base_url().to_string();
+        }
+        if self.server_config.mode == ServerMode::Remote
+            && !self.server_config.remote_url.trim().is_empty()
+        {
+            return self.server_config.remote_url.trim().to_string();
+        }
+        "Not connected".to_string()
+    }
+
+    fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
+        match event {
+            ClientEvent::ConnectionState(state) => {
+                self.server_connection_state = state;
+                cx.notify();
+            }
+            ClientEvent::Agent(agent_event) => {
+                self.handle_agent_event(agent_event, cx);
+            }
+            ClientEvent::StateChange(state_event) => {
+                match state_event {
+                    jarvis_api::events::ServerEvent::SpacesUpdated(_) => {
+                        self.spaces = if self.server_config.mode == ServerMode::Remote {
+                            self.server_client
+                                .as_ref()
+                                .and_then(|c| self.runtime.block_on(c.list_spaces()).ok())
+                                .map(|list| list.into_iter().map(from_api_space).collect())
+                                .unwrap_or_else(|| self.spaces.clone())
+                        } else {
+                            self.store.list_spaces().unwrap_or_default()
+                        };
+                    }
+                    jarvis_api::events::ServerEvent::SessionsUpdated(_) => {
+                        self.refresh_sessions();
+                    }
+                    jarvis_api::events::ServerEvent::IssuesUpdated(_) => {
+                        self.refresh_issues();
+                    }
+                    jarvis_api::events::ServerEvent::BotsUpdated(_) => {
+                        self.refresh_bots();
+                    }
+                    jarvis_api::events::ServerEvent::BotInboxUpdated(_) => {
+                        self.refresh_active_bot_inbox();
+                    }
+                    jarvis_api::events::ServerEvent::SettingsUpdated(_) => {}
+                    _ => {}
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn reconnect_server(&mut self, target_mode: ServerMode, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.sse_cancel.take() {
+            cancel.cancel();
+        }
+
+        let remote_url = self
+            .server_remote_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let remote_token = {
+            let raw = self
+                .server_remote_token_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            if raw.is_empty() { None } else { Some(raw) }
+        };
+
+        self.server_config = ServerConnectionConfig {
+            mode: target_mode,
+            remote_url: remote_url.clone(),
+            remote_token: remote_token.clone(),
+        };
+
+        // Persist updated server config into settings.json immediately
+        let mut persisted = AppSettings::load(&self.data_dir);
+        persisted.server = self.server_config.clone();
+        let _ = persisted.save(&self.data_dir);
+
+        let next_client: Option<JarvisClient> = match target_mode {
+            ServerMode::Local => {
+                // Reuse existing local embedded server if already running, else start one.
+                let existing = self
+                    .local_server_handle
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|h| (h.base_url(), h.token().map(str::to_string))));
+                if let Some((base_url, tok)) = existing {
+                    JarvisClient::new(&base_url, tok).ok()
+                } else {
+                    let server_settings = ServerSettings::load(&self.data_dir);
+                    let ephemeral_token =
+                        format!("jvs_local_{}", uuid::Uuid::new_v4().simple());
+                    let srv_cfg = ServerConfig::local_ephemeral(
+                        self.data_dir.clone(),
+                        Some(ephemeral_token),
+                    );
+                    let data_dir = self.data_dir.clone();
+                    let store = self.store.clone();
+                    let metrics = self.metrics.clone();
+                    let mcp_manager = self.mcp_manager.clone();
+                    let providers = self.providers.clone();
+                    let extensions = self.agent.extensions.clone();
+                    let agent = self.agent.clone();
+                    match self.runtime.block_on(async move {
+                        let server_state = ServerState::from_shared_components(
+                            data_dir,
+                            store,
+                            metrics,
+                            mcp_manager,
+                            providers,
+                            extensions,
+                            agent,
+                            server_settings,
+                            false,
+                        );
+                        start_server_with_state(srv_cfg, server_state).await
+                    }) {
+                        Ok(handle) => {
+                            let base_url = handle.base_url();
+                            let tok = handle.token().map(str::to_string);
+                            if let Ok(mut g) = self.local_server_handle.lock() {
+                                *g = Some(handle);
+                            }
+                            JarvisClient::new(&base_url, tok).ok()
+                        }
+                        Err(err) => {
+                            self.server_test_status = Some((
+                                format!("Failed to start local server: {err}"),
+                                true,
+                            ));
+                            None
+                        }
+                    }
+                }
+            }
+            ServerMode::Remote => {
+                // Stop local embedded server if running when switching to Remote mode.
+                if let Some(handle) = self
+                    .local_server_handle
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                {
+                    let rt = self.runtime.clone();
+                    rt.spawn(async move {
+                        let _ = handle.shutdown().await;
+                    });
+                }
+                if remote_url.is_empty() {
+                    self.server_test_status =
+                        Some(("Enter a remote server URL (e.g. http://100.x.y.z:7420)".into(), true));
+                    None
+                } else {
+                    match JarvisClient::new(&remote_url, remote_token) {
+                        Ok(c) => Some(c),
+                        Err(err) => {
+                            self.server_test_status = Some((format!("Invalid URL: {err}"), true));
+                            None
+                        }
+                    }
+                }
+            }
+        };
+
+        self.server_client = next_client.clone();
+        if let Some(client) = next_client {
+            self.server_connection_state = ConnectionState::Reconnecting {
+                attempt: 0,
+                reason: "Connecting…".to_string(),
+            };
+            let (mut sse_rx, sse_cancel) =
+                server_bridge::start_sse_bridge(&self.runtime, client);
+            self.sse_cancel = Some(sse_cancel);
+            cx.spawn(async move |this, cx| {
+                while let Some(ev) = sse_rx.next().await {
+                    let _ = this.update(cx, |app, cx| {
+                        app.handle_client_event(ev, cx);
+                    });
+                }
+            })
+            .detach();
+        } else {
+            self.server_connection_state = ConnectionState::Disconnected {
+                reason: "Not configured".to_string(),
+            };
+        }
+        cx.notify();
+    }
+
+    fn test_server_connection(&mut self, cx: &mut Context<Self>) {
+        self.reconnect_server(self.server_config.mode, cx);
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        self.server_test_status = Some(("Testing connection…".to_string(), false));
+        cx.notify();
+
+        let (tx, mut rx) = futures_mpsc::unbounded::<(String, bool)>();
+        self.runtime.spawn(async move {
+            match client.health().await {
+                Ok(health) => {
+                    let _ = tx.unbounded_send((
+                        format!(
+                            "Connected to jarvis-server v{} (uptime {}s)",
+                            health.version, health.uptime_secs
+                        ),
+                        false,
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.unbounded_send((format!("Connection failed: {err}"), true));
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Some(status) = rx.next().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.server_test_status = Some(status);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn handle_agent_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
@@ -10815,6 +11255,31 @@ impl JarvisApp {
             .map(|v| v.len())
             .unwrap_or(0);
         let theme = cx.theme();
+        let (conn_label, conn_dot_color, conn_bg_color) = match &self.server_connection_state {
+            ConnectionState::Connected => (
+                "Connected".to_string(),
+                rgb(0x22c55e),
+                rgba(0x22c55e22),
+            ),
+            ConnectionState::Reconnecting { attempt, .. } => (
+                if *attempt == 0 {
+                    "Connecting…".to_string()
+                } else {
+                    format!("Reconnecting (#{attempt})…")
+                },
+                rgb(0xf59e0b),
+                rgba(0xf59e0b22),
+            ),
+            ConnectionState::Disconnected { .. } => (
+                "Disconnected".to_string(),
+                rgb(0xef4444),
+                rgba(0xef444422),
+            ),
+        };
+        let active_server_url = self.active_server_url();
+        let is_local_mode = self.server_config.mode == ServerMode::Local;
+        let is_remote_mode = self.server_config.mode == ServerMode::Remote;
+        let server_test_status = self.server_test_status.clone();
 
         div()
             .max_w(px(640.0))
@@ -10822,6 +11287,148 @@ impl JarvisApp {
             .flex()
             .flex_col()
             .gap_4()
+            .child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Server Connection"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(conn_bg_color)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(999.0))
+                                            .bg(conn_dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(conn_label),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Endpoint: {active_server_url}")),
+                    )
+                    .child(
+                        div()
+                            .mt_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("server-mode-local")
+                                    .small()
+                                    .when(is_local_mode, |b| b.primary())
+                                    .when(!is_local_mode, |b| b.ghost())
+                                    .label("Local (Auto-Managed)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.server_test_status = None;
+                                        this.reconnect_server(ServerMode::Local, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("server-mode-remote")
+                                    .small()
+                                    .when(is_remote_mode, |b| b.primary())
+                                    .when(!is_remote_mode, |b| b.ghost())
+                                    .label("Remote Server")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.server_test_status = None;
+                                        this.reconnect_server(ServerMode::Remote, cx);
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("server-test-reconnect")
+                                    .small()
+                                    .ghost()
+                                    .label("Test Connection / Reconnect")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.test_server_connection(cx);
+                                    })),
+                            ),
+                    )
+                    .when(is_remote_mode, |el| {
+                        el.child(
+                            div()
+                                .mt_1()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Remote Server URL"),
+                                        )
+                                        .child(Input::new(&self.server_remote_url_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Bearer Token"),
+                                        )
+                                        .child(Input::new(&self.server_remote_token_input).small()),
+                                ),
+                        )
+                    })
+                    .when_some(server_test_status, |el, (msg, is_err)| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(if is_err {
+                                    rgb(0xef4444)
+                                } else {
+                                    rgb(0x22c55e)
+                                })
+                                .child(msg),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .p_3()
@@ -18328,6 +18935,11 @@ impl JarvisApp {
             run.selected_question_options.clear();
         }
         self.agent.question_broker.cancel_session(&sid);
+        if let Some(client) = self.server_client.clone() {
+            self.runtime.spawn(async move {
+                let _ = client.interrupt_session(&sid).await;
+            });
+        }
         cx.notify();
     }
 
@@ -18388,9 +19000,17 @@ impl JarvisApp {
         };
         self.jarvis_question_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.agent
-            .question_broker
-            .submit_answer(QuestionAnswer::declined(req.id));
+        if let Some(client) = self.server_client.clone() {
+            let req_id = req.id.clone();
+            let payload = SubmitQuestionAnswerRequest::new(Vec::new(), None, true);
+            self.runtime.spawn(async move {
+                let _ = client.submit_question_answer(&req_id, &payload).await;
+            });
+        } else {
+            self.agent
+                .question_broker
+                .submit_answer(QuestionAnswer::declined(req.id));
+        }
         cx.notify();
     }
 
@@ -18415,17 +19035,28 @@ impl JarvisApp {
         self.jarvis_question_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
-        let answer = QuestionAnswer {
-            question_id: req.id,
-            selected_options: selected,
-            freeform_text: if freeform.is_empty() {
-                None
-            } else {
-                Some(freeform)
-            },
-            declined: false,
+        let freeform_opt = if freeform.is_empty() {
+            None
+        } else {
+            Some(freeform)
         };
-        self.agent.question_broker.submit_answer(answer);
+        if let Some(client) = self.server_client.clone() {
+            let req_id = req.id.clone();
+            let payload = SubmitQuestionAnswerRequest::new(selected, freeform_opt, false);
+            self.runtime.spawn(async move {
+                if let Err(err) = client.submit_question_answer(&req_id, &payload).await {
+                    tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer failed");
+                }
+            });
+        } else {
+            let answer = QuestionAnswer {
+                question_id: req.id,
+                selected_options: selected,
+                freeform_text: freeform_opt,
+                declined: false,
+            };
+            self.agent.question_broker.submit_answer(answer);
+        }
         cx.notify();
     }
 
@@ -19578,14 +20209,32 @@ impl JarvisApp {
             self.sync_thinking_selects(window, cx);
         }
 
-        if let Ok(meta) = self.store.create_session_in_space(
-            space_id,
-            project_id,
-            None,
-            provider_id,
-            model_id,
-            working_dir,
-        ) {
+        let created_meta = if let Some(ref client) = self.server_client {
+            let req = CreateSessionRequest::new(
+                Some(space_id.clone()),
+                project_id.clone(),
+                None,
+                Some(provider_id.clone()),
+                Some(model_id.clone()),
+                Some(working_dir.to_string_lossy().into_owned()),
+            );
+            self.runtime
+                .block_on(client.create_session(&req))
+                .ok()
+                .map(from_api_session)
+        } else {
+            self.store
+                .create_session_in_space(
+                    space_id,
+                    project_id,
+                    None,
+                    provider_id,
+                    model_id,
+                    working_dir,
+                )
+                .ok()
+        };
+        if let Some(meta) = created_meta {
             self.notify_space_session_created(&meta, cx);
             self.save_active_session_draft(cx);
             self.active_bot = None;

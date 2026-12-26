@@ -64,6 +64,15 @@ impl ServerHandle {
 
 /// Initializes runtime state, binds the TCP listener, and starts serving HTTP/SSE requests.
 pub async fn start_server(config: ServerConfig) -> anyhow::Result<ServerHandle> {
+    let state = ServerState::initialize(config.data_dir.clone())?;
+    start_server_with_state(config, state).await
+}
+
+/// Starts serving HTTP/SSE requests using an already-constructed [`ServerState`].
+pub async fn start_server_with_state(
+    config: ServerConfig,
+    state: Arc<ServerState>,
+) -> anyhow::Result<ServerHandle> {
     let auth = Arc::new(AuthConfig::resolve(
         config.bind_addr,
         &config.data_dir,
@@ -71,7 +80,6 @@ pub async fn start_server(config: ServerConfig) -> anyhow::Result<ServerHandle> 
         config.disable_auth,
     )?);
 
-    let state = ServerState::initialize(config.data_dir)?;
     let router = build_router(state.clone(), auth.clone());
 
     let listener = TcpListener::bind(config.bind_addr).await?;
