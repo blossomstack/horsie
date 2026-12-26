@@ -1477,7 +1477,7 @@ fn build_control_response_error(request_id: &str, error: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_store::{DEFAULT_SPACE_ID, SessionStoreExtension};
+    use crate::session_store::SessionStoreExtension;
     use ti_core::{ClassifierConfig, ProviderRegistry, ToolRegistry};
     use std::os::unix::fs::PermissionsExt;
 
@@ -1523,7 +1523,7 @@ mod tests {
 
         let session = store
             .create_session_in_space(
-                DEFAULT_SPACE_ID,
+                &store.list_spaces().unwrap()[0].id,
                 None,
                 Some("CC Test".to_string()),
                 RUNTIME_CLAUDE_CODE,

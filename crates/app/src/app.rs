@@ -1894,7 +1894,12 @@ impl TiApp {
         // Hydrate initial workspace in 1 single composite HTTP round-trip via TiClient
         let requested_space_id = initial_space_id
             .clone()
-            .unwrap_or_else(|| "default".to_string());
+            .or_else(|| {
+                let client = initial_client.as_ref()?;
+                let spaces = runtime.block_on(client.list_spaces()).ok()?;
+                spaces.into_iter().next().map(|s| s.id)
+            })
+            .unwrap_or_default();
         let workspace = initial_client.as_ref().and_then(|c| {
             runtime
                 .block_on(c.get_workspace(&requested_space_id, false))
@@ -1946,15 +1951,15 @@ impl TiApp {
         } else {
             (
                 Vec::new(),
-                requested_space_id,
+                requested_space_id.clone(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 HashMap::new(),
                 Vec::new(),
                 None,
-                data_dir.join("spaces").join("default").join("memory"),
-                data_dir.join("spaces").join("default").join("plugins"),
+                data_dir.join("spaces").join(&requested_space_id).join("memory"),
+                data_dir.join("spaces").join(&requested_space_id).join("plugins"),
             )
         };
 
@@ -2808,7 +2813,7 @@ impl TiApp {
             .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()));
         let ti_bot = root_bot_opt.unwrap_or_else(|| BotMeta {
             id: "ti".to_string(),
-            space_id: "__ti_root__".to_string(),
+            space_id: ti_extensions::ROOT_SPACE_ID.to_string(),
             name: "Ti Agent".to_string(),
             icon: "🤖".to_string(),
             session_id: "ti-session".to_string(),
@@ -23132,7 +23137,7 @@ impl TiApp {
         let (eff_provider_id, eff_model_id) = initial_target.legacy_provider_model();
         let created_meta = if let Some(ref client) = self.server_client {
             let req = CreateSessionRequest::new(
-                Some(space_id.clone()),
+                space_id.clone(),
                 project_id.clone(),
                 None,
                 Some(eff_provider_id.clone()),

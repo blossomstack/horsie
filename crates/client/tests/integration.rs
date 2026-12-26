@@ -137,7 +137,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     // Sessions & Messages
     let sess = client
         .create_session(&CreateSessionRequest::new(
-            Some(space.id.clone()),
+            space.id.clone(),
             Some(project.id.clone()),
             Some("Client Session".into()),
             None,
@@ -639,7 +639,7 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
 
     let session = client
         .create_session(&CreateSessionRequest::new(
-            Some(space.id.clone()),
+            space.id.clone(),
             None,
             Some("Client View Session".into()),
             None,

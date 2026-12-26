@@ -13,7 +13,6 @@ use ti_api::sessions::{
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
 };
-use ti_extensions::DEFAULT_SPACE_ID;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -89,9 +88,10 @@ pub async fn create_session(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CreateSessionRequest>,
 ) -> ApiResult<(StatusCode, Json<Session>)> {
-    let space_id = req
-        .space_id
-        .unwrap_or_else(|| DEFAULT_SPACE_ID.to_string());
+    let space_id = req.space_id;
+    if state.store.get_space(&space_id)?.is_none() {
+        return Err(ServerError::not_found(format!("space not found: {space_id}")));
+    }
     let target = if let Some(ref api_target) = req.target {
         from_api_agent_target(api_target)
     } else {
