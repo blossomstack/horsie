@@ -1,11 +1,11 @@
-package jarvis.sessions;
+package ti.sessions;
 
-use jarvis.common.AgentTarget;
-use jarvis.common.PolicyDecisionSource;
-use jarvis.common.Role;
-use jarvis.common.StopReason;
-use jarvis.common.ThinkingLevel;
-use jarvis.common.Usage;
+use ti.common.AgentTarget;
+use ti.common.PolicyDecisionSource;
+use ti.common.Role;
+use ti.common.StopReason;
+use ti.common.ThinkingLevel;
+use ti.common.Usage;
 
 struct Session {
     id: String,

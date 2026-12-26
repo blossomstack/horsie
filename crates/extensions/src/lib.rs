@@ -1,0 +1,79 @@
+pub mod background_jobs;
+pub mod claude_code;
+pub mod cli_probe;
+pub mod computer_control;
+pub mod core_tools;
+pub mod mcp;
+pub mod mcp_bridge;
+pub mod metrics_store;
+pub mod pi_agent;
+pub mod plugins;
+pub mod project_context;
+pub mod scheduler;
+pub mod session_store;
+pub mod skills;
+
+pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
+pub use claude_code::{ClaudeCodeRuntime, ExternalAgentConfigResolver, map_permission_mode};
+pub use cli_probe::{
+    CLAUDE_CODE_STANDARD_MODELS, CLI_PROBE_TIMEOUT, common_cli_search_dirs,
+    discover_claude_models_from_settings, discover_local_claude_models, parse_claude_version,
+    parse_pi_list_models, parse_pi_version, resolve_cli_binary, resolve_cli_binary_with,
+    run_cli_capture,
+};
+pub use computer_control::{
+    ComputerControlAction, ComputerControlExtension, ComputerControlPermissions,
+    ComputerControlTool, DisplayInfo, EnableComputerControlOutcome, ImageOutputFormat,
+    KeyModifiers, MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL,
+    MAX_RETAINED_SCREENSHOTS, ParsedKeyCombo, PermissionPromptRequest, PostActionScreenshot,
+    TextSegment, WindowBounds, WindowInfo, check_computer_control_permissions,
+    enable_space_computer_control, enable_space_computer_control_with_checker, is_app_allowed,
+    macos_virtual_keycode, match_window, open_macos_privacy_settings, parse_action,
+    parse_image_dimensions, parse_jpeg_dimensions, parse_key_combo, parse_png_dimensions,
+    prune_old_computer_control_screenshots, request_computer_control_permissions,
+    resolve_coordinates, split_text_for_typing,
+};
+pub use core_tools::CoreToolsExtension;
+pub use mcp::{
+    DEFAULT_MCP_CALL_TIMEOUT, DEFAULT_MCP_REQUEST_TIMEOUT, DiscoveredMcpServer,
+    MCP_CONFIG_FILENAME, MCP_PROTOCOL_VERSION, McpCallToolResult, McpClient, McpManager,
+    McpRemoteTool, McpServerSnapshot, McpServerStatus, McpTransportConfig,
+    discover_mcp_servers_in_plugins_dir, format_mcp_tool_name, load_mcp_servers_from_file,
+    mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json, parse_sse_jsonrpc_response,
+    sanitize_mcp_identifier,
+};
+pub use mcp_bridge::{
+    CORE_NATIVE_TOOLS, LocalMcpBridge, PreparedBridgeContext, prepare_bridge_context,
+};
+pub use metrics_store::{
+    BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
+    backfill_metrics_from_session_store,
+};
+pub use pi_agent::PiAgentRuntime;
+pub use plugins::{
+    CUSTOM_PLUGIN_ID, DEFAULT_HOOK_TIMEOUT_SECS, DIRECT_PLUGIN_ID, DiscoveredHook,
+    DiscoveredPlugin, DiscoveredSubagent, HookCommandDef, HookEventKind, HookExecutionOutcome,
+    HookMatcherEntry, HooksConfig, MAX_HOOK_TIMEOUT_SECS, PLUGIN_STATE_FILENAME, PluginAuthor,
+    PluginHooksExtension, PluginManifest, PluginState, SubagentFrontmatter,
+    build_available_subagents_prompt, discover_bot_session_subagents,
+    discover_coding_session_subagents, discover_hooks_in_plugins_dir, discover_plugins,
+    discover_subagents_in_plugins_dir, execute_command_hook, hook_matcher_matches,
+    install_plugin_from_source, load_plugin_manifest, load_plugin_state, parse_hooks_json,
+    parse_subagent_markdown, resolve_session_subagent_profile, save_plugin_state,
+    set_plugin_enabled,
+};
+pub use project_context::{
+    ProjectContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,
+};
+pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
+pub use session_store::{
+    BOT_MEMORY_INDEX_FILENAME, BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, DEFAULT_SPACE_ID,
+    ROOT_SPACE_ID, SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension,
+    ensure_custom_plugins_dir, extract_issue_numbers, is_space_bot, space_bot_id,
+    space_bot_session_id,
+};
+pub use skills::{
+    DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,
+    discover_bot_session_skills, discover_coding_session_skills, discover_project_skills,
+    discover_skills_in_plugins_dir, parse_skill_frontmatter,
+};

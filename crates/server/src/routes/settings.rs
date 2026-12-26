@@ -1,0 +1,280 @@
+use crate::convert::{
+    from_api_agent_target, from_api_classifier_config, from_api_external_agents_config,
+    from_api_permission_mode, from_api_thinking_level, from_api_title_model_config,
+    to_api_mcp_snapshot, to_api_model_info, to_api_plugin_info, to_api_runtime_probe_info,
+    to_api_settings,
+};
+use crate::error::{ApiResult, ServerError};
+use crate::runtime::ServerState;
+use axum::Json;
+use axum::extract::{Path, State};
+use ti_api::settings::{
+    InstallPluginRequest, InstallPluginResponse, McpServerListResponse, PluginListResponse,
+    ProbeExternalAgentsResponse, ProviderInfo, ProviderListResponse, SetPluginEnabledRequest,
+    Settings, UpdateSettingsRequest,
+};
+use ti_extensions::{
+    discover_plugins, install_plugin_from_source, mcp_bot_scope_id, mcp_space_scope_id,
+    set_plugin_enabled,
+};
+use std::sync::Arc;
+
+pub async fn get_settings(State(state): State<Arc<ServerState>>) -> ApiResult<Json<Settings>> {
+    let guard = state.settings.read().expect("settings lock poisoned");
+    Ok(Json(to_api_settings(&guard)))
+}
+
+pub async fn update_settings(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<UpdateSettingsRequest>,
+) -> ApiResult<Json<Settings>> {
+    let snapshot = {
+        let mut guard = state.settings.write().expect("settings lock poisoned");
+        if let Some(theme) = req.theme {
+            guard.theme = theme;
+        }
+        if let Some(thinking) = req.thinking_level {
+            guard.thinking_level = from_api_thinking_level(thinking);
+        }
+        if let Some(mode) = req.permission_mode {
+            guard.permission_mode = from_api_permission_mode(mode);
+        }
+        if let Some(classifier) = req.classifier {
+            guard.classifier = from_api_classifier_config(&classifier);
+        }
+        if let Some(title_model) = req.title_model {
+            guard.title_model = from_api_title_model_config(&title_model);
+        }
+        if let Some(default_target) = req.default_target {
+            guard.default_target = Some(from_api_agent_target(&default_target));
+        }
+        if let Some(external_agents) = req.external_agents {
+            guard.external_agents = from_api_external_agents_config(&external_agents);
+        }
+        if let Some(last_space_id) = req.last_space_id {
+            guard.last_space_id = Some(last_space_id);
+        }
+        if let Some(days) = req.archive_retention_days {
+            guard.archive_retention_days = days;
+        }
+        if let Some(max_sub) = req.max_subagents_per_session {
+            guard.max_subagents_per_session = max_sub as usize;
+        }
+        guard
+            .save(&state.data_dir)
+            .map_err(|e| ServerError::internal(format!("failed to save settings: {e}")))?;
+        to_api_settings(&guard)
+    };
+    state.emit_settings_updated();
+    Ok(Json(snapshot))
+}
+
+pub async fn list_providers(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<ProviderListResponse>> {
+    let providers = state
+        .providers
+        .list()
+        .into_iter()
+        .map(|p| {
+            let models = p.models().iter().map(to_api_model_info).collect();
+            ProviderInfo::new(p.id().to_string(), p.name().to_string(), models)
+        })
+        .collect();
+    Ok(Json(ProviderListResponse::new(providers)))
+}
+
+pub async fn probe_external_agents(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<ProbeExternalAgentsResponse>> {
+    let probes = state
+        .runtimes
+        .probe_all()
+        .await
+        .into_iter()
+        .filter(|p| p.runtime_id != ti_core::RUNTIME_NATIVE)
+        .map(|p| to_api_runtime_probe_info(&p))
+        .collect();
+    Ok(Json(ProbeExternalAgentsResponse::new(probes)))
+}
+
+pub async fn list_space_plugins(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+) -> ApiResult<Json<PluginListResponse>> {
+    if state.store.get_space(&space_id)?.is_none() {
+        return Err(ServerError::not_found(format!(
+            "space not found: {space_id}"
+        )));
+    }
+    let dir = state.store.space_plugins_dir(&space_id);
+    let plugins = discover_plugins(&dir, false)
+        .iter()
+        .map(to_api_plugin_info)
+        .collect();
+    Ok(Json(PluginListResponse::new(plugins)))
+}
+
+pub async fn set_space_plugin_enabled(
+    State(state): State<Arc<ServerState>>,
+    Path((space_id, plugin_id)): Path<(String, String)>,
+    Json(req): Json<SetPluginEnabledRequest>,
+) -> ApiResult<Json<PluginListResponse>> {
+    if state.store.get_space(&space_id)?.is_none() {
+        return Err(ServerError::not_found(format!(
+            "space not found: {space_id}"
+        )));
+    }
+    let dir = state.store.space_plugins_dir(&space_id);
+    set_plugin_enabled(&dir, &plugin_id, req.enabled)
+        .map_err(|e| ServerError::internal(format!("failed to update plugin state: {e}")))?;
+    let plugins = discover_plugins(&dir, false)
+        .iter()
+        .map(to_api_plugin_info)
+        .collect();
+    state.emit_spaces_updated(Some(space_id));
+    Ok(Json(PluginListResponse::new(plugins)))
+}
+
+pub async fn list_space_mcp(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+) -> ApiResult<Json<McpServerListResponse>> {
+    if state.store.get_space(&space_id)?.is_none() {
+        return Err(ServerError::not_found(format!(
+            "space not found: {space_id}"
+        )));
+    }
+    let scope_id = mcp_space_scope_id(&space_id);
+    let dir = state.store.space_plugins_dir(&space_id);
+    let snapshots = state.mcp_manager.scope_snapshots(&scope_id, &dir).await;
+    Ok(Json(McpServerListResponse::new(
+        snapshots.iter().map(to_api_mcp_snapshot).collect(),
+    )))
+}
+
+pub async fn reload_space_mcp(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+) -> ApiResult<Json<McpServerListResponse>> {
+    if state.store.get_space(&space_id)?.is_none() {
+        return Err(ServerError::not_found(format!(
+            "space not found: {space_id}"
+        )));
+    }
+    let scope_id = mcp_space_scope_id(&space_id);
+    let dir = state.store.space_plugins_dir(&space_id);
+    let snapshots = state.mcp_manager.reload_scope(&scope_id, &dir).await;
+    state.emit_spaces_updated(Some(space_id));
+    Ok(Json(McpServerListResponse::new(
+        snapshots.iter().map(to_api_mcp_snapshot).collect(),
+    )))
+}
+
+pub async fn list_bot_plugins(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<PluginListResponse>> {
+    if state.store.get_bot(&bot_id)?.is_none() {
+        return Err(ServerError::not_found(format!("bot not found: {bot_id}")));
+    }
+    let dir = state.store.bot_plugins_dir(&bot_id);
+    let plugins = discover_plugins(&dir, true)
+        .iter()
+        .map(to_api_plugin_info)
+        .collect();
+    Ok(Json(PluginListResponse::new(plugins)))
+}
+
+pub async fn set_bot_plugin_enabled(
+    State(state): State<Arc<ServerState>>,
+    Path((bot_id, plugin_id)): Path<(String, String)>,
+    Json(req): Json<SetPluginEnabledRequest>,
+) -> ApiResult<Json<PluginListResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let dir = state.store.bot_plugins_dir(&bot_id);
+    set_plugin_enabled(&dir, &plugin_id, req.enabled)
+        .map_err(|e| ServerError::internal(format!("failed to update plugin state: {e}")))?;
+    let plugins = discover_plugins(&dir, true)
+        .iter()
+        .map(to_api_plugin_info)
+        .collect();
+    state.emit_bots_updated(Some(bot.space_id), Some(bot_id));
+    Ok(Json(PluginListResponse::new(plugins)))
+}
+
+pub async fn list_bot_mcp(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<McpServerListResponse>> {
+    if state.store.get_bot(&bot_id)?.is_none() {
+        return Err(ServerError::not_found(format!("bot not found: {bot_id}")));
+    }
+    let scope_id = mcp_bot_scope_id(&bot_id);
+    let dir = state.store.bot_plugins_dir(&bot_id);
+    let snapshots = state.mcp_manager.scope_snapshots(&scope_id, &dir).await;
+    Ok(Json(McpServerListResponse::new(
+        snapshots.iter().map(to_api_mcp_snapshot).collect(),
+    )))
+}
+
+pub async fn reload_bot_mcp(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<McpServerListResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let scope_id = mcp_bot_scope_id(&bot_id);
+    let dir = state.store.bot_plugins_dir(&bot_id);
+    let snapshots = state.mcp_manager.reload_scope(&scope_id, &dir).await;
+    state.emit_bots_updated(Some(bot.space_id), Some(bot_id));
+    Ok(Json(McpServerListResponse::new(
+        snapshots.iter().map(to_api_mcp_snapshot).collect(),
+    )))
+}
+
+pub async fn install_space_plugin(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+    Json(req): Json<InstallPluginRequest>,
+) -> ApiResult<Json<InstallPluginResponse>> {
+    if state.store.get_space(&space_id)?.is_none() {
+        return Err(ServerError::not_found(format!(
+            "space not found: {space_id}"
+        )));
+    }
+    let dir = state.store.space_plugins_dir(&space_id);
+    let installed_name = install_plugin_from_source(&dir, &req.source)
+        .map_err(|e| ServerError::bad_request(format!("failed to install plugin: {e}")))?;
+    let plugins = discover_plugins(&dir, false)
+        .iter()
+        .map(to_api_plugin_info)
+        .collect();
+    state.emit_spaces_updated(Some(space_id));
+    Ok(Json(InstallPluginResponse::new(installed_name, plugins)))
+}
+
+pub async fn install_bot_plugin(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+    Json(req): Json<InstallPluginRequest>,
+) -> ApiResult<Json<InstallPluginResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let dir = state.store.bot_plugins_dir(&bot_id);
+    let installed_name = install_plugin_from_source(&dir, &req.source)
+        .map_err(|e| ServerError::bad_request(format!("failed to install plugin: {e}")))?;
+    let plugins = discover_plugins(&dir, true)
+        .iter()
+        .map(to_api_plugin_info)
+        .collect();
+    state.emit_bot_updated(&bot);
+    Ok(Json(InstallPluginResponse::new(installed_name, plugins)))
+}

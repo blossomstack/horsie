@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Isolated Jarvis test-instance lifecycle helper.
-# Makes spinning up, inspecting, stopping, and cleaning up an isolated Jarvis
-# instance (--data-dir /tmp/jarvis-test --window-title "Jarvis [TEST]")
+# Isolated Ti Agent test-instance lifecycle helper.
+# Makes spinning up, inspecting, stopping, and cleaning up an isolated Ti Agent
+# instance (--data-dir /tmp/ti-test --window-title "Ti Agent [TEST]")
 # effortless and leak-free during self-development and UI verification.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,8 +13,8 @@ ACTION=""
 PROFILE="debug"
 BUILD=0
 BINARY=""
-DATA_DIR="/tmp/jarvis-test"
-WINDOW_TITLE="Jarvis [TEST]"
+DATA_DIR="/tmp/ti-test"
+WINDOW_TITLE="Ti Agent [TEST]"
 TIMEOUT=15
 FORCE=0
 CLEAN=0
@@ -24,7 +24,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/test-instance.sh <start|stop|status|clean> [OPTIONS]
 
-Manage an isolated Jarvis test instance for visual & interactive verification.
+Manage an isolated Ti Agent test instance for visual & interactive verification.
 
 Commands:
   start                       Launch an isolated test instance
@@ -33,11 +33,11 @@ Commands:
   clean                       Stop the test instance (if running) and delete --data-dir
 
 Options:
-  --build                     Run `cargo build` for jarvis-app before starting
+  --build                     Run `cargo build` for ti-app before starting
   --profile <debug|release>   Cargo profile to build/launch (default: debug)
-  --binary <path>             Use an explicit jarvis binary path
-  --data-dir <path>           Isolated test data directory (default: /tmp/jarvis-test)
-  --title <title>             Window title for the test instance (default: "Jarvis [TEST]")
+  --binary <path>             Use an explicit ti binary path
+  --data-dir <path>           Isolated test data directory (default: /tmp/ti-test)
+  --title <title>             Window title for the test instance (default: "Ti Agent [TEST]")
   --window-title <title>      Alias for --title
   --timeout <secs>            Graceful stop timeout in seconds (default: 15)
   --force                     Allow SIGKILL if graceful stop times out
@@ -46,7 +46,7 @@ Options:
   -h, --help                  Show this help message
 
 Safety:
-  Refuses to run against the live Jarvis data directory (~/.jarvis), $HOME, or /.
+  Refuses to run against the live Ti Agent data directory (~/.ti), $HOME, or /.
 EOF
 }
 
@@ -85,53 +85,53 @@ is_positive_int() {
     esac
 }
 
-is_jarvis_pid() {
+is_ti_pid() {
     local pid="$1"
     if ! kill -0 "$pid" 2>/dev/null; then
         return 1
     fi
     local comm
     comm="$(ps -p "$pid" -o comm= 2>/dev/null | awk '{print $1}' || true)"
-    [ -n "$comm" ] && [ "$(basename -- "$comm")" = "jarvis" ]
+    [ -n "$comm" ] && [ "$(basename -- "$comm")" = "ti" ]
 }
 
 assert_safe_test_data_dir() {
     local dir="$1"
     local live_dir
-    live_dir="$(normalize_path "$HOME/.jarvis")"
+    live_dir="$(normalize_path "$HOME/.ti")"
     local home_dir
     home_dir="$(normalize_path "$HOME")"
 
     if [ -z "$dir" ] || [ "$dir" = "/" ] || [ "$dir" = "$home_dir" ] || [ "$dir" = "$live_dir" ]; then
         echo "Error: refusing to operate on unsafe/live data dir: '$dir'" >&2
-        echo "Please pass an isolated test directory (e.g. --data-dir /tmp/jarvis-test)." >&2
+        echo "Please pass an isolated test directory (e.g. --data-dir /tmp/ti-test)." >&2
         exit 1
     fi
 }
 
 find_instance_pid() {
     local dir="$1"
-    local pid_file="$dir/jarvis.pid"
+    local pid_file="$dir/ti.pid"
     if [ -f "$pid_file" ]; then
         local candidate
         candidate="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
-        if is_positive_int "$candidate" && is_jarvis_pid "$candidate"; then
+        if is_positive_int "$candidate" && is_ti_pid "$candidate"; then
             printf '%s\n' "$candidate"
             return 0
         fi
     fi
 
-    # Fallback: scan process list for jarvis launched with matching --data-dir
+    # Fallback: scan process list for ti launched with matching --data-dir
     local line pid args exe proc_data_dir
     while IFS= read -r line; do
         case "$line" in
-            *jarvis*) ;;
+            *ti*) ;;
             *) continue ;;
         esac
         pid="$(printf '%s\n' "$line" | awk '{print $1}')"
         args="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*[0-9]+[[:space:]]+//')"
         exe="$(printf '%s\n' "$args" | awk '{print $1}')"
-        [ -n "$exe" ] && [ "$(basename -- "$exe")" = "jarvis" ] || continue
+        [ -n "$exe" ] && [ "$(basename -- "$exe")" = "ti" ] || continue
 
         proc_data_dir=""
         case " $args " in
@@ -265,7 +265,7 @@ DATA_DIR="$(normalize_path "$DATA_DIR")"
 assert_safe_test_data_dir "$DATA_DIR"
 
 if [ -z "$BINARY" ]; then
-    BINARY="$REPO_ROOT/target/$PROFILE/jarvis"
+    BINARY="$REPO_ROOT/target/$PROFILE/ti"
 else
     BINARY="$(normalize_path "$BINARY")"
 fi
@@ -275,11 +275,11 @@ stop_instance() {
     pid="$(find_instance_pid "$DATA_DIR" || true)"
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        echo "=== Jarvis Test Instance: stop (dry-run) ==="
+        echo "=== Ti Agent Test Instance: stop (dry-run) ==="
         echo "Data dir:       $DATA_DIR"
         if [ -n "$pid" ]; then
             echo "Target PID:     $pid"
-            echo "Shutdown mode:  jarvis.shutdown + SIGTERM fallback (timeout: ${TIMEOUT}s, force: $FORCE)"
+            echo "Shutdown mode:  ti.shutdown + SIGTERM fallback (timeout: ${TIMEOUT}s, force: $FORCE)"
         else
             echo "Target PID:     none (not running)"
         fi
@@ -291,10 +291,10 @@ stop_instance() {
 
     if [ -z "$pid" ]; then
         echo "[test-instance] No running test instance found for $DATA_DIR"
-        rm -f "$DATA_DIR/jarvis.pid" "$DATA_DIR/jarvis.shutdown" 2>/dev/null || true
+        rm -f "$DATA_DIR/ti.pid" "$DATA_DIR/ti.shutdown" 2>/dev/null || true
     else
         echo "[test-instance] Stopping test instance PID $pid (data_dir: $DATA_DIR)"
-        local shutdown_file="$DATA_DIR/jarvis.shutdown"
+        local shutdown_file="$DATA_DIR/ti.shutdown"
         mkdir -p "$DATA_DIR"
         printf '%s\n' "$pid" > "$shutdown_file"
 
@@ -330,7 +330,7 @@ stop_instance() {
             fi
         fi
 
-        rm -f "$DATA_DIR/jarvis.pid" 2>/dev/null || true
+        rm -f "$DATA_DIR/ti.pid" 2>/dev/null || true
         echo "[test-instance] Test instance PID $pid stopped cleanly."
     fi
 
@@ -345,17 +345,17 @@ case "$ACTION" in
         EXISTING_PID="$(find_instance_pid "$DATA_DIR" || true)"
         TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
         LOG_DIR="$DATA_DIR/logs"
-        APP_LOG="$LOG_DIR/jarvis-$TIMESTAMP.log"
+        APP_LOG="$LOG_DIR/ti-$TIMESTAMP.log"
 
         if [ "$DRY_RUN" -eq 1 ]; then
-            echo "=== Jarvis Test Instance: start (dry-run) ==="
+            echo "=== Ti Agent Test Instance: start (dry-run) ==="
             echo "Repo root:      $REPO_ROOT"
             echo "Profile:        $PROFILE"
             if [ "$BUILD" -eq 1 ]; then
                 if [ "$PROFILE" = "release" ]; then
-                    echo "Build step:     cargo build --release -p jarvis-app"
+                    echo "Build step:     cargo build --release -p ti-app"
                 else
-                    echo "Build step:     cargo build -p jarvis-app"
+                    echo "Build step:     cargo build -p ti-app"
                 fi
             else
                 echo "Build step:     SKIPPED (pass --build to compile first)"
@@ -376,24 +376,24 @@ case "$ACTION" in
 
         if [ "$BUILD" -eq 1 ]; then
             if [ "$PROFILE" = "release" ]; then
-                echo "[test-instance] Building release binary: cargo build --release -p jarvis-app"
-                (cd "$REPO_ROOT" && cargo build --release -p jarvis-app)
+                echo "[test-instance] Building release binary: cargo build --release -p ti-app"
+                (cd "$REPO_ROOT" && cargo build --release -p ti-app)
             else
-                echo "[test-instance] Building debug binary: cargo build -p jarvis-app"
-                (cd "$REPO_ROOT" && cargo build -p jarvis-app)
+                echo "[test-instance] Building debug binary: cargo build -p ti-app"
+                (cd "$REPO_ROOT" && cargo build -p ti-app)
             fi
         fi
 
         if [ ! -f "$BINARY" ] || [ ! -x "$BINARY" ]; then
-            echo "Error: Jarvis binary not found or not executable at: $BINARY" >&2
+            echo "Error: Ti Agent binary not found or not executable at: $BINARY" >&2
             echo "Re-run with --build to compile it first." >&2
             exit 1
         fi
 
         mkdir -p "$LOG_DIR"
-        rm -f "$DATA_DIR/jarvis.shutdown"
+        rm -f "$DATA_DIR/ti.shutdown"
 
-        echo "[test-instance] Launching isolated Jarvis test instance..."
+        echo "[test-instance] Launching isolated Ti Agent test instance..."
         nohup "$BINARY" \
             --data-dir "$DATA_DIR" \
             --window-title "$WINDOW_TITLE" \
@@ -432,7 +432,7 @@ case "$ACTION" in
             echo "Status:         stopped"
         fi
         if [ -d "$DATA_DIR/logs" ]; then
-            LATEST_LOG="$(ls -t "$DATA_DIR/logs"/jarvis-*.log 2>/dev/null | head -n 1 || true)"
+            LATEST_LOG="$(ls -t "$DATA_DIR/logs"/ti-*.log 2>/dev/null | head -n 1 || true)"
             if [ -n "$LATEST_LOG" ]; then
                 echo "Latest log:     $LATEST_LOG"
             fi

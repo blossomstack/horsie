@@ -1,4 +1,4 @@
-package jarvis.issues;
+package ti.issues;
 
 enum IssueStatus {
     Todo,

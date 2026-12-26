@@ -1,10 +1,10 @@
-package jarvis.spaces;
+package ti.spaces;
 
-use jarvis.bots.BotSummary;
-use jarvis.common.ThinkingLevel;
-use jarvis.sessions.Session;
-use jarvis.settings.ProviderInfo;
-use jarvis.settings.Settings;
+use ti.bots.BotSummary;
+use ti.common.ThinkingLevel;
+use ti.sessions.Session;
+use ti.settings.ProviderInfo;
+use ti.settings.Settings;
 
 /// Workspace space metadata.
 struct Space {
@@ -63,7 +63,7 @@ struct UpdateSpacePermissionsRequest {
     computer_control_allowed_apps: Option<Vec<String>>,
 }
 
-/// Local folder project registered in Jarvis.
+/// Local folder project registered in Ti Agent.
 struct Project {
     id: String,
     name: String,

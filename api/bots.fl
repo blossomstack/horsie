@@ -1,7 +1,7 @@
-package jarvis.bots;
+package ti.bots;
 
-use jarvis.common.AgentTarget;
-use jarvis.common.ThinkingLevel;
+use ti.common.AgentTarget;
+use ti.common.ThinkingLevel;
 
 struct BotWorkingHours {
     enabled: bool,

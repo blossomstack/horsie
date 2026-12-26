@@ -1,0 +1,222 @@
+//! Canonical Ti Agent HTTP/SSE API contract types generated at build time
+//! from `api/*.fl` via [`blossomstack/fluorite`](https://github.com/blossomstack/fluorite).
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub mod ti {
+    pub mod common {
+        include!(concat!(env!("OUT_DIR"), "/ti/common/mod.rs"));
+    }
+    pub mod spaces {
+        include!(concat!(env!("OUT_DIR"), "/ti/spaces/mod.rs"));
+    }
+    pub mod sessions {
+        include!(concat!(env!("OUT_DIR"), "/ti/sessions/mod.rs"));
+    }
+    pub mod events {
+        include!(concat!(env!("OUT_DIR"), "/ti/events/mod.rs"));
+    }
+    pub mod issues {
+        include!(concat!(env!("OUT_DIR"), "/ti/issues/mod.rs"));
+    }
+    pub mod bots {
+        include!(concat!(env!("OUT_DIR"), "/ti/bots/mod.rs"));
+    }
+    pub mod settings {
+        include!(concat!(env!("OUT_DIR"), "/ti/settings/mod.rs"));
+    }
+}
+
+pub use ti::bots;
+pub use ti::common;
+pub use ti::events;
+pub use ti::issues;
+pub use ti::sessions;
+pub use ti::settings;
+pub use ti::spaces;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluorite_codegen::code_gen::swift::{SwiftOptions, SwiftVisibility};
+    use std::path::PathBuf;
+
+    #[test]
+    fn camel_case_json_roundtrip_for_core_contract_types() {
+        let health = common::HealthResponse::new(
+            "ok".to_string(),
+            "0.1.0".to_string(),
+            42,
+            "/tmp/ti".to_string(),
+            common::ServerCapabilities::new(true, true, true, true, true, true),
+        );
+        let json = serde_json::to_value(&health).expect("serialize health");
+        assert_eq!(json["uptimeSecs"], 42);
+        assert_eq!(json["dataDir"], "/tmp/ti");
+        assert_eq!(json["capabilities"]["interactiveBrokers"], true);
+
+        let decoded: common::HealthResponse =
+            serde_json::from_value(json).expect("deserialize health");
+        assert_eq!(decoded, health);
+
+        let event = events::ServerEvent::TextDelta(events::TextDeltaEvent::new(
+            "sess-1".to_string(),
+            Some("space-1".to_string()),
+            "hello".to_string(),
+        ));
+        let event_json = serde_json::to_value(&event).expect("serialize server event");
+        assert_eq!(event_json["type"], "TextDelta");
+        assert_eq!(event_json["value"]["sessionId"], "sess-1");
+        assert_eq!(event_json["value"]["delta"], "hello");
+
+        let decoded_event: events::ServerEvent =
+            serde_json::from_value(event_json).expect("deserialize server event");
+        assert_eq!(decoded_event, event);
+
+        let target_native = common::AgentTarget::Native(common::NativeAgentTarget::new(
+            "vertex".to_string(),
+            "gemini-2.5-pro".to_string(),
+        ));
+        let target_json = serde_json::to_value(&target_native).expect("serialize target");
+        assert_eq!(target_json["type"], "Native");
+        assert_eq!(target_json["value"]["providerId"], "vertex");
+        assert_eq!(target_json["value"]["modelId"], "gemini-2.5-pro");
+        let decoded_target: common::AgentTarget =
+            serde_json::from_value(target_json).expect("deserialize target");
+        assert_eq!(decoded_target, target_native);
+
+        let target_cc = common::AgentTarget::ClaudeCode(common::ClaudeCodeAgentTarget::new(Some(
+            "sonnet".to_string(),
+        )));
+        let cc_json = serde_json::to_value(&target_cc).expect("serialize cc target");
+        assert_eq!(cc_json["type"], "ClaudeCode");
+        assert_eq!(cc_json["value"]["model"], "sonnet");
+        let decoded_cc: common::AgentTarget =
+            serde_json::from_value(cc_json).expect("deserialize cc target");
+        assert_eq!(decoded_cc, target_cc);
+
+        let probe = settings::RuntimeProbeInfo::new(
+            "claude_code".to_string(),
+            true,
+            Some("/Users/demo/.local/bin/claude".to_string()),
+            Some("2.1.354".to_string()),
+            vec!["sonnet".to_string(), "opus".to_string()],
+            Some("sonnet".to_string()),
+            None,
+        );
+        let probe_resp = settings::ProbeExternalAgentsResponse::new(vec![probe]);
+        let probe_json = serde_json::to_value(&probe_resp).expect("serialize probe response");
+        assert_eq!(probe_json["runtimes"][0]["runtimeId"], "claude_code");
+        assert_eq!(probe_json["runtimes"][0]["available"], true);
+        assert_eq!(
+            probe_json["runtimes"][0]["resolvedBinaryPath"],
+            "/Users/demo/.local/bin/claude"
+        );
+        assert_eq!(probe_json["runtimes"][0]["version"], "2.1.354");
+        assert!(probe_json["runtimes"][0].get("error").is_none());
+        let decoded_probe: settings::ProbeExternalAgentsResponse =
+            serde_json::from_value(probe_json).expect("deserialize probe response");
+        assert_eq!(decoded_probe, probe_resp);
+
+        // ExternalAgentConfig with default_thinking_level round-trip & skip_if_none
+        let ext_cfg = settings::ExternalAgentConfig::new(
+            true,
+            "pi".to_string(),
+            Some("anthropic/claude-opus-4-6".to_string()),
+            Some(common::ThinkingLevel::High),
+            vec!["anthropic/claude-opus-4-6".to_string()],
+            vec![],
+        );
+        let ext_json = serde_json::to_value(&ext_cfg).expect("serialize ExternalAgentConfig");
+        assert_eq!(ext_json["defaultThinkingLevel"], "High");
+        let decoded_ext: settings::ExternalAgentConfig =
+            serde_json::from_value(ext_json).expect("deserialize ExternalAgentConfig");
+        assert_eq!(decoded_ext, ext_cfg);
+
+        let ext_none = settings::ExternalAgentConfig::new(
+            false,
+            "claude".to_string(),
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let ext_none_json =
+            serde_json::to_value(&ext_none).expect("serialize ExternalAgentConfig without defaults");
+        assert!(ext_none_json.get("defaultThinkingLevel").is_none());
+
+        // SendMessageRequest with optional message_id round-trip & skip_if_none
+        let send_with_id = sessions::SendMessageRequest::new(
+            "hello".to_string(),
+            None,
+            None,
+            Some("msg-client-123".to_string()),
+        );
+        let send_json =
+            serde_json::to_value(&send_with_id).expect("serialize SendMessageRequest with id");
+        assert_eq!(send_json["text"], "hello");
+        assert_eq!(send_json["messageId"], "msg-client-123");
+        let decoded_send: sessions::SendMessageRequest =
+            serde_json::from_value(send_json).expect("deserialize SendMessageRequest with id");
+        assert_eq!(decoded_send, send_with_id);
+
+        let send_without_id =
+            sessions::SendMessageRequest::new("hello".to_string(), None, None, None);
+        let send_no_id_json = serde_json::to_value(&send_without_id)
+            .expect("serialize SendMessageRequest without id");
+        assert!(send_no_id_json.get("messageId").is_none());
+        let decoded_legacy: sessions::SendMessageRequest =
+            serde_json::from_value(serde_json::json!({ "text": "hello" }))
+                .expect("deserialize legacy SendMessageRequest without messageId");
+        assert_eq!(decoded_legacy, send_without_id);
+    }
+
+    #[test]
+    fn swift_codegen_succeeds_for_all_ti_schemas() {
+        use fluorite_codegen::code_gen::fs::RealFileSystem;
+        use fluorite_codegen::code_gen::swift::SwiftTemplateGenerator;
+        use std::sync::Arc;
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api_dir = manifest_dir.join("../../api");
+        let out_dir = std::env::temp_dir().join(format!(
+            "ti-api-swift-codegen-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let collected = fluorite_codegen::collect_fl_files(&[api_dir.as_path()])
+            .expect("collect api/*.fl files");
+        let paths: Vec<&std::path::Path> = collected.iter().map(|p| p.as_path()).collect();
+        let schema = fluorite_codegen::idl::parse_to_ir(&paths)
+            .expect("parse api/*.fl into Fluorite IR");
+
+        let options = SwiftOptions::new(out_dir.to_string_lossy().into_owned())
+            .with_single_file(false)
+            .with_visibility(SwiftVisibility::Public);
+        let generator = SwiftTemplateGenerator::new(options, Arc::new(RealFileSystem::new()));
+        generator
+            .generate_from_schema(&schema)
+            .expect("Swift codegen for api/*.fl must succeed");
+
+        assert!(out_dir.join("ti/common/HealthResponse.swift").exists());
+        assert!(out_dir.join("ti/common/AgentTarget.swift").exists());
+        assert!(out_dir.join("ti/events/ServerEvent.swift").exists());
+        assert!(out_dir.join("ti/spaces/Space.swift").exists());
+        assert!(out_dir.join("ti/spaces/WorkspaceResponse.swift").exists());
+        assert!(out_dir.join("ti/sessions/Session.swift").exists());
+        assert!(out_dir.join("ti/sessions/SessionViewResponse.swift").exists());
+        assert!(out_dir.join("ti/issues/Issue.swift").exists());
+        assert!(out_dir.join("ti/issues/SpaceBoardResponse.swift").exists());
+        assert!(out_dir.join("ti/bots/Bot.swift").exists());
+        assert!(out_dir.join("ti/bots/BotSummary.swift").exists());
+        assert!(out_dir.join("ti/settings/Settings.swift").exists());
+        assert!(out_dir.join("ti/settings/RuntimeProbeInfo.swift").exists());
+        assert!(
+            out_dir
+                .join("ti/settings/ProbeExternalAgentsResponse.swift")
+                .exists()
+        );
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+}

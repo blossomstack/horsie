@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/jarvis-core",
-    "crates/jarvis-providers",
-    "crates/jarvis-extensions",
-    "crates/jarvis-api",
-    "crates/jarvis-client",
-    "crates/jarvis-server",
-    "crates/jarvis-app",
+    "crates/core",
+    "crates/providers",
+    "crates/extensions",
+    "crates/api",
+    "crates/client",
+    "crates/server",
+    "crates/app",
 ]
 
 [workspace.package]

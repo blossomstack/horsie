@@ -1,8 +1,8 @@
-package jarvis.settings;
+package ti.settings;
 
-use jarvis.common.AgentTarget;
-use jarvis.common.PermissionMode;
-use jarvis.common.ThinkingLevel;
+use ti.common.AgentTarget;
+use ti.common.PermissionMode;
+use ti.common.ThinkingLevel;
 
 struct ClassifierConfig {
     #[skip_if_none]

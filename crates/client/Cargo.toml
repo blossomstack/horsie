@@ -1,0 +1,22 @@
+[package]
+name = "ti-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Typed Fluorite HTTP/SSE client for ti-server"
+
+[dependencies]
+futures = { workspace = true }
+ti-api = { path = "../api" }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ti-core = { path = "../core" }
+ti-server = { path = "../server" }
+uuid = { workspace = true }

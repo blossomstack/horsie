@@ -1,0 +1,1045 @@
+use crate::mcp::MCP_PROTOCOL_VERSION;
+use ti_core::{
+    AgentError, ContentBlock, ExtensionHost, ModelRequest, Result, Tool, ToolCall, ToolContext,
+    new_id,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+/// Core coding tools that external CLI runtimes (like Claude Code) already provide natively
+/// and therefore must NOT be duplicated over the Local Ti Agent MCP Tool Bridge.
+pub const CORE_NATIVE_TOOLS: &[&str] = &[
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "bash_output",
+    "bash_stop",
+    "subagent",
+];
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Session-scoped context resolved through `ExtensionHost`'s `before_model_request` hook pipeline.
+pub struct PreparedBridgeContext {
+    pub system_prompt: Option<String>,
+    pub bridge_tools: Vec<Arc<dyn Tool>>,
+}
+
+/// Runs all registered `ExtensionHost` `before_model_request` hooks for `session_id` to obtain:
+/// 1. The strictly space/bot-scoped system prompt (memory index, custom plugins, bot rules, etc.).
+/// 2. The strictly space/bot-scoped Ti Agent workspace/bot tools (`space_issues`, `space_sessions`,
+///    `bot_inbox`, `schedule`, `computer_control`, `ti_*`, etc.) excluding core coding tools
+///    that external CLIs already provide natively.
+pub async fn prepare_bridge_context(
+    extensions: &ExtensionHost,
+    session_id: &str,
+    base_system_prompt: Option<String>,
+    allowed_tools: Option<&[String]>,
+) -> Result<PreparedBridgeContext> {
+    let mut req = ModelRequest {
+        model: String::new(),
+        system_prompt: base_system_prompt,
+        messages: Vec::new(),
+        tools: extensions.tools.definitions(),
+        max_tokens: None,
+        temperature: None,
+        thinking_level: None,
+        provider_options: BTreeMap::new(),
+    };
+
+    for hook in extensions.hooks() {
+        let _ = hook.before_model_request(session_id, &mut req).await?;
+    }
+
+    let core_set: HashSet<&str> = CORE_NATIVE_TOOLS.iter().copied().collect();
+    let allow_set: Option<HashSet<String>> = allowed_tools.map(|list| {
+        list.iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+
+    let mut bridge_tools = Vec::new();
+    let mut seen = HashSet::new();
+    for def in req.tools {
+        if core_set.contains(def.name.as_str()) {
+            continue;
+        }
+        if let Some(ref allowed) = allow_set
+            && !allowed.contains(&def.name.to_ascii_lowercase())
+        {
+            continue;
+        }
+        if !seen.insert(def.name.clone()) {
+            continue;
+        }
+        if let Ok(tool) = extensions.tools.get(&def.name) {
+            bridge_tools.push(tool);
+        }
+    }
+
+    Ok(PreparedBridgeContext {
+        system_prompt: req.system_prompt,
+        bridge_tools,
+    })
+}
+
+/// Lightweight per-turn/per-session loopback HTTP MCP JSON-RPC 2.0 server (`127.0.0.1:0`)
+/// with a random ephemeral bearer token and automatic cleanup on drop.
+pub struct LocalMcpBridge {
+    addr: SocketAddr,
+    bearer_token: String,
+    config_path: PathBuf,
+    tool_names: Vec<String>,
+    shutdown: CancellationToken,
+    server_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct BridgeState {
+    bearer_token: String,
+    mcp_session_id: String,
+    tools: BTreeMap<String, Arc<dyn Tool>>,
+    tool_ctx: ToolContext,
+}
+
+impl LocalMcpBridge {
+    /// Starts a loopback MCP server exposing ONLY `tools` with `tool_ctx`, and writes a
+    /// private temporary `--mcp-config` JSON file pointing to `http://127.0.0.1:<port>/mcp`.
+    pub async fn start(tools: Vec<Arc<dyn Tool>>, tool_ctx: ToolContext) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| AgentError::Provider(format!("failed to bind local MCP bridge: {e}")))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| AgentError::Provider(format!("failed to read MCP bridge addr: {e}")))?;
+
+        let bearer_token = format!("{}-{}", new_id(), new_id());
+        let mcp_session_id = new_id();
+
+        let mut tool_map = BTreeMap::new();
+        for tool in tools {
+            let name = tool.definition().name;
+            tool_map.insert(name, tool);
+        }
+        let tool_names: Vec<String> = tool_map.keys().cloned().collect();
+
+        let url = format!("http://127.0.0.1:{}/mcp", addr.port());
+        let config_path = write_temp_mcp_config(&url, &bearer_token)?;
+
+        let shutdown = tool_ctx.cancel.child_token();
+        let state = Arc::new(BridgeState {
+            bearer_token: bearer_token.clone(),
+            mcp_session_id,
+            tools: tool_map,
+            tool_ctx,
+        });
+
+        let accept_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = accept_shutdown.cancelled() => break,
+                    accept_res = listener.accept() => {
+                        match accept_res {
+                            Ok((stream, _peer)) => {
+                                let state = state.clone();
+                                let conn_shutdown = accept_shutdown.clone();
+                                tokio::spawn(async move {
+                                    tokio::select! {
+                                        _ = conn_shutdown.cancelled() => {}
+                                        _ = handle_connection(stream, state) => {}
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                tracing::debug!(error = %err, "local MCP bridge accept error");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            bearer_token,
+            config_path,
+            tool_names,
+            shutdown,
+            server_task: Some(server_task),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.addr.port())
+    }
+
+    pub fn bearer_token(&self) -> &str {
+        &self.bearer_token
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    pub fn tool_names(&self) -> &[String] {
+        &self.tool_names
+    }
+
+    /// Explicitly shuts down the loopback server and removes the temporary config file.
+    pub async fn shutdown(mut self) {
+        self.shutdown.cancel();
+        if let Some(handle) = self.server_task.take() {
+            let _ = handle.await;
+        }
+        let _ = std::fs::remove_file(&self.config_path);
+    }
+}
+
+impl Drop for LocalMcpBridge {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(handle) = self.server_task.take() {
+            handle.abort();
+        }
+        let _ = std::fs::remove_file(&self.config_path);
+    }
+}
+
+fn write_temp_mcp_config(url: &str, bearer_token: &str) -> Result<PathBuf> {
+    let path = std::env::temp_dir().join(format!("ti-mcp-bridge-{}.json", new_id()));
+    let config = json!({
+        "mcpServers": {
+            "ti": {
+                "type": "http",
+                "url": url,
+                "headers": {
+                    "Authorization": format!("Bearer {bearer_token}")
+                }
+            }
+        }
+    });
+    let serialized = serde_json::to_string_pretty(&config)
+        .map_err(|e| AgentError::Provider(format!("failed to serialize MCP bridge config: {e}")))?;
+    std::fs::write(&path, serialized)
+        .map_err(|e| AgentError::Provider(format!("failed to write MCP bridge config: {e}")))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(path)
+}
+
+async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let Some((method, path, headers, body)) = read_http_request(&mut reader).await else {
+        return;
+    };
+
+    let route = path.split('?').next().unwrap_or(&path);
+    if route != "/mcp" {
+        let _ = write_http_response(
+            &mut write_half,
+            "404 Not Found",
+            "application/json",
+            &[],
+            br#"{"error":"not found"}"#,
+        )
+        .await;
+        return;
+    }
+
+    // Enforce strict per-session bearer token authentication.
+    let expected_auth = format!("Bearer {}", state.bearer_token);
+    let provided_auth = headers.get("authorization").map(String::as_str);
+    if provided_auth != Some(expected_auth.as_str()) {
+        let _ = write_http_response(
+            &mut write_half,
+            "401 Unauthorized",
+            "application/json",
+            &[("WWW-Authenticate", "Bearer")],
+            br#"{"error":"unauthorized"}"#,
+        )
+        .await;
+        return;
+    }
+
+    let extra_headers = [("Mcp-Session-Id", state.mcp_session_id.as_str())];
+
+    match method.as_str() {
+        "OPTIONS" => {
+            let _ = write_http_response(&mut write_half, "204 No Content", "text/plain", &[], b"")
+                .await;
+        }
+        "GET" => {
+            let _ = write_http_response(
+                &mut write_half,
+                "405 Method Not Allowed",
+                "application/json",
+                &[("Allow", "POST, DELETE, OPTIONS")],
+                br#"{"error":"SSE stream not offered; use POST /mcp"}"#,
+            )
+            .await;
+        }
+        "DELETE" => {
+            let _ = write_http_response(
+                &mut write_half,
+                "200 OK",
+                "application/json",
+                &extra_headers,
+                br#"{"ok":true}"#,
+            )
+            .await;
+        }
+        "POST" => {
+            let req_val: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(err) => {
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32700,
+                            "message": format!("Parse error: {err}")
+                        }
+                    });
+                    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                    let _ = write_http_response(
+                        &mut write_half,
+                        "400 Bad Request",
+                        "application/json",
+                        &extra_headers,
+                        &bytes,
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            match dispatch_jsonrpc(&req_val, &state).await {
+                Some(resp) => {
+                    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    let _ = write_http_response(
+                        &mut write_half,
+                        "200 OK",
+                        "application/json",
+                        &extra_headers,
+                        &bytes,
+                    )
+                    .await;
+                }
+                None => {
+                    let _ = write_http_response(
+                        &mut write_half,
+                        "202 Accepted",
+                        "application/json",
+                        &extra_headers,
+                        b"",
+                    )
+                    .await;
+                }
+            }
+        }
+        _ => {
+            let _ = write_http_response(
+                &mut write_half,
+                "405 Method Not Allowed",
+                "application/json",
+                &[("Allow", "POST, DELETE, OPTIONS")],
+                br#"{"error":"method not allowed"}"#,
+            )
+            .await;
+        }
+    }
+}
+
+async fn dispatch_jsonrpc(req: &Value, state: &BridgeState) -> Option<Value> {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = req.get("id").cloned();
+
+    // JSON-RPC notifications (no id, or notifications/*) receive 202 Accepted with no body.
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => {
+            let protocol_version = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": protocol_version,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "ti-mcp-bridge",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => {
+            let tools: Vec<Value> = state
+                .tools
+                .values()
+                .map(|tool| {
+                    let def = tool.definition();
+                    json!({
+                        "name": def.name,
+                        "description": def.description,
+                        "inputSchema": def.input_schema
+                    })
+                })
+                .collect();
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": tools
+                }
+            }))
+        }
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = match params.get("name").and_then(Value::as_str) {
+                Some(n) if !n.trim().is_empty() => n,
+                _ => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": "Missing required parameter 'name'"
+                        }
+                    }));
+                }
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let Some(tool) = state.tools.get(tool_name) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": format!("Tool '{tool_name}' is not available in this session")
+                    }
+                }));
+            };
+
+            let call = ToolCall {
+                id: format!("mcp-{}", new_id()),
+                name: tool_name.to_string(),
+                arguments,
+                provider_meta: BTreeMap::new(),
+            };
+
+            match tool.execute(&call, &state.tool_ctx).await {
+                Ok(res) => {
+                    let mut content = Vec::new();
+                    for block in res.content {
+                        match block {
+                            ContentBlock::Text { text } => {
+                                content.push(json!({
+                                    "type": "text",
+                                    "text": text
+                                }));
+                            }
+                            ContentBlock::Image(img) => {
+                                content.push(json!({
+                                    "type": "image",
+                                    "data": img.data_base64,
+                                    "mimeType": img.media_type
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if content.is_empty() {
+                        content.push(json!({ "type": "text", "text": "" }));
+                    }
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": content,
+                            "isError": res.is_error
+                        }
+                    }))
+                }
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": format!("Tool execution error: {err}")
+                        }],
+                        "isError": true
+                    }
+                })),
+            }
+        }
+        other => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {other}")
+            }
+        })),
+    }
+}
+
+async fn read_http_request<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> Option<(String, String, BTreeMap<String, String>, Vec<u8>)> {
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line).await.ok()?;
+    if n == 0 {
+        return None;
+    }
+    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let method = parts.next()?.to_ascii_uppercase();
+    let path = parts.next()?.to_string();
+
+    let mut headers = BTreeMap::new();
+    let mut header_bytes = request_line.len();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        header_bytes += read;
+        if header_bytes > MAX_HEADER_BYTES {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+
+    let body = if is_chunked {
+        read_chunked_body(reader).await?
+    } else if let Some(len_str) = headers.get("content-length") {
+        let len: usize = len_str.parse().ok()?;
+        if len > MAX_BODY_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await.ok()?;
+        buf
+    } else {
+        Vec::new()
+    };
+
+    Some((method, path, headers, body))
+}
+
+async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line).await.ok()? == 0 {
+            return None;
+        }
+        let size_hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+        if chunk_len == 0 {
+            // Drain trailing CRLF / trailer headers.
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer).await.ok()? == 0
+                    || trailer.trim_end_matches(['\r', '\n']).is_empty()
+                {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+            return None;
+        }
+        let mut chunk = vec![0u8; chunk_len];
+        reader.read_exact(&mut chunk).await.ok()?;
+        out.extend_from_slice(&chunk);
+        // Consume trailing CRLF after chunk data.
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf).await.ok()?;
+    }
+    Some(out)
+}
+
+async fn write_http_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    header.push_str("\r\n");
+    writer.write_all(header.as_bytes()).await?;
+    if !body.is_empty() {
+        writer.write_all(body).await?;
+    }
+    writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use ti_core::{
+        Extension, ExtensionContext, Hook, HookAction, ProviderRegistry, QuestionBroker,
+        ToolDefinition, ToolRegistry, ToolResult,
+    };
+    use tokio::sync::broadcast;
+
+    struct EchoTool {
+        name: String,
+    }
+
+    #[async_trait]
+    impl Tool for EchoTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.name.clone(),
+                description: format!("Test tool {}", self.name),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "msg": { "type": "string" }
+                    },
+                    "required": ["msg"]
+                }),
+            }
+        }
+
+        async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+            let msg = call
+                .arguments
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(ToolResult::text(
+                call.id.clone(),
+                self.name.clone(),
+                format!("session={} msg={}", ctx.session_id, msg),
+            ))
+        }
+    }
+
+    fn make_tool_ctx(session_id: &str) -> ToolContext {
+        let (tx, _) = broadcast::channel(32);
+        ToolContext {
+            session_id: session_id.to_string(),
+            working_dir: std::env::temp_dir(),
+            cancel: CancellationToken::new(),
+            question_broker: QuestionBroker::new(),
+            events: tx,
+            subagent_executor: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_bridge_initialize_list_call_auth_and_teardown() {
+        let tool_a: Arc<dyn Tool> = Arc::new(EchoTool {
+            name: "space_issues".to_string(),
+        });
+        let bridge = LocalMcpBridge::start(vec![tool_a], make_tool_ctx("sess-space-a"))
+            .await
+            .expect("bridge starts");
+
+        let config_path = bridge.config_path().to_path_buf();
+        assert!(config_path.exists());
+        let cfg_text = std::fs::read_to_string(&config_path).expect("read config");
+        let cfg_json: Value = serde_json::from_str(&cfg_text).expect("valid json");
+        assert_eq!(cfg_json["mcpServers"]["ti"]["type"], "http");
+        assert_eq!(cfg_json["mcpServers"]["ti"]["url"], bridge.url());
+
+        let client = reqwest::Client::new();
+
+        // 1. Missing or invalid bearer token returns 401 Unauthorized.
+        let unauth = client
+            .post(bridge.url())
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .expect("send unauth");
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let wrong_token = client
+            .post(bridge.url())
+            .header("Authorization", "Bearer wrong-token")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .expect("send wrong token");
+        assert_eq!(wrong_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let auth_header = format!("Bearer {}", bridge.bearer_token());
+
+        // 2. initialize
+        let init_resp: Value = client
+            .post(bridge.url())
+            .header("Authorization", &auth_header)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }))
+            .send()
+            .await
+            .expect("init")
+            .json()
+            .await
+            .expect("init json");
+        assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "ti-mcp-bridge");
+
+        // 3. notifications/initialized -> 202 Accepted
+        let notif_resp = client
+            .post(bridge.url())
+            .header("Authorization", &auth_header)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .await
+            .expect("notif");
+        assert_eq!(notif_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+        // 4. tools/list only exposes scoped tools
+        let list_resp: Value = client
+            .post(bridge.url())
+            .header("Authorization", &auth_header)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("list json");
+        let tools = list_resp["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "space_issues");
+
+        // 5. tools/call forwards to tool.execute with real session_id
+        let call_resp: Value = client
+            .post(bridge.url())
+            .header("Authorization", &auth_header)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "space_issues",
+                    "arguments": { "msg": "hello-mcp" }
+                }
+            }))
+            .send()
+            .await
+            .expect("call")
+            .json()
+            .await
+            .expect("call json");
+        assert_eq!(call_resp["result"]["isError"], false);
+        assert_eq!(
+            call_resp["result"]["content"][0]["text"],
+            "session=sess-space-a msg=hello-mcp"
+        );
+
+        // 6. Disallowed / out-of-scope tool is rejected cleanly
+        let denied_resp: Value = client
+            .post(bridge.url())
+            .header("Authorization", &auth_header)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bot_inbox",
+                    "arguments": {}
+                }
+            }))
+            .send()
+            .await
+            .expect("denied")
+            .json()
+            .await
+            .expect("denied json");
+        assert_eq!(denied_resp["error"]["code"], -32602);
+
+        // 7. Clean teardown removes temp config file and closes listener
+        let url = bridge.url();
+        bridge.shutdown().await;
+        assert!(!config_path.exists());
+        assert!(client.post(url).send().await.is_err());
+    }
+
+    struct BotOnlyHook;
+
+    #[async_trait]
+    impl Hook for BotOnlyHook {
+        fn id(&self) -> &str {
+            "test.bot_only"
+        }
+
+        async fn before_model_request(
+            &self,
+            session_id: &str,
+            request: &mut ModelRequest,
+        ) -> Result<HookAction> {
+            if session_id != "bot-session" {
+                request.tools.retain(|t| t.name != "bot_inbox");
+            }
+            request.system_prompt = Some(format!("prompt-for-{session_id}"));
+            Ok(HookAction::Continue)
+        }
+    }
+
+    struct TestExt;
+
+    impl Extension for TestExt {
+        fn id(&self) -> &str {
+            "test.ext"
+        }
+
+        fn name(&self) -> &str {
+            "Test Ext"
+        }
+
+        fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
+            for core in [
+                "read",
+                "write",
+                "edit",
+                "bash",
+                "bash_output",
+                "bash_stop",
+                "subagent",
+            ] {
+                ctx.register_tool(Arc::new(EchoTool {
+                    name: core.to_string(),
+                }));
+            }
+            ctx.register_tool(Arc::new(EchoTool {
+                name: "ask_user".to_string(),
+            }));
+            ctx.register_tool(Arc::new(EchoTool {
+                name: "space_issues".to_string(),
+            }));
+            ctx.register_tool(Arc::new(EchoTool {
+                name: "bot_inbox".to_string(),
+            }));
+            ctx.register_tool(Arc::new(EchoTool {
+                name: "schedule".to_string(),
+            }));
+            ctx.register_hook(Arc::new(BotOnlyHook));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_bridge_context_enforces_isolation_and_excludes_core_tools() {
+        let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        host.register_extension(Arc::new(TestExt)).expect("register");
+
+        // Coding session: includes `ask_user`, excludes native core tools AND `bot_inbox` (filtered by hook)
+        let coding = prepare_bridge_context(&host, "coding-session", None, None)
+            .await
+            .expect("prepare coding");
+        assert_eq!(
+            coding.system_prompt.as_deref(),
+            Some("prompt-for-coding-session")
+        );
+        let coding_names: Vec<String> = coding
+            .bridge_tools
+            .iter()
+            .map(|t| t.definition().name)
+            .collect();
+        assert_eq!(coding_names, vec!["ask_user", "schedule", "space_issues"]);
+
+        // Bot session with explicit allowlist: sees `bot_inbox` only
+        let allow = vec!["bot_inbox".to_string(), "bash".to_string()];
+        let bot = prepare_bridge_context(&host, "bot-session", None, Some(&allow))
+            .await
+            .expect("prepare bot");
+        let bot_names: Vec<String> = bot
+            .bridge_tools
+            .iter()
+            .map(|t| t.definition().name)
+            .collect();
+        assert_eq!(bot_names, vec!["bot_inbox"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_bridge_ask_user_triggers_question_broker_and_returns_answer() {
+        use ti_core::{AgentEvent, QuestionAnswer};
+
+        let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        host.register_extension(Arc::new(crate::CoreToolsExtension))
+            .expect("register core tools");
+
+        let prepared = prepare_bridge_context(&host, "sess-ask-user", None, None)
+            .await
+            .expect("prepare bridge context");
+        let names: Vec<String> = prepared
+            .bridge_tools
+            .iter()
+            .map(|t| t.definition().name)
+            .collect();
+        assert_eq!(names, vec!["ask_user"]);
+
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let broker = QuestionBroker::new();
+        let tool_ctx = ToolContext {
+            session_id: "sess-ask-user".to_string(),
+            working_dir: std::env::temp_dir(),
+            cancel: CancellationToken::new(),
+            question_broker: broker.clone(),
+            events: events_tx,
+            subagent_executor: None,
+        };
+
+        let bridge = LocalMcpBridge::start(prepared.bridge_tools, tool_ctx)
+            .await
+            .expect("bridge starts");
+
+        let url = bridge.url();
+        let auth_header = format!("Bearer {}", bridge.bearer_token());
+        let client = reqwest::Client::new();
+
+        // Spawn HTTP tools/call for ask_user while we answer it via QuestionBroker.
+        let call_task = tokio::spawn(async move {
+            client
+                .post(&url)
+                .header("Authorization", &auth_header)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ask_user",
+                        "arguments": {
+                            "prompt": "Which deploy target?",
+                            "options": [
+                                { "id": "staging", "label": "Staging" },
+                                { "id": "prod", "label": "Production" }
+                            ],
+                            "allow_multiple": false,
+                            "allow_freeform": true
+                        }
+                    }
+                }))
+                .send()
+                .await
+                .expect("send ask_user call")
+                .json::<Value>()
+                .await
+                .expect("parse ask_user response")
+        });
+
+        let asked_req = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match events_rx.recv().await.expect("event channel open") {
+                    AgentEvent::QuestionAsked { request } => break request,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for AgentEvent::QuestionAsked");
+
+        assert_eq!(asked_req.session_id, "sess-ask-user");
+        assert_eq!(asked_req.prompt, "Which deploy target?");
+        assert_eq!(asked_req.options.len(), 2);
+        assert_eq!(asked_req.options[0].id, "staging");
+        assert_eq!(asked_req.options[1].id, "prod");
+
+        let submitted = broker.submit_answer(QuestionAnswer {
+            question_id: asked_req.id.clone(),
+            selected_options: vec!["staging".to_string()],
+            freeform_text: None,
+            declined: false,
+        });
+        assert!(submitted, "submit_answer should succeed");
+
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), call_task)
+            .await
+            .expect("call task timed out")
+            .expect("call task joined");
+
+        assert_eq!(resp["id"], 7);
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(
+            resp["result"]["content"][0]["text"],
+            "User answered: staging"
+        );
+
+        bridge.shutdown().await;
+    }
+}

@@ -1,0 +1,841 @@
+//! Typed Fluorite HTTP/SSE client for `ti-server`.
+
+pub mod error;
+pub mod sse;
+
+pub use error::{ClientError, ClientResult};
+pub use ti_api;
+pub use sse::{ConnectionState, EventSubscription, StreamItem};
+
+use ti_api::bots::{
+    AckInboxRequest, AckInboxResponse, AgentMdResponse, Bot, BotInboxSettings, BotListResponse,
+    CreateBotRequest, CreateScheduleRequest, InboxMessage, InboxMessageListResponse,
+    ScheduleListResponse, ScheduledTask, UpdateAgentMdRequest, UpdateBotInboxSettingsRequest,
+    UpdateBotRequest,
+};
+use ti_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
+use ti_api::events::{
+    BrokerSubmitResponse, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
+};
+use ti_api::issues::{
+    CreateIssueCommentRequest, CreateIssueLinkRequest, CreateIssueRequest, Issue, IssueComment,
+    IssueCommentListResponse, IssueDetail, IssueLinkListResponse, IssueListResponse,
+    IssueSessionLink, MoveIssueRequest, ReorderIssueRequest, SpaceBoardResponse,
+    UpdateIssueRequest,
+};
+use ti_api::sessions::{
+    CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
+    MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
+    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
+};
+use ti_api::settings::{
+    InstallPluginRequest, InstallPluginResponse, McpServerListResponse, McpServerSnapshot,
+    PluginInfo, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
+    ProviderListResponse, RuntimeProbeInfo, SetPluginEnabledRequest, Settings,
+    UpdateSettingsRequest,
+};
+use ti_api::spaces::{
+    CreateProjectRequest, CreateSpaceRequest, Project, ProjectListResponse, Space,
+    SpaceListResponse, SpacePermissions, StatsSummary, UpdateSpacePermissionsRequest,
+    UpdateSpaceRequest, WorkspaceResponse,
+};
+use reqwest::{Client, Method, RequestBuilder, Url};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Typed HTTP/SSE client for communicating with a local or remote `ti-server`.
+#[derive(Debug, Clone)]
+pub struct TiClient {
+    base_url: Url,
+    token: Option<String>,
+    http: Client,
+}
+
+impl TiClient {
+    /// Creates a new client targeting `base_url` (e.g. `http://127.0.0.1:7420`).
+    pub fn new(base_url: impl AsRef<str>, token: Option<String>) -> ClientResult<Self> {
+        let http = Client::builder().build()?;
+        Self::with_http_client(base_url, token, http)
+    }
+
+    /// Creates a new client with a caller-supplied [`reqwest::Client`].
+    pub fn with_http_client(
+        base_url: impl AsRef<str>,
+        token: Option<String>,
+        http: Client,
+    ) -> ClientResult<Self> {
+        let raw = base_url.as_ref().trim().trim_end_matches('/');
+        if raw.is_empty() {
+            return Err(ClientError::InvalidUrl("server URL cannot be empty".into()));
+        }
+        let parsed = Url::parse(raw)
+            .map_err(|e| ClientError::InvalidUrl(format!("{raw}: {e}")))?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(ClientError::InvalidUrl(format!(
+                    "unsupported scheme '{other}' (expected http or https)"
+                )));
+            }
+        }
+        let normalized_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Ok(Self {
+            base_url: parsed,
+            token: normalized_token,
+            http,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        self.base_url.as_str().trim_end_matches('/')
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    fn build_url(&self, segments: &[&str], query: &[(&str, &str)]) -> ClientResult<Url> {
+        let mut url = self.base_url.clone();
+        {
+            let mut path_segments = url
+                .path_segments_mut()
+                .map_err(|_| ClientError::InvalidUrl("base URL cannot be a base".into()))?;
+            path_segments.pop_if_empty();
+            path_segments.push("api");
+            path_segments.push("v1");
+            for seg in segments {
+                path_segments.push(seg);
+            }
+        }
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in query {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(url)
+    }
+
+    fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        let mut builder = self.http.request(method, url);
+        if let Some(ref tok) = self.token {
+            builder = builder.bearer_auth(tok);
+        }
+        builder
+    }
+
+    async fn send_json<Resp: DeserializeOwned>(&self, builder: RequestBuilder) -> ClientResult<Resp> {
+        let resp = builder.send().await?;
+        if !resp.status().is_success() {
+            return Err(ClientError::from_response(resp).await);
+        }
+        let text = resp.text().await?;
+        serde_json::from_str(&text)
+            .map_err(|e| ClientError::Decode(format!("{e}: {text}")))
+    }
+
+    async fn get_json<Resp: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+    ) -> ClientResult<Resp> {
+        let url = self.build_url(segments, query)?;
+        self.send_json(self.request(Method::GET, url)).await
+    }
+
+    async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        body: &Req,
+    ) -> ClientResult<Resp> {
+        let url = self.build_url(segments, &[])?;
+        self.send_json(self.request(Method::POST, url).json(body))
+            .await
+    }
+
+    async fn post_empty<Resp: DeserializeOwned>(&self, segments: &[&str]) -> ClientResult<Resp> {
+        let url = self.build_url(segments, &[])?;
+        self.send_json(self.request(Method::POST, url)).await
+    }
+
+    async fn patch_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        body: &Req,
+    ) -> ClientResult<Resp> {
+        let url = self.build_url(segments, &[])?;
+        self.send_json(self.request(Method::PATCH, url).json(body))
+            .await
+    }
+
+    async fn put_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        body: &Req,
+    ) -> ClientResult<Resp> {
+        let url = self.build_url(segments, &[])?;
+        self.send_json(self.request(Method::PUT, url).json(body))
+            .await
+    }
+
+    async fn delete_json<Resp: DeserializeOwned>(&self, segments: &[&str]) -> ClientResult<Resp> {
+        let url = self.build_url(segments, &[])?;
+        self.send_json(self.request(Method::DELETE, url)).await
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Health & Server Info
+    // -------------------------------------------------------------------------
+
+    pub async fn health(&self) -> ClientResult<HealthResponse> {
+        self.get_json(&["health"], &[]).await
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Spaces, Projects & Stats
+    // -------------------------------------------------------------------------
+
+    pub async fn list_spaces(&self) -> ClientResult<Vec<Space>> {
+        let resp: SpaceListResponse = self.get_json(&["spaces"], &[]).await?;
+        Ok(resp.spaces)
+    }
+
+    pub async fn get_space(&self, space_id: &str) -> ClientResult<Space> {
+        self.get_json(&["spaces", space_id], &[]).await
+    }
+
+    pub async fn get_workspace(
+        &self,
+        space_id: &str,
+        include_archived: bool,
+    ) -> ClientResult<WorkspaceResponse> {
+        let mut query = Vec::new();
+        if include_archived {
+            query.push(("include_archived", "true"));
+        }
+        self.get_json(&["spaces", space_id, "workspace"], &query)
+            .await
+    }
+
+    pub async fn get_space_memory(&self, space_id: &str) -> ClientResult<MemoryFilesResponse> {
+        self.get_json(&["spaces", space_id, "memory"], &[]).await
+    }
+
+    pub async fn create_space(&self, req: &CreateSpaceRequest) -> ClientResult<Space> {
+        self.post_json(&["spaces"], req).await
+    }
+
+    pub async fn update_space(
+        &self,
+        space_id: &str,
+        req: &UpdateSpaceRequest,
+    ) -> ClientResult<Space> {
+        self.patch_json(&["spaces", space_id], req).await
+    }
+
+    pub async fn delete_space(&self, space_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["spaces", space_id]).await
+    }
+
+    pub async fn get_space_permissions(&self, space_id: &str) -> ClientResult<SpacePermissions> {
+        self.get_json(&["spaces", space_id, "permissions"], &[])
+            .await
+    }
+
+    pub async fn update_space_permissions(
+        &self,
+        space_id: &str,
+        req: &UpdateSpacePermissionsRequest,
+    ) -> ClientResult<SpacePermissions> {
+        self.put_json(&["spaces", space_id, "permissions"], req)
+            .await
+    }
+
+    pub async fn get_global_stats(
+        &self,
+        range: Option<&str>,
+        space_id: Option<&str>,
+    ) -> ClientResult<StatsSummary> {
+        let mut query = Vec::new();
+        if let Some(r) = range {
+            query.push(("range", r));
+        }
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        self.get_json(&["stats"], &query).await
+    }
+
+    pub async fn get_space_stats(
+        &self,
+        space_id: &str,
+        range: Option<&str>,
+    ) -> ClientResult<StatsSummary> {
+        let mut query = Vec::new();
+        if let Some(r) = range {
+            query.push(("range", r));
+        }
+        self.get_json(&["spaces", space_id, "stats"], &query).await
+    }
+
+    pub async fn list_projects(&self) -> ClientResult<Vec<Project>> {
+        let resp: ProjectListResponse = self.get_json(&["projects"], &[]).await?;
+        Ok(resp.projects)
+    }
+
+    pub async fn create_project(&self, req: &CreateProjectRequest) -> ClientResult<Project> {
+        self.post_json(&["projects"], req).await
+    }
+
+    pub async fn delete_project(&self, project_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["projects", project_id]).await
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Sessions & Messages
+    // -------------------------------------------------------------------------
+
+    pub async fn list_sessions(
+        &self,
+        space_id: Option<&str>,
+        include_archived: bool,
+    ) -> ClientResult<Vec<Session>> {
+        let mut query = Vec::new();
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        if include_archived {
+            query.push(("include_archived", "true"));
+        }
+        let resp: SessionListResponse = self.get_json(&["sessions"], &query).await?;
+        Ok(resp.sessions)
+    }
+
+    pub async fn get_session(&self, session_id: &str) -> ClientResult<Session> {
+        self.get_json(&["sessions", session_id], &[]).await
+    }
+
+    pub async fn create_session(&self, req: &CreateSessionRequest) -> ClientResult<Session> {
+        self.post_json(&["sessions"], req).await
+    }
+
+    pub async fn update_session(
+        &self,
+        session_id: &str,
+        req: &UpdateSessionRequest,
+    ) -> ClientResult<Session> {
+        self.patch_json(&["sessions", session_id], req).await
+    }
+
+    pub async fn archive_session(&self, session_id: &str) -> ClientResult<OkResponse> {
+        self.post_empty(&["sessions", session_id, "archive"]).await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["sessions", session_id]).await
+    }
+
+    pub async fn fork_session(
+        &self,
+        session_id: &str,
+        req: &ForkSessionRequest,
+    ) -> ClientResult<Session> {
+        self.post_json(&["sessions", session_id, "fork"], req).await
+    }
+
+    pub async fn list_messages(
+        &self,
+        session_id: &str,
+        text_only: bool,
+        limit: Option<usize>,
+    ) -> ClientResult<MessageListResponse> {
+        let limit_str = limit.map(|l| l.to_string());
+        let mut query = Vec::new();
+        if text_only {
+            query.push(("text_only", "true"));
+        }
+        if let Some(ref l) = limit_str {
+            query.push(("limit", l.as_str()));
+        }
+        self.get_json(&["sessions", session_id, "messages"], &query)
+            .await
+    }
+
+    pub async fn send_message(
+        &self,
+        session_id: &str,
+        req: &SendMessageRequest,
+    ) -> ClientResult<SendMessageResponse> {
+        self.post_json(&["sessions", session_id, "messages"], req)
+            .await
+    }
+
+    pub async fn interrupt_session(&self, session_id: &str) -> ClientResult<OkResponse> {
+        self.post_empty(&["sessions", session_id, "interrupt"])
+            .await
+    }
+
+    pub async fn get_session_usage(&self, session_id: &str) -> ClientResult<SessionUsageSummary> {
+        self.get_json(&["sessions", session_id, "usage"], &[]).await
+    }
+
+    pub async fn get_session_view(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+        before_id: Option<&str>,
+        text_only: bool,
+    ) -> ClientResult<SessionViewResponse> {
+        let limit_str = limit.map(|l| l.to_string());
+        let mut query = Vec::new();
+        if text_only {
+            query.push(("text_only", "true"));
+        }
+        if let Some(ref l) = limit_str {
+            query.push(("limit", l.as_str()));
+        }
+        if let Some(bid) = before_id {
+            query.push(("before_id", bid));
+        }
+        self.get_json(&["sessions", session_id, "view"], &query)
+            .await
+    }
+
+    pub async fn get_subagent_view(
+        &self,
+        tool_call_id: &str,
+        limit: Option<usize>,
+    ) -> ClientResult<SessionViewResponse> {
+        let limit_str = limit.map(|l| l.to_string());
+        let mut query = Vec::new();
+        if let Some(ref l) = limit_str {
+            query.push(("limit", l.as_str()));
+        }
+        self.get_json(&["subagents", tool_call_id, "view"], &query)
+            .await
+    }
+
+    pub async fn compact_session(
+        &self,
+        session_id: &str,
+        keep_recent: u64,
+    ) -> ClientResult<CompactSessionResponse> {
+        let req = CompactSessionRequest::new(keep_recent);
+        self.post_json(&["sessions", session_id, "compact"], &req)
+            .await
+    }
+
+    pub async fn remove_pending_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> ClientResult<OkResponse> {
+        self.delete_json(&["sessions", session_id, "pending", message_id])
+            .await
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Real-Time SSE Event Stream & 5. Interactive Brokers
+    // -------------------------------------------------------------------------
+
+    /// Subscribes to the server's `/api/v1/events` SSE stream with automatic reconnection.
+    ///
+    /// Must be called within a Tokio runtime context.
+    pub fn subscribe_events(
+        &self,
+        space_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> ClientResult<EventSubscription> {
+        let mut query = Vec::new();
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        if let Some(sess) = session_id {
+            query.push(("session_id", sess));
+        }
+        let url = self.build_url(&["events"], &query)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        let http = self.http.clone();
+        let token = self.token.clone();
+        let task_cancel = cancel.clone();
+        tokio::spawn(async move {
+            sse::run_sse_loop(http, url, token, tx, task_cancel).await;
+        });
+
+        Ok(EventSubscription::new(rx, cancel))
+    }
+
+    pub async fn submit_question_answer(
+        &self,
+        request_id: &str,
+        req: &SubmitQuestionAnswerRequest,
+    ) -> ClientResult<BrokerSubmitResponse> {
+        self.post_json(&["questions", request_id, "answer"], req)
+            .await
+    }
+
+    pub async fn submit_approval_decision(
+        &self,
+        request_id: &str,
+        req: &SubmitApprovalDecisionRequest,
+    ) -> ClientResult<BrokerSubmitResponse> {
+        self.post_json(&["approvals", request_id, "decision"], req)
+            .await
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Kanban Issues
+    // -------------------------------------------------------------------------
+
+    pub async fn list_space_issues(
+        &self,
+        space_id: &str,
+        status: Option<&str>,
+    ) -> ClientResult<Vec<Issue>> {
+        let mut query = Vec::new();
+        if let Some(st) = status {
+            query.push(("status", st));
+        }
+        let resp: IssueListResponse = self
+            .get_json(&["spaces", space_id, "issues"], &query)
+            .await?;
+        Ok(resp.issues)
+    }
+
+    pub async fn get_space_board(&self, space_id: &str) -> ClientResult<SpaceBoardResponse> {
+        self.get_json(&["spaces", space_id, "board"], &[]).await
+    }
+
+    pub async fn get_issue_by_number(
+        &self,
+        space_id: &str,
+        number: i64,
+    ) -> ClientResult<IssueDetail> {
+        let num = number.to_string();
+        self.get_json(&["spaces", space_id, "issues", "by-number", &num], &[])
+            .await
+    }
+
+    pub async fn create_space_issue(
+        &self,
+        space_id: &str,
+        req: &CreateIssueRequest,
+    ) -> ClientResult<Issue> {
+        self.post_json(&["spaces", space_id, "issues"], req).await
+    }
+
+    pub async fn get_issue(&self, issue_id: &str) -> ClientResult<IssueDetail> {
+        self.get_json(&["issues", issue_id], &[]).await
+    }
+
+    pub async fn update_issue(
+        &self,
+        issue_id: &str,
+        req: &UpdateIssueRequest,
+    ) -> ClientResult<Issue> {
+        self.patch_json(&["issues", issue_id], req).await
+    }
+
+    pub async fn move_issue(
+        &self,
+        issue_id: &str,
+        req: &MoveIssueRequest,
+    ) -> ClientResult<Issue> {
+        self.post_json(&["issues", issue_id, "move"], req).await
+    }
+
+    pub async fn reorder_issue(
+        &self,
+        issue_id: &str,
+        req: &ReorderIssueRequest,
+    ) -> ClientResult<Issue> {
+        self.post_json(&["issues", issue_id, "reorder"], req).await
+    }
+
+    pub async fn delete_issue(&self, issue_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["issues", issue_id]).await
+    }
+
+    pub async fn list_issue_comments(&self, issue_id: &str) -> ClientResult<Vec<IssueComment>> {
+        let resp: IssueCommentListResponse =
+            self.get_json(&["issues", issue_id, "comments"], &[]).await?;
+        Ok(resp.comments)
+    }
+
+    pub async fn add_issue_comment(
+        &self,
+        issue_id: &str,
+        req: &CreateIssueCommentRequest,
+    ) -> ClientResult<IssueComment> {
+        self.post_json(&["issues", issue_id, "comments"], req).await
+    }
+
+    pub async fn list_issue_links(&self, issue_id: &str) -> ClientResult<Vec<IssueSessionLink>> {
+        let resp: IssueLinkListResponse =
+            self.get_json(&["issues", issue_id, "links"], &[]).await?;
+        Ok(resp.links)
+    }
+
+    pub async fn add_issue_link(
+        &self,
+        issue_id: &str,
+        req: &CreateIssueLinkRequest,
+    ) -> ClientResult<OkResponse> {
+        self.post_json(&["issues", issue_id, "links"], req).await
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Space Manager Bots, Inbox & Schedules
+    // -------------------------------------------------------------------------
+
+    pub async fn list_bots(&self, space_id: Option<&str>) -> ClientResult<Vec<Bot>> {
+        let mut query = Vec::new();
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        let resp: BotListResponse = self.get_json(&["bots"], &query).await?;
+        Ok(resp.bots)
+    }
+
+    pub async fn get_bot(&self, bot_id: &str) -> ClientResult<Bot> {
+        self.get_json(&["bots", bot_id], &[]).await
+    }
+
+    pub async fn create_bot(&self, req: &CreateBotRequest) -> ClientResult<Bot> {
+        self.post_json(&["bots"], req).await
+    }
+
+    pub async fn update_bot(&self, bot_id: &str, req: &UpdateBotRequest) -> ClientResult<Bot> {
+        self.patch_json(&["bots", bot_id], req).await
+    }
+
+    pub async fn delete_bot(&self, bot_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["bots", bot_id]).await
+    }
+
+    pub async fn pause_bot(&self, bot_id: &str) -> ClientResult<Bot> {
+        self.post_empty(&["bots", bot_id, "pause"]).await
+    }
+
+    pub async fn resume_bot(&self, bot_id: &str) -> ClientResult<Bot> {
+        self.post_empty(&["bots", bot_id, "resume"]).await
+    }
+
+    pub async fn get_bot_agent_md(&self, bot_id: &str) -> ClientResult<AgentMdResponse> {
+        self.get_json(&["bots", bot_id, "agent-md"], &[]).await
+    }
+
+    pub async fn update_bot_agent_md(
+        &self,
+        bot_id: &str,
+        content: String,
+    ) -> ClientResult<AgentMdResponse> {
+        let req = UpdateAgentMdRequest::new(content);
+        self.put_json(&["bots", bot_id, "agent-md"], &req).await
+    }
+
+    pub async fn get_bot_memory(&self, bot_id: &str) -> ClientResult<MemoryFilesResponse> {
+        self.get_json(&["bots", bot_id, "memory"], &[]).await
+    }
+
+    pub async fn list_bot_inbox(
+        &self,
+        bot_id: &str,
+        unread_only: bool,
+        limit: Option<usize>,
+    ) -> ClientResult<Vec<InboxMessage>> {
+        let limit_str = limit.map(|l| l.to_string());
+        let mut query = Vec::new();
+        if unread_only {
+            query.push(("unread_only", "true"));
+        }
+        if let Some(ref l) = limit_str {
+            query.push(("limit", l.as_str()));
+        }
+        let resp: InboxMessageListResponse =
+            self.get_json(&["bots", bot_id, "inbox"], &query).await?;
+        Ok(resp.messages)
+    }
+
+    pub async fn ack_bot_inbox(
+        &self,
+        bot_id: &str,
+        req: &AckInboxRequest,
+    ) -> ClientResult<AckInboxResponse> {
+        self.post_json(&["bots", bot_id, "inbox", "ack"], req).await
+    }
+
+    pub async fn get_bot_inbox_settings(&self, bot_id: &str) -> ClientResult<BotInboxSettings> {
+        self.get_json(&["bots", bot_id, "inbox", "settings"], &[])
+            .await
+    }
+
+    pub async fn update_bot_inbox_settings(
+        &self,
+        bot_id: &str,
+        req: &UpdateBotInboxSettingsRequest,
+    ) -> ClientResult<BotInboxSettings> {
+        self.put_json(&["bots", bot_id, "inbox", "settings"], req)
+            .await
+    }
+
+    pub async fn list_bot_schedules(
+        &self,
+        bot_id: &str,
+        include_disabled: bool,
+    ) -> ClientResult<Vec<ScheduledTask>> {
+        let mut query = Vec::new();
+        if include_disabled {
+            query.push(("include_disabled", "true"));
+        }
+        let resp: ScheduleListResponse =
+            self.get_json(&["bots", bot_id, "schedules"], &query).await?;
+        Ok(resp.schedules)
+    }
+
+    pub async fn create_bot_schedule(
+        &self,
+        bot_id: &str,
+        req: &CreateScheduleRequest,
+    ) -> ClientResult<ScheduledTask> {
+        self.post_json(&["bots", bot_id, "schedules"], req).await
+    }
+
+    pub async fn delete_bot_schedule(
+        &self,
+        bot_id: &str,
+        schedule_id: &str,
+    ) -> ClientResult<OkResponse> {
+        self.delete_json(&["bots", bot_id, "schedules", schedule_id])
+            .await
+    }
+
+    pub async fn pause_bot_schedule(
+        &self,
+        bot_id: &str,
+        schedule_id: &str,
+    ) -> ClientResult<ScheduledTask> {
+        self.post_empty(&["bots", bot_id, "schedules", schedule_id, "pause"])
+            .await
+    }
+
+    pub async fn resume_bot_schedule(
+        &self,
+        bot_id: &str,
+        schedule_id: &str,
+    ) -> ClientResult<ScheduledTask> {
+        self.post_empty(&["bots", bot_id, "schedules", schedule_id, "resume"])
+            .await
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Settings, Providers, Models, Plugins & MCP
+    // -------------------------------------------------------------------------
+
+    pub async fn get_settings(&self) -> ClientResult<Settings> {
+        self.get_json(&["settings"], &[]).await
+    }
+
+    pub async fn update_settings(&self, req: &UpdateSettingsRequest) -> ClientResult<Settings> {
+        self.patch_json(&["settings"], req).await
+    }
+
+    pub async fn list_providers(&self) -> ClientResult<Vec<ProviderInfo>> {
+        let resp: ProviderListResponse = self.get_json(&["providers"], &[]).await?;
+        Ok(resp.providers)
+    }
+
+    pub async fn probe_external_agents(&self) -> ClientResult<Vec<RuntimeProbeInfo>> {
+        let resp: ProbeExternalAgentsResponse =
+            self.get_json(&["external-agents", "probe"], &[]).await?;
+        Ok(resp.runtimes)
+    }
+
+    pub async fn list_space_plugins(&self, space_id: &str) -> ClientResult<Vec<PluginInfo>> {
+        let resp: PluginListResponse = self
+            .get_json(&["spaces", space_id, "plugins"], &[])
+            .await?;
+        Ok(resp.plugins)
+    }
+
+    pub async fn set_space_plugin_enabled(
+        &self,
+        space_id: &str,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> ClientResult<Vec<PluginInfo>> {
+        let req = SetPluginEnabledRequest::new(enabled);
+        let resp: PluginListResponse = self
+            .put_json(&["spaces", space_id, "plugins", plugin_id], &req)
+            .await?;
+        Ok(resp.plugins)
+    }
+
+    pub async fn install_space_plugin(
+        &self,
+        space_id: &str,
+        source: String,
+    ) -> ClientResult<InstallPluginResponse> {
+        let req = InstallPluginRequest::new(source);
+        self.post_json(&["spaces", space_id, "plugins", "install"], &req)
+            .await
+    }
+
+    pub async fn list_space_mcp(&self, space_id: &str) -> ClientResult<Vec<McpServerSnapshot>> {
+        let resp: McpServerListResponse = self.get_json(&["spaces", space_id, "mcp"], &[]).await?;
+        Ok(resp.servers)
+    }
+
+    pub async fn reload_space_mcp(&self, space_id: &str) -> ClientResult<Vec<McpServerSnapshot>> {
+        let resp: McpServerListResponse = self
+            .post_empty(&["spaces", space_id, "mcp", "reload"])
+            .await?;
+        Ok(resp.servers)
+    }
+
+    pub async fn list_bot_plugins(&self, bot_id: &str) -> ClientResult<Vec<PluginInfo>> {
+        let resp: PluginListResponse = self.get_json(&["bots", bot_id, "plugins"], &[]).await?;
+        Ok(resp.plugins)
+    }
+
+    pub async fn set_bot_plugin_enabled(
+        &self,
+        bot_id: &str,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> ClientResult<Vec<PluginInfo>> {
+        let req = SetPluginEnabledRequest::new(enabled);
+        let resp: PluginListResponse = self
+            .put_json(&["bots", bot_id, "plugins", plugin_id], &req)
+            .await?;
+        Ok(resp.plugins)
+    }
+
+    pub async fn install_bot_plugin(
+        &self,
+        bot_id: &str,
+        source: String,
+    ) -> ClientResult<InstallPluginResponse> {
+        let req = InstallPluginRequest::new(source);
+        self.post_json(&["bots", bot_id, "plugins", "install"], &req)
+            .await
+    }
+
+    pub async fn list_bot_mcp(&self, bot_id: &str) -> ClientResult<Vec<McpServerSnapshot>> {
+        let resp: McpServerListResponse = self.get_json(&["bots", bot_id, "mcp"], &[]).await?;
+        Ok(resp.servers)
+    }
+
+    pub async fn reload_bot_mcp(&self, bot_id: &str) -> ClientResult<Vec<McpServerSnapshot>> {
+        let resp: McpServerListResponse = self
+            .post_empty(&["bots", bot_id, "mcp", "reload"])
+            .await?;
+        Ok(resp.servers)
+    }
+}
