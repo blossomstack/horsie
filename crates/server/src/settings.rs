@@ -110,12 +110,25 @@ impl ServerSettings {
     }
 }
 
+/// Built-in providers handed to the `ti_*` admin tools, which edit their configs in place.
+pub struct BuiltinProviders {
+    pub vertex: Arc<VertexProvider>,
+    pub openai: Arc<OpenAiCompatibleProvider>,
+    pub anthropic: Arc<AnthropicProvider>,
+}
+
 /// Registers configured model providers (plus the built-in `DemoProvider`) into `registry`.
 pub fn register_providers_from_settings(
     registry: &ProviderRegistry,
     settings: &ServerSettings,
-) {
+) -> BuiltinProviders {
     registry.register(Arc::new(DemoProvider::new()));
+
+    let builtin = BuiltinProviders {
+        vertex: Arc::new(VertexProvider::new(settings.vertex.clone())),
+        openai: Arc::new(OpenAiCompatibleProvider::new(settings.openai.clone())),
+        anthropic: Arc::new(AnthropicProvider::new(settings.anthropic.clone())),
+    };
 
     if settings
         .anthropic
@@ -123,7 +136,7 @@ pub fn register_providers_from_settings(
         .as_deref()
         .is_some_and(|k| !k.trim().is_empty())
     {
-        registry.register(Arc::new(AnthropicProvider::new(settings.anthropic.clone())));
+        registry.register(builtin.anthropic.clone());
     }
     if settings
         .openai
@@ -132,9 +145,7 @@ pub fn register_providers_from_settings(
         .is_some_and(|k| !k.trim().is_empty())
         || !settings.openai.base_url.trim().is_empty()
     {
-        registry.register(Arc::new(OpenAiCompatibleProvider::new(
-            settings.openai.clone(),
-        )));
+        registry.register(builtin.openai.clone());
     }
     for custom in &settings.custom_openai {
         if !custom.id.trim().is_empty() && !custom.base_url.trim().is_empty() {
@@ -142,6 +153,7 @@ pub fn register_providers_from_settings(
         }
     }
     if !settings.vertex.project_id.trim().is_empty() {
-        registry.register(Arc::new(VertexProvider::new(settings.vertex.clone())));
+        registry.register(builtin.vertex.clone());
     }
+    builtin
 }

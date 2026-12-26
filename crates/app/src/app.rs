@@ -2,7 +2,7 @@ use crate::issue_autocomplete::{
     IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
     detect_issue_autocomplete_trigger, filter_and_rank_issue_candidates, truncate_issue_title,
 };
-use crate::ti_tools::TiStateChange;
+use ti_server::ti_tools::TiStateChange;
 use crate::quick_switcher::{
     QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherWindow,
     register_keybindings as register_quick_switcher_keybindings,
@@ -9562,7 +9562,7 @@ impl TiApp {
                 if let Some(run) = self.session_runs.get_mut(&session_id) {
                     run.live_running_tool = None;
                 }
-                if result.tool_name == crate::bot_inbox_tool::BOT_INBOX_TOOL_NAME
+                if result.tool_name == ti_server::bot_inbox_tool::BOT_INBOX_TOOL_NAME
                     && self
                         .active_bot
                         .as_ref()

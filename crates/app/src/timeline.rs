@@ -1667,7 +1667,7 @@ mod tests {
 
     #[test]
     fn parse_bot_inbox_digest_and_urgent_wakeups() {
-        use crate::bot_inbox_tool::format_coalesced_wakeup;
+        use ti_server::bot_inbox_tool::format_coalesced_wakeup;
         use chrono::Utc;
         use ti_core::{InboxMessage, InboxSeverity};
 
@@ -1850,7 +1850,7 @@ mod tests {
 
     #[test]
     fn bot_inbox_long_digest_parses_summary_and_preserves_full_body() {
-        use crate::bot_inbox_tool::format_coalesced_wakeup;
+        use ti_server::bot_inbox_tool::format_coalesced_wakeup;
         use chrono::Utc;
         use ti_core::{InboxMessage, InboxSeverity};
 
@@ -1894,7 +1894,7 @@ mod tests {
 
     #[test]
     fn bot_inbox_summary_items_cover_all_event_types_and_multi_event_digests() {
-        use crate::bot_inbox_tool::format_coalesced_wakeup;
+        use ti_server::bot_inbox_tool::format_coalesced_wakeup;
         use chrono::Utc;
         use ti_core::{InboxMessage, InboxSeverity};
 
@@ -2079,7 +2079,7 @@ mod tests {
 
     #[test]
     fn parse_bot_inbox_summary_items_formats_bot_resumed_compactly() {
-        use crate::bot_inbox_tool::format_coalesced_wakeup;
+        use ti_server::bot_inbox_tool::format_coalesced_wakeup;
         use ti_core::{InboxMessage, InboxSeverity};
 
         let now = Utc::now();

@@ -1,28 +1,22 @@
 extern crate gpui_kit as gpui;
 
 mod app;
-mod bot_inbox_tool;
 mod issue_autocomplete;
-mod ti_tools;
 mod quick_switcher;
 mod server_bridge;
 mod settings;
 mod settings_ui;
-mod space_bot_tools;
 mod stats_view;
 mod system_tray;
 mod timeline;
 mod usage;
 
 use app::TiApp;
-use bot_inbox_tool::BotInboxExtension;
 use gpui::{
     App, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
-use ti_tools::{TiAdminContext, TiAdminExtension, TiStateChange};
-use space_bot_tools::SpaceBotExtension;
 use ti_client::TiClient;
 use ti_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
 use ti_extensions::{
@@ -32,8 +26,9 @@ use ti_extensions::{
     resolve_session_subagent_profile,
 };
 use ti_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
-use ti_server::runtime::ServerState;
+use ti_server::runtime::{ServerState, register_bot_tool_extensions};
 use ti_server::settings::ServerSettings;
+use ti_server::ti_tools::{TiAdminContext, TiStateChange};
 use ti_server::{ServerConfig, ServerHandle, start_server_with_state};
 use settings::{AppSettings, ServerMode};
 use std::borrow::Cow;
@@ -195,15 +190,8 @@ fn main() {
     extensions
         .register_extension(Arc::new(ScheduleExtension::new(store.clone())))
         .expect("failed to register ScheduleExtension");
-    extensions
-        .register_extension(Arc::new(TiAdminExtension::new(admin_ctx.clone())))
-        .expect("failed to register TiAdminExtension");
-    extensions
-        .register_extension(Arc::new(SpaceBotExtension::new(admin_ctx)))
-        .expect("failed to register SpaceBotExtension");
-    extensions
-        .register_extension(Arc::new(BotInboxExtension::new(store.clone())))
-        .expect("failed to register BotInboxExtension");
+    register_bot_tool_extensions(&extensions, admin_ctx, store.clone())
+        .expect("failed to register bot tool extensions");
     extensions
         .register_extension(Arc::new(ComputerControlExtension::new(store.clone())))
         .expect("failed to register ComputerControlExtension");
@@ -264,7 +252,7 @@ fn main() {
             let providers = providers.clone();
             let extensions = extensions.clone();
             let agent = agent.clone();
-            let mut state_rx = state_changes_tx.subscribe();
+            let state_rx = state_changes_tx.subscribe();
             rt.block_on(async move {
                 let server_state = ServerState::from_shared_components(
                     data_dir,
@@ -277,48 +265,7 @@ fn main() {
                     server_settings,
                     true,
                 );
-                // Bridge TiAdminExtension / SpaceBotExtension state changes into SSE broadcasts
-                let bridge_state = server_state.clone();
-                let bridge_shutdown = server_state.shutdown.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = bridge_shutdown.cancelled() => break,
-                            ev = state_rx.recv() => {
-                                match ev {
-                                    Ok(TiStateChange::SettingsUpdated) => {
-                                        bridge_state.emit_settings_updated();
-                                    }
-                                    Ok(TiStateChange::SpacesUpdated) => {
-                                        bridge_state.emit_spaces_updated(None);
-                                    }
-                                    Ok(TiStateChange::BotsUpdated) => {
-                                        bridge_state.emit_bots_updated(None, None);
-                                    }
-                                    Ok(TiStateChange::SessionsUpdated) => {
-                                        bridge_state.emit_sessions_updated(None, None);
-                                    }
-                                    Ok(TiStateChange::IssuesUpdated) => {
-                                        bridge_state.emit_issues_updated(None, None);
-                                    }
-                                    Ok(TiStateChange::BotInboxUpdated { bot_id }) => {
-                                        let space_id = bridge_state
-                                            .store
-                                            .get_bot(&bot_id)
-                                            .ok()
-                                            .flatten()
-                                            .map(|b| b.space_id)
-                                            .unwrap_or_default();
-                                        bridge_state.emit_bot_inbox_updated(space_id, bot_id);
-                                    }
-                                    Ok(_) => {}
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                }
-                            }
-                        }
-                    }
-                });
+                server_state.spawn_ti_state_bridge(state_rx, false);
                 start_server_with_state(srv_cfg, server_state).await
             })
         })
