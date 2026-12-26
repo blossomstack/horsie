@@ -29,10 +29,10 @@ use ti_api::sessions::{
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
 };
 use ti_api::settings::{
-    InstallPluginRequest, InstallPluginResponse, McpServerListResponse, McpServerSnapshot,
+    ClaudeCodeAuthStatus, InstallPluginRequest, InstallPluginResponse, McpServerListResponse, McpServerSnapshot,
     PluginInfo, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
     ProviderListResponse, RuntimeProbeInfo, SetPluginEnabledRequest, Settings,
-    UpdateSettingsRequest,
+    StartClaudeCodeSignInResponse, SubmitClaudeCodeSignInCodeRequest, UpdateSettingsRequest,
 };
 use ti_api::spaces::{
     CreateProjectRequest, CreateSpaceRequest, Project, ProjectListResponse, Space,
@@ -755,6 +755,40 @@ impl TiClient {
         let resp: ProbeExternalAgentsResponse =
             self.get_json(&["external-agents", "probe"], &[]).await?;
         Ok(resp.runtimes)
+    }
+
+    pub async fn get_claude_code_auth(&self) -> ClientResult<ClaudeCodeAuthStatus> {
+        self.get_json(&["external-agents", "claude-code", "auth"], &[])
+            .await
+    }
+
+    pub async fn sign_out_claude_code(&self) -> ClientResult<ClaudeCodeAuthStatus> {
+        self.delete_json(&["external-agents", "claude-code", "auth"])
+            .await
+    }
+
+    /// Starts `claude setup-token` on the server; open the returned URL and submit the code it shows.
+    pub async fn start_claude_code_sign_in(&self) -> ClientResult<StartClaudeCodeSignInResponse> {
+        self.post_empty(&["external-agents", "claude-code", "sign-in"])
+            .await
+    }
+
+    pub async fn submit_claude_code_sign_in_code(
+        &self,
+        sign_in_id: &str,
+        code: String,
+    ) -> ClientResult<ClaudeCodeAuthStatus> {
+        let req = SubmitClaudeCodeSignInCodeRequest::new(code);
+        self.post_json(
+            &["external-agents", "claude-code", "sign-in", sign_in_id, "code"],
+            &req,
+        )
+        .await
+    }
+
+    pub async fn cancel_claude_code_sign_in(&self, sign_in_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["external-agents", "claude-code", "sign-in", sign_in_id])
+            .await
     }
 
     pub async fn list_space_plugins(&self, space_id: &str) -> ClientResult<Vec<PluginInfo>> {

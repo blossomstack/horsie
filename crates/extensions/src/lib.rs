@@ -1,5 +1,6 @@
 pub mod background_jobs;
 pub mod claude_code;
+pub mod claude_code_auth;
 pub mod cli_probe;
 pub mod computer_control;
 pub mod core_tools;
@@ -15,6 +16,12 @@ pub mod skills;
 
 pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
 pub use claude_code::{ClaudeCodeRuntime, ExternalAgentConfigResolver, map_permission_mode};
+pub use claude_code_auth::{
+    CLAUDE_CODE_OAUTH_TOKEN_ENV, CLAUDE_CODE_TOKEN_FILENAME, ClaudeCodeSignIn, ClaudeCodeTokenStatus,
+    SignInError, SignInStarted, SignInTimings, delete_token as delete_claude_code_token,
+    load_token as load_claude_code_token, save_token as save_claude_code_token,
+    token_status as claude_code_token_status,
+};
 pub use cli_probe::{
     CLAUDE_CODE_STANDARD_MODELS, CLI_PROBE_TIMEOUT, common_cli_search_dirs,
     discover_claude_models_from_settings, discover_local_claude_models, parse_claude_version,

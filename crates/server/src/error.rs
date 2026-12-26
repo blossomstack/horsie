@@ -52,6 +52,21 @@ impl ServerError {
     }
 }
 
+impl From<ti_extensions::SignInError> for ServerError {
+    fn from(err: ti_extensions::SignInError) -> Self {
+        use ti_extensions::SignInError as E;
+        let (status, code) = match &err {
+            E::NotFound => (StatusCode::NOT_FOUND, "sign_in_not_found"),
+            E::Expired => (StatusCode::GONE, "sign_in_expired"),
+            E::InvalidCode(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            E::Spawn(_) | E::Failed(_) => (StatusCode::BAD_GATEWAY, "sign_in_failed"),
+            E::TimedOut(_) => (StatusCode::GATEWAY_TIMEOUT, "sign_in_timed_out"),
+            E::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        Self { status, code, message: err.to_string() }
+    }
+}
+
 impl From<ti_core::AgentError> for ServerError {
     fn from(err: ti_core::AgentError) -> Self {
         Self::internal(err.to_string())
