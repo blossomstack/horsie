@@ -21,7 +21,6 @@ pub const CORE_NATIVE_TOOLS: &[&str] = &[
     "bash",
     "bash_output",
     "bash_stop",
-    "ask_user",
     "subagent",
 ];
 
@@ -874,8 +873,21 @@ mod tests {
         }
 
         fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
+            for core in [
+                "read",
+                "write",
+                "edit",
+                "bash",
+                "bash_output",
+                "bash_stop",
+                "subagent",
+            ] {
+                ctx.register_tool(Arc::new(EchoTool {
+                    name: core.to_string(),
+                }));
+            }
             ctx.register_tool(Arc::new(EchoTool {
-                name: "bash".to_string(),
+                name: "ask_user".to_string(),
             }));
             ctx.register_tool(Arc::new(EchoTool {
                 name: "space_issues".to_string(),
@@ -896,7 +908,7 @@ mod tests {
         let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
         host.register_extension(Arc::new(TestExt)).expect("register");
 
-        // Coding session: excludes `bash` (core) AND `bot_inbox` (filtered by hook)
+        // Coding session: includes `ask_user`, excludes native core tools AND `bot_inbox` (filtered by hook)
         let coding = prepare_bridge_context(&host, "coding-session", None, None)
             .await
             .expect("prepare coding");
@@ -909,7 +921,7 @@ mod tests {
             .iter()
             .map(|t| t.definition().name)
             .collect();
-        assert_eq!(coding_names, vec!["schedule", "space_issues"]);
+        assert_eq!(coding_names, vec!["ask_user", "schedule", "space_issues"]);
 
         // Bot session with explicit allowlist: sees `bot_inbox` only
         let allow = vec!["bot_inbox".to_string(), "bash".to_string()];
@@ -922,5 +934,112 @@ mod tests {
             .map(|t| t.definition().name)
             .collect();
         assert_eq!(bot_names, vec!["bot_inbox"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_bridge_ask_user_triggers_question_broker_and_returns_answer() {
+        use jarvis_core::{AgentEvent, QuestionAnswer};
+
+        let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        host.register_extension(Arc::new(crate::CoreToolsExtension))
+            .expect("register core tools");
+
+        let prepared = prepare_bridge_context(&host, "sess-ask-user", None, None)
+            .await
+            .expect("prepare bridge context");
+        let names: Vec<String> = prepared
+            .bridge_tools
+            .iter()
+            .map(|t| t.definition().name)
+            .collect();
+        assert_eq!(names, vec!["ask_user"]);
+
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let broker = QuestionBroker::new();
+        let tool_ctx = ToolContext {
+            session_id: "sess-ask-user".to_string(),
+            working_dir: std::env::temp_dir(),
+            cancel: CancellationToken::new(),
+            question_broker: broker.clone(),
+            events: events_tx,
+            subagent_executor: None,
+        };
+
+        let bridge = LocalMcpBridge::start(prepared.bridge_tools, tool_ctx)
+            .await
+            .expect("bridge starts");
+
+        let url = bridge.url();
+        let auth_header = format!("Bearer {}", bridge.bearer_token());
+        let client = reqwest::Client::new();
+
+        // Spawn HTTP tools/call for ask_user while we answer it via QuestionBroker.
+        let call_task = tokio::spawn(async move {
+            client
+                .post(&url)
+                .header("Authorization", &auth_header)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ask_user",
+                        "arguments": {
+                            "prompt": "Which deploy target?",
+                            "options": [
+                                { "id": "staging", "label": "Staging" },
+                                { "id": "prod", "label": "Production" }
+                            ],
+                            "allow_multiple": false,
+                            "allow_freeform": true
+                        }
+                    }
+                }))
+                .send()
+                .await
+                .expect("send ask_user call")
+                .json::<Value>()
+                .await
+                .expect("parse ask_user response")
+        });
+
+        let asked_req = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match events_rx.recv().await.expect("event channel open") {
+                    AgentEvent::QuestionAsked { request } => break request,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for AgentEvent::QuestionAsked");
+
+        assert_eq!(asked_req.session_id, "sess-ask-user");
+        assert_eq!(asked_req.prompt, "Which deploy target?");
+        assert_eq!(asked_req.options.len(), 2);
+        assert_eq!(asked_req.options[0].id, "staging");
+        assert_eq!(asked_req.options[1].id, "prod");
+
+        let submitted = broker.submit_answer(QuestionAnswer {
+            question_id: asked_req.id.clone(),
+            selected_options: vec!["staging".to_string()],
+            freeform_text: None,
+            declined: false,
+        });
+        assert!(submitted, "submit_answer should succeed");
+
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), call_task)
+            .await
+            .expect("call task timed out")
+            .expect("call task joined");
+
+        assert_eq!(resp["id"], 7);
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(
+            resp["result"]["content"][0]["text"],
+            "User answered: staging"
+        );
+
+        bridge.shutdown().await;
     }
 }

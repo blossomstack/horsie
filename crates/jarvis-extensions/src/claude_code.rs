@@ -441,6 +441,9 @@ impl AgentRuntime for ClaudeCodeRuntime {
         }
         if let Some(ref bridge) = mcp_bridge {
             cmd.arg("--mcp-config").arg(bridge.config_path());
+            if bridge.tool_names().iter().any(|n| n == "ask_user") {
+                cmd.arg("--allowedTools").arg("mcp__jarvis__ask_user");
+            }
         }
 
         let perm_mode = map_permission_mode(config.permission_mode, config.unattended);
@@ -826,6 +829,17 @@ impl AgentRuntime for ClaudeCodeRuntime {
                                     &format!("AskUserQuestion failed: {err}"),
                                 ),
                             }
+                        } else if tool_name == "mcp__jarvis__ask_user" {
+                            // Auto-allow Jarvis's bridged read-only `ask_user` MCP tool so it
+                            // executes via `LocalMcpBridge` -> `AskUserTool` -> `QuestionBroker`
+                            // without prompting the user for permission first.
+                            build_control_response_success(
+                                request_id,
+                                json!({
+                                    "behavior": "allow",
+                                    "updatedInput": input
+                                }),
+                            )
                         } else {
                             match self
                                 .handle_tool_approval(
