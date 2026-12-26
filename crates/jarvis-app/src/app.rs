@@ -107,7 +107,7 @@ use jarvis_core::{
     evaluate_working_hours_transition, generate_title, is_image_path, is_in_working_hours,
 };
 use jarvis_extensions::{
-    ComputerControlPermissions, DiscoveredPlugin, EnableComputerControlOutcome,
+    ClaudeCodeRuntime, ComputerControlPermissions, DiscoveredPlugin, EnableComputerControlOutcome,
     MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL, McpManager,
     McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask, SessionStore,
     check_computer_control_permissions, discover_plugins, enable_space_computer_control,
@@ -1098,6 +1098,7 @@ struct IssueAutocompleteState {
 pub struct JarvisApp {
     agent: Arc<Agent>,
     runtimes: Arc<RuntimeRegistry>,
+    claude_code_config: Arc<std::sync::RwLock<jarvis_core::ExternalAgentConfig>>,
     store: Arc<SessionStore>,
     metrics: Arc<dyn jarvis_core::MetricsStore>,
     data_dir: PathBuf,
@@ -1755,10 +1756,33 @@ impl JarvisApp {
             input
         });
 
+        let claude_code_config = Arc::new(std::sync::RwLock::new(
+            initial_external_agents.claude_code.clone(),
+        ));
         let runtimes = RuntimeRegistry::new();
         {
             let _guard = runtime.enter();
             runtimes.register(NativeAgentRuntime::new(agent.clone()));
+            let cc_cfg = claude_code_config.clone();
+            let cc_runtime = ClaudeCodeRuntime::new(
+                store.clone(),
+                agent.extensions.clone(),
+                agent.question_broker.clone(),
+                agent.approval_broker.clone(),
+                Arc::new(move || {
+                    cc_cfg
+                        .read()
+                        .expect("claude_code_config lock poisoned")
+                        .clone()
+                }),
+            );
+            let drain_store = store.clone();
+            cc_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
+                drain_store
+                    .drain_pending_messages(session_id)
+                    .unwrap_or_default()
+            }));
+            runtimes.register(cc_runtime);
         }
 
         let classifier_configured = initial_classifier.is_configured();
@@ -2584,6 +2608,7 @@ impl JarvisApp {
         let mut app = Self {
             agent,
             runtimes,
+            claude_code_config,
             store,
             metrics,
             data_dir,
@@ -6584,6 +6609,9 @@ impl JarvisApp {
         };
         self.external_agents.claude_code.models =
             Self::parse_comma_models(&self.cc_models_input.read(cx).value());
+        if let Ok(mut guard) = self.claude_code_config.write() {
+            *guard = self.external_agents.claude_code.clone();
+        }
 
         let pi_bin = self.pi_binary_path_input.read(cx).value().trim().to_string();
         self.external_agents.pi.binary_path = if pi_bin.is_empty() {

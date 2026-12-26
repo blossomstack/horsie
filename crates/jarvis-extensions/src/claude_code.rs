@@ -1,0 +1,1715 @@
+use crate::mcp_bridge::{LocalMcpBridge, prepare_bridge_context};
+use crate::plugins::discover_plugins;
+use crate::session_store::{ROOT_SPACE_ID, SessionStore};
+use async_trait::async_trait;
+use chrono::Utc;
+use jarvis_core::{
+    AgentError, AgentEvent, AgentRunConfig, AgentRuntime, ApprovalBroker, ApprovalDecision,
+    ApprovalRequest, ContentBlock, ExtensionHost, ExternalAgentConfig, Message,
+    PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionAnswer, QuestionBroker,
+    QuestionOption, QuestionRequest, RUNTIME_CLAUDE_CODE, Result, Role, RuntimeCapabilities,
+    RuntimeInfo, StopReason, ToolCall, ToolContext, ToolResult, Usage, new_id,
+};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+/// Live resolver for `ExternalAgentsConfig.claude_code` so Settings changes take effect immediately.
+pub type ExternalAgentConfigResolver = Arc<dyn Fn() -> ExternalAgentConfig + Send + Sync>;
+
+/// External [`AgentRuntime`] backed by the locally installed `claude` CLI (`stream-json`).
+pub struct ClaudeCodeRuntime {
+    store: Arc<SessionStore>,
+    extensions: Arc<ExtensionHost>,
+    question_broker: Arc<QuestionBroker>,
+    approval_broker: Arc<ApprovalBroker>,
+    config_resolver: ExternalAgentConfigResolver,
+    pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
+    events: broadcast::Sender<AgentEvent>,
+    active_cancels: Mutex<HashMap<String, CancellationToken>>,
+}
+
+impl ClaudeCodeRuntime {
+    pub fn new(
+        store: Arc<SessionStore>,
+        extensions: Arc<ExtensionHost>,
+        question_broker: Arc<QuestionBroker>,
+        approval_broker: Arc<ApprovalBroker>,
+        config_resolver: ExternalAgentConfigResolver,
+    ) -> Arc<Self> {
+        let (events, _) = broadcast::channel(2048);
+        Arc::new(Self {
+            store,
+            extensions,
+            question_broker,
+            approval_broker,
+            config_resolver,
+            pending_messages_drainer: RwLock::new(None),
+            events,
+            active_cancels: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn set_pending_messages_drainer(&self, drainer: PendingMessagesDrainer) {
+        let mut guard = self
+            .pending_messages_drainer
+            .write()
+            .expect("pending messages drainer lock poisoned");
+        *guard = Some(drainer);
+    }
+
+    fn drain_pending_messages(&self, session_id: &str) -> Vec<Message> {
+        let drainer = self
+            .pending_messages_drainer
+            .read()
+            .expect("pending messages drainer lock poisoned")
+            .clone();
+        match drainer {
+            Some(f) => f(session_id),
+            None => Vec::new(),
+        }
+    }
+
+    async fn emit(&self, event: AgentEvent) {
+        let _ = self.events.send(event.clone());
+        for hook in self.extensions.hooks() {
+            let _ = hook.on_event(&event).await;
+        }
+    }
+
+    async fn append_and_persist_message(
+        &self,
+        session_id: &str,
+        history: &mut Vec<Message>,
+        msg: Message,
+    ) {
+        history.push(msg.clone());
+        for hook in self.extensions.hooks() {
+            let _ = hook.on_message_appended(session_id, &msg).await;
+        }
+        self.emit(AgentEvent::MessageAdded {
+            session_id: session_id.to_string(),
+            message: msg,
+        })
+        .await;
+    }
+
+    fn resolve_model(&self, config: &AgentRunConfig, ext_cfg: &ExternalAgentConfig) -> Option<String> {
+        let from_run = config.model_id.trim();
+        if !from_run.is_empty() && from_run != "default" && from_run != RUNTIME_CLAUDE_CODE {
+            return Some(from_run.to_string());
+        }
+        if let Ok(Some(meta)) = self.store.get_session(&config.session_id)
+            && let jarvis_core::AgentTarget::ClaudeCode { model: Some(m) } = meta.target
+        {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && trimmed != "default" {
+                return Some(trimmed.to_string());
+            }
+        }
+        ext_cfg
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    fn collect_additional_dirs(&self, session_id: &str) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Ok(Some(meta)) = self.store.get_session(session_id)
+            && meta.space_id != ROOT_SPACE_ID
+        {
+            let space_mem = self.store.space_memory_dir(&meta.space_id);
+            if space_mem.is_dir() && seen.insert(space_mem.clone()) {
+                dirs.push(space_mem);
+            }
+        }
+
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            let bot_mem = self.store.bot_memory_dir(&bot.id);
+            if bot_mem.is_dir() && seen.insert(bot_mem.clone()) {
+                dirs.push(bot_mem);
+            }
+        }
+
+        dirs
+    }
+
+    fn collect_plugin_dirs(&self, session_id: &str) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            let plugins_root = self.store.bot_plugins_dir(&bot.id);
+            for p in discover_plugins(&plugins_root, true) {
+                if !p.is_direct && p.enabled && p.root_dir.is_dir() && seen.insert(p.root_dir.clone()) {
+                    dirs.push(p.root_dir);
+                }
+            }
+            return dirs;
+        }
+
+        if let Ok(Some(meta)) = self.store.get_session(session_id)
+            && meta.space_id != ROOT_SPACE_ID
+        {
+            let plugins_root = self.store.space_plugins_dir(&meta.space_id);
+            for p in discover_plugins(&plugins_root, false) {
+                if !p.is_direct && p.enabled && p.root_dir.is_dir() && seen.insert(p.root_dir.clone()) {
+                    dirs.push(p.root_dir);
+                }
+            }
+        }
+
+        dirs
+    }
+}
+
+struct ActiveCancelGuard<'a> {
+    map: &'a Mutex<HashMap<String, CancellationToken>>,
+    session_id: String,
+}
+
+impl Drop for ActiveCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.session_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingAssistantMessage {
+    api_message_id: Option<String>,
+    blocks: Vec<ContentBlock>,
+    seen_tool_ids: HashSet<String>,
+    usage: Option<Usage>,
+}
+
+impl PendingAssistantMessage {
+    fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    fn into_message(self) -> Message {
+        Message {
+            id: new_id(),
+            role: Role::Assistant,
+            content: self.blocks,
+            created_at: Utc::now(),
+            usage: self.usage,
+            stop_reason: None,
+            provider_meta: BTreeMap::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentRuntime for ClaudeCodeRuntime {
+    fn id(&self) -> &str {
+        RUNTIME_CLAUDE_CODE
+    }
+
+    fn info(&self) -> RuntimeInfo {
+        RuntimeInfo {
+            id: RUNTIME_CLAUDE_CODE.to_string(),
+            name: "Claude Code".to_string(),
+            description:
+                "External Claude Code CLI runtime with streaming NDJSON, session resume, AskUserQuestion bridging, and Local Jarvis MCP Tool Bridge."
+                    .to_string(),
+            capabilities: RuntimeCapabilities {
+                supports_streaming: true,
+                supports_thinking: true,
+                supports_tools: true,
+                supports_subagents: false,
+                supports_mcp: true,
+                requires_jarvis_classifier: false,
+            },
+        }
+    }
+
+    fn event_sender(&self) -> broadcast::Sender<AgentEvent> {
+        self.events.clone()
+    }
+
+    fn question_broker(&self) -> Option<Arc<QuestionBroker>> {
+        Some(self.question_broker.clone())
+    }
+
+    fn approval_broker(&self) -> Option<Arc<ApprovalBroker>> {
+        Some(self.approval_broker.clone())
+    }
+
+    async fn cancel_session_resources(&self, session_id: &str) {
+        if let Ok(guard) = self.active_cancels.lock()
+            && let Some(token) = guard.get(session_id)
+        {
+            token.cancel();
+        }
+        self.question_broker.cancel_session(session_id);
+        self.approval_broker.cancel_session(session_id);
+    }
+
+    async fn run_turn_with_messages(
+        &self,
+        config: &AgentRunConfig,
+        history: &mut Vec<Message>,
+        user_messages: Vec<Message>,
+        cancel: CancellationToken,
+    ) -> Result<StopReason> {
+        let session_id = config.session_id.clone();
+        let ext_cfg = (self.config_resolver)();
+        if !ext_cfg.enabled {
+            let msg =
+                "Claude Code external runtime is disabled. Enable it in Settings → Models → External Agents."
+                    .to_string();
+            self.emit(AgentEvent::Error {
+                session_id: session_id.clone(),
+                message: msg.clone(),
+            })
+            .await;
+            return Err(AgentError::Provider(msg));
+        }
+
+        let turn_cancel = cancel.child_token();
+        {
+            let mut guard = self
+                .active_cancels
+                .lock()
+                .expect("active_cancels mutex poisoned");
+            guard.insert(session_id.clone(), turn_cancel.clone());
+        }
+        let _cancel_guard = ActiveCancelGuard {
+            map: &self.active_cancels,
+            session_id: session_id.clone(),
+        };
+
+        self.emit(AgentEvent::TurnStart {
+            session_id: session_id.clone(),
+        })
+        .await;
+
+        // Persist and emit incoming user messages.
+        for user_msg in &user_messages {
+            self.append_and_persist_message(&session_id, history, user_msg.clone())
+                .await;
+        }
+
+        // Prepare space/bot-scoped system prompt & Jarvis workspace/bot tools via ExtensionHost hooks.
+        let prepared = prepare_bridge_context(
+            &self.extensions,
+            &session_id,
+            config.system_prompt.clone(),
+            config.allowed_tools.as_deref(),
+        )
+        .await?;
+
+        let tool_ctx = ToolContext {
+            session_id: session_id.clone(),
+            working_dir: config.working_dir.clone(),
+            cancel: turn_cancel.clone(),
+            question_broker: self.question_broker.clone(),
+            events: self.events.clone(),
+            subagent_executor: None,
+        };
+
+        let mcp_bridge = if !prepared.bridge_tools.is_empty() {
+            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx).await?)
+        } else {
+            None
+        };
+
+        // Resolve binary path, model, existing external_session_id, memory dirs, plugin dirs.
+        let binary = if ext_cfg.binary_path.trim().is_empty() {
+            "claude".to_string()
+        } else {
+            ext_cfg.binary_path.trim().to_string()
+        };
+        let model = self.resolve_model(config, &ext_cfg);
+        let existing_external_id = self
+            .store
+            .get_session(&session_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.external_session_id)
+            .filter(|s| !s.trim().is_empty());
+
+        let mut cmd = Command::new(&binary);
+        cmd.current_dir(&config.working_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        cmd.arg("-p")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--input-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--include-partial-messages");
+
+        if let Some(ref m) = model {
+            cmd.arg("--model").arg(m);
+        }
+        if let Some(ref ext_id) = existing_external_id {
+            cmd.arg("--resume").arg(ext_id);
+        }
+        if let Some(ref sp) = prepared.system_prompt
+            && !sp.trim().is_empty()
+        {
+            cmd.arg("--append-system-prompt").arg(sp);
+        }
+        for dir in self.collect_additional_dirs(&session_id) {
+            cmd.arg("--add-dir").arg(dir);
+        }
+        for plugin_dir in self.collect_plugin_dirs(&session_id) {
+            cmd.arg("--plugin-dir").arg(plugin_dir);
+        }
+        if let Some(ref bridge) = mcp_bridge {
+            cmd.arg("--mcp-config").arg(bridge.config_path());
+        }
+
+        let perm_mode = map_permission_mode(config.permission_mode, config.unattended);
+        cmd.arg("--permission-mode").arg(perm_mode);
+
+        for arg in &ext_cfg.extra_args {
+            let trimmed = arg.trim();
+            if !trimmed.is_empty() {
+                cmd.arg(trimmed);
+            }
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = format!(
+                    "Failed to spawn Claude Code CLI ('{binary}'): {err}. Check Settings → Models → External Agents."
+                );
+                self.emit(AgentEvent::Error {
+                    session_id: session_id.clone(),
+                    message: msg.clone(),
+                })
+                .await;
+                self.emit(AgentEvent::TurnEnd {
+                    session_id: session_id.clone(),
+                    stop_reason: StopReason::Error,
+                })
+                .await;
+                return Err(AgentError::Provider(msg));
+            }
+        };
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AgentError::Provider("failed to capture claude stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AgentError::Provider("failed to capture claude stdout".into()))?;
+        let stderr = child.stderr.take();
+
+        // Drain stderr concurrently so the child never blocks on stderr pipe buffer.
+        let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf = stderr_lines.clone();
+        let stderr_task = tokio::spawn(async move {
+            if let Some(err_stream) = stderr {
+                let mut reader = BufReader::new(err_stream).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let mut guard = stderr_buf.lock().expect("stderr_buf poisoned");
+                    if guard.len() >= 50 {
+                        guard.remove(0);
+                    }
+                    guard.push(line);
+                }
+            }
+        });
+
+        // Send initial user turn over stream-json stdin.
+        let initial_payload = encode_user_messages_stream_json(&user_messages);
+        if let Err(err) = write_ndjson_line(&mut stdin, &initial_payload).await {
+            let msg = format!("Failed to write prompt to Claude Code stdin: {err}");
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            self.emit(AgentEvent::Error {
+                session_id: session_id.clone(),
+                message: msg.clone(),
+            })
+            .await;
+            self.emit(AgentEvent::TurnEnd {
+                session_id: session_id.clone(),
+                stop_reason: StopReason::Error,
+            })
+            .await;
+            return Err(AgentError::Provider(msg));
+        }
+
+        let mut stdout_lines = BufReader::new(stdout).lines();
+        let mut pending_assistant: Option<PendingAssistantMessage> = None;
+        let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
+        let mut persisted_external_id: Option<String> = existing_external_id;
+        let mut saw_stream_deltas_for_msg = false;
+        let mut emitted_any_assistant_msg = false;
+        let mut got_result = false;
+        let mut final_stop_reason = StopReason::EndTurn;
+        let mut interrupted = false;
+
+        loop {
+            let next_line = tokio::select! {
+                _ = turn_cancel.cancelled() => {
+                    interrupted = true;
+                    break;
+                }
+                res = stdout_lines.next_line() => {
+                    match res {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break,
+                        Err(err) => {
+                            tracing::warn!(session_id = %session_id, error = %err, "error reading claude stdout");
+                            break;
+                        }
+                    }
+                }
+            };
+
+            let trimmed = next_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let event: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => {
+                    tracing::debug!(session_id = %session_id, line = %trimmed, "ignoring non-JSON claude stdout line");
+                    continue;
+                }
+            };
+
+            // Capture session_id whenever emitted so `--resume` works on subsequent turns.
+            if let Some(ext_sid) = event
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                && persisted_external_id.as_deref() != Some(ext_sid)
+            {
+                persisted_external_id = Some(ext_sid.to_string());
+                let _ = self
+                    .store
+                    .set_session_external_id(&session_id, Some(ext_sid));
+            }
+
+            let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+            match ev_type {
+                "system" => {
+                    // `init` session_id already persisted above.
+                }
+                "stream_event" => {
+                    if let Some(inner) = event.get("event") {
+                        let inner_type = inner.get("type").and_then(Value::as_str).unwrap_or("");
+                        match inner_type {
+                            "message_start" => {
+                                saw_stream_deltas_for_msg = false;
+                            }
+                            "content_block_delta" => {
+                                if let Some(delta) = inner.get("delta") {
+                                    let delta_type =
+                                        delta.get("type").and_then(Value::as_str).unwrap_or("");
+                                    if delta_type == "text_delta"
+                                        && let Some(text) =
+                                            delta.get("text").and_then(Value::as_str)
+                                        && !text.is_empty()
+                                    {
+                                        saw_stream_deltas_for_msg = true;
+                                        self.emit(AgentEvent::TextDelta {
+                                            session_id: session_id.clone(),
+                                            delta: text.to_string(),
+                                        })
+                                        .await;
+                                    } else if delta_type == "thinking_delta"
+                                        && let Some(thinking) =
+                                            delta.get("thinking").and_then(Value::as_str)
+                                        && !thinking.is_empty()
+                                    {
+                                        saw_stream_deltas_for_msg = true;
+                                        self.emit(AgentEvent::ThinkingDelta {
+                                            session_id: session_id.clone(),
+                                            delta: thinking.to_string(),
+                                        })
+                                        .await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "assistant" => {
+                    let Some(msg_obj) = event.get("message") else {
+                        continue;
+                    };
+                    let api_msg_id = msg_obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+
+                    // If a new API message started, flush the previous pending assistant message.
+                    let should_flush = pending_assistant.as_ref().is_some_and(|p| {
+                        p.api_message_id.is_some()
+                            && api_msg_id.is_some()
+                            && p.api_message_id != api_msg_id
+                    });
+                    if should_flush
+                        && let Some(prev) = pending_assistant.take()
+                        && !prev.is_empty()
+                    {
+                        emitted_any_assistant_msg = true;
+                        self.append_and_persist_message(&session_id, history, prev.into_message())
+                            .await;
+                    }
+
+                    let pending = pending_assistant.get_or_insert_with(|| PendingAssistantMessage {
+                        api_message_id: api_msg_id.clone(),
+                        ..Default::default()
+                    });
+                    if pending.api_message_id.is_none() {
+                        pending.api_message_id = api_msg_id;
+                    }
+                    if let Some(usage) = parse_usage(msg_obj.get("usage")) {
+                        pending.usage = Some(usage);
+                    }
+
+                    if let Some(content_arr) = msg_obj.get("content").and_then(Value::as_array) {
+                        for block in content_arr {
+                            let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                            match btype {
+                                "thinking" => {
+                                    if let Some(text) =
+                                        block.get("thinking").and_then(Value::as_str)
+                                        && !text.is_empty()
+                                    {
+                                        if !saw_stream_deltas_for_msg {
+                                            self.emit(AgentEvent::ThinkingDelta {
+                                                session_id: session_id.clone(),
+                                                delta: text.to_string(),
+                                            })
+                                            .await;
+                                        }
+                                        pending.blocks.push(ContentBlock::Thinking {
+                                            text: text.to_string(),
+                                            signature: block
+                                                .get("signature")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string),
+                                        });
+                                    }
+                                }
+                                "text" => {
+                                    if let Some(text) = block.get("text").and_then(Value::as_str)
+                                        && !text.is_empty()
+                                    {
+                                        if !saw_stream_deltas_for_msg {
+                                            self.emit(AgentEvent::TextDelta {
+                                                session_id: session_id.clone(),
+                                                delta: text.to_string(),
+                                            })
+                                            .await;
+                                        }
+                                        pending.blocks.push(ContentBlock::Text {
+                                            text: text.to_string(),
+                                        });
+                                    }
+                                }
+                                "tool_use" => {
+                                    let id = block
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                        .unwrap_or_else(new_id);
+                                    let name = block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool")
+                                        .to_string();
+                                    let arguments = block
+                                        .get("input")
+                                        .cloned()
+                                        .unwrap_or_else(|| json!({}));
+
+                                    if pending.seen_tool_ids.insert(id.clone()) {
+                                        tool_names_by_id.insert(id.clone(), name.clone());
+                                        let call = ToolCall {
+                                            id,
+                                            name,
+                                            arguments,
+                                            provider_meta: BTreeMap::new(),
+                                        };
+                                        self.emit(AgentEvent::ToolCallStarted {
+                                            session_id: session_id.clone(),
+                                            call: call.clone(),
+                                        })
+                                        .await;
+                                        pending.blocks.push(ContentBlock::ToolCall(call));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    saw_stream_deltas_for_msg = false;
+                }
+                "user" => {
+                    // Flush any pending assistant message before tool results.
+                    if let Some(prev) = pending_assistant.take()
+                        && !prev.is_empty()
+                    {
+                        emitted_any_assistant_msg = true;
+                        self.append_and_persist_message(&session_id, history, prev.into_message())
+                            .await;
+                    }
+
+                    if let Some(content_arr) = event
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    {
+                        for block in content_arr {
+                            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                let tool_use_id = block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let tool_name = tool_names_by_id
+                                    .get(&tool_use_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| "tool".to_string());
+                                let content_text = extract_tool_result_text(block.get("content"));
+                                let is_error = block
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+
+                                let result = ToolResult {
+                                    tool_call_id: tool_use_id,
+                                    tool_name,
+                                    content: vec![ContentBlock::Text { text: content_text }],
+                                    is_error,
+                                };
+                                self.emit(AgentEvent::ToolCallFinished {
+                                    session_id: session_id.clone(),
+                                    result: result.clone(),
+                                })
+                                .await;
+                                self.append_and_persist_message(
+                                    &session_id,
+                                    history,
+                                    Message::tool_result(result),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+
+                    // Mid-loop steering: forward any queued pending messages between tool steps.
+                    let steered = self.drain_pending_messages(&session_id);
+                    if !steered.is_empty() {
+                        for m in &steered {
+                            self.append_and_persist_message(&session_id, history, m.clone())
+                                .await;
+                        }
+                        let payload = encode_user_messages_stream_json(&steered);
+                        let _ = write_ndjson_line(&mut stdin, &payload).await;
+                    }
+                }
+                "control_request" => {
+                    let Some(request_id) = event.get("request_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let req = event.get("request").cloned().unwrap_or_else(|| json!({}));
+                    let subtype = req.get("subtype").and_then(Value::as_str).unwrap_or("");
+                    if subtype == "can_use_tool" {
+                        let tool_name = req
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+
+                        let control_resp = if tool_name == "AskUserQuestion"
+                            || tool_name == "ask_user"
+                        {
+                            match self
+                                .handle_ask_user_question(&session_id, &input, turn_cancel.clone())
+                                .await
+                            {
+                                Ok(resp_body) => {
+                                    build_control_response_success(request_id, resp_body)
+                                }
+                                Err(AgentError::Interrupted) => {
+                                    interrupted = true;
+                                    break;
+                                }
+                                Err(err) => build_control_response_error(
+                                    request_id,
+                                    &format!("AskUserQuestion failed: {err}"),
+                                ),
+                            }
+                        } else {
+                            match self
+                                .handle_tool_approval(
+                                    &session_id,
+                                    tool_name,
+                                    &input,
+                                    config.unattended,
+                                    turn_cancel.clone(),
+                                )
+                                .await
+                            {
+                                Ok(resp_body) => {
+                                    build_control_response_success(request_id, resp_body)
+                                }
+                                Err(AgentError::Interrupted) => {
+                                    interrupted = true;
+                                    break;
+                                }
+                                Err(err) => build_control_response_error(
+                                    request_id,
+                                    &format!("Approval failed: {err}"),
+                                ),
+                            }
+                        };
+
+                        if let Err(err) = write_ndjson_line(&mut stdin, &control_resp).await {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %err,
+                                "failed to write control_response to claude stdin"
+                            );
+                        }
+                    }
+                }
+                "result" => {
+                    let result_usage = parse_usage(event.get("usage"));
+                    let is_error = event
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let result_text = event
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+
+                    if let Some(mut prev) = pending_assistant.take() {
+                        if let Some(u) = result_usage.clone() {
+                            prev.usage = Some(u);
+                        }
+                        if !prev.is_empty() {
+                            self.append_and_persist_message(
+                                &session_id,
+                                history,
+                                prev.into_message(),
+                            )
+                            .await;
+                        }
+                    } else if !emitted_any_assistant_msg && !is_error && !result_text.is_empty() {
+                        self.emit(AgentEvent::TextDelta {
+                            session_id: session_id.clone(),
+                            delta: result_text.clone(),
+                        })
+                        .await;
+                        let msg = Message {
+                            id: new_id(),
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::Text {
+                                text: result_text.clone(),
+                            }],
+                            created_at: Utc::now(),
+                            usage: result_usage,
+                            stop_reason: None,
+                            provider_meta: BTreeMap::new(),
+                        };
+                        self.append_and_persist_message(&session_id, history, msg)
+                            .await;
+                    }
+
+                    if is_error {
+                        let err_msg = if result_text.is_empty() {
+                            "Claude Code returned an error result.".to_string()
+                        } else {
+                            result_text
+                        };
+                        self.emit(AgentEvent::Error {
+                            session_id: session_id.clone(),
+                            message: err_msg,
+                        })
+                        .await;
+                        final_stop_reason = StopReason::Error;
+                    } else {
+                        final_stop_reason = map_stop_reason(
+                            event.get("stop_reason").and_then(Value::as_str),
+                        );
+                    }
+
+                    // If steering messages arrived before turn completion, continue in the same CLI process.
+                    let steered = self.drain_pending_messages(&session_id);
+                    if !steered.is_empty() && !is_error {
+                        for m in &steered {
+                            self.append_and_persist_message(&session_id, history, m.clone())
+                                .await;
+                        }
+                        let payload = encode_user_messages_stream_json(&steered);
+                        if write_ndjson_line(&mut stdin, &payload).await.is_ok() {
+                            emitted_any_assistant_msg = false;
+                            continue;
+                        }
+                    }
+
+                    got_result = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Flush any trailing assistant message if stdout closed before a `result` event.
+        if !interrupted
+            && let Some(prev) = pending_assistant.take()
+            && !prev.is_empty()
+        {
+            self.append_and_persist_message(&session_id, history, prev.into_message())
+                .await;
+        }
+
+        // Close stdin so Claude Code exits cleanly.
+        drop(stdin);
+
+        if interrupted || turn_cancel.is_cancelled() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(mcp_bridge);
+            let _ = stderr_task.await;
+            for hook in self.extensions.hooks() {
+                let _ = hook.on_interrupted(&session_id).await;
+            }
+            self.emit(AgentEvent::Interrupted {
+                session_id: session_id.clone(),
+            })
+            .await;
+            self.emit(AgentEvent::TurnEnd {
+                session_id: session_id.clone(),
+                stop_reason: StopReason::Interrupted,
+            })
+            .await;
+            return Ok(StopReason::Interrupted);
+        }
+
+        // Wait briefly for graceful exit, then kill/reap if it lingers.
+        let exit_status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                let _ = child.kill().await;
+                child.wait().await.ok()
+            }
+        };
+
+        if let Some(bridge) = mcp_bridge {
+            bridge.shutdown().await;
+        }
+        let _ = stderr_task.await;
+
+        if !got_result {
+            let exit_ok = exit_status.is_some_and(|s| s.success());
+            if !exit_ok {
+                let stderr_summary = stderr_lines
+                    .lock()
+                    .expect("stderr_lines poisoned")
+                    .join("\n");
+                let code_desc = exit_status
+                    .and_then(|s| s.code())
+                    .map(|c| format!("exit code {c}"))
+                    .unwrap_or_else(|| "terminated by signal".to_string());
+                let err_msg = if stderr_summary.trim().is_empty() {
+                    format!("Claude Code exited unexpectedly ({code_desc}).")
+                } else {
+                    format!("Claude Code exited unexpectedly ({code_desc}): {stderr_summary}")
+                };
+                self.emit(AgentEvent::Error {
+                    session_id: session_id.clone(),
+                    message: err_msg.clone(),
+                })
+                .await;
+                self.emit(AgentEvent::TurnEnd {
+                    session_id: session_id.clone(),
+                    stop_reason: StopReason::Error,
+                })
+                .await;
+                return Err(AgentError::Provider(err_msg));
+            }
+        }
+
+        self.emit(AgentEvent::TurnEnd {
+            session_id,
+            stop_reason: final_stop_reason.clone(),
+        })
+        .await;
+
+        Ok(final_stop_reason)
+    }
+}
+
+impl ClaudeCodeRuntime {
+    async fn handle_ask_user_question(
+        &self,
+        session_id: &str,
+        input: &Value,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let questions_arr = input
+            .get("questions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut answers_map = Map::new();
+
+        if questions_arr.is_empty() {
+            // Single-question fallback shape: { prompt / question, options, allow_freeform, allow_multiple }
+            let prompt = input
+                .get("question")
+                .or_else(|| input.get("prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("Claude Code is asking for your input:")
+                .to_string();
+            let options = parse_question_options(input.get("options"));
+            let allow_multiple = input
+                .get("multiSelect")
+                .or_else(|| input.get("allow_multiple"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let q_req = QuestionRequest {
+                id: new_id(),
+                session_id: session_id.to_string(),
+                tool_call_id: new_id(),
+                prompt: prompt.clone(),
+                options: options.clone(),
+                allow_multiple,
+                allow_freeform: true,
+            };
+            let ans = self
+                .question_broker
+                .ask(q_req, &self.events, cancel)
+                .await?;
+            if ans.declined {
+                return Ok(json!({
+                    "behavior": "deny",
+                    "message": "User declined to answer."
+                }));
+            }
+            answers_map.insert(prompt, Value::String(format_question_answer(&ans, &options)));
+        } else {
+            for q in &questions_arr {
+                let prompt = q
+                    .get("question")
+                    .or_else(|| q.get("prompt"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Please choose an option:")
+                    .to_string();
+                let options = parse_question_options(q.get("options"));
+                let allow_multiple = q
+                    .get("multiSelect")
+                    .or_else(|| q.get("allow_multiple"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let q_req = QuestionRequest {
+                    id: new_id(),
+                    session_id: session_id.to_string(),
+                    tool_call_id: new_id(),
+                    prompt: prompt.clone(),
+                    options: options.clone(),
+                    allow_multiple,
+                    allow_freeform: true,
+                };
+                let ans = self
+                    .question_broker
+                    .ask(q_req, &self.events, cancel.clone())
+                    .await?;
+                if ans.declined {
+                    return Ok(json!({
+                        "behavior": "deny",
+                        "message": "User declined to answer."
+                    }));
+                }
+                answers_map.insert(prompt, Value::String(format_question_answer(&ans, &options)));
+            }
+        }
+
+        let mut updated = input.clone();
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert("answers".to_string(), Value::Object(answers_map));
+        }
+
+        Ok(json!({
+            "behavior": "allow",
+            "updatedInput": updated
+        }))
+    }
+
+    async fn handle_tool_approval(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        input: &Value,
+        unattended: bool,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        if unattended {
+            return Ok(json!({
+                "behavior": "deny",
+                "message": "Tool approval denied automatically in unattended mode."
+            }));
+        }
+
+        let req = ApprovalRequest {
+            id: new_id(),
+            session_id: session_id.to_string(),
+            tool_call_id: new_id(),
+            tool_name: tool_name.to_string(),
+            reason: format!(
+                "Claude Code requested permission to run `{}`.",
+                summarize_tool_input(tool_name, input)
+            ),
+            arguments: input.clone(),
+            source: PolicyDecisionSource::Rule,
+        };
+
+        let decision = self
+            .approval_broker
+            .request(req, &self.events, cancel)
+            .await?;
+        match decision {
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession => Ok(json!({
+                "behavior": "allow",
+                "updatedInput": input
+            })),
+            ApprovalDecision::Deny(reason) => Ok(json!({
+                "behavior": "deny",
+                "message": if reason.trim().is_empty() {
+                    "Permission denied by user.".to_string()
+                } else {
+                    reason
+                }
+            })),
+        }
+    }
+}
+
+pub fn map_permission_mode(mode: PermissionMode, unattended: bool) -> &'static str {
+    match mode {
+        PermissionMode::Plan => "plan",
+        PermissionMode::Ask => {
+            if unattended {
+                "dontAsk"
+            } else {
+                "manual"
+            }
+        }
+        PermissionMode::Auto => "acceptEdits",
+        PermissionMode::FullAuto => "bypassPermissions",
+    }
+}
+
+fn map_stop_reason(reason: Option<&str>) -> StopReason {
+    match reason {
+        Some("end_turn") => StopReason::EndTurn,
+        Some("max_tokens") => StopReason::MaxTokens,
+        Some("tool_use") => StopReason::ToolUse,
+        _ => StopReason::EndTurn,
+    }
+}
+
+fn parse_usage(val: Option<&Value>) -> Option<Usage> {
+    let obj = val?.as_object()?;
+    let uncached_input = obj
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = obj
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = obj
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = obj
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_input = uncached_input
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    if total_input == 0 && output_tokens == 0 {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: total_input,
+        output_tokens,
+        cache_read_tokens: (cache_read > 0).then_some(cache_read),
+        cache_write_tokens: (cache_write > 0).then_some(cache_write),
+    })
+}
+
+fn extract_tool_result_text(val: Option<&Value>) -> String {
+    match val {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|item| {
+                if let Some(s) = item.as_str() {
+                    Some(s.to_string())
+                } else {
+                    item.get("text").and_then(Value::as_str).map(str::to_string)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn encode_user_messages_stream_json(messages: &[Message]) -> Value {
+    let mut has_rich_blocks = false;
+    for msg in messages {
+        for b in &msg.content {
+            if matches!(b, ContentBlock::Image(_)) {
+                has_rich_blocks = true;
+            }
+        }
+    }
+
+    if !has_rich_blocks {
+        let mut parts = Vec::new();
+        for msg in messages {
+            for b in &msg.content {
+                match b {
+                    ContentBlock::Text { text } if !text.trim().is_empty() => {
+                        parts.push(text.clone());
+                    }
+                    ContentBlock::File(f) => {
+                        let path_note = f
+                            .source_path
+                            .as_deref()
+                            .map(|p| format!(" ({})", p.display()))
+                            .unwrap_or_default();
+                        parts.push(format!("[Attached file: {}{path_note}]", f.filename));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": parts.join("\n\n")
+            }
+        });
+    }
+
+    let mut content_blocks = Vec::new();
+    for msg in messages {
+        for b in &msg.content {
+            match b {
+                ContentBlock::Text { text } if !text.trim().is_empty() => {
+                    content_blocks.push(json!({ "type": "text", "text": text }));
+                }
+                ContentBlock::Image(img) => {
+                    content_blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.media_type,
+                            "data": img.data_base64
+                        }
+                    }));
+                }
+                ContentBlock::File(f) => {
+                    let path_note = f
+                        .source_path
+                        .as_deref()
+                        .map(|p| format!(" ({})", p.display()))
+                        .unwrap_or_default();
+                    content_blocks.push(json!({
+                        "type": "text",
+                        "text": format!("[Attached file: {}{path_note}]", f.filename)
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content_blocks
+        }
+    })
+}
+
+async fn write_ndjson_line(stdin: &mut ChildStdin, payload: &Value) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.flush().await
+}
+
+fn parse_question_options(val: Option<&Value>) -> Vec<QuestionOption> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let label = item.get("label").and_then(Value::as_str)?.to_string();
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("opt_{idx}"));
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some(QuestionOption {
+                id,
+                label,
+                description,
+            })
+        })
+        .collect()
+}
+
+fn format_question_answer(answer: &QuestionAnswer, options: &[QuestionOption]) -> String {
+    let mut selected_labels: Vec<String> = answer
+        .selected_options
+        .iter()
+        .map(|id| {
+            options
+                .iter()
+                .find(|o| o.id == *id)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect();
+    if let Some(ref freeform) = answer.freeform_text
+        && !freeform.trim().is_empty()
+    {
+        selected_labels.push(freeform.trim().to_string());
+    }
+    selected_labels.join(", ")
+}
+
+fn summarize_tool_input(tool_name: &str, input: &Value) -> String {
+    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+        return format!("{tool_name}: {cmd}");
+    }
+    if let Some(path) = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+    {
+        return format!("{tool_name}: {path}");
+    }
+    format!("{tool_name}({})", input)
+}
+
+fn build_control_response_success(request_id: &str, response: Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": response
+        }
+    })
+}
+
+fn build_control_response_error(request_id: &str, error: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "error",
+            "request_id": request_id,
+            "error": error
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_store::{DEFAULT_SPACE_ID, SessionStoreExtension};
+    use jarvis_core::{ClassifierConfig, ProviderRegistry, ToolRegistry};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_executable_script(dir: &PathBuf, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+        path
+    }
+
+    fn build_runtime(
+        dir: &PathBuf,
+        binary_path: PathBuf,
+    ) -> (Arc<SessionStore>, Arc<ClaudeCodeRuntime>, String) {
+        let store = SessionStore::open(dir).expect("open store");
+        let extensions = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        extensions
+            .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+            .expect("register session store ext");
+
+        let session = store
+            .create_session_in_space(
+                DEFAULT_SPACE_ID,
+                None,
+                Some("CC Test".to_string()),
+                RUNTIME_CLAUDE_CODE,
+                "sonnet",
+                dir.clone(),
+            )
+            .expect("create session");
+
+        let bin_str = binary_path.to_string_lossy().to_string();
+        let resolver: ExternalAgentConfigResolver = Arc::new(move || ExternalAgentConfig {
+            enabled: true,
+            binary_path: bin_str.clone(),
+            default_model: Some("sonnet".to_string()),
+            models: vec!["sonnet".to_string()],
+            extra_args: Vec::new(),
+        });
+
+        let runtime = ClaudeCodeRuntime::new(
+            store.clone(),
+            extensions,
+            QuestionBroker::new(),
+            ApprovalBroker::new(),
+            resolver,
+        );
+        (store, runtime, session.id)
+    }
+
+    fn make_run_config(session_id: &str, working_dir: &PathBuf) -> AgentRunConfig {
+        AgentRunConfig {
+            session_id: session_id.to_string(),
+            provider_id: RUNTIME_CLAUDE_CODE.to_string(),
+            model_id: "sonnet".to_string(),
+            working_dir: working_dir.clone(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 1,
+            permission_mode: PermissionMode::Auto,
+            unattended: false,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_streams_ndjson_persists_external_id_and_resumes() {
+        let dir = make_temp_dir("jarvis-cc-stream");
+        let args_log = dir.join("args.log");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+with open({args_log:?}, "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+
+line = sys.stdin.readline()
+print(json.dumps({{"type":"system","subtype":"init","session_id":"cc-ext-42","model":"claude-sonnet"}}), flush=True)
+print(json.dumps({{"type":"stream_event","event":{{"type":"message_start"}}}}), flush=True)
+print(json.dumps({{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"thinking_delta","thinking":"pondering..."}}}}}}), flush=True)
+print(json.dumps({{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Hello "}}}}}}), flush=True)
+print(json.dumps({{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"world!"}}}}}}), flush=True)
+print(json.dumps({{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"thinking","thinking":"pondering..."}},{{"type":"text","text":"Hello world!"}},{{"type":"tool_use","id":"toolu_1","name":"Read","input":{{"file_path":"README.md"}}}}],"usage":{{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100}}}}}}), flush=True)
+print(json.dumps({{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":"readme contents","is_error":False}}]}}}}), flush=True)
+print(json.dumps({{"type":"assistant","message":{{"id":"msg_2","content":[{{"type":"text","text":"Done!"}}],"usage":{{"input_tokens":20,"output_tokens":8}}}}}}), flush=True)
+print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ext-42","stop_reason":"end_turn","is_error":False,"result":"Done!","usage":{{"input_tokens":20,"output_tokens":8,"cache_read_input_tokens":100}}}}), flush=True)
+"#
+        );
+        let mock_bin = write_executable_script(&dir, "mock-claude.py", &script);
+        let (store, runtime, session_id) = build_runtime(&dir, mock_bin);
+
+        let mut rx = runtime.event_sender().subscribe();
+        let cfg = make_run_config(&session_id, &dir);
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Hi")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("first turn succeeds");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        // Verify external_session_id was persisted in SessionStore.
+        let reloaded = store
+            .get_session(&session_id)
+            .expect("get session")
+            .expect("session exists");
+        assert_eq!(reloaded.external_session_id.as_deref(), Some("cc-ext-42"));
+
+        // Verify streamed events.
+        let mut thinking_deltas = String::new();
+        let mut text_deltas = String::new();
+        let mut saw_tool_start = false;
+        let mut saw_tool_finish = false;
+        let mut saw_turn_end = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::ThinkingDelta { delta, .. } => thinking_deltas.push_str(&delta),
+                AgentEvent::TextDelta { delta, .. } => text_deltas.push_str(&delta),
+                AgentEvent::ToolCallStarted { call, .. } => {
+                    assert_eq!(call.name, "Read");
+                    saw_tool_start = true;
+                }
+                AgentEvent::ToolCallFinished { result, .. } => {
+                    assert_eq!(result.tool_name, "Read");
+                    assert_eq!(result.text_summary(), "readme contents");
+                    saw_tool_finish = true;
+                }
+                AgentEvent::TurnEnd { stop_reason, .. } => {
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    saw_turn_end = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(thinking_deltas, "pondering...");
+        assert!(text_deltas.contains("Hello world!"));
+        assert!(saw_tool_start);
+        assert!(saw_tool_finish);
+        assert!(saw_turn_end);
+
+        // Verify messages were persisted to SessionStore.
+        let persisted = store.load_messages(&session_id).expect("load messages");
+        assert_eq!(persisted.len(), 4); // user, assistant(msg_1), tool_result, assistant(msg_2)
+        assert_eq!(persisted[3].usage.as_ref().map(|u| u.output_tokens), Some(8));
+
+        // Second turn should automatically pass `--resume cc-ext-42`.
+        let stop2 = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Follow up")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("second turn succeeds");
+        assert_eq!(stop2, StopReason::EndTurn);
+
+        let logged = std::fs::read_to_string(&args_log).expect("read args log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].contains("--resume"));
+        assert!(lines[1].contains("--resume cc-ext-42"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_bridges_ask_user_question_round_trip() {
+        let dir = make_temp_dir("jarvis-cc-ask");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+_ = sys.stdin.readline()
+print(json.dumps({
+    "type": "control_request",
+    "request_id": "req_ask_1",
+    "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "AskUserQuestion",
+        "input": {
+            "questions": [{
+                "question": "Pick a color",
+                "options": [
+                    {"label": "Blue", "description": "Cool"},
+                    {"label": "Green", "description": "Calm"}
+                ],
+                "multiSelect": False
+            }]
+        }
+    }
+}), flush=True)
+
+resp_line = sys.stdin.readline()
+resp = json.loads(resp_line)
+ans = resp["response"]["response"]["updatedInput"]["answers"]["Pick a color"]
+print(json.dumps({
+    "type": "assistant",
+    "message": {
+        "id": "msg_ans",
+        "content": [{"type": "text", "text": f"You picked {ans}"}]
+    }
+}), flush=True)
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "session_id": "cc-ask-1",
+    "stop_reason": "end_turn",
+    "is_error": False,
+    "result": f"You picked {ans}"
+}), flush=True)
+"#;
+        let mock_bin = write_executable_script(&dir, "mock-claude-ask.py", script);
+        let (_store, runtime, session_id) = build_runtime(&dir, mock_bin);
+
+        let mut rx = runtime.event_sender().subscribe();
+        let broker = runtime.question_broker().expect("question broker");
+        let answerer = tokio::spawn(async move {
+            loop {
+                if let Ok(AgentEvent::QuestionAsked { request }) = rx.recv().await {
+                    assert_eq!(request.prompt, "Pick a color");
+                    assert_eq!(request.options.len(), 2);
+                    let green_id = request.options[1].id.clone();
+                    broker.submit_answer(QuestionAnswer {
+                        question_id: request.id,
+                        selected_options: vec![green_id],
+                        freeform_text: None,
+                        declined: false,
+                    });
+                    break;
+                }
+            }
+        });
+
+        let cfg = make_run_config(&session_id, &dir);
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Ask me")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("ask turn succeeds");
+        answerer.await.expect("answerer finished");
+
+        assert_eq!(stop, StopReason::EndTurn);
+        let last = history.last().expect("assistant reply");
+        assert!(last.plain_text().contains("You picked Green"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_cleanly_cancels_subprocess() {
+        let dir = make_temp_dir("jarvis-cc-cancel");
+        let script = r#"#!/usr/bin/env python3
+import json, sys, time
+_ = sys.stdin.readline()
+print(json.dumps({"type":"system","subtype":"init","session_id":"cc-cancel-1"}), flush=True)
+time.sleep(30)
+"#;
+        let mock_bin = write_executable_script(&dir, "mock-claude-slow.py", script);
+        let (_store, runtime, session_id) = build_runtime(&dir, mock_bin);
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let rt_clone = runtime.clone();
+        let sid_clone = session_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            rt_clone.cancel_session_resources(&sid_clone).await;
+            cancel_clone.cancel();
+        });
+
+        let cfg = make_run_config(&session_id, &dir);
+        let mut history = Vec::new();
+        let started = std::time::Instant::now();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Hang")],
+                cancel,
+            )
+            .await
+            .expect("cancelled turn returns Interrupted");
+        assert_eq!(stop, StopReason::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs against the real locally installed `claude` CLI"]
+    async fn live_claude_cli_smoke_test() {
+        let dir = make_temp_dir("jarvis-cc-live");
+        let (store, runtime, session_id) = build_runtime(&dir, PathBuf::from("claude"));
+
+        let mut cfg = make_run_config(&session_id, &dir);
+        cfg.model_id = "default".to_string(); // use CLI default model
+        cfg.permission_mode = PermissionMode::Auto;
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Reply with exactly: live-claude-ok")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("live claude CLI turn succeeds");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let reloaded = store
+            .get_session(&session_id)
+            .expect("get session")
+            .expect("session exists");
+        let ext_id = reloaded
+            .external_session_id
+            .expect("external_session_id captured from live claude CLI");
+        let last_msg = history.last().expect("assistant message");
+        let text = last_msg.plain_text();
+        let usage = last_msg.usage.clone().expect("usage captured");
+
+        println!(
+            "LIVE CLAUDE SMOKE OK | external_session_id={ext_id} | text={text:?} | usage={usage:?}"
+        );
+        assert!(text.contains("live-claude-ok"));
+        assert!(usage.input_tokens > 0);
+        assert!(usage.output_tokens > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

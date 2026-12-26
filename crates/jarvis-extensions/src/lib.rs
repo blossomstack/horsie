@@ -1,7 +1,9 @@
 pub mod background_jobs;
+pub mod claude_code;
 pub mod computer_control;
 pub mod core_tools;
 pub mod mcp;
+pub mod mcp_bridge;
 pub mod metrics_store;
 pub mod plugins;
 pub mod project_context;
@@ -10,6 +12,7 @@ pub mod session_store;
 pub mod skills;
 
 pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
+pub use claude_code::{ClaudeCodeRuntime, ExternalAgentConfigResolver, map_permission_mode};
 pub use computer_control::{
     ComputerControlAction, ComputerControlExtension, ComputerControlPermissions,
     ComputerControlTool, DisplayInfo, EnableComputerControlOutcome, ImageOutputFormat,
@@ -30,6 +33,9 @@ pub use mcp::{
     discover_mcp_servers_in_plugins_dir, format_mcp_tool_name, load_mcp_servers_from_file,
     mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json, parse_sse_jsonrpc_response,
     sanitize_mcp_identifier,
+};
+pub use mcp_bridge::{
+    CORE_NATIVE_TOOLS, LocalMcpBridge, PreparedBridgeContext, prepare_bridge_context,
 };
 pub use metrics_store::{
     BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,

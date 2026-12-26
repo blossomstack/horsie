@@ -8,7 +8,7 @@ use jarvis_core::{
     WorkingHoursTransition, evaluate_working_hours_transition, is_in_working_hours,
 };
 use jarvis_extensions::{
-    CoreToolsExtension, McpManager, MetricsExtension, PluginHooksExtension,
+    ClaudeCodeRuntime, CoreToolsExtension, McpManager, MetricsExtension, PluginHooksExtension,
     ProjectContextExtension, ScheduleExtension, ScheduledTask, SessionStore, SessionStoreExtension,
     SqliteMetricsStore, resolve_session_subagent_profile,
 };
@@ -121,8 +121,33 @@ impl ServerState {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(4096);
         let shutdown = CancellationToken::new();
+        let settings = Arc::new(RwLock::new(settings));
         let runtimes = RuntimeRegistry::new();
         runtimes.register(NativeAgentRuntime::new(agent.clone()));
+        {
+            let cc_settings = settings.clone();
+            let cc_runtime = ClaudeCodeRuntime::new(
+                store.clone(),
+                extensions.clone(),
+                agent.question_broker.clone(),
+                agent.approval_broker.clone(),
+                Arc::new(move || {
+                    cc_settings
+                        .read()
+                        .expect("settings lock poisoned")
+                        .external_agents
+                        .claude_code
+                        .clone()
+                }),
+            );
+            let drain_store = store.clone();
+            cc_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
+                drain_store
+                    .drain_pending_messages(session_id)
+                    .unwrap_or_default()
+            }));
+            runtimes.register(cc_runtime);
+        }
 
         let state = Arc::new(Self {
             data_dir,
@@ -134,7 +159,7 @@ impl ServerState {
             extensions,
             agent,
             runtimes,
-            settings: Arc::new(RwLock::new(settings)),
+            settings,
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
