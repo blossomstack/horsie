@@ -70,7 +70,7 @@ impl AuthConfig {
             }
         }
 
-        let generated = format!("jvs_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let generated = format!("ti_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         std::fs::write(&token_path, format!("{generated}\n"))?;
         #[cfg(unix)]
         {

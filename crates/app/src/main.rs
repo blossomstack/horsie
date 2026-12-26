@@ -255,7 +255,7 @@ fn main() {
         let state_changes_tx = state_changes_tx.clone();
         Arc::new(move || {
             let server_settings = ServerSettings::load(&data_dir);
-            let ephemeral_token = format!("jvs_local_{}", uuid::Uuid::new_v4().simple());
+            let ephemeral_token = format!("ti_local_{}", uuid::Uuid::new_v4().simple());
             let srv_cfg = ServerConfig::local_ephemeral(data_dir.clone(), Some(ephemeral_token));
             let data_dir = data_dir.clone();
             let store = store.clone();

@@ -233,7 +233,7 @@ mod tests {
         settings.server = ServerConnectionConfig {
             mode: ServerMode::Remote,
             remote_url: "http://100.64.0.10:7420".to_string(),
-            remote_token: Some("jvs_secret_token".to_string()),
+            remote_token: Some("ti_secret_token".to_string()),
         };
         settings.save(&dir).expect("save settings");
 
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(loaded.server.remote_url, "http://100.64.0.10:7420");
         assert_eq!(
             loaded.server.remote_token.as_deref(),
-            Some("jvs_secret_token")
+            Some("ti_secret_token")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
