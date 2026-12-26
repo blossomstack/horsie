@@ -818,7 +818,7 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
         .await
         .unwrap();
 
-    // Enqueue an inbox message so unread_inbox_count == 1
+    // Enqueue an inbox message so the bot has unread inbox items
     let _ = handle.state.store.enqueue_bot_inbox_message(
         &bot.id,
         "test",
@@ -882,7 +882,8 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
     assert!(view.sessions.iter().any(|s| s.id == session.id));
     assert_eq!(view.bots.len(), 1);
     assert_eq!(view.bots[0].bot.id, bot.id);
-    assert_eq!(view.bots[0].unread_inbox_count, 1);
+    // The test event plus `issue_created` from the issue created above.
+    assert_eq!(view.bots[0].unread_inbox_count, 2);
     assert_eq!(view.open_issue_count, 1);
     assert!(view.root_bot.is_some());
 

@@ -2,7 +2,7 @@ use crate::convert::{
     to_api_approval_request, to_api_bot, to_api_issue, to_api_message, to_api_question_request,
     to_api_server_event, to_api_session, to_api_thinking_level,
 };
-use crate::bot_inbox_tool::BotInboxExtension;
+use crate::bot_inbox_tool::{BotInboxExtension, SessionTurnOutcome, enqueue_session_turn_outcome};
 use crate::pricing::estimate_turn_cost_usd;
 use crate::settings::SettingsService;
 use crate::space_bot_tools::SpaceBotExtension;
@@ -18,7 +18,7 @@ use ti_core::{
     Agent, AgentEvent, AgentRunConfig, BotMeta, ContentBlock, Extension,
     ExtensionHost, InboxSeverity,
     IssueMeta, Message, MetricsStore, NativeAgentRuntime, ProviderRegistry, Role, RuntimeRegistry,
-    SessionMeta, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
+    SessionMeta, StopReason, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
     evaluate_working_hours_transition, is_in_working_hours,
 };
 use ti_extensions::{
@@ -27,7 +27,7 @@ use ti_extensions::{
     SessionStore, SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
     resolve_session_subagent_profile,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -137,6 +137,9 @@ pub struct ServerState {
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub session_thinking_levels: Arc<Mutex<HashMap<String, ThinkingLevel>>>,
+    /// Running sessions cancelled by archiving or deleting them (by a user or a bot tool); their
+    /// interrupted turn is not reported to the manager. See [`Self::cancel_without_report`].
+    pub unreported_cancels: Arc<Mutex<HashSet<String>>>,
     pub claude_code_sign_in: ClaudeCodeSignIn,
     pub shutdown: CancellationToken,
 }
@@ -283,8 +286,14 @@ impl ServerState {
                                     tracing::warn!(session_id = %session_id, error = %err, "failed to send delegated session message");
                                 }
                             }
-                            Ok(TiStateChange::CancelSession { session_id }) if drive_sessions => {
-                                bridge_state.interrupt_session(&session_id);
+                            Ok(TiStateChange::CancelSession { session_id }) => {
+                                // Without `drive_sessions` the desktop app does the interrupt
+                                // itself; marking first keeps that interrupt unreported.
+                                if drive_sessions {
+                                    bridge_state.cancel_without_report(&session_id);
+                                } else {
+                                    bridge_state.mark_unreported_cancel(&session_id);
+                                }
                             }
                             Ok(_) => {}
                             Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -361,6 +370,7 @@ impl ServerState {
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
+            unreported_cancels: Arc::new(Mutex::new(HashSet::new())),
             claude_code_sign_in,
             shutdown,
         });
@@ -611,6 +621,22 @@ impl ServerState {
             .contains_key(session_id)
     }
 
+    /// Interrupts a running session (archive / delete) without reporting the interrupted turn to
+    /// the space's manager bot.
+    pub fn cancel_without_report(&self, session_id: &str) -> bool {
+        self.mark_unreported_cancel(session_id);
+        self.interrupt_session(session_id)
+    }
+
+    fn mark_unreported_cancel(&self, session_id: &str) {
+        if self.is_session_running(session_id) {
+            self.unreported_cancels
+                .lock()
+                .expect("unreported_cancels mutex poisoned")
+                .insert(session_id.to_string());
+        }
+    }
+
     pub fn interrupt_session(&self, session_id: &str) -> bool {
         let token = self
             .active_runs
@@ -778,6 +804,8 @@ impl ServerState {
         cancel: CancellationToken,
     ) {
         let mut next_message = Some(initial_message);
+        // Inbox events for finished turns, delivered once the session shows as idle.
+        let mut reports = Vec::new();
 
         while let Some(msg) = next_message {
             if cancel.is_cancelled() {
@@ -845,6 +873,12 @@ impl ServerState {
                         Some(space_id.clone()),
                     );
                     let _ = self.event_tx.send(api_ev);
+                    reports.extend(self.record_session_turn_outcome(
+                        &session_id,
+                        SessionTurnOutcome::Failed(format!(
+                            "failed to prepare the space workspace: {err}"
+                        )),
+                    ));
                     break;
                 }
             };
@@ -865,18 +899,32 @@ impl ServerState {
                 allowed_tools: None,
             };
 
-            match self.runtimes.get_for_target(&sess.target) {
+            let outcome = match self.runtimes.get_for_target(&sess.target) {
                 Ok(runtime) => {
-                    if let Err(err) = runtime
+                    match runtime
                         .run_turn_with_messages(&run_cfg, &mut history, vec![msg], cancel.clone())
                         .await
                     {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            runtime = %runtime.id(),
-                            error = %err,
-                            "runtime turn returned error"
-                        );
+                        Ok(StopReason::Error) => SessionTurnOutcome::from_stop_reason(
+                            &StopReason::Error,
+                            self.last_turn_error(&session_id),
+                        ),
+                        Ok(stop_reason) => SessionTurnOutcome::from_stop_reason(&stop_reason, None),
+                        Err(ti_core::AgentError::Interrupted) => SessionTurnOutcome::Interrupted,
+                        Err(_) if cancel.is_cancelled() => SessionTurnOutcome::Interrupted,
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                runtime = %runtime.id(),
+                                error = %err,
+                                "runtime turn returned error"
+                            );
+                            SessionTurnOutcome::from_stop_reason(
+                                &StopReason::Error,
+                                self.last_turn_error(&session_id)
+                                    .or_else(|| Some(err.to_string())),
+                            )
+                        }
                     }
                 }
                 Err(err) => {
@@ -888,8 +936,10 @@ impl ServerState {
                         Some(space_id.clone()),
                     );
                     let _ = self.event_tx.send(api_ev);
+                    SessionTurnOutcome::Failed(err.to_string())
                 }
-            }
+            };
+            reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
             // Drain next queued pending message if any arrived while running.
             next_message = self
@@ -903,11 +953,71 @@ impl ServerState {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
         }
+        self.unreported_cancels
+            .lock()
+            .expect("unreported_cancels mutex poisoned")
+            .remove(&session_id);
         if let Ok(Some(updated)) = self.store.get_session(&session_id) {
             self.emit_session_updated(&updated);
         } else {
             self.emit_sessions_updated(Some(space_id), Some(session_id));
         }
+        // Only now, so a manager woken by these sees the session idle and can message it.
+        for msg in reports {
+            self.deliver_bot_inbox_event(Some(msg));
+        }
+    }
+
+    /// The newest error recorded for the session's current turn, if any.
+    fn last_turn_error(&self, session_id: &str) -> Option<String> {
+        self.store
+            .load_trailing_notices(session_id)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find(|(_, is_error)| *is_error)
+            .map(|(text, _)| text)
+    }
+
+    /// Queues a finished / interrupted / failed turn in the space's manager bot's inbox, skipping
+    /// bot, subagent, and root-space sessions, archive / delete cancels, and turns cut off by
+    /// server shutdown. The caller delivers it with [`Self::deliver_bot_inbox_event`].
+    fn record_session_turn_outcome(
+        &self,
+        session_id: &str,
+        outcome: SessionTurnOutcome,
+    ) -> Option<ti_core::InboxMessage> {
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        if outcome == SessionTurnOutcome::Interrupted
+            && self
+                .unreported_cancels
+                .lock()
+                .expect("unreported_cancels mutex poisoned")
+                .remove(session_id)
+        {
+            return None;
+        }
+        let sess = self.store.get_session(session_id).ok().flatten()?;
+        enqueue_session_turn_outcome(&self.store, &sess, &outcome)
+    }
+
+    /// Publishes a freshly enqueued inbox event to SSE clients and wakes its bot right away if
+    /// the bot's inbox settings call for an immediate wake-up.
+    pub fn deliver_bot_inbox_event(self: &Arc<Self>, msg: Option<ti_core::InboxMessage>) {
+        let Some(msg) = msg else {
+            return;
+        };
+        let space_id = self
+            .store
+            .get_bot(&msg.bot_id)
+            .ok()
+            .flatten()
+            .map(|b| b.space_id)
+            .unwrap_or_default();
+        self.emit_bot_inbox_updated(space_id, msg.bot_id);
+        self.process_bot_inbox_wakeups(Utc::now());
     }
 
     fn spawn_agent_event_bridge(self: &Arc<Self>) {
@@ -1144,10 +1254,19 @@ impl ServerState {
                 continue;
             }
 
-            let has_immediate = unmuted
+            // Low events ride along in a digest but never start one.
+            let triggers: Vec<_> = unmuted
+                .iter()
+                .filter(|m| inbox_settings.can_trigger_wakeup(&m.event_type, m.severity))
+                .collect();
+            if triggers.is_empty() {
+                continue;
+            }
+
+            let has_immediate = triggers
                 .iter()
                 .any(|m| inbox_settings.should_wake_immediately(&m.event_type, m.severity));
-            let oldest = unmuted.iter().map(|m| m.created_at).min().unwrap_or(now);
+            let oldest = triggers.iter().map(|m| m.created_at).min().unwrap_or(now);
             let digest_due = inbox_settings.is_digest_due(oldest, now);
 
             if !has_immediate && !digest_due {

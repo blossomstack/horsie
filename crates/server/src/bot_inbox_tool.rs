@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ti_core::{
     BotMeta, Extension, ExtensionContext, Hook, HookAction, InboxMessage, InboxSeverity, IssueMeta,
-    IssueStatus, ModelRequest, Result, SessionMeta, Tool, ToolCall, ToolContext, ToolDefinition,
-    ToolResult, ToolRisk,
+    IssueStatus, Message, ModelRequest, Result, Role, SessionMeta, StopReason, Tool, ToolCall,
+    ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
 use ti_extensions::{ROOT_SPACE_ID, ScheduledTask, SessionStore};
 use serde_json::{Value, json};
@@ -19,6 +19,9 @@ pub const ISSUE_UPDATED_EVENT_TYPE: &str = "issue_updated";
 pub const ISSUE_MOVED_EVENT_TYPE: &str = "issue_moved";
 pub const ISSUE_REORDERED_EVENT_TYPE: &str = "issue_reordered";
 pub const ISSUE_DELETED_EVENT_TYPE: &str = "issue_deleted";
+pub const SESSION_FINISHED_EVENT_TYPE: &str = "session_finished";
+pub const SESSION_FAILED_EVENT_TYPE: &str = "session_failed";
+pub const SESSION_INTERRUPTED_EVENT_TYPE: &str = "session_interrupted";
 
 /// Controls whether wake-up evaluation checks for an immediate threshold breach or a periodic digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +95,8 @@ pub fn format_coalesced_wakeup(messages: &[InboxMessage], is_digest: bool) -> St
 ///   as long as either `digest_interval_secs > 0` OR `severity >= immediate_min_severity`.
 /// - When `bot_is_idle == false`, `Immediate` mode only wakes if at least one message meets
 ///   `severity >= immediate_min_severity`, while `Digest` mode waits for `is_digest_due`.
+/// - `Low` and muted messages never cause a wake-up on their own; they are only delivered along
+///   with a message that does.
 /// - Never wakes a paused bot (`bot.paused == true`) or an archived bot session.
 pub fn claim_bot_inbox_wakeup(
     store: &SessionStore,
@@ -119,9 +124,15 @@ pub fn claim_bot_inbox_wakeup(
         .filter(|m| !settings.is_event_muted(&m.event_type))
         .collect();
 
-    if deliverable.is_empty() {
+    // Low events ride along in a digest but never start one.
+    let Some(oldest_trigger) = deliverable
+        .iter()
+        .filter(|m| settings.can_trigger_wakeup(&m.event_type, m.severity))
+        .map(|m| m.created_at)
+        .min()
+    else {
         return Ok(None);
-    }
+    };
 
     let has_immediate = deliverable
         .iter()
@@ -143,8 +154,7 @@ pub fn claim_bot_inbox_wakeup(
             } else if bot_is_idle && settings.digest_interval_secs > 0 {
                 true
             } else {
-                let oldest = deliverable[0].created_at;
-                if !settings.is_digest_due(oldest, now) {
+                if !settings.is_digest_due(oldest_trigger, now) {
                     return Ok(None);
                 }
                 true
@@ -232,6 +242,134 @@ pub fn enqueue_space_session_event(
         )
         .ok()
         .flatten()
+}
+
+/// Longest final-message summary carried in a `session_finished` body; the manager can read the
+/// full session with `space_sessions` if it needs more.
+pub const SESSION_FINISH_SUMMARY_MAX_CHARS: usize = 2000;
+
+/// How a space session's turn ended, as reported to the Space Manager bot's inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTurnOutcome {
+    Finished,
+    Failed(String),
+    Interrupted,
+}
+
+impl SessionTurnOutcome {
+    /// Maps a runtime's stop reason to an outcome. `error` is the turn's error text, if any.
+    pub fn from_stop_reason(stop_reason: &StopReason, error: Option<String>) -> Self {
+        match stop_reason {
+            StopReason::EndTurn | StopReason::ToolUse => Self::Finished,
+            StopReason::Interrupted => Self::Interrupted,
+            StopReason::MaxTokens | StopReason::Other(_) => Self::Failed(
+                turn_end_failure_notice(stop_reason).unwrap_or_else(|| "Turn stopped.".to_string()),
+            ),
+            StopReason::Error => {
+                Self::Failed(error.unwrap_or_else(|| "The turn ended with an error.".to_string()))
+            }
+        }
+    }
+}
+
+/// The failure notice for non-error stop reasons that still count as a failed turn.
+///
+/// `StopReason::Error` returns `None`: the runtime reports its own error text.
+pub fn turn_end_failure_notice(stop_reason: &StopReason) -> Option<String> {
+    match stop_reason {
+        StopReason::MaxTokens => {
+            Some("Stopped: model reached maximum output token limit (MAX_TOKENS).".to_string())
+        }
+        StopReason::Other(reason) => Some(format!("Stopped unexpectedly: {reason}")),
+        StopReason::EndTurn
+        | StopReason::ToolUse
+        | StopReason::Interrupted
+        | StopReason::Error => None,
+    }
+}
+
+/// The trimmed text of the last non-empty assistant message, capped at
+/// [`SESSION_FINISH_SUMMARY_MAX_CHARS`].
+pub fn extract_session_finish_snippet(messages: &[Message]) -> String {
+    let text = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| m.plain_text().trim().to_string())
+        .find(|text| !text.is_empty())
+        .unwrap_or_default();
+    if text.chars().count() <= SESSION_FINISH_SUMMARY_MAX_CHARS {
+        return text;
+    }
+    let mut capped: String = text.chars().take(SESSION_FINISH_SUMMARY_MAX_CHARS).collect();
+    capped.push('…');
+    capped
+}
+
+/// Formats the `session_finished` body for empty, single-line, and multi-line summaries.
+pub fn format_session_finish_body(session_title: &str, session_id: &str, summary: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        format!("Session '{session_title}' (id: {session_id}) completed its turn.")
+    } else if trimmed.contains('\n') {
+        format!(
+            "Session '{session_title}' (id: {session_id}) completed its turn.\nSummary:\n{trimmed}"
+        )
+    } else {
+        format!(
+            "Session '{session_title}' (id: {session_id}) completed its turn.\nSummary: {trimmed}"
+        )
+    }
+}
+
+/// Enqueues `session_finished` (Info), `session_interrupted` (Info, a user pressed Stop), or
+/// `session_failed` (Urgent) for a space session's turn into the Space Manager bot's inbox.
+/// Same skips as [`enqueue_space_session_event`].
+pub fn enqueue_session_turn_outcome(
+    store: &SessionStore,
+    session: &SessionMeta,
+    outcome: &SessionTurnOutcome,
+) -> Option<InboxMessage> {
+    match outcome {
+        SessionTurnOutcome::Finished => {
+            let messages = store.load_messages(&session.id).unwrap_or_default();
+            let snippet = extract_session_finish_snippet(&messages);
+            let body = format_session_finish_body(&session.title, &session.id, &snippet);
+            enqueue_space_session_event(
+                store,
+                session,
+                SESSION_FINISHED_EVENT_TYPE,
+                InboxSeverity::Info,
+                &format!("Session finished: {}", session.title),
+                &body,
+                json!({ "summary": snippet }),
+            )
+        }
+        SessionTurnOutcome::Failed(error) => enqueue_space_session_event(
+            store,
+            session,
+            SESSION_FAILED_EVENT_TYPE,
+            InboxSeverity::Urgent,
+            &format!("Session failed: {}", session.title),
+            &format!(
+                "Session '{}' (id: {}) failed with an error:\n{}",
+                session.title, session.id, error
+            ),
+            json!({ "error": error }),
+        ),
+        SessionTurnOutcome::Interrupted => enqueue_space_session_event(
+            store,
+            session,
+            SESSION_INTERRUPTED_EVENT_TYPE,
+            InboxSeverity::Info,
+            &format!("Session interrupted: {}", session.title),
+            &format!(
+                "Session '{}' (id: {}) was stopped by the user before it finished its turn.",
+                session.title, session.id
+            ),
+            json!({}),
+        ),
+    }
 }
 
 /// Enqueues a fired schedule notification into a bot's persistent inbox.
@@ -345,6 +483,7 @@ pub fn enqueue_issue_created(store: &SessionStore, issue: &IssueMeta) -> Option<
 }
 
 /// Emits an `issue_updated` inbox event when the user edits an issue's title or description.
+/// `Low`: it never wakes the bot on its own.
 ///
 /// Returns `None` if `changed_fields` is empty.
 pub fn enqueue_issue_updated(
@@ -369,7 +508,7 @@ pub fn enqueue_issue_updated(
         store,
         issue,
         ISSUE_UPDATED_EVENT_TYPE,
-        InboxSeverity::Info,
+        InboxSeverity::Low,
         &title,
         &body,
         json!({
@@ -429,6 +568,7 @@ pub fn enqueue_issue_moved(
 /// Emits an `issue_reordered` inbox event when the user drags an issue to a new position within
 /// the same column.
 ///
+/// `Low` (and muted by default): it never wakes the bot on its own.
 /// Returns `None` if `from_position == issue.position`.
 /// Coalesces consecutive unread `issue_reordered` events for the same `issue_id` and column by
 /// updating the existing unread inbox row in place, preserving the original `from_position` and
@@ -500,7 +640,7 @@ pub fn enqueue_issue_reordered(
         if let Ok(Some(updated)) = store.update_unread_bot_inbox_message(
             &bot.id,
             &prev.id,
-            InboxSeverity::Info,
+            InboxSeverity::Low,
             &title,
             &body,
             &metadata_json,
@@ -514,7 +654,7 @@ pub fn enqueue_issue_reordered(
             &bot.id,
             "issue_event",
             ISSUE_REORDERED_EVENT_TYPE,
-            InboxSeverity::Info,
+            InboxSeverity::Low,
             &title,
             &body,
             &metadata_json,
@@ -1196,7 +1336,7 @@ mod tests {
         let settings: BotInboxSettings = serde_json::from_str(&res.text_summary()).unwrap();
         assert_eq!(settings.immediate_min_severity, InboxSeverity::Urgent);
         assert_eq!(settings.digest_interval_secs, 60);
-        assert_eq!(settings.muted_event_types, vec!["session_created"]);
+        assert_eq!(settings.muted_event_types, vec!["session_created", "issue_reordered"]);
 
         // Update settings
         let res = tool
@@ -1328,6 +1468,71 @@ mod tests {
             .unwrap();
         let jval: Value = serde_json::from_str(&ti_list.text_summary()).unwrap();
         assert_eq!(jval["count"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn low_events_never_start_a_wakeup_but_ride_along() {
+        let dir = temp_dir("low_rule");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Low").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        // Even with the immediate threshold at Low, Low never wakes the bot.
+        store
+            .update_bot_inbox_settings(&bot.id, Some(InboxSeverity::Low), None, None, None)
+            .unwrap();
+
+        let low = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "issue_event",
+                ISSUE_UPDATED_EVENT_TYPE,
+                InboxSeverity::Low,
+                "Issue #1 updated: x",
+                "",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        let later = low.created_at + Duration::seconds(3600);
+        for mode in [BotInboxWakeupMode::Immediate, BotInboxWakeupMode::Digest] {
+            for idle in [false, true] {
+                assert!(
+                    claim_bot_inbox_wakeup(&store, &bot.id, mode, idle, later)
+                        .unwrap()
+                        .is_none(),
+                    "Low alone woke the bot ({mode:?}, idle={idle})"
+                );
+            }
+        }
+
+        let info = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "issue_event",
+                ISSUE_CREATED_EVENT_TYPE,
+                InboxSeverity::Info,
+                "Issue #2 created: y",
+                "",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        let wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            false,
+            info.created_at,
+        )
+        .unwrap()
+        .expect("Info wakes the bot");
+        let ids: Vec<&str> = wakeup.messages.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&low.id.as_str()), "Low rides along: {ids:?}");
+        assert!(ids.contains(&info.id.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1995,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_bot_wakes_immediately_on_low_and_info_unmuted_notifications() {
+    fn idle_bot_wakes_immediately_on_info_but_not_on_low_alone() {
         let dir = temp_dir("idle_immediate_low_info");
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("IdleImmediate").unwrap();
@@ -2017,20 +2222,20 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let wakeup = claim_bot_inbox_wakeup(
-            &store,
-            &bot.id,
-            BotInboxWakeupMode::Immediate,
-            true,
-            low_msg.created_at + Duration::seconds(1),
-        )
-        .unwrap()
-        .expect("idle bot should wake immediately on un-muted low notification");
-        assert!(wakeup.is_digest);
-        assert_eq!(wakeup.messages.len(), 1);
-        assert_eq!(wakeup.messages[0].id, low_msg.id);
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                low_msg.created_at + Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none(),
+            "Low never wakes the bot on its own, even when idle"
+        );
 
-        // Info notification also wakes immediately when idle
+        // Info wakes an idle bot immediately, and the queued Low rides along
         let info_msg = store
             .enqueue_bot_inbox_message(
                 &bot.id,
@@ -2053,8 +2258,8 @@ mod tests {
         .unwrap()
         .expect("idle bot should wake immediately on un-muted info notification");
         assert!(wakeup2.is_digest);
-        assert_eq!(wakeup2.messages.len(), 1);
-        assert_eq!(wakeup2.messages[0].id, info_msg.id);
+        let ids: Vec<&str> = wakeup2.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec![low_msg.id.as_str(), info_msg.id.as_str()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2395,7 +2600,7 @@ mod tests {
         assert_eq!(created_meta["status"], "todo");
         assert_eq!(created_meta["position"], 0);
 
-        // 2. issue_updated (empty changed_fields -> no-op; non-empty -> Info)
+        // 2. issue_updated (empty changed_fields -> no-op; non-empty -> Low)
         assert!(enqueue_issue_updated(&store, &issue, &[]).is_none());
         let mut edited = issue.clone();
         edited.title = "Add dark mode theme".to_string();
@@ -2404,7 +2609,7 @@ mod tests {
         let updated_msg = enqueue_issue_updated(&store, &edited, &["title", "description"])
             .expect("issue_updated should be enqueued");
         assert_eq!(updated_msg.event_type, ISSUE_UPDATED_EVENT_TYPE);
-        assert_eq!(updated_msg.severity, InboxSeverity::Info);
+        assert_eq!(updated_msg.severity, InboxSeverity::Low);
         assert!(updated_msg.body.contains("title, description"));
         let updated_meta: Value = serde_json::from_str(&updated_msg.metadata_json).unwrap();
         assert_eq!(updated_meta["issue_id"], edited.id);
@@ -2543,7 +2748,7 @@ mod tests {
         let r1 = enqueue_issue_reordered(&store, &i1_pos2, 0)
             .expect("first reorder should enqueue a message");
         assert_eq!(r1.event_type, ISSUE_REORDERED_EVENT_TYPE);
-        assert_eq!(r1.severity, InboxSeverity::Info);
+        assert_eq!(r1.severity, InboxSeverity::Low);
         let m1: Value = serde_json::from_str(&r1.metadata_json).unwrap();
         assert_eq!(m1["issue_id"], i1.id);
         assert_eq!(m1["from_position"], 0);
@@ -2796,5 +3001,92 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_session_finish_snippet_uses_last_assistant_text_and_caps_it() {
+        use ti_core::ToolCall as Call;
+        let summary = "Detailed summary ".repeat(30);
+        let tool_only = Message::new(
+            Role::Assistant,
+            vec![ti_core::ContentBlock::ToolCall(Call {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: json!({ "path": "Cargo.toml" }),
+                provider_meta: Default::default(),
+            })],
+        );
+        let messages = vec![
+            Message::user_text("Run checks"),
+            Message::assistant(vec![ti_core::ContentBlock::Text {
+                text: format!("\n  {summary}  \n"),
+            }]),
+            tool_only,
+        ];
+        assert_eq!(extract_session_finish_snippet(&messages), summary.trim());
+
+        let blank = vec![Message::assistant(vec![ti_core::ContentBlock::Text {
+            text: "  \n\t ".to_string(),
+        }])];
+        assert!(extract_session_finish_snippet(&blank).is_empty());
+
+        let long = vec![Message::assistant(vec![ti_core::ContentBlock::Text {
+            text: "x".repeat(SESSION_FINISH_SUMMARY_MAX_CHARS + 50),
+        }])];
+        let capped = extract_session_finish_snippet(&long);
+        assert_eq!(capped.chars().count(), SESSION_FINISH_SUMMARY_MAX_CHARS + 1);
+        assert!(capped.ends_with('…'));
+    }
+
+    #[test]
+    fn format_session_finish_body_handles_empty_single_and_multiline_summaries() {
+        assert_eq!(
+            format_session_finish_body("Build", "sess-1", "   "),
+            "Session 'Build' (id: sess-1) completed its turn."
+        );
+        assert_eq!(
+            format_session_finish_body("Build", "sess-1", "  All tests pass.  "),
+            "Session 'Build' (id: sess-1) completed its turn.\nSummary: All tests pass."
+        );
+        assert_eq!(
+            format_session_finish_body("Build", "sess-1", "Line 1\n\nLine 2"),
+            "Session 'Build' (id: sess-1) completed its turn.\nSummary:\nLine 1\n\nLine 2"
+        );
+    }
+
+    #[test]
+    fn turn_outcome_maps_every_stop_reason() {
+        assert_eq!(
+            turn_end_failure_notice(&StopReason::MaxTokens).as_deref(),
+            Some("Stopped: model reached maximum output token limit (MAX_TOKENS).")
+        );
+        assert_eq!(
+            turn_end_failure_notice(&StopReason::Other("max_steps_reached (100)".into())).as_deref(),
+            Some("Stopped unexpectedly: max_steps_reached (100)")
+        );
+        for reason in [
+            StopReason::EndTurn,
+            StopReason::ToolUse,
+            StopReason::Interrupted,
+            StopReason::Error,
+        ] {
+            assert_eq!(turn_end_failure_notice(&reason), None);
+        }
+
+        use SessionTurnOutcome::*;
+        assert_eq!(SessionTurnOutcome::from_stop_reason(&StopReason::EndTurn, None), Finished);
+        assert_eq!(SessionTurnOutcome::from_stop_reason(&StopReason::ToolUse, None), Finished);
+        assert_eq!(
+            SessionTurnOutcome::from_stop_reason(&StopReason::Interrupted, None),
+            Interrupted
+        );
+        assert_eq!(
+            SessionTurnOutcome::from_stop_reason(&StopReason::Error, Some("boom".into())),
+            Failed("boom".into())
+        );
+        assert!(matches!(
+            SessionTurnOutcome::from_stop_reason(&StopReason::MaxTokens, None),
+            Failed(ref m) if m.contains("MAX_TOKENS")
+        ));
     }
 }
