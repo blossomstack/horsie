@@ -16,7 +16,6 @@ pub struct AnthropicConfig {
     pub base_url: String,
     pub api_key: Option<String>,
     pub models: Vec<String>,
-    pub thinking_budget: Option<u32>,
 }
 
 impl Default for AnthropicConfig {
@@ -26,11 +25,11 @@ impl Default for AnthropicConfig {
                 .unwrap_or_else(|_| "https://api.anthropic.com".to_string()),
             api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
             models: vec![
-                "claude-sonnet-4-20250514".to_string(),
-                "claude-3-7-sonnet-20250219".to_string(),
-                "claude-3-5-haiku-20241022".to_string(),
+                "claude-opus-5-5".to_string(),
+                "claude-sonnet-5-5".to_string(),
+                "claude-haiku-5-5".to_string(),
+                "claude-fable-5-2".to_string(),
             ],
-            thinking_budget: Some(2048),
         }
     }
 }
@@ -150,21 +149,16 @@ impl ModelProvider for AnthropicProvider {
             }
         }
 
-        let effective_budget = match request.thinking_level {
-            Some(ThinkingLevel::Off) => None,
-            Some(ThinkingLevel::Low) => Some(1024),
-            Some(ThinkingLevel::Medium) => Some(2048),
-            Some(ThinkingLevel::High) => Some(8192),
-            None => cfg.thinking_budget,
+        // Current models think adaptively and can't turn thinking off; the level
+        // only sets effort. "summarized" because the default ("omitted") streams
+        // empty thinking blocks.
+        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+        let effort = match request.thinking_level {
+            Some(ThinkingLevel::Off | ThinkingLevel::Low) => "low",
+            Some(ThinkingLevel::Medium) | None => "medium",
+            Some(ThinkingLevel::High) => "high",
         };
-        if let Some(budget) = effective_budget {
-            let max_tok = max_tokens.max(budget + 4096);
-            body["max_tokens"] = json!(max_tok);
-            body["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": budget,
-            });
-        }
+        body["output_config"] = json!({ "effort": effort });
 
         if !request.tools.is_empty() {
             let mut tools: Vec<Value> = request
