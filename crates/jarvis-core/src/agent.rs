@@ -186,10 +186,6 @@ impl Agent {
         self.events.subscribe()
     }
 
-    pub fn event_sender(&self) -> broadcast::Sender<AgentEvent> {
-        self.events.clone()
-    }
-
     async fn emit(&self, event: AgentEvent) {
         let _ = self.events.send(event.clone());
         for hook in self.extensions.hooks() {
@@ -1045,8 +1041,6 @@ impl Agent {
             title: title.clone(),
             created_at: now,
             updated_at: now,
-            runtime_id: crate::runtime::NATIVE_RUNTIME_ID.to_string(),
-            external_session_id: None,
             provider_id: provider_id.clone(),
             model_id: model_id.clone(),
             working_dir: working_dir.clone(),

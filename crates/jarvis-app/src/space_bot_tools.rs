@@ -331,10 +331,6 @@ impl Tool for SpaceSessionsTool {
                         "type": "string",
                         "description": "Optional explicit working directory for a newly created session."
                     },
-                    "runtime_id": {
-                        "type": "string",
-                        "description": "Optional agent runtime ID for a newly created session (defaults to 'native')."
-                    },
                     "provider_id": {
                         "type": "string",
                         "description": "Optional provider ID override for a newly created session."
@@ -410,7 +406,6 @@ impl Tool for SpaceSessionsTool {
                             "title": s.title,
                             "project_id": s.project_id,
                             "working_dir": s.working_dir.display().to_string(),
-                            "runtime_id": s.runtime_id,
                             "provider_id": s.provider_id,
                             "model_id": s.model_id,
                             "message_count": s.message_count,
@@ -494,7 +489,6 @@ impl Tool for SpaceSessionsTool {
                             "title": sess.title,
                             "project_id": sess.project_id,
                             "working_dir": sess.working_dir.display().to_string(),
-                            "runtime_id": sess.runtime_id,
                             "provider_id": sess.provider_id,
                             "model_id": sess.model_id,
                             "message_count": sess.message_count,
@@ -589,20 +583,10 @@ impl Tool for SpaceSessionsTool {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
 
-                let runtime_id = call
-                    .arguments
-                    .get("runtime_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(jarvis_core::NATIVE_RUNTIME_ID)
-                    .to_string();
-
-                match self.admin.store.create_session_in_space_with_runtime(
+                match self.admin.store.create_session_in_space(
                     &space_id,
                     project_id,
                     Some(title),
-                    runtime_id,
                     provider_id,
                     model_id,
                     working_dir,
@@ -650,7 +634,6 @@ impl Tool for SpaceSessionsTool {
                                     "id": sess.id,
                                     "space_id": sess.space_id,
                                     "title": sess.title,
-                                    "runtime_id": sess.runtime_id,
                                     "provider_id": sess.provider_id,
                                     "model_id": sess.model_id,
                                     "working_dir": sess.working_dir.display().to_string(),
@@ -3069,94 +3052,6 @@ mod tests {
                 .drain_pending_messages(&s_delete.id)
                 .unwrap()
                 .is_empty()
-        );
-
-        let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
-    }
-
-    #[tokio::test]
-    async fn space_sessions_runtime_id_round_trips_through_create_get_list() {
-        let (data_dir, project_dir, store, host, _rx) = make_test_env("sb_runtime_id");
-        let space = store.create_space("Runtime Space").unwrap();
-        let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "vertex",
-                "gemini-2.5-pro",
-                jarvis_core::ThinkingLevel::Off,
-                project_dir.clone(),
-            )
-            .unwrap();
-        let tool = host.tools.get("space_sessions").unwrap();
-        let tctx = tool_ctx(&bot.session_id, project_dir.clone());
-
-        // 1. Create without runtime_id -> defaults to "native"
-        let res_default = tool
-            .execute(
-                &mk_call(
-                    "c1",
-                    "space_sessions",
-                    json!({"action": "create", "title": "Default RT"}),
-                ),
-                &tctx,
-            )
-            .await
-            .unwrap();
-        assert!(!res_default.is_error, "{}", result_text(&res_default));
-        let v_default: serde_json::Value =
-            serde_json::from_str(&result_text(&res_default)).unwrap();
-        assert_eq!(v_default["session"]["runtime_id"], "native");
-
-        // 2. Create with explicit runtime_id
-        let res_ext = tool
-            .execute(
-                &mk_call(
-                    "c2",
-                    "space_sessions",
-                    json!({"action": "create", "title": "Ext RT", "runtime_id": "claude-code"}),
-                ),
-                &tctx,
-            )
-            .await
-            .unwrap();
-        assert!(!res_ext.is_error, "{}", result_text(&res_ext));
-        let v_ext: serde_json::Value = serde_json::from_str(&result_text(&res_ext)).unwrap();
-        let ext_id = v_ext["session"]["id"].as_str().unwrap().to_string();
-        assert_eq!(v_ext["session"]["runtime_id"], "claude-code");
-
-        // 3. Get returns runtime_id
-        let res_get = tool
-            .execute(
-                &mk_call(
-                    "g1",
-                    "space_sessions",
-                    json!({"action": "get", "session_id": ext_id}),
-                ),
-                &tctx,
-            )
-            .await
-            .unwrap();
-        assert!(!res_get.is_error, "{}", result_text(&res_get));
-        let v_get: serde_json::Value = serde_json::from_str(&result_text(&res_get)).unwrap();
-        assert_eq!(v_get["session"]["runtime_id"], "claude-code");
-
-        // 4. List returns runtime_id for every session
-        let res_list = tool
-            .execute(&mk_call("l1", "space_sessions", json!({"action": "list"})), &tctx)
-            .await
-            .unwrap();
-        assert!(!res_list.is_error, "{}", result_text(&res_list));
-        let v_list: serde_json::Value = serde_json::from_str(&result_text(&res_list)).unwrap();
-        let sessions = v_list["sessions"].as_array().unwrap();
-        let found_ext = sessions
-            .iter()
-            .find(|s| s["id"].as_str() == Some(ext_id.as_str()))
-            .expect("ext session should appear in list");
-        assert_eq!(found_ext["runtime_id"], "claude-code");
-        assert_eq!(
-            store.get_session(&ext_id).unwrap().unwrap().runtime_id,
-            "claude-code"
         );
 
         let _ = std::fs::remove_dir_all(&data_dir);

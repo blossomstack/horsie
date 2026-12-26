@@ -5,8 +5,8 @@ use jarvis_core::{
     ActivityEvent, ActivityKind, AgentError, AgentEvent, BotInboxSettings, BotMeta,
     BotWorkingHours, ContentBlock, Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity,
     IssueComment, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, JarvisLink, Message,
-    MetricsStore, NATIVE_RUNTIME_ID, ProjectMeta, Result, Role, SessionEntry, SessionId,
-    SessionMeta, SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel, new_id,
+    MetricsStore, ProjectMeta, Result, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta,
+    SpacePolicyContext, StopReason, ThinkingLevel, new_id,
 };
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
@@ -110,9 +110,7 @@ impl SessionStore {
                 archived_at TEXT,
                 is_bot INTEGER NOT NULL DEFAULT 0,
                 parent_session_id TEXT,
-                parent_tool_call_id TEXT,
-                runtime_id TEXT NOT NULL DEFAULT 'native',
-                external_session_id TEXT
+                parent_tool_call_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at DESC);
@@ -138,7 +136,6 @@ impl SessionStore {
                 auto_compact_threshold INTEGER NOT NULL DEFAULT 1000,
                 paused INTEGER NOT NULL DEFAULT 0,
                 working_hours_json TEXT NOT NULL DEFAULT '',
-                runtime_id TEXT NOT NULL DEFAULT 'native',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -263,14 +260,6 @@ impl SessionStore {
             [],
         );
         let _ = conn.execute(
-            "ALTER TABLE sessions ADD COLUMN runtime_id TEXT NOT NULL DEFAULT 'native'",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE sessions ADD COLUMN external_session_id TEXT",
-            [],
-        );
-        let _ = conn.execute(
             "ALTER TABLE issues ADD COLUMN image_paths TEXT NOT NULL DEFAULT '[]'",
             [],
         );
@@ -288,10 +277,6 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE bots ADD COLUMN working_hours_json TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE bots ADD COLUMN runtime_id TEXT NOT NULL DEFAULT 'native'",
             [],
         );
         let _ = conn.execute(
@@ -916,7 +901,7 @@ impl SessionStore {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id
+                    "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                      FROM sessions
                      WHERE space_id = ?1",
                 )
@@ -1146,41 +1131,10 @@ impl SessionStore {
         model_id: impl Into<String>,
         working_dir: PathBuf,
     ) -> Result<SessionMeta> {
-        self.create_session_in_space_with_runtime(
-            space_id,
-            project_id,
-            title,
-            NATIVE_RUNTIME_ID,
-            provider_id,
-            model_id,
-            working_dir,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_session_in_space_with_runtime(
-        &self,
-        space_id: impl Into<String>,
-        project_id: Option<String>,
-        title: Option<String>,
-        runtime_id: impl Into<String>,
-        provider_id: impl Into<String>,
-        model_id: impl Into<String>,
-        working_dir: PathBuf,
-    ) -> Result<SessionMeta> {
         let id = new_id();
         let space_id = space_id.into();
         let now = Utc::now();
         let title = title.unwrap_or_else(|| "New Session".to_string());
-        let runtime_id = {
-            let raw = runtime_id.into();
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                NATIVE_RUNTIME_ID.to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
         let provider_id = provider_id.into();
         let model_id = model_id.into();
         let jsonl_path = self.sessions_dir.join(format!("{id}.jsonl"));
@@ -1194,8 +1148,6 @@ impl SessionStore {
             title: title.clone(),
             created_at: now,
             updated_at: now,
-            runtime_id: runtime_id.clone(),
-            external_session_id: None,
             provider_id: provider_id.clone(),
             model_id: model_id.clone(),
             working_dir: working_dir.clone(),
@@ -1219,8 +1171,8 @@ impl SessionStore {
         {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             conn.execute(
-                "INSERT INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, runtime_id, external_session_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, NULL)",
+                "INSERT INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
                 params![
                     meta.id,
                     meta.space_id,
@@ -1232,7 +1184,6 @@ impl SessionStore {
                     meta.model_id,
                     meta.working_dir.to_string_lossy().as_ref(),
                     meta.jsonl_path.to_string_lossy().as_ref(),
-                    meta.runtime_id,
                 ],
             )
             .map_err(|e| AgentError::Storage(format!("failed to insert session: {e}")))?;
@@ -1288,12 +1239,6 @@ impl SessionStore {
             title: meta.title.clone(),
             created_at: meta.created_at,
             updated_at: meta.updated_at,
-            runtime_id: if meta.runtime_id.trim().is_empty() {
-                NATIVE_RUNTIME_ID.to_string()
-            } else {
-                meta.runtime_id.clone()
-            },
-            external_session_id: meta.external_session_id.clone(),
             provider_id: meta.provider_id.clone(),
             model_id: meta.model_id.clone(),
             working_dir: meta.working_dir.clone(),
@@ -1316,8 +1261,8 @@ impl SessionStore {
 
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT OR IGNORE INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, parent_session_id, parent_tool_call_id, runtime_id, external_session_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14)",
+            "INSERT OR IGNORE INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, parent_session_id, parent_tool_call_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12)",
             params![
                 persisted.id,
                 persisted.space_id,
@@ -1331,8 +1276,6 @@ impl SessionStore {
                 persisted.jsonl_path.to_string_lossy().as_ref(),
                 persisted.parent_session_id,
                 persisted.parent_tool_call_id,
-                persisted.runtime_id,
-                persisted.external_session_id,
             ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to insert subagent session: {e}")))?;
@@ -1344,7 +1287,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
                  WHERE parent_session_id = ?1
                  ORDER BY created_at ASC",
@@ -1369,7 +1312,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
                  WHERE parent_tool_call_id = ?1
                  LIMIT 1",
@@ -1391,7 +1334,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
                  WHERE archived_at IS NULL AND is_bot = 0 AND parent_session_id IS NULL
                  ORDER BY created_at DESC",
@@ -1414,7 +1357,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id, is_bot
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, is_bot
                  FROM sessions
                  WHERE id = ?1",
             )
@@ -1422,7 +1365,7 @@ impl SessionStore {
         let mut rows = stmt
             .query_map(params![session_id], |row| {
                 let meta = Self::row_to_session_meta(row)?;
-                let is_bot: bool = row.get::<_, i64>(16)? != 0;
+                let is_bot: bool = row.get::<_, i64>(14)? != 0;
                 Ok((meta, is_bot))
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -1438,7 +1381,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id, is_bot
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, is_bot
                  FROM sessions
                  ORDER BY created_at ASC",
             )
@@ -1446,7 +1389,7 @@ impl SessionStore {
         let rows = stmt
             .query_map([], |row| {
                 let meta = Self::row_to_session_meta(row)?;
-                let is_bot: bool = row.get::<_, i64>(16)? != 0;
+                let is_bot: bool = row.get::<_, i64>(14)? != 0;
                 Ok((meta, is_bot))
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -1461,7 +1404,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
                  WHERE space_id = ?1 AND archived_at IS NULL AND is_bot = 0 AND parent_session_id IS NULL
                  ORDER BY created_at DESC",
@@ -1483,7 +1426,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions
                  WHERE archived_at IS NOT NULL AND is_bot = 0 AND parent_session_id IS NULL
                  ORDER BY archived_at DESC",
@@ -1505,7 +1448,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id, runtime_id, external_session_id
+                "SELECT id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
                  FROM sessions WHERE id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -1535,13 +1478,6 @@ impl SessionStore {
         });
         let parent_session_id: Option<String> = row.get(12)?;
         let parent_tool_call_id: Option<String> = row.get(13)?;
-        let runtime_id_raw: String = row.get(14).unwrap_or_else(|_| NATIVE_RUNTIME_ID.to_string());
-        let runtime_id = if runtime_id_raw.trim().is_empty() {
-            NATIVE_RUNTIME_ID.to_string()
-        } else {
-            runtime_id_raw
-        };
-        let external_session_id: Option<String> = row.get(15).unwrap_or(None);
         Ok(SessionMeta {
             id: row.get(0)?,
             space_id: row.get(1)?,
@@ -1555,8 +1491,6 @@ impl SessionStore {
             updated_at: DateTime::parse_from_rfc3339(&updated_str)
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
-            runtime_id,
-            external_session_id,
             provider_id: row.get(6)?,
             model_id: row.get(7)?,
             working_dir: PathBuf::from(wd),
@@ -1693,11 +1627,10 @@ impl SessionStore {
             .unwrap_or(&source_meta.title);
         let fork_title = format!("{base_title} (Fork)");
 
-        let mut forked_meta = self.create_session_in_space_with_runtime(
+        let mut forked_meta = self.create_session_in_space(
             source_meta.space_id,
             source_meta.project_id,
             Some(fork_title),
-            source_meta.runtime_id,
             source_meta.provider_id,
             source_meta.model_id,
             source_meta.working_dir,
@@ -1911,42 +1844,6 @@ impl SessionStore {
                 now.to_rfc3339(),
                 session_id,
             ],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    /// Updates the [`AgentRuntime`] identifier associated with a session.
-    pub fn set_session_runtime(&self, session_id: &str, runtime_id: &str) -> Result<()> {
-        let runtime_id = {
-            let trimmed = runtime_id.trim();
-            if trimmed.is_empty() {
-                NATIVE_RUNTIME_ID
-            } else {
-                trimmed
-            }
-        };
-        let now = Utc::now();
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE sessions SET runtime_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![runtime_id, now.to_rfc3339(), session_id],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    /// Persists or clears the external runtime session identifier (e.g. for `--resume`) on a session.
-    pub fn set_session_external_id(
-        &self,
-        session_id: &str,
-        external_session_id: Option<&str>,
-    ) -> Result<()> {
-        let now = Utc::now();
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE sessions SET external_session_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![external_session_id, now.to_rfc3339(), session_id],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
@@ -2454,19 +2351,12 @@ impl SessionStore {
         let created_str: String = row.get(12)?;
         let updated_str: String = row.get(13)?;
         let working_hours_raw: String = row.get(14).unwrap_or_default();
-        let runtime_id_raw: String = row.get(15).unwrap_or_else(|_| NATIVE_RUNTIME_ID.to_string());
-        let runtime_id = if runtime_id_raw.trim().is_empty() {
-            NATIVE_RUNTIME_ID.to_string()
-        } else {
-            runtime_id_raw
-        };
         Ok(BotMeta {
             id: row.get(0)?,
             space_id: row.get(1)?,
             session_id: row.get(2)?,
             name: row.get(3)?,
             icon: row.get(4)?,
-            runtime_id,
             provider_id: row.get(5)?,
             model_id: row.get(6)?,
             thinking_level: Self::str_to_thinking(&thinking_str),
@@ -2496,32 +2386,6 @@ impl SessionStore {
         thinking_level: ThinkingLevel,
         working_dir: PathBuf,
     ) -> Result<BotMeta> {
-        self.create_bot_with_runtime(
-            space_id,
-            name,
-            icon,
-            initial_prompt,
-            NATIVE_RUNTIME_ID,
-            provider_id,
-            model_id,
-            thinking_level,
-            working_dir,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_bot_with_runtime(
-        &self,
-        space_id: impl Into<String>,
-        name: impl Into<String>,
-        icon: impl Into<String>,
-        initial_prompt: impl AsRef<str>,
-        runtime_id: impl Into<String>,
-        provider_id: impl Into<String>,
-        model_id: impl Into<String>,
-        thinking_level: ThinkingLevel,
-        working_dir: PathBuf,
-    ) -> Result<BotMeta> {
         let id = new_id();
         let session_id = format!("bot-{id}");
         let space_id = space_id.into();
@@ -2530,15 +2394,6 @@ impl SessionStore {
                 "Each space can only have one bot (the space manager bot).".to_string(),
             ));
         }
-        let runtime_id = {
-            let raw = runtime_id.into();
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                NATIVE_RUNTIME_ID.to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
         let name = {
             let trimmed = name.into().trim().to_string();
             if trimmed.is_empty() {
@@ -2596,7 +2451,6 @@ impl SessionStore {
             session_id: session_id.clone(),
             name: name.clone(),
             icon: icon.clone(),
-            runtime_id: runtime_id.clone(),
             provider_id: provider_id.clone(),
             model_id: model_id.clone(),
             thinking_level,
@@ -2611,8 +2465,8 @@ impl SessionStore {
 
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, is_bot, runtime_id, external_session_id)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, ?10, NULL)",
+            "INSERT INTO sessions (id, space_id, project_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count, is_bot)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1)",
             params![
                 meta.session_id,
                 meta.space_id,
@@ -2623,14 +2477,13 @@ impl SessionStore {
                 meta.model_id,
                 meta.working_dir.to_string_lossy().as_ref(),
                 jsonl_path.to_string_lossy().as_ref(),
-                meta.runtime_id,
             ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to insert bot backing session: {e}")))?;
 
         conn.execute(
-            "INSERT INTO bots (id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, runtime_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14)",
+            "INSERT INTO bots (id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13)",
             params![
                 meta.id,
                 meta.space_id,
@@ -2643,7 +2496,6 @@ impl SessionStore {
                 meta.working_dir.to_string_lossy().as_ref(),
                 meta.bot_dir.to_string_lossy().as_ref(),
                 meta.auto_compact_threshold as i64,
-                meta.runtime_id,
                 meta.created_at.to_rfc3339(),
                 meta.updated_at.to_rfc3339(),
             ],
@@ -2657,7 +2509,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json, runtime_id
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json
                  FROM bots
                  ORDER BY created_at ASC",
             )
@@ -2676,7 +2528,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json, runtime_id
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json
                  FROM bots
                  WHERE space_id = ?1
                  ORDER BY created_at ASC",
@@ -2696,7 +2548,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json, runtime_id
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json
                  FROM bots WHERE id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -2714,7 +2566,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json, runtime_id
+                "SELECT id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json
                  FROM bots WHERE session_id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -2731,18 +2583,12 @@ impl SessionStore {
     pub fn update_bot(&self, bot: &BotMeta) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let working_hours_json = Self::serialize_working_hours(&bot.working_hours);
-        let runtime_id = if bot.runtime_id.trim().is_empty() {
-            NATIVE_RUNTIME_ID
-        } else {
-            bot.runtime_id.trim()
-        };
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
             "UPDATE bots
              SET name = ?1, icon = ?2, provider_id = ?3, model_id = ?4, thinking_level = ?5,
-                 working_dir = ?6, auto_compact_threshold = ?7, paused = ?8, working_hours_json = ?9,
-                 runtime_id = ?10, updated_at = ?11
-             WHERE id = ?12",
+                 working_dir = ?6, auto_compact_threshold = ?7, paused = ?8, working_hours_json = ?9, updated_at = ?10
+             WHERE id = ?11",
             params![
                 bot.name,
                 bot.icon,
@@ -2753,7 +2599,6 @@ impl SessionStore {
                 bot.auto_compact_threshold as i64,
                 if bot.paused { 1 } else { 0 },
                 working_hours_json,
-                runtime_id,
                 now,
                 bot.id,
             ],
@@ -2761,43 +2606,16 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         conn.execute(
             "UPDATE sessions
-             SET title = ?1, provider_id = ?2, model_id = ?3, working_dir = ?4, runtime_id = ?5, updated_at = ?6
-             WHERE id = ?7",
+             SET title = ?1, provider_id = ?2, model_id = ?3, working_dir = ?4, updated_at = ?5
+             WHERE id = ?6",
             params![
                 bot.name,
                 bot.provider_id,
                 bot.model_id,
                 bot.working_dir.to_string_lossy().as_ref(),
-                runtime_id,
                 now,
                 bot.session_id,
             ],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    /// Updates the [`AgentRuntime`] identifier on a bot and its backing session.
-    pub fn set_bot_runtime(&self, bot_id: &str, runtime_id: &str) -> Result<()> {
-        let runtime_id = {
-            let trimmed = runtime_id.trim();
-            if trimmed.is_empty() {
-                NATIVE_RUNTIME_ID
-            } else {
-                trimmed
-            }
-        };
-        let now = Utc::now().to_rfc3339();
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE bots SET runtime_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![runtime_id, now, bot_id],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-        conn.execute(
-            "UPDATE sessions SET runtime_id = ?1, updated_at = ?2
-             WHERE id = (SELECT session_id FROM bots WHERE id = ?3)",
-            params![runtime_id, now, bot_id],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
@@ -3013,7 +2831,6 @@ impl SessionStore {
             session_id,
             name,
             icon,
-            runtime_id: NATIVE_RUNTIME_ID.to_string(),
             provider_id,
             model_id,
             thinking_level: default_thinking_level,
@@ -3182,7 +2999,6 @@ impl SessionStore {
             session_id,
             name,
             icon,
-            runtime_id: NATIVE_RUNTIME_ID.to_string(),
             provider_id,
             model_id,
             thinking_level,
@@ -3624,7 +3440,7 @@ impl SessionStore {
             .prepare(
                 "SELECT b.id, b.space_id, b.session_id, b.name, b.icon, b.provider_id, b.model_id,
                         b.thinking_level, b.working_dir, b.bot_dir, b.auto_compact_threshold, b.paused,
-                        b.created_at, b.updated_at, b.working_hours_json, b.runtime_id
+                        b.created_at, b.updated_at, b.working_hours_json
                  FROM bots b
                  WHERE b.paused = 0
                    AND EXISTS (
@@ -6321,180 +6137,6 @@ mod tests {
 
         // Second backfill run must be a no-op (strictly idempotent).
         assert_eq!(store.backfill_issue_session_links().unwrap(), 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn runtime_id_and_external_session_id_round_trip_and_migrate() {
-        let dir = std::env::temp_dir().join(format!("jarvis-runtime-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // 1. Seed a legacy SQLite DB without sessions.runtime_id, sessions.external_session_id, or bots.runtime_id
-        {
-            let db_path = dir.join("jarvis.db");
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE spaces (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE sessions (
-                    id TEXT PRIMARY KEY,
-                    space_id TEXT NOT NULL DEFAULT 'default',
-                    project_id TEXT,
-                    title TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    provider_id TEXT NOT NULL,
-                    model_id TEXT NOT NULL,
-                    working_dir TEXT NOT NULL,
-                    jsonl_path TEXT NOT NULL,
-                    message_count INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE bots (
-                    id TEXT PRIMARY KEY,
-                    space_id TEXT NOT NULL DEFAULT 'default',
-                    session_id TEXT NOT NULL UNIQUE,
-                    name TEXT NOT NULL,
-                    icon TEXT NOT NULL DEFAULT '🤖',
-                    provider_id TEXT NOT NULL,
-                    model_id TEXT NOT NULL,
-                    thinking_level TEXT NOT NULL DEFAULT 'medium',
-                    working_dir TEXT NOT NULL,
-                    bot_dir TEXT NOT NULL,
-                    auto_compact_threshold INTEGER NOT NULL DEFAULT 1000,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );",
-            )
-            .unwrap();
-            let now = Utc::now().to_rfc3339();
-            conn.execute(
-                "INSERT INTO spaces (id, name, created_at) VALUES ('default', 'Default', ?1)",
-                params![now],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, working_dir, jsonl_path, message_count)
-                 VALUES ('legacy-sess', 'default', 'Legacy', ?1, ?1, 'openai', 'gpt-4o', '.', '/tmp/legacy.jsonl', 0)",
-                params![now],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO bots (id, space_id, session_id, name, icon, provider_id, model_id, thinking_level, working_dir, bot_dir, auto_compact_threshold, created_at, updated_at)
-                 VALUES ('legacy-bot', 'default', 'bot-legacy-bot', 'LegacyBot', '🤖', 'openai', 'gpt-4o', 'medium', '.', '/tmp/legacy-bot', 1000, ?1, ?1)",
-                params![now],
-            )
-            .unwrap();
-        }
-
-        // 2. Open with SessionStore — idempotent migrations should add columns and default to "native"
-        let store = SessionStore::open(&dir).unwrap();
-        let legacy_sess = store.get_session("legacy-sess").unwrap().unwrap();
-        assert_eq!(legacy_sess.runtime_id, NATIVE_RUNTIME_ID);
-        assert_eq!(legacy_sess.external_session_id, None);
-
-        let legacy_bot = store.get_bot("legacy-bot").unwrap().unwrap();
-        assert_eq!(legacy_bot.runtime_id, NATIVE_RUNTIME_ID);
-
-        // 3. Default session creation & runtime/external_session_id updates
-        let s1 = store
-            .create_session_in_space(
-                "default",
-                None,
-                Some("Default Runtime".to_string()),
-                "openai",
-                "gpt-4o",
-                dir.clone(),
-            )
-            .unwrap();
-        assert_eq!(s1.runtime_id, NATIVE_RUNTIME_ID);
-        assert_eq!(s1.external_session_id, None);
-
-        store.set_session_runtime(&s1.id, "claude-code").unwrap();
-        store
-            .set_session_external_id(&s1.id, Some("ext-abc-123"))
-            .unwrap();
-        let reloaded = store.get_session(&s1.id).unwrap().unwrap();
-        assert_eq!(reloaded.runtime_id, "claude-code");
-        assert_eq!(
-            reloaded.external_session_id.as_deref(),
-            Some("ext-abc-123")
-        );
-
-        // Clear external_session_id
-        store.set_session_external_id(&s1.id, None).unwrap();
-        assert_eq!(
-            store.get_session(&s1.id).unwrap().unwrap().external_session_id,
-            None
-        );
-
-        // 4. Explicit runtime creation & fork preservation (fork keeps runtime_id, clears external_session_id)
-        let s2 = store
-            .create_session_in_space_with_runtime(
-                "default",
-                None,
-                Some("External Session".to_string()),
-                "claude-code",
-                "anthropic",
-                "claude-sonnet-4-5",
-                dir.clone(),
-            )
-            .unwrap();
-        assert_eq!(s2.runtime_id, "claude-code");
-        store
-            .set_session_external_id(&s2.id, Some("ext-orig-999"))
-            .unwrap();
-        let msg = Message::user_text("hello");
-        store.append_message(&s2.id, &msg).unwrap();
-        let forked = store.fork_session_from_message(&s2.id, &msg.id).unwrap();
-        assert_eq!(forked.runtime_id, "claude-code");
-        assert_eq!(forked.external_session_id, None);
-
-        // 5. Bot creation with explicit runtime + set_bot_runtime updates both bot and backing session
-        let space2 = store.create_space("External Space").unwrap();
-        let bot = store
-            .create_bot_with_runtime(
-                &space2.id,
-                "Ext Bot",
-                "⚡",
-                "prompt",
-                "claude-code",
-                "anthropic",
-                "claude-sonnet-4-5",
-                ThinkingLevel::Medium,
-                dir.clone(),
-            )
-            .unwrap();
-        assert_eq!(bot.runtime_id, "claude-code");
-        assert_eq!(
-            store.get_bot(&bot.id).unwrap().unwrap().runtime_id,
-            "claude-code"
-        );
-        assert_eq!(
-            store
-                .get_session(&bot.session_id)
-                .unwrap()
-                .unwrap()
-                .runtime_id,
-            "claude-code"
-        );
-
-        store.set_bot_runtime(&bot.id, NATIVE_RUNTIME_ID).unwrap();
-        assert_eq!(
-            store.get_bot(&bot.id).unwrap().unwrap().runtime_id,
-            NATIVE_RUNTIME_ID
-        );
-        assert_eq!(
-            store
-                .get_session(&bot.session_id)
-                .unwrap()
-                .unwrap()
-                .runtime_id,
-            NATIVE_RUNTIME_ID
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -77,13 +77,13 @@ use gpui_kit::component::{
     TitleBar, WindowExt as _,
 };
 use jarvis_core::{
-    AgentEvent, AgentRuntime, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
-    BotWorkingHours, ClassifierConfig, ContentBlock, ExtensionHost, FileAttachment,
-    ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef,
-    IssueSessionLink, IssueStatus, JarvisLink, Message, PermissionMode, PolicyDecisionSource,
-    PolicyVerdict, ProjectMeta, ProviderRegistry, QuestionAnswer, QuestionOption, QuestionRequest,
-    Role, RuntimeRegistry, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason, ThinkingLevel,
-    TitleKind, ToolCall, ToolResult, TurnConfig, WorkingHoursTransition,
+    Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotInboxSettings,
+    BotMeta, BotWorkingHours, ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment,
+    InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef, IssueSessionLink, IssueStatus,
+    JarvisLink,
+    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry,
+    QuestionAnswer, QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta,
+    SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall, ToolResult, WorkingHoursTransition,
     evaluate_working_hours_transition, generate_title, is_image_path, is_in_working_hours,
 };
 use jarvis_extensions::{
@@ -1055,8 +1055,7 @@ impl Render for DraggedIssuePreview {
 }
 
 pub struct JarvisApp {
-    runtimes: Arc<RuntimeRegistry>,
-    extensions: Arc<ExtensionHost>,
+    agent: Arc<Agent>,
     store: Arc<SessionStore>,
     metrics: Arc<dyn jarvis_core::MetricsStore>,
     data_dir: PathBuf,
@@ -1339,8 +1338,7 @@ impl JarvisApp {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        runtimes: Arc<RuntimeRegistry>,
-        extensions: Arc<ExtensionHost>,
+        agent: Arc<Agent>,
         store: Arc<SessionStore>,
         metrics: Arc<dyn jarvis_core::MetricsStore>,
         data_dir: PathBuf,
@@ -2000,7 +1998,7 @@ impl JarvisApp {
 
         // Bridge broadcast AgentEvents from Tokio -> GPUI foreground executor
         let (ev_tx, mut ev_rx) = futures_mpsc::unbounded::<AgentEvent>();
-        let mut broadcast_rx = runtimes.subscribe();
+        let mut broadcast_rx = agent.subscribe();
         runtime.spawn(async move {
             loop {
                 match broadcast_rx.recv().await {
@@ -2314,8 +2312,7 @@ impl JarvisApp {
         let all_space_issue_numbers = store.list_all_space_issue_numbers().unwrap_or_default();
 
         let mut app = Self {
-            runtimes,
-            extensions,
+            agent,
             store,
             metrics,
             data_dir,
@@ -3852,8 +3849,7 @@ impl JarvisApp {
         if self.is_session_running(&session_id) || self.session_runs.contains_key(&session_id) {
             self.interrupt_session_by_id(&session_id, cx);
         } else {
-            self.runtime_for_session(&session_id)
-                .cancel_session_resources(&session_id);
+            self.agent.subagents.cancel_parent_subagents(&session_id);
         }
         self.session_runs.remove(&session_id);
         self.session_drafts.remove(&session_id);
@@ -6234,7 +6230,7 @@ impl JarvisApp {
             None
         };
 
-        let config = TurnConfig {
+        let config = AgentRunConfig {
             session_id: session.id.clone(),
             provider_id: session.provider_id.clone(),
             model_id: session.model_id.clone(),
@@ -6250,7 +6246,7 @@ impl JarvisApp {
             allowed_tools: None,
         };
 
-        let agent_runtime = self.runtimes.get_or_default(&session.runtime_id);
+        let agent = self.agent.clone();
         let mut history = self.store.load_messages(&session.id).unwrap_or_else(|_| {
             if self
                 .active_session
@@ -6264,7 +6260,7 @@ impl JarvisApp {
             }
         });
         self.runtime.spawn(async move {
-            let _ = agent_runtime
+            let _ = agent
                 .run_turn_with_messages(&config, &mut history, user_messages, cancel)
                 .await;
         });
@@ -6742,9 +6738,7 @@ impl JarvisApp {
             }
             self.question_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.runtime_for_session(session_id)
-                .question_broker()
-                .cancel_session(session_id);
+            self.agent.question_broker.cancel_session(session_id);
 
             if !req.tool_call_id.is_empty() {
                 let already_has_result = self.messages.iter().any(|m| {
@@ -6807,37 +6801,6 @@ impl JarvisApp {
         }
     }
 
-    fn runtime_for_session(&self, session_id: &str) -> Arc<dyn AgentRuntime> {
-        let cached_runtime_id = self
-            .active_session
-            .as_ref()
-            .filter(|s| s.id == session_id)
-            .map(|s| s.runtime_id.as_str())
-            .or_else(|| {
-                self.sessions
-                    .iter()
-                    .find(|s| s.id == session_id)
-                    .map(|s| s.runtime_id.as_str())
-            })
-            .or_else(|| {
-                if self.jarvis_bot.session_id == session_id {
-                    Some(self.jarvis_bot.runtime_id.as_str())
-                } else {
-                    self.bots
-                        .iter()
-                        .find(|b| b.session_id == session_id)
-                        .map(|b| b.runtime_id.as_str())
-                }
-            });
-        if let Some(id) = cached_runtime_id {
-            return self.runtimes.get_or_default(id);
-        }
-        if let Ok(Some(meta)) = self.store.get_session(session_id) {
-            return self.runtimes.get_or_default(&meta.runtime_id);
-        }
-        self.runtimes.default_runtime()
-    }
-
     fn interrupt_session_by_id(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if let Some(run) = self.session_runs.get_mut(session_id) {
             if let Some(token) = run.cancel_token.take() {
@@ -6849,8 +6812,9 @@ impl JarvisApp {
             run.pending_approval = None;
             run.selected_question_options.clear();
         }
-        self.runtime_for_session(session_id)
-            .cancel_session_resources(session_id);
+        self.agent.question_broker.cancel_session(session_id);
+        self.agent.approval_broker.cancel_session(session_id);
+        self.agent.subagents.cancel_parent_subagents(session_id);
         cx.notify();
     }
 
@@ -6910,8 +6874,8 @@ impl JarvisApp {
         };
         self.question_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.runtime_for_session(&session_id)
-            .question_broker()
+        self.agent
+            .question_broker
             .submit_answer(QuestionAnswer::declined(req.id));
         cx.notify();
     }
@@ -6929,9 +6893,7 @@ impl JarvisApp {
         else {
             return;
         };
-        self.runtime_for_session(session_id)
-            .approval_broker()
-            .submit(&req.id, decision);
+        self.agent.approval_broker.submit(&req.id, decision);
         cx.notify();
     }
 
@@ -6963,9 +6925,7 @@ impl JarvisApp {
             },
             declined: false,
         };
-        self.runtime_for_session(&session_id)
-            .question_broker()
-            .submit_answer(answer);
+        self.agent.question_broker.submit_answer(answer);
         cx.notify();
     }
 
@@ -10270,7 +10230,7 @@ impl JarvisApp {
     }
 
     fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let extensions = self.extensions.extension_names();
+        let extensions = self.agent.extensions.extension_names();
         let db_path = self.data_dir.join("jarvis.db");
         let jsonl_dir = self.data_dir.join("sessions");
         let settings_path = AppSettings::file_path(&self.data_dir);
@@ -17416,8 +17376,7 @@ impl JarvisApp {
                 {
                     self.interrupt_session_by_id(&session_id, cx);
                 } else {
-                    self.runtime_for_session(&session_id)
-                        .cancel_session_resources(&session_id);
+                    self.agent.subagents.cancel_parent_subagents(&session_id);
                 }
                 self.session_runs.remove(&session_id);
                 self.session_drafts.remove(&session_id);
@@ -17583,8 +17542,7 @@ impl JarvisApp {
             run.pending_question = None;
             run.selected_question_options.clear();
         }
-        self.runtime_for_session(&sid)
-            .cancel_session_resources(&sid);
+        self.agent.question_broker.cancel_session(&sid);
         cx.notify();
     }
 
@@ -17645,8 +17603,8 @@ impl JarvisApp {
         };
         self.jarvis_question_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.runtime_for_session(&sid)
-            .question_broker()
+        self.agent
+            .question_broker
             .submit_answer(QuestionAnswer::declined(req.id));
         cx.notify();
     }
@@ -17682,9 +17640,7 @@ impl JarvisApp {
             },
             declined: false,
         };
-        self.runtime_for_session(&sid)
-            .question_broker()
-            .submit_answer(answer);
+        self.agent.question_broker.submit_answer(answer);
         cx.notify();
     }
 
@@ -18815,11 +18771,10 @@ impl JarvisApp {
             self.sync_thinking_selects(window, cx);
         }
 
-        if let Ok(meta) = self.store.create_session_in_space_with_runtime(
+        if let Ok(meta) = self.store.create_session_in_space(
             space_id,
             project_id,
             None,
-            self.runtimes.default_runtime_id(),
             provider_id,
             model_id,
             working_dir,
