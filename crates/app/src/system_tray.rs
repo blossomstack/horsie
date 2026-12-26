@@ -85,7 +85,7 @@ mod macos {
     // Carbon Event Manager FFI for system-wide global hotkeys (no Accessibility permission needed)
     const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
     const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
-    const TI_HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"JRVS");
+    const TI_HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"TIAG");
     const TI_HOTKEY_ID: u32 = 1;
 
     // Carbon modifier flags
