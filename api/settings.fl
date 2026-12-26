@@ -102,6 +102,9 @@ struct UpdateSettingsRequest {
     title_model: Option<TitleModelConfig>,
     #[skip_if_none]
     default_target: Option<AgentTarget>,
+    /// Removes the global default target.
+    #[skip_if_none]
+    clear_default_target: Option<bool>,
     #[skip_if_none]
     external_agents: Option<ExternalAgentsConfig>,
     #[skip_if_none]

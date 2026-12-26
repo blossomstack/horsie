@@ -598,20 +598,6 @@ impl ModelOption {
     }
 }
 
-/// A [`ModelOption`] value for `target`: `(provider_id, model_id)` or `(runtime_id, model or "")`.
-fn target_option_value(target: &AgentTarget) -> (String, String) {
-    match target {
-        AgentTarget::Native {
-            provider_id,
-            model_id,
-        } => (provider_id.clone(), model_id.clone()),
-        AgentTarget::ClaudeCode { model } | AgentTarget::Pi { model } => (
-            target.runtime_id().to_string(),
-            model.clone().unwrap_or_default(),
-        ),
-    }
-}
-
 fn target_from_option_value((id, model): &(String, String)) -> AgentTarget {
     let model_opt = (!model.trim().is_empty()).then(|| model.clone());
     match id.as_str() {
@@ -1627,8 +1613,12 @@ pub struct TiApp {
     // New Bot draft selectors (defaulted from active space)
     new_session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
 
-    // Per-space default selectors (in Settings -> Spaces)
+    // Per-space default target picker (in Settings -> Spaces): native + external model selects
     space_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    space_default_ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    // Global default target picker (in Settings -> General)
+    global_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    global_default_ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     space_default_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
     space_computer_control_apps_input: Entity<InputState>,
     computer_control_permissions: ComputerControlPermissions,
@@ -2317,8 +2307,23 @@ impl TiApp {
         });
 
         let space_default_model_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(candidate_models), None, window, cx)
+            SelectState::new(SearchableVec::new(candidate_models.clone()), None, window, cx)
                 .searchable(true)
+        });
+        let global_default_model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(candidate_models.clone()),
+                native_option_index(&candidate_models, initial_default_target.as_ref()),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let space_default_ext_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        let global_default_ext_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
         });
         let space_default_thinking_select =
             cx.new(|cx| SelectState::new(thinking_opts.clone(), None, window, cx));
@@ -2639,23 +2644,45 @@ impl TiApp {
             },
         );
 
-        let sub_sp_def_model = cx.subscribe_in(
-            &space_default_model_select,
-            window,
-            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
-                if matches!(event, SelectEvent::Confirm(_)) {
-                    this.save_active_space_defaults(cx);
-                }
+        // Both selects of a default-target picker hold (provider, model) or (runtime, model).
+        let sub_sp_def_model = [&space_default_model_select, &space_default_ext_model_select].map(
+            |select| {
+                cx.subscribe_in(
+                    select,
+                    window,
+                    |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
+                        if let SelectEvent::Confirm(Some(value)) = event {
+                            let target = target_from_option_value(value);
+                            this.set_space_default_target(Some(target), window, cx);
+                        }
+                    },
+                )
             },
         );
+        let sub_global_def_model = [
+            &global_default_model_select,
+            &global_default_ext_model_select,
+        ]
+        .map(|select| {
+            cx.subscribe_in(
+                select,
+                window,
+                |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(value)) = event {
+                        let target = target_from_option_value(value);
+                        this.set_global_default_target(Some(target), window, cx);
+                    }
+                },
+            )
+        });
 
         let sub_sp_def_thinking = cx.subscribe_in(
             &space_default_thinking_select,
             window,
             |this, _, event: &SelectEvent<Vec<ThinkingOption>>, _window, cx| {
-                if matches!(event, SelectEvent::Confirm(_)) {
-                    this.save_active_space_defaults(cx);
-                }
+                let SelectEvent::Confirm(level) = event;
+                let target = this.active_space().and_then(|s| s.default_target.clone());
+                this.save_active_space_defaults(target, *level, cx);
             },
         );
 
@@ -3292,6 +3319,9 @@ impl TiApp {
             session_thinking_select,
             new_session_model_select,
             space_default_model_select,
+            space_default_ext_model_select,
+            global_default_model_select,
+            global_default_ext_model_select,
             space_default_thinking_select,
             space_computer_control_apps_input,
             computer_control_permissions: check_computer_control_permissions(),
@@ -3399,7 +3429,6 @@ impl TiApp {
                 sub_space,
                 sub_new_space,
                 sub_rename_space,
-                sub_sp_def_model,
                 sub_sp_def_thinking,
                 sub_ns_model,
                 sub_new_issue,
@@ -3414,7 +3443,11 @@ impl TiApp {
                 sub_ext_model,
                 sub_session_ext_model,
                 sub_bot_ext_model,
-            ],
+            ]
+            .into_iter()
+            .chain(sub_sp_def_model)
+            .chain(sub_global_def_model)
+            .collect(),
         };
 
         app.sync_space_defaults_ui(window, cx);
@@ -3575,30 +3608,6 @@ impl TiApp {
             &self.custom_openai,
             &self.provider_config("anthropic"),
         )
-    }
-
-    /// Default-target choices: native candidates, then each enabled external runtime's models.
-    /// `current` keeps a saved pick on a since-disabled runtime visible.
-    fn target_options(&self, current: Option<&AgentTarget>) -> Vec<ModelOption> {
-        let mut opts = self.candidate_model_options();
-        for (rt, name, cfg) in [
-            (ti_core::RUNTIME_CLAUDE_CODE, "Claude Code", &self.external_agents.claude_code),
-            (ti_core::RUNTIME_PI, "Pi", &self.external_agents.pi),
-        ] {
-            let current_model = current
-                .filter(|t| t.runtime_id() == rt)
-                .map(|t| target_option_value(t).1);
-            if !cfg.enabled && current_model.is_none() {
-                continue;
-            }
-            opts.push(ModelOption::external(rt, "", format!("Default  ({name})")));
-            let active = current_model.as_deref().filter(|m| !m.is_empty());
-            for m in self.available_external_models(rt, active) {
-                let label = format!("{m}  ({name})");
-                opts.push(ModelOption::external(rt, m, label));
-            }
-        }
-        opts
     }
 
     /// Records a config the server returned, in the cache and on its custom entry.
@@ -3800,7 +3809,7 @@ impl TiApp {
     }
 
     fn sync_external_model_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_space_default_target_select(window, cx);
+        self.sync_default_target_selects(window, cx);
         let build_candidate_add_opts = |runtime_id: &str,
                                         discovered: Vec<String>,
                                         curated: &[String]|
@@ -3925,16 +3934,7 @@ impl TiApp {
             AgentTarget::Native { .. } => None,
         });
         if let Some((rt, cur_model)) = active_ext {
-            let models = self.available_external_models(rt, cur_model.as_deref());
-            let opts = build_picker_opts(rt, models, "Default");
-            let sel_ix = match cur_model.as_deref() {
-                Some(m) => opts
-                    .iter()
-                    .position(|o| o.value.1 == m)
-                    .map(IndexPath::new)
-                    .or(Some(IndexPath::new(0))),
-                None => Some(IndexPath::new(0)),
-            };
+            let (opts, sel_ix) = self.ext_model_options(rt, cur_model.as_deref());
             self.ext_model_select.update(cx, |state, cx| {
                 state.set_items(SearchableVec::new(opts.clone()), window, cx);
                 state.set_selected_index(sel_ix, window, cx);
@@ -3954,16 +3954,7 @@ impl TiApp {
             Some(AgentTarget::Native { .. }) | None => None,
         });
         if let Some((rt, cur_model)) = bot_ext {
-            let models = self.available_external_models(rt, cur_model.as_deref());
-            let opts = build_picker_opts(rt, models, "Default");
-            let sel_ix = match cur_model.as_deref() {
-                Some(m) => opts
-                    .iter()
-                    .position(|o| o.value.1 == m)
-                    .map(IndexPath::new)
-                    .or(Some(IndexPath::new(0))),
-                None => Some(IndexPath::new(0)),
-            };
+            let (opts, sel_ix) = self.ext_model_options(rt, cur_model.as_deref());
             self.bot_ext_model_select.update(cx, |state, cx| {
                 state.set_items(SearchableVec::new(opts), window, cx);
                 state.set_selected_index(sel_ix, window, cx);
@@ -4004,27 +3995,76 @@ impl TiApp {
         }
     }
 
-    fn sync_space_default_target_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.active_space().and_then(|s| s.default_target.clone());
-        let options = self.target_options(current.as_ref());
-        let selected_ix = current.as_ref().and_then(|t| {
-            let value = target_option_value(t);
-            options
+    /// External-model choices for `runtime_id` ("Default" first) and the index of `current`.
+    fn ext_model_options(
+        &self,
+        runtime_id: &str,
+        current: Option<&str>,
+    ) -> (Vec<ModelOption>, Option<IndexPath>) {
+        let mut opts = vec![ModelOption::external(runtime_id, "", "Default")];
+        for m in self.available_external_models(runtime_id, current) {
+            opts.push(ModelOption::external(runtime_id, m.clone(), m));
+        }
+        let selected = match current {
+            Some(m) => opts
                 .iter()
-                .position(|o| o.value == value)
+                .position(|o| o.value.1 == m)
                 .map(IndexPath::new)
+                .or(Some(IndexPath::new(0))),
+            None => Some(IndexPath::new(0)),
+        };
+        (opts, selected)
+    }
+
+    /// Points a target picker's selects at `target`: the native one at its model, the external
+    /// one rebuilt for its runtime.
+    fn sync_target_picker_selects(
+        &self,
+        native: &Entity<SelectState<SearchableVec<ModelOption>>>,
+        external: &Entity<SelectState<SearchableVec<ModelOption>>>,
+        target: Option<&AgentTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let candidates = self.candidate_model_options();
+        let native_ix = native_option_index(&candidates, target);
+        native.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(candidates), window, cx);
+            state.set_selected_index(native_ix, window, cx);
         });
-        self.space_default_model_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(options), window, cx);
-            state.set_selected_index(selected_ix, window, cx);
-        });
+        if let Some(AgentTarget::ClaudeCode { model } | AgentTarget::Pi { model }) = target {
+            let rt = target.map(AgentTarget::runtime_id).unwrap_or_default();
+            let (opts, ix) = self.ext_model_options(rt, model.as_deref());
+            external.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(opts), window, cx);
+                state.set_selected_index(ix, window, cx);
+            });
+        }
+    }
+
+    fn sync_default_target_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let space_target = self.active_space().and_then(|s| s.default_target.clone());
+        self.sync_target_picker_selects(
+            &self.space_default_model_select,
+            &self.space_default_ext_model_select,
+            space_target.as_ref(),
+            window,
+            cx,
+        );
+        self.sync_target_picker_selects(
+            &self.global_default_model_select,
+            &self.global_default_ext_model_select,
+            self.default_target.as_ref(),
+            window,
+            cx,
+        );
     }
 
     fn sync_space_defaults_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(space) = self.active_space().cloned() else {
             return;
         };
-        self.sync_space_default_target_select(window, cx);
+        self.sync_default_target_selects(window, cx);
 
         let thinking_ix = space.default_thinking_level.and_then(|lvl| {
             ThinkingLevel::all()
@@ -4044,27 +4084,20 @@ impl TiApp {
         self.computer_control_permission_prompt_open = false;
     }
 
-    fn save_active_space_defaults(&mut self, cx: &mut Context<Self>) {
-        let default_target = self
-            .space_default_model_select
-            .read(cx)
-            .selected_value()
-            .map(target_from_option_value);
-        let default_thinking_level = self
-            .space_default_thinking_select
-            .read(cx)
-            .selected_value()
-            .copied();
-
+    /// Saves the active space's default target (`None` clears it) and default thinking level.
+    fn save_active_space_defaults(
+        &mut self,
+        default_target: Option<AgentTarget>,
+        default_thinking_level: Option<ThinkingLevel>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(ref client) = self.server_client {
-            let clear_target = default_target.is_none();
-            let clear_thinking = default_thinking_level.is_none();
             let req = UpdateSpaceRequest::new(
                 None,
                 default_target.as_ref().map(to_api_agent_target),
                 default_thinking_level.map(to_api_thinking_level),
-                Some(clear_target),
-                Some(clear_thinking),
+                Some(default_target.is_none()),
+                Some(default_thinking_level.is_none()),
             );
             if let Ok(updated) = self
                 .runtime
@@ -4077,6 +4110,55 @@ impl TiApp {
             }
         }
         self.settings_feedback = Some("Updated space defaults".to_string());
+        cx.notify();
+    }
+
+    fn set_space_default_target(
+        &mut self,
+        target: Option<AgentTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let thinking = self.active_space().and_then(|s| s.default_thinking_level);
+        self.save_active_space_defaults(target, thinking, cx);
+        self.sync_default_target_selects(window, cx);
+    }
+
+    /// Saves the global default target; `None` removes it.
+    fn set_global_default_target(
+        &mut self,
+        target: Option<AgentTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.server_client.clone() else {
+            self.settings_feedback = Some("Not connected to a ti-server.".to_string());
+            cx.notify();
+            return;
+        };
+        let req = UpdateSettingsRequest::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            target.as_ref().map(to_api_agent_target),
+            Some(target.is_none()),
+            None,
+            None,
+            None,
+            None,
+        );
+        match self.runtime.block_on(client.update_settings(&req)) {
+            Ok(_) => {
+                self.default_target = target;
+                self.settings_feedback = Some("Updated the default model".to_string());
+            }
+            Err(err) => {
+                self.settings_feedback = Some(format!("Failed to update the default model: {err}"));
+            }
+        }
+        self.sync_default_target_selects(window, cx);
         cx.notify();
     }
 
@@ -4613,6 +4695,7 @@ impl TiApp {
             return;
         };
         let req = UpdateSettingsRequest::new(
+            None,
             None,
             None,
             None,
@@ -7666,7 +7749,9 @@ impl TiApp {
                 Some(to_api_permission_mode(self.permission_mode)),
                 None,
                 Some(to_api_title_model_config(&self.title_model)),
-                self.default_target.as_ref().map(to_api_agent_target),
+                // The default target is saved by its own picker, never from this snapshot.
+                None,
+                None,
                 Some(to_api_external_agents_config(&self.external_agents)),
                 Some(self.active_space_id.clone()),
                 Some(self.archive_retention_days),
@@ -12469,11 +12554,18 @@ impl TiApp {
                                     .child("Default Model"),
                             )
                             .child(
-                                div().w(px(300.0)).flex_shrink_0().child(
-                                    Select::new(&self.space_default_model_select)
-                                        .small()
-                                        .menu_width(px(300.0)),
-                                ),
+                                div().flex_shrink_0().child(self.render_target_picker(
+                                    "space-default-runtime-cycle-btn",
+                                    &self.active_space_id,
+                                    self.active_space().and_then(|s| s.default_target.as_ref()),
+                                    Some("Global default"),
+                                    &self.space_default_model_select,
+                                    &self.space_default_ext_model_select,
+                                    |this, target, window, cx| {
+                                        this.set_space_default_target(target, window, cx);
+                                    },
+                                    cx,
+                                )),
                             ),
                     )
                     .child(
@@ -13255,6 +13347,34 @@ impl TiApp {
             .flex()
             .flex_col()
             .gap_4()
+            .child(settings_section_card(
+                "Default Model",
+                None,
+                None,
+                settings_row(
+                    "Runtime & Model",
+                    Some(
+                        "For new sessions and bots in spaces without their own default. \
+                         With none, a new session must name its model."
+                            .into(),
+                    ),
+                    self.render_target_picker(
+                        "global-default-runtime-cycle-btn",
+                        &self.active_space_id,
+                        self.default_target.as_ref(),
+                        Some("None"),
+                        &self.global_default_model_select,
+                        &self.global_default_ext_model_select,
+                        |this, target, window, cx| {
+                            this.set_global_default_target(target, window, cx);
+                        },
+                        cx,
+                    )
+                    .into_any_element(),
+                    &theme,
+                ),
+                &theme,
+            ))
             .child(settings_section_card(
                 "Appearance",
                 None,
@@ -15742,29 +15862,17 @@ impl TiApp {
             // Agent Target (enum-driven 1-to-1 mirror of AgentTarget)
             .child({
                 let follows_default = bot.target.is_none();
-                let is_native = matches!(bot.target, Some(AgentTarget::Native { .. }));
-                let is_cc = matches!(bot.target, Some(AgentTarget::ClaudeCode { .. }));
-                let is_pi = matches!(bot.target, Some(AgentTarget::Pi { .. }));
-                let cc_enabled = self.external_agents.claude_code.enabled;
-                let pi_enabled = self.external_agents.pi.enabled;
-                let show_cc = cc_enabled || is_cc;
-                let show_pi = pi_enabled || is_pi;
                 // The root Ti bot has no space, so it follows the global default only.
-                let default_pill_label = if bot.space_id == ti_extensions::ROOT_SPACE_ID {
+                let default_label = if bot.space_id == ti_extensions::ROOT_SPACE_ID {
                     "Global default"
                 } else {
                     "Space default"
                 };
-                let effective_target = self.bot_effective_target(&bot);
+                let effective_target = self.bot_effective_target(bot);
                 let follows_label = match &effective_target {
-                    Some(t) if follows_default => format!("Uses {}", t.display_label()),
-                    _ => "No default model: set one in Settings or for this space.".to_string(),
+                    Some(t) => format!("Uses {}", t.display_label()),
+                    None => "No default model: set one in Settings or for this space.".to_string(),
                 };
-
-                let cc_default = self.external_agents.claude_code.default_model.clone();
-                let pi_default = self.external_agents.pi.default_model.clone();
-                let (default_native_p, default_native_m) =
-                    self.resolve_space_default_model(&bot.space_id);
                 let bot_supports_thinking = match &effective_target {
                     Some(t) => {
                         capabilities_for_target(t).supports_thinking_level
@@ -15779,41 +15887,26 @@ impl TiApp {
                     None => false,
                 };
                 let bot_thinking = bot.thinking_level;
-
-                let runtime_pill = |id: &'static str,
-                                    label: &'static str,
-                                    selected: bool,
-                                    next_target: Option<AgentTarget>| {
-                    div()
-                        .id(SharedString::from(id))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(if selected {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .bg(if selected {
-                            theme.background
-                        } else {
-                            theme.secondary
-                        })
-                        .text_color(if selected {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .border_1()
-                        .border_color(if selected { theme.primary } else { theme.border })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_active_bot_target(next_target.clone(), cx);
-                            this.sync_external_model_selects(window, cx);
-                        }))
-                        .child(label)
-                };
+                let target_picker = self.render_target_picker(
+                    "bot-runtime-cycle-btn",
+                    &bot.space_id,
+                    bot.target.as_ref(),
+                    Some(default_label),
+                    &self.bot_model_select,
+                    &self.bot_ext_model_select,
+                    |this, target, window, cx| {
+                        this.set_active_bot_target(target, cx);
+                        let current = this.settings_target_bot().and_then(|b| b.target);
+                        this.sync_target_picker_selects(
+                            &this.bot_model_select,
+                            &this.bot_ext_model_select,
+                            current.as_ref(),
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                );
 
                 div()
                     .min_w_0()
@@ -15849,105 +15942,16 @@ impl TiApp {
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.muted_foreground)
-                                            .child("Runtime"),
+                                            .child("Runtime & Model"),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap_1p5()
-                                            .child(runtime_pill(
-                                                "bot-target-default",
-                                                default_pill_label,
-                                                follows_default,
-                                                None,
-                                            ))
-                                            .child(runtime_pill(
-                                                "bot-target-native",
-                                                "Native",
-                                                is_native,
-                                                Some(AgentTarget::native(
-                                                    default_native_p,
-                                                    default_native_m,
-                                                )),
-                                            ))
-                                            .when(show_cc, |el| {
-                                                el.child(runtime_pill(
-                                                    "bot-target-claude-code",
-                                                    if cc_enabled {
-                                                        "Claude Code"
-                                                    } else {
-                                                        "Claude Code (Disabled)"
-                                                    },
-                                                    is_cc,
-                                                    Some(AgentTarget::claude_code(cc_default)),
-                                                ))
-                                            })
-                                            .when(show_pi, |el| {
-                                                el.child(runtime_pill(
-                                                    "bot-target-pi",
-                                                    if pi_enabled {
-                                                        "Pi"
-                                                    } else {
-                                                        "Pi (Disabled)"
-                                                    },
-                                                    is_pi,
-                                                    Some(AgentTarget::pi(pi_default)),
-                                                ))
-                                            }),
-                                    ),
+                                    .child(target_picker),
                             )
                             .when(follows_default, |el| {
                                 el.child(
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(follows_label.clone()),
-                                )
-                            })
-                            .when(is_native, |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.muted_foreground)
-                                                .child("Native Provider & Model"),
-                                        )
-                                        .child(
-                                            Select::new(&self.bot_model_select)
-                                                .small()
-                                                .menu_width(px(320.0)),
-                                        ),
-                                )
-                            })
-                            .when(is_cc || is_pi, |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.muted_foreground)
-                                                .child(if is_cc {
-                                                    "Claude Code Model"
-                                                } else {
-                                                    "Pi Model"
-                                                }),
-                                        )
-                                        .child(
-                                            Select::new(&self.bot_ext_model_select)
-                                                .small()
-                                                .menu_width(px(320.0)),
-                                        ),
+                                        .child(follows_label),
                                 )
                             })
                             .when(bot_supports_thinking, |el| {
@@ -19495,6 +19499,99 @@ impl TiApp {
             })
     }
 
+    /// The composer's target picker: a runtime cycle button (enabled runtimes only), then the
+    /// current runtime's model select. `default_label` adds a first runtime choice meaning "no
+    /// target, follow the default", which shows no model select.
+    #[allow(clippy::too_many_arguments)]
+    fn render_target_picker(
+        &self,
+        id: &'static str,
+        space_id: &str,
+        current: Option<&AgentTarget>,
+        default_label: Option<&'static str>,
+        native: &Entity<SelectState<SearchableVec<ModelOption>>>,
+        external: &Entity<SelectState<SearchableVec<ModelOption>>>,
+        on_pick: fn(&mut Self, Option<AgentTarget>, &mut Window, &mut Context<Self>),
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let cc_enabled = self.external_agents.claude_code.enabled;
+        let pi_enabled = self.external_agents.pi.enabled;
+        let show_cycle = default_label.is_some()
+            || cc_enabled
+            || pi_enabled
+            || current.is_some_and(|t| !t.is_native());
+
+        let (def_p, def_m) = self.resolve_space_default_model(space_id);
+        let mut cycle: Vec<Option<AgentTarget>> = Vec::new();
+        if default_label.is_some() {
+            cycle.push(None);
+        }
+        cycle.push(Some(AgentTarget::native(def_p, def_m)));
+        if cc_enabled {
+            cycle.push(Some(AgentTarget::claude_code(
+                self.external_agents.claude_code.default_model.clone(),
+            )));
+        }
+        if pi_enabled {
+            cycle.push(Some(AgentTarget::pi(self.external_agents.pi.default_model.clone())));
+        }
+        let current_runtime = current.map(AgentTarget::runtime_id);
+        let next_target = match cycle
+            .iter()
+            .position(|t| t.as_ref().map(AgentTarget::runtime_id) == current_runtime)
+        {
+            Some(idx) => cycle[(idx + 1) % cycle.len()].clone(),
+            None => cycle[0].clone(),
+        };
+
+        let label = match current {
+            None => default_label.unwrap_or("Default").to_string(),
+            Some(t) => {
+                let disabled = match t {
+                    AgentTarget::ClaudeCode { .. } => !cc_enabled,
+                    AgentTarget::Pi { .. } => !pi_enabled,
+                    AgentTarget::Native { .. } => false,
+                };
+                if disabled {
+                    format!("{} (Disabled)", t.runtime_label())
+                } else {
+                    t.runtime_label().to_string()
+                }
+            }
+        };
+        let model_select = match current {
+            Some(t) if t.is_native() => Some(native),
+            Some(_) => Some(external),
+            None => None,
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(show_cycle, |el| {
+                el.child(
+                    Button::new(id)
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_pick(this, next_target.clone(), window, cx);
+                        })),
+                )
+            })
+            .when_some(model_select, |el, select| {
+                el.child(
+                    div().w(px(210.0)).child(
+                        Select::new(select)
+                            .appearance(false)
+                            .xsmall()
+                            .menu_width(px(280.0)),
+                    ),
+                )
+            })
+    }
+
     fn render_chat_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_running = self.active_run().map(|r| r.is_running).unwrap_or(false);
         let timeline_is_empty = self.cached_timeline.is_empty();
@@ -20498,103 +20595,22 @@ impl TiApp {
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .when(
-                                                self.external_agents.claude_code.enabled
-                                                    || self.external_agents.pi.enabled
-                                                    || !active_target.is_native(),
-                                                |el| {
-                                                    let (def_p, def_m) = self
-                                                        .resolve_space_default_model(
-                                                            &self.active_space_id,
+                                            .child(self.render_target_picker(
+                                                "composer-runtime-cycle-btn",
+                                                &self.active_space_id,
+                                                Some(&active_target),
+                                                None,
+                                                &self.model_select,
+                                                &self.ext_model_select,
+                                                |this, target, window, cx| {
+                                                    if let Some(target) = target {
+                                                        this.switch_active_session_target(
+                                                            target, window, cx,
                                                         );
-                                                    let cc_enabled =
-                                                        self.external_agents.claude_code.enabled;
-                                                    let pi_enabled =
-                                                        self.external_agents.pi.enabled;
-                                                    let cc_def = self
-                                                        .external_agents
-                                                        .claude_code
-                                                        .default_model
-                                                        .clone();
-                                                    let pi_def = self
-                                                        .external_agents
-                                                        .pi
-                                                        .default_model
-                                                        .clone();
-
-                                                    let mut cycle: Vec<AgentTarget> =
-                                                        vec![AgentTarget::native(def_p, def_m)];
-                                                    if cc_enabled {
-                                                        cycle.push(AgentTarget::claude_code(cc_def));
                                                     }
-                                                    if pi_enabled {
-                                                        cycle.push(AgentTarget::pi(pi_def));
-                                                    }
-                                                    let next_target = match cycle
-                                                        .iter()
-                                                        .position(|t| {
-                                                            t.runtime_id()
-                                                                == active_target.runtime_id()
-                                                        }) {
-                                                        Some(idx) => {
-                                                            cycle[(idx + 1) % cycle.len()].clone()
-                                                        }
-                                                        None => cycle[0].clone(),
-                                                    };
-
-                                                    let is_active_disabled = match &active_target {
-                                                        AgentTarget::ClaudeCode { .. } => {
-                                                            !cc_enabled
-                                                        }
-                                                        AgentTarget::Pi { .. } => !pi_enabled,
-                                                        AgentTarget::Native { .. } => false,
-                                                    };
-                                                    let rt_label = if is_active_disabled {
-                                                        format!(
-                                                            "{} (Disabled)",
-                                                            active_target.runtime_label()
-                                                        )
-                                                    } else {
-                                                        active_target.runtime_label().to_string()
-                                                    };
-
-                                                    el.child(
-                                                        Button::new("composer-runtime-cycle-btn")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label(rt_label)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.switch_active_session_target(
-                                                                        next_target.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
                                                 },
-                                            )
-                                            .when(active_target.is_native(), |el| {
-                                                el.child(
-                                                    div().w(px(210.0)).child(
-                                                        Select::new(&self.model_select)
-                                                            .appearance(false)
-                                                            .xsmall()
-                                                            .menu_width(px(280.0)),
-                                                    ),
-                                                )
-                                            })
-                                            .when(!active_target.is_native(), |el| {
-                                                el.child(
-                                                    div().w(px(210.0)).child(
-                                                        Select::new(&self.ext_model_select)
-                                                            .appearance(false)
-                                                            .xsmall()
-                                                            .menu_width(px(280.0)),
-                                                    ),
-                                                )
-                                            })
+                                                cx,
+                                            ))
                                             .when(active_supports_thinking, |el| {
                                                 el.child(
                                                     div()
@@ -21235,6 +21251,11 @@ impl TiApp {
                     local.theme = s.theme.clone();
                     let _ = local.save(&self.data_dir);
                 }
+            }
+            let default_target = s.default_target.as_ref().map(from_api_agent_target);
+            if default_target != self.default_target {
+                self.default_target = default_target;
+                self.sync_default_target_selects(window, cx);
             }
             let thinking = from_api_thinking_level(s.thinking_level.clone());
             if thinking != self.thinking_level {

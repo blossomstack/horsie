@@ -48,7 +48,9 @@ pub async fn update_settings(
             if let Some(title_model) = req.title_model {
                 guard.title_model = from_api_title_model_config(&title_model);
             }
-            if let Some(default_target) = req.default_target {
+            if req.clear_default_target.unwrap_or(false) {
+                guard.default_target = None;
+            } else if let Some(default_target) = req.default_target {
                 guard.default_target = Some(from_api_agent_target(&default_target));
             }
             if let Some(external_agents) = req.external_agents {
