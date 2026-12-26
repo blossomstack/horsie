@@ -275,11 +275,7 @@ pub async fn get_space_workspace(
         .collect();
 
     let (default_provider, default_model) = state.resolve_default_provider_and_model();
-    let default_thinking = state
-        .settings
-        .read()
-        .expect("settings lock poisoned")
-        .thinking_level;
+    let default_thinking = state.settings.read(|s| s.thinking_level);
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let _ = state.store.ensure_space_bot(
         &active_space_id,
@@ -298,10 +294,7 @@ pub async fn get_space_workspace(
         .filter(|i| i.status != IssueStatus::Done)
         .count() as u64;
 
-    let api_settings = {
-        let guard = state.settings.read().expect("settings lock poisoned");
-        to_api_settings(&guard)
-    };
+    let api_settings = state.settings.read(to_api_settings);
 
     let api_providers = state
         .providers

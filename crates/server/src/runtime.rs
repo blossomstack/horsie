@@ -4,7 +4,7 @@ use crate::convert::{
 };
 use crate::bot_inbox_tool::BotInboxExtension;
 use crate::pricing::estimate_turn_cost_usd;
-use crate::settings::{ServerSettings, register_providers_from_settings};
+use crate::settings::SettingsService;
 use crate::space_bot_tools::SpaceBotExtension;
 use crate::ti_tools::{TiAdminContext, TiAdminExtension, TiStateChange};
 use chrono::{DateTime, Local, Utc};
@@ -28,7 +28,7 @@ use ti_extensions::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -111,7 +111,7 @@ pub struct ServerState {
     pub extensions: Arc<ExtensionHost>,
     pub agent: Arc<Agent>,
     pub runtimes: Arc<RuntimeRegistry>,
-    pub settings: Arc<RwLock<ServerSettings>>,
+    pub settings: Arc<SettingsService>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub session_thinking_levels: Arc<Mutex<HashMap<String, ThinkingLevel>>>,
@@ -122,7 +122,10 @@ pub struct ServerState {
 impl ServerState {
     pub fn initialize(data_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
-        let settings = ServerSettings::load(&data_dir);
+        let providers = ProviderRegistry::new();
+        let (state_changes_tx, state_changes_rx) = broadcast::channel::<TiStateChange>(64);
+        let settings =
+            SettingsService::load(data_dir.clone(), providers.clone(), state_changes_tx.clone());
 
         let store = SessionStore::open(&data_dir)?;
         let metrics: Arc<dyn MetricsStore> = SqliteMetricsStore::open_in_data_dir(&data_dir)?;
@@ -143,21 +146,11 @@ impl ServerState {
                 }
             });
         }
-        let _ = store.purge_expired_archived_sessions(settings.archive_retention_days);
+        let _ = store
+            .purge_expired_archived_sessions(settings.read(|s| s.archive_retention_days));
 
         let tools = ToolRegistry::new();
-        let providers = ProviderRegistry::new();
-        let builtin = register_providers_from_settings(&providers, &settings);
-
-        let (state_changes_tx, state_changes_rx) = broadcast::channel::<TiStateChange>(64);
-        let admin_ctx = TiAdminContext::new(
-            store.clone(),
-            data_dir.clone(),
-            builtin.vertex,
-            builtin.openai,
-            builtin.anthropic,
-            state_changes_tx,
-        );
+        let admin_ctx = TiAdminContext::new(store.clone(), settings.clone(), state_changes_tx);
 
         let extensions = ExtensionHost::new(tools, providers.clone());
         extensions.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))?;
@@ -289,12 +282,11 @@ impl ServerState {
         providers: Arc<ProviderRegistry>,
         extensions: Arc<ExtensionHost>,
         agent: Arc<Agent>,
-        settings: ServerSettings,
+        settings: Arc<SettingsService>,
         spawn_background_loops: bool,
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(4096);
         let shutdown = CancellationToken::new();
-        let settings = Arc::new(RwLock::new(settings));
         let runtimes = RuntimeRegistry::new();
         runtimes.register(NativeAgentRuntime::new(agent.clone()));
         {
@@ -304,14 +296,7 @@ impl ServerState {
                 extensions.clone(),
                 agent.question_broker.clone(),
                 agent.approval_broker.clone(),
-                Arc::new(move || {
-                    cc_settings
-                        .read()
-                        .expect("settings lock poisoned")
-                        .external_agents
-                        .claude_code
-                        .clone()
-                }),
+                Arc::new(move || cc_settings.read(|s| s.external_agents.claude_code.clone())),
             );
             let drain_store = store.clone();
             cc_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
@@ -328,14 +313,7 @@ impl ServerState {
                 extensions.clone(),
                 agent.question_broker.clone(),
                 agent.approval_broker.clone(),
-                Arc::new(move || {
-                    pi_settings
-                        .read()
-                        .expect("settings lock poisoned")
-                        .external_agents
-                        .pi
-                        .clone()
-                }),
+                Arc::new(move || pi_settings.read(|s| s.external_agents.pi.clone())),
             );
             let drain_store = store.clone();
             pi_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
@@ -787,15 +765,15 @@ impl ServerState {
                 .load_messages(&session_id)
                 .unwrap_or_default();
 
-            let (permission_mode, default_thinking, max_subagents, classifier) = {
-                let guard = self.settings.read().expect("settings lock poisoned");
-                (
-                    guard.permission_mode,
-                    guard.thinking_level,
-                    guard.max_subagents_per_session,
-                    guard.classifier.clone(),
-                )
-            };
+            let (permission_mode, default_thinking, max_subagents, classifier) =
+                self.settings.read(|s| {
+                    (
+                        s.permission_mode,
+                        s.thinking_level,
+                        s.max_subagents_per_session,
+                        s.classifier.clone(),
+                    )
+                });
 
             let thinking_level = self
                 .session_thinking_levels
@@ -1189,7 +1167,7 @@ impl ServerState {
             .expect("session_thinking_levels mutex poisoned")
             .get(session_id)
             .copied()
-            .unwrap_or_else(|| self.settings.read().expect("settings lock poisoned").thinking_level);
+            .unwrap_or_else(|| self.settings.read(|s| s.thinking_level));
         to_api_thinking_level(level)
     }
 }

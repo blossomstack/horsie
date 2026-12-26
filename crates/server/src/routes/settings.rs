@@ -23,53 +23,49 @@ use ti_extensions::{
 use std::sync::Arc;
 
 pub async fn get_settings(State(state): State<Arc<ServerState>>) -> ApiResult<Json<Settings>> {
-    let guard = state.settings.read().expect("settings lock poisoned");
-    Ok(Json(to_api_settings(&guard)))
+    Ok(Json(state.settings.read(to_api_settings)))
 }
 
 pub async fn update_settings(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<UpdateSettingsRequest>,
 ) -> ApiResult<Json<Settings>> {
-    let snapshot = {
-        let mut guard = state.settings.write().expect("settings lock poisoned");
-        if let Some(theme) = req.theme {
-            guard.theme = theme;
-        }
-        if let Some(thinking) = req.thinking_level {
-            guard.thinking_level = from_api_thinking_level(thinking);
-        }
-        if let Some(mode) = req.permission_mode {
-            guard.permission_mode = from_api_permission_mode(mode);
-        }
-        if let Some(classifier) = req.classifier {
-            guard.classifier = from_api_classifier_config(&classifier);
-        }
-        if let Some(title_model) = req.title_model {
-            guard.title_model = from_api_title_model_config(&title_model);
-        }
-        if let Some(default_target) = req.default_target {
-            guard.default_target = Some(from_api_agent_target(&default_target));
-        }
-        if let Some(external_agents) = req.external_agents {
-            guard.external_agents = from_api_external_agents_config(&external_agents);
-        }
-        if let Some(last_space_id) = req.last_space_id {
-            guard.last_space_id = Some(last_space_id);
-        }
-        if let Some(days) = req.archive_retention_days {
-            guard.archive_retention_days = days;
-        }
-        if let Some(max_sub) = req.max_subagents_per_session {
-            guard.max_subagents_per_session = max_sub as usize;
-        }
-        guard
-            .save(&state.data_dir)
-            .map_err(|e| ServerError::internal(format!("failed to save settings: {e}")))?;
-        to_api_settings(&guard)
-    };
-    state.emit_settings_updated();
-    Ok(Json(snapshot))
+    let updated = state
+        .settings
+        .update(|guard| {
+            if let Some(theme) = req.theme {
+                guard.theme = theme;
+            }
+            if let Some(thinking) = req.thinking_level {
+                guard.thinking_level = from_api_thinking_level(thinking);
+            }
+            if let Some(mode) = req.permission_mode {
+                guard.permission_mode = from_api_permission_mode(mode);
+            }
+            if let Some(classifier) = req.classifier {
+                guard.classifier = from_api_classifier_config(&classifier);
+            }
+            if let Some(title_model) = req.title_model {
+                guard.title_model = from_api_title_model_config(&title_model);
+            }
+            if let Some(default_target) = req.default_target {
+                guard.default_target = Some(from_api_agent_target(&default_target));
+            }
+            if let Some(external_agents) = req.external_agents {
+                guard.external_agents = from_api_external_agents_config(&external_agents);
+            }
+            if let Some(last_space_id) = req.last_space_id {
+                guard.last_space_id = Some(last_space_id);
+            }
+            if let Some(days) = req.archive_retention_days {
+                guard.archive_retention_days = days;
+            }
+            if let Some(max_sub) = req.max_subagents_per_session {
+                guard.max_subagents_per_session = max_sub as usize;
+            }
+        })
+        .map_err(|e| ServerError::internal(format!("failed to save settings: {e}")))?;
+    Ok(Json(to_api_settings(&updated)))
 }
 
 pub async fn list_providers(
@@ -132,12 +128,7 @@ pub async fn start_claude_code_sign_in(
 ) -> ApiResult<Json<StartClaudeCodeSignInResponse>> {
     let configured = state
         .settings
-        .read()
-        .expect("settings lock poisoned")
-        .external_agents
-        .claude_code
-        .binary_path
-        .clone();
+        .read(|s| s.external_agents.claude_code.binary_path.clone());
     let binary = resolve_cli_binary(&configured, "claude").ok_or_else(|| {
         ServerError::bad_request(
             "Claude Code CLI not found; install it or set its path in Settings → External Agents",

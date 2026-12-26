@@ -1,4 +1,4 @@
-use crate::settings::ServerSettings;
+use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
 use ti_core::{
     Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, ThinkingLevel, Tool,
@@ -7,12 +7,10 @@ use ti_core::{
 use ti_extensions::{
     BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, DEFAULT_SPACE_ID, ROOT_SPACE_ID, SessionStore,
 };
-use ti_providers::{
-    AnthropicProvider, OpenAiCompatibleProvider, VertexProvider, detect_adc_status,
-};
+use ti_providers::detect_adc_status;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 /// Live UI notification emitted whenever a Ti Agent or Space Bot management tool mutates state.
@@ -40,30 +38,21 @@ pub enum TiStateChange {
 pub struct TiAdminContext {
     pub store: Arc<SessionStore>,
     pub data_dir: PathBuf,
-    pub vertex_provider: Arc<VertexProvider>,
-    pub openai_provider: Arc<OpenAiCompatibleProvider>,
-    pub anthropic_provider: Arc<AnthropicProvider>,
+    pub settings: Arc<SettingsService>,
     pub changes_tx: broadcast::Sender<TiStateChange>,
-    settings_lock: Mutex<()>,
 }
 
 impl TiAdminContext {
     pub fn new(
         store: Arc<SessionStore>,
-        data_dir: PathBuf,
-        vertex_provider: Arc<VertexProvider>,
-        openai_provider: Arc<OpenAiCompatibleProvider>,
-        anthropic_provider: Arc<AnthropicProvider>,
+        settings: Arc<SettingsService>,
         changes_tx: broadcast::Sender<TiStateChange>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
-            data_dir,
-            vertex_provider,
-            openai_provider,
-            anthropic_provider,
+            data_dir: settings.data_dir().to_path_buf(),
+            settings,
             changes_tx,
-            settings_lock: Mutex::new(()),
         })
     }
 
@@ -72,42 +61,18 @@ impl TiAdminContext {
     }
 
     fn load_settings(&self) -> ServerSettings {
-        let _guard = self.settings_lock.lock().expect("settings lock poisoned");
-        let mut s = ServerSettings::load(&self.data_dir);
-        s.vertex = self.vertex_provider.current_config();
-        s.openai = self.openai_provider.current_config();
-        s.anthropic = self.anthropic_provider.current_config();
-        s
+        self.settings.get()
     }
 
     fn save_settings_with<F>(&self, f: F) -> std::io::Result<ServerSettings>
     where
         F: FnOnce(&mut ServerSettings),
     {
-        let _guard = self.settings_lock.lock().expect("settings lock poisoned");
-        let mut s = ServerSettings::load(&self.data_dir);
-        s.vertex = self.vertex_provider.current_config();
-        s.openai = self.openai_provider.current_config();
-        s.anthropic = self.anthropic_provider.current_config();
-        f(&mut s);
-        s.save(&self.data_dir)?;
-        Ok(s)
+        self.settings.update(f)
     }
 
     pub(crate) fn default_provider_model(&self) -> (String, String) {
-        let v = self.vertex_provider.current_config();
-        if let Some(m) = v.models.first() {
-            return ("vertex".to_string(), m.clone());
-        }
-        let oa = self.openai_provider.current_config();
-        if let Some(m) = oa.models.first() {
-            return ("openai".to_string(), m.clone());
-        }
-        let an = self.anthropic_provider.current_config();
-        if let Some(m) = an.models.first() {
-            return ("anthropic".to_string(), m.clone());
-        }
-        ("vertex".to_string(), "gemini-2.5-pro".to_string())
+        self.settings.default_provider_model()
     }
 
     fn resolve_target_space_id(&self, requested: Option<&str>) -> std::result::Result<String, String> {
@@ -383,7 +348,6 @@ impl Tool for TiSettingsTool {
                     .admin
                     .store
                     .purge_expired_archived_sessions(updated.archive_retention_days);
-                self.admin.emit(TiStateChange::SettingsUpdated);
                 if let Some(sp) = switch_space {
                     self.admin.emit(TiStateChange::SwitchSpace(sp));
                 }
@@ -823,39 +787,31 @@ impl Tool for TiProvidersTool {
             .unwrap_or("list");
 
         let provider_summary = |pid: &str| -> Value {
+            let cfg = self.admin.load_settings();
             match pid {
-                "vertex" => {
-                    let cfg = self.admin.vertex_provider.current_config();
-                    json!({
-                        "id": "vertex",
-                        "name": "Vertex AI (Gemini)",
-                        "project_id": cfg.project_id,
-                        "location": cfg.location,
-                        "include_thoughts": cfg.include_thoughts,
-                        "adc_status": detect_adc_status(),
-                        "models": cfg.models,
-                    })
-                }
-                "openai" => {
-                    let cfg = self.admin.openai_provider.current_config();
-                    json!({
-                        "id": "openai",
-                        "name": cfg.name,
-                        "base_url": cfg.base_url,
-                        "api_key": mask_secret(&cfg.api_key),
-                        "models": cfg.models,
-                    })
-                }
-                "anthropic" => {
-                    let cfg = self.admin.anthropic_provider.current_config();
-                    json!({
-                        "id": "anthropic",
-                        "name": "Anthropic (Claude)",
-                        "base_url": cfg.base_url,
-                        "api_key": mask_secret(&cfg.api_key),
-                        "models": cfg.models,
-                    })
-                }
+                "vertex" => json!({
+                    "id": "vertex",
+                    "name": "Vertex AI (Gemini)",
+                    "project_id": cfg.vertex.project_id,
+                    "location": cfg.vertex.location,
+                    "include_thoughts": cfg.vertex.include_thoughts,
+                    "adc_status": detect_adc_status(),
+                    "models": cfg.vertex.models,
+                }),
+                "openai" => json!({
+                    "id": "openai",
+                    "name": cfg.openai.name,
+                    "base_url": cfg.openai.base_url,
+                    "api_key": mask_secret(&cfg.openai.api_key),
+                    "models": cfg.openai.models,
+                }),
+                "anthropic" => json!({
+                    "id": "anthropic",
+                    "name": "Anthropic (Claude)",
+                    "base_url": cfg.anthropic.base_url,
+                    "api_key": mask_secret(&cfg.anthropic.api_key),
+                    "models": cfg.anthropic.models,
+                }),
                 _ => json!({ "id": pid, "error": "unknown provider" }),
             }
         };
@@ -900,80 +856,63 @@ impl Tool for TiProvidersTool {
                     .get("provider_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                match pid {
-                    "vertex" => {
-                        let mut cfg = self.admin.vertex_provider.current_config();
-                        if let Some(p) = call.arguments.get("project_id").and_then(|v| v.as_str()) {
-                            cfg.project_id = p.trim().to_string();
-                        }
-                        if let Some(loc) = call.arguments.get("location").and_then(|v| v.as_str()) {
-                            cfg.location = loc.trim().to_string();
-                        }
-                        if let Some(inc) = call
-                            .arguments
-                            .get("include_thoughts")
-                            .and_then(|v| v.as_bool())
-                        {
-                            cfg.include_thoughts = inc;
-                        }
-                        self.admin.vertex_provider.update_config(cfg);
-                    }
-                    "openai" => {
-                        let mut cfg = self.admin.openai_provider.current_config();
-                        if let Some(n) = call.arguments.get("name").and_then(|v| v.as_str()) {
-                            if !n.trim().is_empty() {
-                                cfg.name = n.trim().to_string();
-                            }
-                        }
-                        if let Some(url) = call.arguments.get("base_url").and_then(|v| v.as_str()) {
-                            if !url.trim().is_empty() {
-                                cfg.base_url = url.trim().to_string();
-                            }
-                        }
-                        if let Some(val) = call.arguments.get("api_key") {
-                            cfg.api_key = match val {
-                                Value::Null => None,
-                                Value::String(s) if s.trim().is_empty() => None,
-                                Value::String(s) => Some(s.trim().to_string()),
-                                _ => cfg.api_key,
-                            };
-                        }
-                        self.admin.openai_provider.set_config(cfg);
-                    }
-                    "anthropic" => {
-                        let mut cfg = self.admin.anthropic_provider.current_config();
-                        if let Some(url) = call.arguments.get("base_url").and_then(|v| v.as_str()) {
-                            if !url.trim().is_empty() {
-                                cfg.base_url = url.trim().to_string();
-                            }
-                        }
-                        if let Some(val) = call.arguments.get("api_key") {
-                            cfg.api_key = match val {
-                                Value::Null => None,
-                                Value::String(s) if s.trim().is_empty() => None,
-                                Value::String(s) => Some(s.trim().to_string()),
-                                _ => cfg.api_key,
-                            };
-                        }
-                        self.admin.anthropic_provider.set_config(cfg);
-                    }
-                    _ => {
-                        return Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            "Invalid or missing provider_id. Must be 'vertex', 'openai', or 'anthropic'.",
-                        ));
-                    }
-                }
-
-                if let Err(e) = self.admin.save_settings_with(|_| {}) {
+                if !matches!(pid, "vertex" | "openai" | "anthropic") {
                     return Ok(ToolResult::error(
                         &call.id,
                         &call.name,
-                        format!("Updated provider in memory, but failed to save settings: {e}"),
+                        "Invalid or missing provider_id. Must be 'vertex', 'openai', or 'anthropic'.",
                     ));
                 }
-                self.admin.emit(TiStateChange::SettingsUpdated);
+                let args = &call.arguments;
+                let str_arg = |key: &str| {
+                    args.get(key)
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.trim().to_string())
+                };
+                // Absent leaves the key alone; null or empty clears it.
+                let api_key = args.get("api_key").map(|val| match val {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    _ => None,
+                });
+                let saved = self.admin.save_settings_with(|s| match pid {
+                    "vertex" => {
+                        if let Some(p) = str_arg("project_id") {
+                            s.vertex.project_id = p;
+                        }
+                        if let Some(loc) = str_arg("location") {
+                            s.vertex.location = loc;
+                        }
+                        if let Some(inc) = args.get("include_thoughts").and_then(|v| v.as_bool()) {
+                            s.vertex.include_thoughts = inc;
+                        }
+                    }
+                    "openai" => {
+                        if let Some(n) = str_arg("name").filter(|n| !n.is_empty()) {
+                            s.openai.name = n;
+                        }
+                        if let Some(url) = str_arg("base_url").filter(|u| !u.is_empty()) {
+                            s.openai.base_url = url;
+                        }
+                        if let Some(key) = api_key.clone() {
+                            s.openai.api_key = key;
+                        }
+                    }
+                    _ => {
+                        if let Some(url) = str_arg("base_url").filter(|u| !u.is_empty()) {
+                            s.anthropic.base_url = url;
+                        }
+                        if let Some(key) = api_key.clone() {
+                            s.anthropic.api_key = key;
+                        }
+                    }
+                });
+                if let Err(e) = saved {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Failed to save settings: {e}"),
+                    ));
+                }
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
@@ -1039,23 +978,24 @@ impl Tool for TiModelsTool {
         match action {
             "list" => {
                 let filter = call.arguments.get("provider_id").and_then(|v| v.as_str());
+                let cfg = self.admin.load_settings();
                 let mut map = serde_json::Map::new();
                 if filter.is_none() || filter == Some("vertex") {
                     map.insert(
                         "vertex".to_string(),
-                        json!(self.admin.vertex_provider.current_config().models),
+                        json!(cfg.vertex.models),
                     );
                 }
                 if filter.is_none() || filter == Some("openai") {
                     map.insert(
                         "openai".to_string(),
-                        json!(self.admin.openai_provider.current_config().models),
+                        json!(cfg.openai.models),
                     );
                 }
                 if filter.is_none() || filter == Some("anthropic") {
                     map.insert(
                         "anthropic".to_string(),
-                        json!(self.admin.anthropic_provider.current_config().models),
+                        json!(cfg.anthropic.models),
                     );
                 }
                 Ok(ToolResult::text(
@@ -1083,50 +1023,41 @@ impl Tool for TiModelsTool {
                         "Missing required 'model_id' parameter.",
                     ));
                 }
-                let updated_models = match (pid, action) {
-                    ("vertex", "add") => {
-                        self.admin.vertex_provider.add_model(model_id.to_string());
-                        self.admin.vertex_provider.current_config().models
-                    }
-                    ("vertex", "remove") => {
-                        self.admin.vertex_provider.remove_model(model_id);
-                        self.admin.vertex_provider.current_config().models
-                    }
-                    ("openai", "add") => {
-                        self.admin.openai_provider.add_model(model_id.to_string());
-                        self.admin.openai_provider.current_config().models
-                    }
-                    ("openai", "remove") => {
-                        self.admin.openai_provider.remove_model(model_id);
-                        self.admin.openai_provider.current_config().models
-                    }
-                    ("anthropic", "add") => {
-                        self.admin
-                            .anthropic_provider
-                            .add_model(model_id.to_string());
-                        self.admin.anthropic_provider.current_config().models
-                    }
-                    ("anthropic", "remove") => {
-                        self.admin.anthropic_provider.remove_model(model_id);
-                        self.admin.anthropic_provider.current_config().models
-                    }
-                    _ => {
-                        return Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            "Invalid provider_id. Must be 'vertex', 'openai', or 'anthropic'.",
-                        ));
-                    }
-                };
-
-                if let Err(e) = self.admin.save_settings_with(|_| {}) {
+                if !matches!(pid, "vertex" | "openai" | "anthropic") {
                     return Ok(ToolResult::error(
                         &call.id,
                         &call.name,
-                        format!("Failed to persist settings: {e}"),
+                        "Invalid provider_id. Must be 'vertex', 'openai', or 'anthropic'.",
                     ));
                 }
-                self.admin.emit(TiStateChange::SettingsUpdated);
+                let saved = self.admin.save_settings_with(|s| {
+                    let models = match pid {
+                        "vertex" => &mut s.vertex.models,
+                        "openai" => &mut s.openai.models,
+                        _ => &mut s.anthropic.models,
+                    };
+                    if action == "add" {
+                        if !models.iter().any(|m| m == model_id) {
+                            models.push(model_id.to_string());
+                        }
+                    } else {
+                        models.retain(|m| m != model_id);
+                    }
+                });
+                let updated_models = match saved {
+                    Ok(s) => match pid {
+                        "vertex" => s.vertex.models,
+                        "openai" => s.openai.models,
+                        _ => s.anthropic.models,
+                    },
+                    Err(e) => {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            format!("Failed to persist settings: {e}"),
+                        ));
+                    }
+                };
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
@@ -2267,7 +2198,6 @@ impl Extension for TiAdminExtension {
 mod tests {
     use super::*;
     use ti_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
-    use ti_providers::{AnthropicConfig, OpenAiConfig, VertexConfig};
     use tokio_util::sync::CancellationToken;
 
     fn make_test_ctx(tag: &str) -> (PathBuf, Arc<TiAdminContext>, Arc<ExtensionHost>) {
@@ -2278,20 +2208,11 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let store = SessionStore::open(&dir).expect("open store");
-        let vertex = Arc::new(VertexProvider::new(VertexConfig::default()));
-        let openai = Arc::new(OpenAiCompatibleProvider::new(OpenAiConfig::default()));
-        let anthropic = Arc::new(AnthropicProvider::new(AnthropicConfig::default()));
         let (tx, _) = broadcast::channel(32);
-        let admin = TiAdminContext::new(
-            store,
-            dir.clone(),
-            vertex.clone(),
-            openai.clone(),
-            anthropic.clone(),
-            tx,
-        );
-        let tools = ToolRegistry::new();
         let providers = ProviderRegistry::new();
+        let settings = SettingsService::load(dir.clone(), providers.clone(), tx.clone());
+        let admin = TiAdminContext::new(store, settings, tx);
+        let tools = ToolRegistry::new();
         let host = ExtensionHost::new(tools, providers);
         host.register_extension(Arc::new(TiAdminExtension::new(admin.clone())))
             .expect("register admin extension");
@@ -2432,10 +2353,8 @@ mod tests {
         assert!(!res.is_error);
         assert!(
             admin
-                .openai_provider
-                .current_config()
-                .models
-                .contains(&"gpt-4.1".to_string())
+                .settings
+                .read(|s| s.openai.models.contains(&"gpt-4.1".to_string()))
         );
 
         // New space automatically has its one-and-only Space Manager Bot;
