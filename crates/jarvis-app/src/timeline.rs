@@ -1033,6 +1033,7 @@ pub fn build_timeline(
     }
 
     let mut items: Vec<TimelineItem> = Vec::new();
+    let mut rendered_pending_question = false;
 
     for msg in messages {
         match msg.role {
@@ -1113,6 +1114,7 @@ pub fn build_timeline(
                                 options = pq.options.clone();
                                 allow_multiple = pq.allow_multiple;
                                 allow_freeform = pq.allow_freeform;
+                                rendered_pending_question = true;
                             }
 
                             let status = match tool_results.get(tc.id.as_str()) {
@@ -1243,6 +1245,26 @@ pub fn build_timeline(
             text: live_text.to_string(),
             created_at: None,
         });
+    }
+
+    // Standalone pending question for external runtimes (e.g. Claude Code / Pi over LocalMcpBridge)
+    // whose synthetic tool_call_id (like `mcp-<uuid>`) is not yet persisted in `messages`.
+    if !rendered_pending_question {
+        if let Some(pq) = pending_question {
+            let id_suffix = if pq.tool_call_id.is_empty() {
+                pq.id.as_str()
+            } else {
+                pq.tool_call_id.as_str()
+            };
+            items.push(TimelineItem::AskUser {
+                id: format!("ask-{id_suffix}"),
+                prompt: pq.prompt.clone(),
+                options: pq.options.clone(),
+                allow_multiple: pq.allow_multiple,
+                allow_freeform: pq.allow_freeform,
+                status: AskUserStatus::Pending,
+            });
+        }
     }
 
     for (idx, (text, is_error)) in notices.iter().enumerate() {
@@ -2347,5 +2369,113 @@ mod tests {
             build_single_line_preview("  ## Heading\n\n  Line two\t\twith   spaces  "),
             "## Heading Line two with spaces"
         );
+    }
+
+    #[test]
+    fn standalone_pending_question_renders_when_tool_call_not_in_messages() {
+        let history = vec![Message::user_text("Ask me something")];
+        let pq = QuestionRequest {
+            id: "q-1".to_string(),
+            session_id: "sess-1".to_string(),
+            tool_call_id: "mcp-123".to_string(),
+            prompt: "Which color do you prefer?".to_string(),
+            options: vec![
+                QuestionOption {
+                    id: "red".to_string(),
+                    label: "Red".to_string(),
+                    description: None,
+                },
+                QuestionOption {
+                    id: "blue".to_string(),
+                    label: "Blue".to_string(),
+                    description: Some("Sky blue".to_string()),
+                },
+            ],
+            allow_multiple: false,
+            allow_freeform: true,
+        };
+
+        let items = build_timeline(&history, "", "", None, Some(&pq), &[], &[]);
+        let ask_items: Vec<_> = items
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::AskUser { .. }))
+            .collect();
+        assert_eq!(ask_items.len(), 1);
+        match ask_items[0] {
+            TimelineItem::AskUser {
+                id,
+                prompt,
+                options,
+                allow_multiple,
+                allow_freeform,
+                status,
+            } => {
+                assert_eq!(id, "ask-mcp-123");
+                assert_eq!(prompt, "Which color do you prefer?");
+                assert_eq!(options.len(), 2);
+                assert!(!allow_multiple);
+                assert!(allow_freeform);
+                assert_eq!(*status, AskUserStatus::Pending);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn matched_pending_question_renders_inline_once_without_duplicate() {
+        let history = vec![Message::assistant(vec![ContentBlock::ToolCall(ToolCall {
+            id: "tc-ask-1".to_string(),
+            name: "ask_user".to_string(),
+            arguments: serde_json::json!({
+                "prompt": "Original prompt",
+                "options": [{"id": "a", "label": "A"}],
+            }),
+            provider_meta: Default::default(),
+        })])];
+        let pq = QuestionRequest {
+            id: "q-2".to_string(),
+            session_id: "sess-1".to_string(),
+            tool_call_id: "tc-ask-1".to_string(),
+            prompt: "Updated prompt from pending".to_string(),
+            options: vec![
+                QuestionOption {
+                    id: "a".to_string(),
+                    label: "Alpha".to_string(),
+                    description: None,
+                },
+                QuestionOption {
+                    id: "b".to_string(),
+                    label: "Beta".to_string(),
+                    description: None,
+                },
+            ],
+            allow_multiple: true,
+            allow_freeform: false,
+        };
+
+        let items = build_timeline(&history, "", "", None, Some(&pq), &[], &[]);
+        let ask_items: Vec<_> = items
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::AskUser { .. }))
+            .collect();
+        assert_eq!(ask_items.len(), 1, "must not duplicate matched pending question");
+        match ask_items[0] {
+            TimelineItem::AskUser {
+                id,
+                prompt,
+                options,
+                allow_multiple,
+                allow_freeform,
+                status,
+            } => {
+                assert_eq!(id, "ask-tc-ask-1");
+                assert_eq!(prompt, "Updated prompt from pending");
+                assert_eq!(options.len(), 2);
+                assert!(*allow_multiple);
+                assert!(!allow_freeform);
+                assert_eq!(*status, AskUserStatus::Pending);
+            }
+            _ => unreachable!(),
+        }
     }
 }

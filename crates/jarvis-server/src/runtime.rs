@@ -18,8 +18,8 @@ use jarvis_core::{
 };
 use jarvis_extensions::{
     ClaudeCodeRuntime, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
-    PluginHooksExtension, ProjectContextExtension, ScheduleExtension, ScheduledTask, SessionStore,
-    SessionStoreExtension, SqliteMetricsStore, resolve_session_subagent_profile,
+    PluginHooksExtension, ProjectContextExtension, ROOT_SPACE_ID, ScheduleExtension, ScheduledTask,
+    SessionStore, SessionStoreExtension, SqliteMetricsStore, resolve_session_subagent_profile,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,6 +30,57 @@ use tokio_util::sync::CancellationToken;
 
 const BOT_AUTOCOMPACT_KEEP_RECENT: usize = 8;
 const BOT_IDLE_AUTOCOMPACT_SECS: i64 = 10 * 60;
+
+/// Formats one or more inbox messages into the canonical wake-up prompt recognized by
+/// `jarvis-app/src/timeline.rs` (`parse_event_notification`), matching
+/// `jarvis-app/src/bot_inbox_tool.rs::format_coalesced_wakeup`.
+fn format_coalesced_wakeup(messages: &[&jarvis_core::InboxMessage], is_digest: bool) -> String {
+    let header = if is_digest {
+        format!(
+            "[Bot Inbox Digest: {} new notification{}]",
+            messages.len(),
+            if messages.len() == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "[Bot Inbox Urgent Wake-Up: {} notification{}]",
+            messages.len(),
+            if messages.len() == 1 { "" } else { "s" }
+        )
+    };
+
+    let mut lines = Vec::with_capacity(messages.len() + 3);
+    lines.push(header);
+    for (idx, msg) in messages.iter().enumerate() {
+        let ts = msg.created_at.format("%Y-%m-%d %H:%M:%S UTC");
+        let mut entry = format!(
+            "{}. [{}][{}] {} (id: {}, at: {})",
+            idx + 1,
+            msg.severity.as_str().to_uppercase(),
+            msg.event_type,
+            msg.title,
+            msg.id,
+            ts,
+        );
+        let trimmed_body = msg.body.trim();
+        if !trimmed_body.is_empty() {
+            for line in trimmed_body.lines() {
+                if line.trim().is_empty() {
+                    entry.push('\n');
+                } else {
+                    entry.push_str("\n   ");
+                    entry.push_str(line);
+                }
+            }
+        }
+        lines.push(entry);
+    }
+    lines.push(
+        "Use `bot_inbox` (`ack` with `message_id` or `all: true`) once handled, or `update_settings` to tune your notification preferences."
+            .to_string(),
+    );
+    lines.join("\n\n")
+}
 
 /// Shared headless Jarvis server runtime state.
 pub struct ServerState {
@@ -711,6 +762,11 @@ impl ServerState {
         let state = self.clone();
         let shutdown = self.shutdown.clone();
 
+        // Emit `app_started` inbox events once on server startup so unpaused Space Manager Bots
+        // wake up immediately and resume pending work.
+        self.emit_app_started_events();
+        self.process_bot_inbox_wakeups(Utc::now());
+
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             let mut tick_count: u64 = 0;
@@ -744,6 +800,75 @@ impl ServerState {
                 }
             }
         });
+    }
+
+    /// Enqueues an `app_started` inbox event for every non-root, unpaused Space Manager Bot
+    /// (respecting `muted_event_types` via `enqueue_bot_inbox_message`), emits `BotInboxUpdated`,
+    /// and returns the list of `(space_id, bot_id)` pairs that received the event.
+    pub fn emit_app_started_events(&self) -> Vec<(String, String)> {
+        let Ok(spaces) = self.store.list_spaces() else {
+            return Vec::new();
+        };
+
+        let started_at = Utc::now();
+        let started_at_rfc3339 = started_at.to_rfc3339();
+        let started_at_human = started_at.format("%Y-%m-%d %H:%M:%S UTC");
+        let version = env!("CARGO_PKG_VERSION");
+        let git_commit = option_env!("JARVIS_GIT_COMMIT")
+            .or(option_env!("GIT_COMMIT"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let version_display = match git_commit {
+            Some(commit) => format!("v{version} ({commit})"),
+            None => format!("v{version}"),
+        };
+        let pid = std::process::id();
+
+        let mut delivered = Vec::new();
+        for space in spaces {
+            if space.id == ROOT_SPACE_ID {
+                continue;
+            }
+            let Ok(Some(bot)) = self.store.get_space_bot(&space.id) else {
+                continue;
+            };
+            if bot.paused {
+                continue;
+            }
+
+            let title = format!("Jarvis started ({version_display})");
+            let body = format!(
+                "Jarvis {version_display} started at {started_at_human} (PID {pid}). Review any in-progress work, open issues, or pending sessions in space '{}' and resume as needed.",
+                space.name
+            );
+
+            let mut payload = serde_json::Map::new();
+            payload.insert("event".to_string(), serde_json::json!("app_started"));
+            payload.insert("started_at".to_string(), serde_json::json!(started_at_rfc3339));
+            payload.insert("pid".to_string(), serde_json::json!(pid));
+            payload.insert("version".to_string(), serde_json::json!(version));
+            if let Some(commit) = git_commit {
+                payload.insert("git_commit".to_string(), serde_json::json!(commit));
+            }
+            payload.insert("space_id".to_string(), serde_json::json!(space.id));
+            payload.insert("space_name".to_string(), serde_json::json!(space.name));
+            let metadata_json = serde_json::Value::Object(payload).to_string();
+
+            if let Ok(Some(_msg)) = self.store.enqueue_bot_inbox_message(
+                &bot.id,
+                "system",
+                "app_started",
+                InboxSeverity::Urgent,
+                &title,
+                &body,
+                &metadata_json,
+            ) {
+                self.emit_bot_inbox_updated(space.id.clone(), bot.id.clone());
+                delivered.push((space.id, bot.id));
+            }
+        }
+
+        delivered
     }
 
     fn handle_due_schedule(self: &Arc<Self>, task: ScheduledTask) {
@@ -852,22 +977,8 @@ impl ServerState {
                     .update_bot_inbox_settings(&bot.id, None, None, None, Some(now));
             }
 
-            let mut lines = Vec::with_capacity(unmuted.len() + 1);
-            lines.push(format!(
-                "[Bot Inbox {} ({} item(s))]",
-                if has_immediate { "Immediate" } else { "Digest" },
-                unmuted.len()
-            ));
-            for m in unmuted {
-                let sev = match m.severity {
-                    InboxSeverity::Low => "low",
-                    InboxSeverity::Info => "info",
-                    InboxSeverity::Warning => "warning",
-                    InboxSeverity::Urgent => "urgent",
-                };
-                lines.push(format!("- [{sev}] ({}) {}: {}", m.event_type, m.title, m.body));
-            }
-            let _ = self.send_or_queue_message(&bot.session_id, lines.join("\n"), None, true);
+            let prompt = format_coalesced_wakeup(&unmuted, !has_immediate);
+            let _ = self.send_or_queue_message(&bot.session_id, prompt, None, true);
             self.emit_bot_inbox_updated(bot.space_id.clone(), bot.id.clone());
         }
     }

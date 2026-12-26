@@ -974,3 +974,109 @@ async fn composite_workspace_view_board_and_rich_sse_deltas() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn app_started_enqueued_for_unpaused_space_bots_only() {
+    let dir = TempDir::new("app_started_startup");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.path(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    // Ensure two visible spaces: one active bot, one paused bot
+    let active_space = handle
+        .state
+        .store
+        .create_space("Active Space")
+        .expect("create active space");
+    let active_bot = handle
+        .state
+        .store
+        .create_bot(
+            &active_space.id,
+            "Active Manager",
+            "bot",
+            "system prompt",
+            "openai",
+            "gpt-4o",
+            jarvis_core::ThinkingLevel::Off,
+            dir.path(),
+        )
+        .expect("create active bot");
+
+    let paused_space = handle
+        .state
+        .store
+        .create_space("Paused Space")
+        .expect("create paused space");
+    let paused_bot = handle
+        .state
+        .store
+        .create_bot(
+            &paused_space.id,
+            "Paused Manager",
+            "bot",
+            "system prompt",
+            "openai",
+            "gpt-4o",
+            jarvis_core::ThinkingLevel::Off,
+            dir.path(),
+        )
+        .expect("create paused bot");
+    handle
+        .state
+        .store
+        .set_bot_paused(&paused_bot.id, true, chrono::Utc::now())
+        .expect("pause bot");
+
+    let delivered = handle.state.emit_app_started_events();
+
+    // Active bot must receive app_started
+    assert!(
+        delivered
+            .iter()
+            .any(|(sid, bid)| sid == &active_space.id && bid == &active_bot.id),
+        "expected app_started for active space bot, got {delivered:?}"
+    );
+    let active_inbox = handle
+        .state
+        .store
+        .list_unnotified_bot_inbox_messages(&active_bot.id)
+        .expect("list active inbox");
+    assert_eq!(active_inbox.len(), 1);
+    assert_eq!(active_inbox[0].event_type, "app_started");
+    assert_eq!(active_inbox[0].severity, jarvis_core::InboxSeverity::Urgent);
+    assert!(
+        active_inbox[0].title.starts_with("Jarvis started (v"),
+        "unexpected title: {}",
+        active_inbox[0].title
+    );
+    let meta: serde_json::Value =
+        serde_json::from_str(&active_inbox[0].metadata_json).expect("valid json metadata");
+    assert_eq!(meta["event"], "app_started");
+    assert_eq!(meta["space_id"], active_space.id);
+
+    // Paused bot must NOT receive app_started
+    assert!(
+        !delivered.iter().any(|(_, bid)| bid == &paused_bot.id),
+        "paused bot must not receive app_started"
+    );
+    let paused_inbox = handle
+        .state
+        .store
+        .list_unnotified_bot_inbox_messages(&paused_bot.id)
+        .expect("list paused inbox");
+    assert!(paused_inbox.is_empty());
+
+    // Hidden root space bot must NOT receive app_started
+    assert!(
+        !delivered
+            .iter()
+            .any(|(sid, _)| sid == jarvis_extensions::ROOT_SPACE_ID),
+        "root space bot must not receive app_started"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}
