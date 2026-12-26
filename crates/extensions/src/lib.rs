@@ -8,7 +8,7 @@ pub mod mcp_bridge;
 pub mod metrics_store;
 pub mod pi_agent;
 pub mod plugins;
-pub mod project_context;
+pub mod session_context;
 pub mod scheduler;
 pub mod session_store;
 pub mod skills;
@@ -56,8 +56,8 @@ pub use plugins::{
     parse_subagent_markdown, resolve_session_subagent_profile, save_plugin_state,
     set_plugin_enabled,
 };
-pub use project_context::{
-    ProjectContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,
+pub use session_context::{
+    SessionContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,
 };
 pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
 pub use session_store::{
@@ -68,6 +68,6 @@ pub use session_store::{
 };
 pub use skills::{
     DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,
-    discover_bot_session_skills, discover_coding_session_skills, discover_project_skills,
+    discover_bot_session_skills, discover_coding_session_skills, discover_workspace_skills,
     discover_skills_in_plugins_dir, parse_skill_frontmatter,
 };

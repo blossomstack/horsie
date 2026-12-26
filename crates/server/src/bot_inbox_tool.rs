@@ -1103,7 +1103,7 @@ mod tests {
         let dir = temp_dir("gate");
         let store = SessionStore::open(&dir).unwrap();
         let _ti_bot = store
-            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium, dir.clone())
+            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium)
             .unwrap();
         let space = store.create_space("Alpha").unwrap();
         let space_bot = store
@@ -1112,17 +1112,14 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         let regular_session = store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("Work".into()),
                 "openai",
                 "gpt-4o",
-                dir.clone(),
             )
             .unwrap();
 
@@ -1182,7 +1179,7 @@ mod tests {
         let dir = temp_dir("tool_actions");
         let store = SessionStore::open(&dir).unwrap();
         let _ti_bot = store
-            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium, dir.clone())
+            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium)
             .unwrap();
         let space = store.create_space("Beta").unwrap();
         let space_bot = store
@@ -1191,7 +1188,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -1357,7 +1353,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -1574,17 +1569,14 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         let regular = store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("Feature X".into()),
                 "openai",
                 "gpt-4o",
-                dir.clone(),
             )
             .unwrap();
         let bot_session = store.get_session(&space_bot.session_id).unwrap().unwrap();
@@ -1637,7 +1629,7 @@ mod tests {
         let dir = temp_dir("app_started_all_bots");
         let store = SessionStore::open(&dir).unwrap();
         let ti_bot = store
-            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium, dir.clone())
+            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium)
             .unwrap();
         let default_bot = store
             .ensure_space_bot(
@@ -1645,7 +1637,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         let space_a = store.create_space("Alpha").unwrap();
@@ -1655,7 +1646,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         let space_b = store.create_space("Beta").unwrap();
@@ -1665,7 +1655,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -1728,7 +1717,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -1789,7 +1777,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         store
@@ -1809,7 +1796,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         paused_bot.paused = true;
@@ -1883,11 +1869,9 @@ mod tests {
         let coding_session = store
             .create_session_in_space(
                 &paused_space.id,
-                None,
                 Some("Coding".to_string()),
                 "openai",
                 "gpt-4o",
-                dir.clone(),
             )
             .unwrap();
         assert!(
@@ -1948,7 +1932,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -2009,7 +1992,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -2083,7 +2065,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -2154,7 +2135,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -2240,7 +2220,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -2352,7 +2331,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -2480,7 +2458,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -2635,7 +2612,6 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -2712,17 +2688,14 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         let regular_session = store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("Regular Coding Session".into()),
                 "openai",
                 "gpt-4o",
-                dir.clone(),
             )
             .unwrap();
 

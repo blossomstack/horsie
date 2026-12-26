@@ -100,7 +100,6 @@ pub enum QuickSettingsTab {
     ExternalAgents,
     ClassifierAndUtility,
     Spaces,
-    Projects,
     Bots,
 }
 
@@ -1227,7 +1226,7 @@ impl Render for QuickSwitcherWindow {
                     ComposeMode::Space { space_name, .. } => (
                         QuickSwitchKind::Space,
                         format!("Create a new session or issue in “{space_name}”"),
-                        "Enter starts a session with this space's default model, project, and thinking settings.",
+                        "Enter starts a session with this space's default model and thinking settings.",
                         "Shift+Enter creates a new issue in this space. Press Esc to go back.",
                     ),
                     ComposeMode::Issue { space_name, .. } => (

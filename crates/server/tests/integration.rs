@@ -146,7 +146,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     let base = handle.base_url();
     let client = Client::new();
 
-    // --- Spaces & Permissions & Projects ---
+    // --- Spaces & Permissions ---
     let created_space: spaces::Space = client
         .post(format!("{base}/api/v1/spaces"))
         .bearer_auth(&token)
@@ -167,8 +167,6 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some("demo".to_string()),
             Some("demo-1".to_string()),
             Some(common::ThinkingLevel::High),
-            None,
-            None,
             None,
             None,
         ))
@@ -200,35 +198,16 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     assert!(perms.computer_control_enabled);
     assert_eq!(perms.computer_control_allowed_apps, vec!["Safari"]);
 
-    let project_path = dir.path().join("my-proj");
-    std::fs::create_dir_all(&project_path).unwrap();
-    let created_project: spaces::Project = client
-        .post(format!("{base}/api/v1/projects"))
-        .bearer_auth(&token)
-        .json(&spaces::CreateProjectRequest::new(
-            Some("My Proj".to_string()),
-            project_path.to_string_lossy().into_owned(),
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(created_project.name, "My Proj");
-
     // --- Sessions ---
     let created_session: sessions::Session = client
         .post(format!("{base}/api/v1/sessions"))
         .bearer_auth(&token)
         .json(&sessions::CreateSessionRequest::new(
             created_space.id.clone(),
-            Some(created_project.id.clone()),
             Some("Initial Session".to_string()),
             Some("demo".to_string()),
             Some("demo-1".to_string()),
             None,
-            Some(project_path.to_string_lossy().into_owned()),
         ))
         .send()
         .await
@@ -255,9 +234,6 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             None,
             None,
             Some(common::ThinkingLevel::Low),
-            None,
-            None,
-            None,
         ))
         .send()
         .await
@@ -354,7 +330,6 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some("demo-1".to_string()),
             None,
             Some(common::ThinkingLevel::Medium),
-            Some(project_path.to_string_lossy().into_owned()),
             Some("Manage this space".to_string()),
         ))
         .send()
@@ -539,12 +514,10 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
         .bearer_auth(&token)
         .json(&sessions::CreateSessionRequest::new(
             spaces.spaces[0].id.clone(),
-            None,
             Some("SSE Live Turn".to_string()),
             Some("demo".to_string()),
             Some("demo-1".to_string()),
             None,
-            Some(dir.path().to_string_lossy().into_owned()),
         ))
         .send()
         .await
@@ -775,7 +748,7 @@ async fn interactive_question_and_approval_broker_http_roundtrips() {
 }
 
 #[tokio::test]
-async fn composite_workspace_view_board_and_rich_sse_deltas() {
+async fn composite_space_view_board_and_rich_sse_deltas() {
     let dir = TempDir::new("composite");
     let token = "test-composite-token".to_string();
     let cfg = ServerConfig::local_ephemeral(dir.path().to_path_buf(), Some(token.clone()));
@@ -804,9 +777,7 @@ async fn composite_workspace_view_board_and_rich_sse_deltas() {
         .bearer_auth(&token)
         .json(&sessions::CreateSessionRequest::new(
             space.id.clone(),
-            None,
             Some("Composite Session".to_string()),
-            None,
             None,
             None,
             None,
@@ -826,7 +797,6 @@ async fn composite_workspace_view_board_and_rich_sse_deltas() {
             space.id.clone(),
             "Composite Bot".to_string(),
             Some("🤖".to_string()),
-            None,
             None,
             None,
             None,
@@ -889,9 +859,9 @@ async fn composite_workspace_view_board_and_rich_sse_deltas() {
         .await
         .unwrap();
 
-    // 1. Verify GET /api/v1/spaces/{id}/workspace composite single-round-trip
-    let workspace: spaces::WorkspaceResponse = client
-        .get(format!("{base}/api/v1/spaces/{}/workspace", space.id))
+    // 1. Verify GET /api/v1/spaces/{id}/view composite single-round-trip
+    let view: spaces::SpaceViewResponse = client
+        .get(format!("{base}/api/v1/spaces/{}/view", space.id))
         .bearer_auth(&token)
         .send()
         .await
@@ -899,14 +869,14 @@ async fn composite_workspace_view_board_and_rich_sse_deltas() {
         .json()
         .await
         .unwrap();
-    assert_eq!(workspace.active_space_id, space.id);
-    assert!(workspace.spaces.iter().any(|s| s.id == space.id));
-    assert!(workspace.sessions.iter().any(|s| s.id == session.id));
-    assert_eq!(workspace.bots.len(), 1);
-    assert_eq!(workspace.bots[0].bot.id, bot.id);
-    assert_eq!(workspace.bots[0].unread_inbox_count, 1);
-    assert_eq!(workspace.open_issue_count, 1);
-    assert!(workspace.root_bot.is_some());
+    assert_eq!(view.active_space_id, space.id);
+    assert!(view.spaces.iter().any(|s| s.id == space.id));
+    assert!(view.sessions.iter().any(|s| s.id == session.id));
+    assert_eq!(view.bots.len(), 1);
+    assert_eq!(view.bots[0].bot.id, bot.id);
+    assert_eq!(view.bots[0].unread_inbox_count, 1);
+    assert_eq!(view.open_issue_count, 1);
+    assert!(view.root_bot.is_some());
 
     // 2. Verify GET /api/v1/spaces/{id}/board composite single-round-trip
     let board: issues::SpaceBoardResponse = client
@@ -1043,7 +1013,6 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
             "openai",
             "gpt-4o",
             ti_core::ThinkingLevel::Off,
-            dir.path(),
         )
         .expect("create active bot");
 
@@ -1063,7 +1032,6 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
             "openai",
             "gpt-4o",
             ti_core::ThinkingLevel::Off,
-            dir.path(),
         )
         .expect("create paused bot");
     handle

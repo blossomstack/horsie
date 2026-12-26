@@ -11,8 +11,6 @@ struct Session {
     id: String,
     space_id: String,
     #[skip_if_none]
-    project_id: Option<String>,
-    #[skip_if_none]
     parent_session_id: Option<String>,
     #[skip_if_none]
     parent_tool_call_id: Option<String>,
@@ -24,7 +22,6 @@ struct Session {
     target: AgentTarget,
     #[skip_if_none]
     external_session_id: Option<String>,
-    working_dir: String,
     message_count: u64,
     #[skip_if_none]
     archived_at: Option<String>,
@@ -38,8 +35,6 @@ struct SessionListResponse {
 struct CreateSessionRequest {
     space_id: String,
     #[skip_if_none]
-    project_id: Option<String>,
-    #[skip_if_none]
     title: Option<String>,
     #[skip_if_none]
     provider_id: Option<String>,
@@ -47,8 +42,6 @@ struct CreateSessionRequest {
     model_id: Option<String>,
     #[skip_if_none]
     target: Option<AgentTarget>,
-    #[skip_if_none]
-    working_dir: Option<String>,
 }
 
 struct UpdateSessionRequest {
@@ -62,12 +55,6 @@ struct UpdateSessionRequest {
     target: Option<AgentTarget>,
     #[skip_if_none]
     thinking_level: Option<ThinkingLevel>,
-    #[skip_if_none]
-    project_id: Option<String>,
-    #[skip_if_none]
-    working_dir: Option<String>,
-    #[skip_if_none]
-    clear_project_id: Option<bool>,
 }
 
 struct ForkSessionRequest {

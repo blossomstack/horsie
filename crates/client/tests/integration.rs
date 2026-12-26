@@ -12,7 +12,7 @@ use ti_api::issues::{
 use ti_api::sessions::{CreateSessionRequest, UpdateSessionRequest};
 use ti_api::settings::UpdateSettingsRequest;
 use ti_api::spaces::{
-    CreateProjectRequest, CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
+    CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
 use ti_client::{ConnectionState, TiClient, StreamItem};
 use ti_core::{
@@ -67,7 +67,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     assert_eq!(health.status, "ok");
     assert!(health.capabilities.sse);
 
-    // Spaces & Projects
+    // Spaces
     let space = client
         .create_space(&CreateSpaceRequest::new("Client Space".into()))
         .await
@@ -82,8 +82,6 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             &space.id,
             &UpdateSpaceRequest::new(
                 Some("Renamed Space".into()),
-                None,
-                None,
                 None,
                 None,
                 None,
@@ -111,19 +109,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .expect("get permissions");
     assert_eq!(fetched_perms, perms);
 
-    let project = client
-        .create_project(&CreateProjectRequest::new(
-            Some("Demo Repo".into()),
-            dir.path().to_string_lossy().into_owned(),
-        ))
-        .await
-        .expect("create project");
-    assert!(client
-        .list_projects()
-        .await
-        .unwrap()
-        .iter()
-        .any(|p| p.id == project.id));
+    assert!(std::path::Path::new(&space.workspace_dir).is_dir());
 
     let _stats = client
         .get_global_stats(Some("7d"), None)
@@ -138,12 +124,10 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     let sess = client
         .create_session(&CreateSessionRequest::new(
             space.id.clone(),
-            Some(project.id.clone()),
             Some("Client Session".into()),
             None,
             None,
             None,
-            Some(dir.path().to_string_lossy().into_owned()),
         ))
         .await
         .expect("create session");
@@ -154,9 +138,6 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             &sess.id,
             &UpdateSessionRequest::new(
                 Some("Updated Title".into()),
-                None,
-                None,
-                None,
                 None,
                 None,
                 None,
@@ -284,7 +265,6 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             None,
             None,
             None,
-            None,
         ))
         .await
         .expect("create bot");
@@ -295,7 +275,6 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             &bot.id,
             &UpdateBotRequest::new(
                 Some("Ops Bot v2".into()),
-                None,
                 None,
                 None,
                 None,
@@ -404,7 +383,6 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     client.delete_issue(&issue1.id).await.expect("delete issue 1");
     // Deleting a space's manager bot directly is rejected by store policy; deleting the space cleans it up.
     assert!(client.delete_bot(&bot.id).await.is_err());
-    client.delete_project(&project.id).await.expect("delete project");
     client.delete_space(&space.id).await.expect("delete space");
 
     handle.shutdown().await.expect("shutdown");
@@ -640,9 +618,7 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
     let session = client
         .create_session(&CreateSessionRequest::new(
             space.id.clone(),
-            None,
             Some("Client View Session".into()),
-            None,
             None,
             None,
             None,
@@ -655,7 +631,6 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
             space.id.clone(),
             "Client Bot".into(),
             Some("🤖".into()),
-            None,
             None,
             None,
             None,
@@ -680,11 +655,11 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
         .await
         .expect("create issue");
 
-    // Composite 1: get_workspace
+    // Composite 1: get_space_view
     let ws = client
-        .get_workspace(&space.id, false)
+        .get_space_view(&space.id, false)
         .await
-        .expect("get_workspace");
+        .expect("get_space_view");
     assert_eq!(ws.active_space_id, space.id);
     assert!(ws.sessions.iter().any(|s| s.id == session.id));
     assert_eq!(ws.bots.len(), 1);

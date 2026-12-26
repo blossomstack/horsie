@@ -78,7 +78,7 @@ async fn next_matching(
 #[tokio::test]
 async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
     let data = TempDir::new("ti-srv-bot-tools");
-    let project = TempDir::new("ti-srv-bot-tools-proj");
+    let work = TempDir::new("ti-srv-bot-tools-work");
     let handle = start_server(ServerConfig::local_ephemeral(
         data.0.clone(),
         Some("test-token".to_string()),
@@ -95,7 +95,6 @@ async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
             "demo",
             "demo-1",
             ThinkingLevel::Medium,
-            project.0.clone(),
         )
         .expect("create bot");
 
@@ -133,7 +132,7 @@ async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
     let res = call_tool(
         &state,
         &bot.session_id,
-        project.0.clone(),
+        work.0.clone(),
         "space_issues",
         json!({ "action": "create", "title": "From the bot" }),
     )
@@ -145,7 +144,7 @@ async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
     let res = call_tool(
         &state,
         &bot.session_id,
-        project.0.clone(),
+        work.0.clone(),
         "space_sessions",
         json!({
             "action": "create",

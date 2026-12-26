@@ -14,14 +14,14 @@ use std::sync::Arc;
 const CANDIDATE_FILENAMES: &[&str] = &["AGENT.md", "AGENTS.md", "agent.md", "agents.md"];
 const MAX_INLINE_SPACE_INDEX_BYTES: usize = 16 * 1024;
 
-/// Discovers and reads project instruction files (`AGENT.md` / `AGENTS.md` / `agent.md`)
+/// Discovers and reads instruction files (`AGENT.md` / `AGENTS.md` / `agent.md`)
 /// in `working_dir` (and optional global `<data_dir>/AGENT.md`).
 pub fn load_agent_markdown(working_dir: &Path) -> Vec<(PathBuf, String)> {
     let global_dir = SessionStore::default_data_dir();
     load_agent_markdown_with_data_dir(working_dir, &global_dir)
 }
 
-/// Discovers and reads project instruction files (`AGENT.md` / `AGENTS.md` / `agent.md`)
+/// Discovers and reads instruction files (`AGENT.md` / `AGENTS.md` / `agent.md`)
 /// in `working_dir` and the specified `data_dir`.
 pub fn load_agent_markdown_with_data_dir(
     working_dir: &Path,
@@ -233,14 +233,14 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-struct ProjectContextHook {
+struct SessionContextHook {
     store: Arc<SessionStore>,
 }
 
 #[async_trait]
-impl Hook for ProjectContextHook {
+impl Hook for SessionContextHook {
     fn id(&self) -> &str {
-        "ti.project_context"
+        "ti.session_context"
     }
 
     async fn before_model_request(
@@ -284,7 +284,7 @@ impl Hook for ProjectContextHook {
                      - You manage this space's issues via `space_issues` and delegate implementation work to coding sessions via `space_sessions`.\n\
                      - Always refer to Kanban issues in this space using `#{}/N` (e.g. `#{}/50` or `[#{}/50]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
                      - You have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`) for session lifecycle notifications and messages.\n\
-                     - Project access is strictly **read-only**: inspect files or run read-only commands to plan and review, but delegate all code edits and task execution to sessions via `space_sessions`.\n\
+                     - Workspace access is strictly **read-only**: inspect files or run read-only commands to plan and review, but delegate all code edits and task execution to sessions via `space_sessions`.\n\
                      - You are strictly isolated to space \"{}\" and cannot access other spaces' sessions, issues, or memories.\n\
                      </bot_identity>",
                     bot.name,
@@ -408,6 +408,12 @@ impl Hook for ProjectContextHook {
                              </space_issues_convention>",
                             space.name, space.name, space.name, space.name, sample_issue_uri
                         ));
+                        prompt.push_str(&format!(
+                            "\n\n<space_workspace path=\"{}\">\n\
+                             Your working directory is this space's workspace folder, shared by every session in the space. Clone repositories or create files inside it.\n\
+                             </space_workspace>",
+                            space.workspace_dir.display()
+                        ));
                     }
                 }
             }
@@ -417,7 +423,7 @@ impl Hook for ProjectContextHook {
             .as_ref()
             .is_some_and(|m| m.parent_session_id.is_some());
         let working_dir = session_meta
-            .map(|m| m.working_dir)
+            .map(|m| self.store.workspace_dir(&m.space_id))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
         // Inject coding-session Agent Skills (space plugins + repo `.agents/skills/`)
@@ -462,28 +468,28 @@ impl Hook for ProjectContextHook {
     }
 }
 
-/// Extension that automatically loads `AGENT.md` / `AGENTS.md` / `agent.md` into the session's system prompt.
-pub struct ProjectContextExtension {
+/// Builds each session's system prompt context: bot/space memory, skills, subagents, and `AGENT.md`.
+pub struct SessionContextExtension {
     store: Arc<SessionStore>,
 }
 
-impl ProjectContextExtension {
+impl SessionContextExtension {
     pub fn new(store: Arc<SessionStore>) -> Self {
         Self { store }
     }
 }
 
-impl Extension for ProjectContextExtension {
+impl Extension for SessionContextExtension {
     fn id(&self) -> &str {
-        "ti.extension.project_context"
+        "ti.extension.session_context"
     }
 
     fn name(&self) -> &str {
-        "Project Context (AGENT.md / AGENTS.md loader)"
+        "Session Context (memory, skills, AGENT.md)"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
-        ctx.register_hook(Arc::new(ProjectContextHook {
+        ctx.register_hook(Arc::new(SessionContextHook {
             store: self.store.clone(),
         }));
         Ok(())

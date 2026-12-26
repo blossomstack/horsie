@@ -9,7 +9,7 @@ use ti_core::{
     BotWorkingHours, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig, FileAttachment,
     ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueSessionLink,
     IssueStatus, Message, MetricsSummary, ModelUsageBreakdown, PermissionMode, PolicyDecisionSource,
-    PolicyVerdict, ProjectMeta, QuestionAnswer, QuestionOption, QuestionRequest, Role, SessionMeta,
+    PolicyVerdict, QuestionAnswer, QuestionOption, QuestionRequest, Role, SessionMeta,
     SourceUsageBreakdown, SpaceMeta, SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig,
     ToolCall, ToolResult, Usage,
 };
@@ -388,9 +388,9 @@ pub fn from_api_space(v: spaces::Space) -> SpaceMeta {
         default_provider_id: v.default_provider_id,
         default_model_id: v.default_model_id,
         default_thinking_level: v.default_thinking_level.map(from_api_thinking_level),
-        default_project_id: v.default_project_id,
         computer_control_enabled: v.computer_control_enabled,
         computer_control_allowed_apps: v.computer_control_allowed_apps,
+        workspace_dir: PathBuf::from(v.workspace_dir),
     }
 }
 
@@ -463,7 +463,6 @@ pub fn from_api_session(v: sessions::Session) -> SessionMeta {
     SessionMeta {
         id: v.id,
         space_id: v.space_id,
-        project_id: v.project_id,
         parent_session_id: v.parent_session_id,
         parent_tool_call_id: v.parent_tool_call_id,
         title: v.title,
@@ -473,7 +472,6 @@ pub fn from_api_session(v: sessions::Session) -> SessionMeta {
         model_id: v.model_id,
         target: from_api_agent_target(v.target),
         external_session_id: v.external_session_id,
-        working_dir: PathBuf::from(v.working_dir),
         jsonl_path: PathBuf::new(),
         message_count: v.message_count as usize,
         archived_at: v.archived_at.as_deref().map(parse_dt),
@@ -537,7 +535,6 @@ pub fn from_api_bot(v: bots::Bot) -> BotMeta {
         model_id: v.model_id,
         target: from_api_agent_target(v.target),
         thinking_level: from_api_thinking_level(v.thinking_level),
-        working_dir: PathBuf::from(v.working_dir),
         auto_compact_threshold: v.auto_compact_threshold as usize,
         paused: v.paused,
         working_hours: BotWorkingHours {
@@ -558,15 +555,6 @@ pub fn to_api_working_hours(v: &BotWorkingHours) -> bots::BotWorkingHours {
         v.end_at.clone(),
         v.days.iter().map(|&d| d as u32).collect(),
     )
-}
-
-pub fn from_api_project(v: spaces::Project) -> ProjectMeta {
-    ProjectMeta {
-        id: v.id,
-        name: v.name,
-        path: PathBuf::from(v.path),
-        created_at: parse_dt(&v.created_at),
-    }
 }
 
 pub fn from_api_inbox_severity(v: bots::InboxSeverity) -> InboxSeverity {

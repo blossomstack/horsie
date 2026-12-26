@@ -1067,9 +1067,6 @@ impl Agent {
                     .and_then(|p| p.model_id.clone())
             })
             .unwrap_or_else(|| parent_config.model_id.clone());
-        let working_dir = req
-            .working_dir
-            .unwrap_or_else(|| parent_config.working_dir.clone());
         let system_prompt = match (resolved_profile.as_ref(), req.system_prompt) {
             (Some(profile), Some(extra)) if !extra.trim().is_empty() => {
                 if profile.system_prompt.trim().is_empty() {
@@ -1115,7 +1112,6 @@ impl Agent {
             id: subagent_id.clone(),
             // The session store files subagents under the parent's space.
             space_id: String::new(),
-            project_id: None,
             parent_session_id: Some(parent_config.session_id.clone()),
             parent_tool_call_id: Some(tool_call_id.to_string()),
             title: title.clone(),
@@ -1125,7 +1121,6 @@ impl Agent {
             model_id: model_id.clone(),
             target: crate::types::AgentTarget::native(provider_id.clone(), model_id.clone()),
             external_session_id: None,
-            working_dir: working_dir.clone(),
             jsonl_path: PathBuf::new(),
             message_count: 0,
             archived_at: None,
@@ -1165,7 +1160,8 @@ impl Agent {
             session_id: subagent_id.clone(),
             provider_id,
             model_id,
-            working_dir,
+            // Subagents share the parent's space workspace.
+            working_dir: parent_config.working_dir.clone(),
             system_prompt: Some(system_prompt),
             max_tokens: parent_config.max_tokens,
             temperature: parent_config.temperature,

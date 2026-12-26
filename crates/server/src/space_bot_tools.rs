@@ -98,6 +98,11 @@ fn is_other_space_or_bot_path(store: &SessionStore, bot: &BotMeta, resolved: &Pa
     if resolved.starts_with(&spaces_root) && !resolved.starts_with(&own_space_dir) {
         return true;
     }
+    let workspaces_root = canonical_dir(store.workspaces_dir());
+    let own_workspace = canonical_dir(&store.workspace_dir(&bot.space_id));
+    if resolved.starts_with(&workspaces_root) && !resolved.starts_with(&own_workspace) {
+        return true;
+    }
     let bots_root = canonical_dir(store.bots_dir());
     let own_bot_dir = canonical_dir(&bot.bot_dir);
     if resolved.starts_with(&bots_root) && !resolved.starts_with(&own_bot_dir) {
@@ -127,7 +132,7 @@ fn parse_optional_position(args: &serde_json::Value) -> std::result::Result<Opti
 }
 
 // ============================================================================
-// Gate Hook: space-bot tool visibility, read-only project access, and space isolation
+// Gate Hook: space-bot tool visibility, read-only workspace access, and space isolation
 // ============================================================================
 
 struct SpaceBotGateHook {
@@ -204,13 +209,13 @@ impl Hook for SpaceBotGateHook {
                         "Missing required argument: path".to_string(),
                     ));
                 };
-                let resolved = resolve_path(&bot.working_dir, path_str);
+                let resolved = resolve_path(&self.store.workspace_dir(&bot.space_id), path_str);
                 let allowed = is_within_dir(&resolved, &bot.bot_dir);
                 if !allowed {
                     return Ok(HookAction::Block(format!(
-                        "Space Manager Bot has read-only access to the project and space memory, and cannot modify '{}'. \
+                        "Space Manager Bot has read-only access to the workspace and space memory, and cannot modify '{}'. \
                          You may only write to your own bot directory ({}). \
-                         Delegate project changes and space memory updates to a coding session via `space_sessions`.",
+                         Delegate workspace changes and space memory updates to a coding session via `space_sessions`.",
                         resolved.display(),
                         bot.bot_dir.display(),
                     )));
@@ -229,7 +234,7 @@ impl Hook for SpaceBotGateHook {
             }
             "read" => {
                 if let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                    let resolved = resolve_path(&bot.working_dir, path_str);
+                    let resolved = resolve_path(&self.store.workspace_dir(&bot.space_id), path_str);
                     if is_other_space_or_bot_path(&self.store, &bot, &resolved) {
                         return Ok(HookAction::Block(
                             "Access denied: Space Manager Bot cannot read files belonging to other spaces or bots."
@@ -255,16 +260,16 @@ impl Hook for SpaceBotGateHook {
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if !is_read_only_bash_command(raw_cmd, &bot.working_dir) {
+                if !is_read_only_bash_command(raw_cmd, &self.store.workspace_dir(&bot.space_id)) {
                     return Ok(HookAction::Block(
-                        "Space Manager Bot has read-only access to the project and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                        "Space Manager Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
                             .to_string(),
                     ));
                 }
                 // Enforce space isolation for any path arguments in the command.
                 for token in raw_cmd.split_whitespace().skip(1) {
                     if !token.starts_with('-') && token != "&&" {
-                        let candidate = resolve_path(&bot.working_dir, token);
+                        let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), token);
                         if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
                             return Ok(HookAction::Block(
                                 "Access denied: Space Manager Bot cannot access files belonging to other spaces or bots."
@@ -313,14 +318,6 @@ impl Tool for SpaceSessionsTool {
                     "prompt": {
                         "type": "string",
                         "description": "Task prompt to send and execute immediately in the session (optional for create, required for send_message)."
-                    },
-                    "project_id": {
-                        "type": "string",
-                        "description": "Optional project ID to associate with a newly created session."
-                    },
-                    "working_dir": {
-                        "type": "string",
-                        "description": "Optional explicit working directory for a newly created session."
                     },
                     "provider_id": {
                         "type": "string",
@@ -399,8 +396,6 @@ impl Tool for SpaceSessionsTool {
                         json!({
                             "id": s.id,
                             "title": s.title,
-                            "project_id": s.project_id,
-                            "working_dir": s.working_dir.display().to_string(),
                             "provider_id": s.provider_id,
                             "model_id": s.model_id,
                             "target": s.target,
@@ -483,8 +478,6 @@ impl Tool for SpaceSessionsTool {
                         "session": {
                             "id": sess.id,
                             "title": sess.title,
-                            "project_id": sess.project_id,
-                            "working_dir": sess.working_dir.display().to_string(),
                             "provider_id": sess.provider_id,
                             "model_id": sess.model_id,
                             "target": sess.target,
@@ -546,41 +539,6 @@ impl Tool for SpaceSessionsTool {
                     .unwrap_or("New Session")
                     .to_string();
 
-                let project_id = call
-                    .arguments
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .or_else(|| {
-                        space_meta
-                            .as_ref()
-                            .and_then(|s| s.default_project_id.clone())
-                    });
-
-                let working_dir = if let Some(wd) = call
-                    .arguments
-                    .get("working_dir")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    PathBuf::from(wd)
-                } else {
-                    project_id
-                        .as_deref()
-                        .and_then(|pid| {
-                            self.admin
-                                .store
-                                .list_projects()
-                                .ok()
-                                .and_then(|ps| ps.into_iter().find(|p| p.id == pid))
-                                .map(|p| p.path)
-                        })
-                        .unwrap_or_else(|| bot.working_dir.clone())
-                };
-
                 let open = call
                     .arguments
                     .get("open")
@@ -594,13 +552,11 @@ impl Tool for SpaceSessionsTool {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
 
-                match self.admin.store.create_session_with_target(
-                    &space_id,
-                    project_id,
-                    Some(title),
-                    target,
-                    working_dir,
-                ) {
+                match self
+                    .admin
+                    .store
+                    .create_session_with_target(&space_id, Some(title), target)
+                {
                     Ok(sess) => {
                         if let Some(msg) = crate::bot_inbox_tool::enqueue_space_session_event(
                             &self.admin.store,
@@ -647,7 +603,6 @@ impl Tool for SpaceSessionsTool {
                                     "provider_id": sess.provider_id,
                                     "model_id": sess.model_id,
                                     "target": sess.target,
-                                    "working_dir": sess.working_dir.display().to_string(),
                                 }
                             }))
                             .unwrap_or_default(),
@@ -1511,7 +1466,7 @@ mod tests {
         broadcast::Receiver<TiStateChange>,
     ) {
         let data_dir = temp_dir(&format!("{name}_data"));
-        let project_dir = temp_dir(&format!("{name}_proj"));
+        let work_dir = temp_dir(&format!("{name}_work"));
         let store = SessionStore::open(&data_dir).unwrap();
         let (tx, rx) = broadcast::channel(64);
         let settings = crate::settings::SettingsService::load(
@@ -1523,7 +1478,7 @@ mod tests {
         let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
         host.register_extension(Arc::new(SpaceBotExtension::new(admin)))
             .unwrap();
-        (data_dir, project_dir, store, host, rx)
+        (data_dir, work_dir, store, host, rx)
     }
 
     fn tool_ctx(session_id: &str, working_dir: PathBuf) -> ToolContext {
@@ -1559,8 +1514,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gate_hook_enforces_readonly_project_and_space_isolation() {
-        let (data_dir, project_dir, store, host, _rx) = make_test_env("gate");
+    async fn gate_hook_enforces_readonly_workspace_and_space_isolation() {
+        let (data_dir, work_dir, store, host, _rx) = make_test_env("gate");
         let space_a = store.create_space("Alpha").unwrap();
         let space_b = store.create_space("Beta").unwrap();
         let bot_a = store
@@ -1569,7 +1524,6 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
         let bot_b = store
@@ -1578,7 +1532,6 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
 
@@ -1635,7 +1588,7 @@ mod tests {
         assert!(req_bot.tools.iter().any(|t| t.name == "space_issues"));
         assert!(req_bot.tools.iter().all(|t| t.name != "subagent"));
 
-        // 2. Write to project file is BLOCKED for space bot
+        // 2. Write to a workspace file is BLOCKED for space bot
         let mut write_proj = mk_call("1", "write", json!({ "path": "src/main.rs", "content": "hi" }));
         assert!(matches!(
             hook.before_tool_call(&bot_a.session_id, &mut write_proj).await.unwrap(),
@@ -1725,12 +1678,12 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn space_tools_manage_own_space_and_isolate_other_spaces() {
-        let (data_dir, project_dir, store, host, mut rx) = make_test_env("tools");
+        let (data_dir, work_dir, store, host, mut rx) = make_test_env("tools");
         let space_a = store.create_space("Alpha").unwrap();
         let space_b = store.create_space("Beta").unwrap();
         let bot_a = store
@@ -1739,7 +1692,6 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
         let _bot_b = store
@@ -1748,7 +1700,6 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
 
@@ -1756,18 +1707,16 @@ mod tests {
         let sess_b = store
             .create_session_in_space(
                 &space_b.id,
-                None,
                 Some("Secret B Session".to_string()),
                 "vertex",
                 "gemini-2.5-pro",
-                project_dir.clone(),
             )
             .unwrap();
         let issue_b = store
             .create_issue(&space_b.id, "Secret B Issue", "desc", IssueStatus::Todo, None)
             .unwrap();
 
-        let ctx_a = tool_ctx(&bot_a.session_id, project_dir.clone());
+        let ctx_a = tool_ctx(&bot_a.session_id, work_dir.clone());
         let sessions_tool = host.tools.get("space_sessions").unwrap();
         let issues_tool = host.tools.get("space_issues").unwrap();
 
@@ -1895,12 +1844,12 @@ mod tests {
         assert!(res.is_error);
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn space_issues_resolves_numbers_space_refs_and_uuids() {
-        let (data_dir, project_dir, store, host, _rx) = make_test_env("issue-nums");
+        let (data_dir, work_dir, store, host, _rx) = make_test_env("issue-nums");
 
         let space_a = store.create_space("Ti").unwrap();
         let space_b = store.create_space("OtherSpace").unwrap();
@@ -1910,7 +1859,6 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
         let issue_b = store
@@ -1918,7 +1866,7 @@ mod tests {
             .unwrap();
         assert_eq!(issue_b.number, 1);
 
-        let ctx_a = tool_ctx(&bot_a.session_id, project_dir.clone());
+        let ctx_a = tool_ctx(&bot_a.session_id, work_dir.clone());
         let issues_tool = host.tools.get("space_issues").unwrap();
 
         // Create #1 and #2 in Space A ("Ti")
@@ -2111,12 +2059,12 @@ mod tests {
         assert_eq!(v3["issue"]["ref"], "#Ti/3");
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn space_issues_ordering_and_position_aware_move_and_reorder() {
-        let (data_dir, project_dir, store, host, _rx) = make_test_env("space_issues_ordering");
+        let (data_dir, work_dir, store, host, _rx) = make_test_env("space_issues_ordering");
         let space = store.create_space("Board").unwrap();
         let bot = store
             .ensure_space_bot(
@@ -2124,10 +2072,9 @@ mod tests {
                 "demo",
                 "demo-model",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
-        let ctx = tool_ctx(&bot.session_id, project_dir.clone());
+        let ctx = tool_ctx(&bot.session_id, work_dir.clone());
         let issues_tool = host.tools.get("space_issues").unwrap();
 
         // Create #1, #2, #3 in todo and #4 in in_progress.
@@ -2297,12 +2244,12 @@ mod tests {
         assert!(bad_neg.is_error);
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn space_issues_bot_mutations_do_not_enqueue_self_notifications() {
-        let (data_dir, project_dir, store, host, _rx) =
+        let (data_dir, work_dir, store, host, _rx) =
             make_test_env("space_issues_no_self_notify");
 
         let space = store.create_space("BotOwned").unwrap();
@@ -2312,12 +2259,11 @@ mod tests {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
 
         let issues_tool = host.tools.get("space_issues").unwrap();
-        let ctx = tool_ctx(&bot.session_id, project_dir.clone());
+        let ctx = tool_ctx(&bot.session_id, work_dir.clone());
 
         // Create two issues via bot tool
         for (cid, title) in [("c1", "Bot Issue 1"), ("c2", "Bot Issue 2")] {
@@ -2402,12 +2348,12 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn space_bot_gate_allows_own_plugins_and_isolates_other_plugins() {
-        let (data_dir, project_dir, store, _host, _rx) = make_test_env("plugins_gate");
+        let (data_dir, work_dir, store, _host, _rx) = make_test_env("plugins_gate");
         let space_a = store.create_space("Alpha").unwrap();
         let space_b = store.create_space("Beta").unwrap();
 
@@ -2417,7 +2363,6 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
         let bot_b = store
@@ -2426,7 +2371,6 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
 
@@ -2555,12 +2499,12 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn regular_space_session_gets_space_issues_not_space_sessions_and_isolates_spaces() {
-        let (data_dir, project_dir, store, host, mut rx) =
+        let (data_dir, work_dir, store, host, mut rx) =
             make_test_env("regular_session_space_issues");
         let space_a = store.create_space("Alpha").unwrap();
         let space_b = store.create_space("Beta").unwrap();
@@ -2570,27 +2514,22 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
         let sess_a = store
             .create_session_in_space(
                 &space_a.id,
-                None,
                 Some("Auth Refactor".to_string()),
                 "vertex",
                 "gemini-2.5-pro",
-                project_dir.clone(),
             )
             .unwrap();
         let sess_a_untitled = store
             .create_session_in_space(
                 &space_a.id,
                 None,
-                None,
                 "vertex",
                 "gemini-2.5-pro",
-                project_dir.clone(),
             )
             .unwrap();
         let issue_b = store
@@ -2643,10 +2582,10 @@ mod tests {
         ));
 
         let issues_tool = host.tools.get("space_issues").unwrap();
-        let ctx_sess = tool_ctx(&sess_a.id, project_dir.clone());
-        let ctx_untitled = tool_ctx(&sess_a_untitled.id, project_dir.clone());
-        let ctx_bot = tool_ctx(&bot_a.session_id, project_dir.clone());
-        let ctx_root = tool_ctx(BUILTIN_TI_SESSION_ID, project_dir.clone());
+        let ctx_sess = tool_ctx(&sess_a.id, work_dir.clone());
+        let ctx_untitled = tool_ctx(&sess_a_untitled.id, work_dir.clone());
+        let ctx_bot = tool_ctx(&bot_a.session_id, work_dir.clone());
+        let ctx_root = tool_ctx(BUILTIN_TI_SESSION_ID, work_dir.clone());
 
         // Root session rejected at tool level too.
         let root_res = issues_tool
@@ -2818,7 +2757,7 @@ mod tests {
         assert!(!del.is_error, "{}", result_text(&del));
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
@@ -2828,8 +2767,8 @@ mod tests {
         };
 
         let data_dir = std::env::temp_dir().join(format!("ti-sb-custom-{}", ti_core::new_id()));
-        let project_dir = std::env::temp_dir().join(format!("ti-sb-proj-{}", ti_core::new_id()));
-        std::fs::create_dir_all(&project_dir).unwrap();
+        let work_dir = std::env::temp_dir().join(format!("ti-sb-proj-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&work_dir).unwrap();
         let store = SessionStore::open(&data_dir).unwrap();
 
         let space_a = store.create_space("Space A").unwrap();
@@ -2840,7 +2779,6 @@ mod tests {
                 "p",
                 "m",
                 ti_core::ThinkingLevel::Off,
-                project_dir.clone(),
             )
             .unwrap();
         let bot_b = store
@@ -2849,7 +2787,6 @@ mod tests {
                 "p",
                 "m",
                 ti_core::ThinkingLevel::Off,
-                project_dir.clone(),
             )
             .unwrap();
 
@@ -2883,7 +2820,7 @@ mod tests {
                         mode,
                         &call,
                         ToolRisk::Mutating,
-                        &bot_a.working_dir,
+                        &store.workspace_dir(&bot_a.space_id),
                         bot_a_policy.clone(),
                     ),
                     RuleOutcome::Allow(_)
@@ -2906,7 +2843,7 @@ mod tests {
                     mode,
                     &hook_write,
                     ToolRisk::Mutating,
-                    &bot_a.working_dir,
+                    &store.workspace_dir(&bot_a.space_id),
                     bot_a_policy.clone(),
                 ),
                 RuleOutcome::AskUser(_)
@@ -2934,12 +2871,12 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn space_sessions_archive_and_delete_emit_cancel_session_and_drain_pending() {
-        let (data_dir, project_dir, store, host, mut rx) = make_test_env("sb_cancel_session");
+        let (data_dir, work_dir, store, host, mut rx) = make_test_env("sb_cancel_session");
         let space = store.create_space("Cancel Space").unwrap();
         let bot = store
             .ensure_space_bot(
@@ -2947,20 +2884,17 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ti_core::ThinkingLevel::Off,
-                project_dir.clone(),
             )
             .unwrap();
         let tool = host.tools.get("space_sessions").unwrap();
-        let tctx = tool_ctx(&bot.session_id, project_dir.clone());
+        let tctx = tool_ctx(&bot.session_id, work_dir.clone());
 
         let s_archive = store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("To Archive".into()),
                 "vertex",
                 "gemini-2.5-pro",
-                project_dir.clone(),
             )
             .unwrap();
         store
@@ -3006,11 +2940,9 @@ mod tests {
         let s_delete = store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("To Delete".into()),
                 "vertex",
                 "gemini-2.5-pro",
-                project_dir.clone(),
             )
             .unwrap();
         store
@@ -3054,12 +2986,12 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn space_sessions_typed_target_roundtrip() {
-        let (data_dir, project_dir, store, host, _rx) = make_test_env("typed-target");
+        let (data_dir, work_dir, store, host, _rx) = make_test_env("typed-target");
         let space = store.create_space("TypedTargetSpace").unwrap();
         let bot = store
             .ensure_space_bot(
@@ -3067,10 +2999,9 @@ mod tests {
                 "vertex",
                 "gemini-2.5-pro",
                 ThinkingLevel::Medium,
-                project_dir.clone(),
             )
             .unwrap();
-        let tctx = tool_ctx(&bot.session_id, project_dir.clone());
+        let tctx = tool_ctx(&bot.session_id, work_dir.clone());
         let tool = host.tools.get("space_sessions").unwrap();
 
         let res = tool
@@ -3111,6 +3042,6 @@ mod tests {
         assert_eq!(get_body["session"]["target"]["model"], "sonnet");
 
         let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

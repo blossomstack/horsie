@@ -19,7 +19,6 @@ pub enum TiStateChange {
     SettingsUpdated,
     SpacesUpdated,
     SwitchSpace(String),
-    ProjectsUpdated,
     BotsUpdated,
     OpenBot { space_id: String, bot_id: String },
     SessionsUpdated,
@@ -416,10 +415,6 @@ impl Tool for TiSpacesTool {
                         "type": "string",
                         "enum": ["off", "low", "medium", "high"],
                         "description": "Default thinking level for the space."
-                    },
-                    "default_project_id": {
-                        "type": "string",
-                        "description": "Default project ID for the space (pass empty string to clear)."
                     }
                 },
                 "required": ["action"]
@@ -460,7 +455,7 @@ impl Tool for TiSpacesTool {
                             "default_provider_id": s.default_provider_id,
                             "default_model_id": s.default_model_id,
                             "default_thinking_level": s.default_thinking_level.map(thinking_level_str),
-                            "default_project_id": s.default_project_id,
+                            "workspace_dir": s.workspace_dir.to_string_lossy(),
                             "computer_control_enabled": s.computer_control_enabled,
                             "computer_control_allowed_apps": s.computer_control_allowed_apps,
                             "memory_dir": memory_dir.to_string_lossy(),
@@ -494,8 +489,6 @@ impl Tool for TiSpacesTool {
                     Ok(space) => {
                         let settings = self.admin.load_settings();
                         let (def_prov, def_model) = self.admin.default_provider_model();
-                        let working_dir =
-                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                         let space_bot = self
                             .admin
                             .store
@@ -504,7 +497,6 @@ impl Tool for TiSpacesTool {
                                 def_prov,
                                 def_model,
                                 settings.thinking_level,
-                                working_dir,
                             )
                             .ok();
                         self.admin.emit(TiStateChange::SpacesUpdated);
@@ -521,6 +513,7 @@ impl Tool for TiSpacesTool {
                                     "name": space.name,
                                     "memory_dir": memory_dir.to_string_lossy(),
                                     "memory_index_path": memory_index_path.to_string_lossy(),
+                                    "workspace_dir": space.workspace_dir.to_string_lossy(),
                                     "created_at": space.created_at.to_rfc3339(),
                                     "space_bot_id": space_bot.as_ref().map(|b| b.id.clone()),
                                 }
@@ -615,8 +608,6 @@ impl Tool for TiSpacesTool {
                 let default_provider_id =
                     parse_opt_str("default_provider_id", existing.default_provider_id);
                 let default_model_id = parse_opt_str("default_model_id", existing.default_model_id);
-                let default_project_id =
-                    parse_opt_str("default_project_id", existing.default_project_id);
                 let default_thinking_level = match call.arguments.get("default_thinking_level") {
                     None => existing.default_thinking_level,
                     Some(Value::Null) => None,
@@ -639,7 +630,6 @@ impl Tool for TiSpacesTool {
                     default_provider_id.clone(),
                     default_model_id.clone(),
                     default_thinking_level,
-                    default_project_id.clone(),
                 ) {
                     return Ok(ToolResult::error(
                         &call.id,
@@ -657,7 +647,6 @@ impl Tool for TiSpacesTool {
                         "default_provider_id": default_provider_id,
                         "default_model_id": default_model_id,
                         "default_thinking_level": default_thinking_level.map(thinking_level_str),
-                        "default_project_id": default_project_id,
                     }))
                     .unwrap_or_default(),
                 ))
@@ -1075,170 +1064,7 @@ impl Tool for TiModelsTool {
 }
 
 // ============================================================================
-// 5. ti_projects
-// ============================================================================
-
-struct TiProjectsTool {
-    admin: Arc<TiAdminContext>,
-}
-
-#[async_trait]
-impl Tool for TiProjectsTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "ti_projects".to_string(),
-            description: "Manage registered Ti Agent projects (list, create, delete).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "create", "delete"]
-                    },
-                    "project_id": {
-                        "type": "string",
-                        "description": "Project ID to delete."
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "Optional display name for the project (defaults to directory name)."
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "Filesystem path to the project directory (required for create)."
-                    }
-                },
-                "required": ["action"]
-            }),
-        }
-    }
-
-    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
-        let action = call
-            .arguments
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("list");
-
-        match action {
-            "list" => {
-                let projects = match self.admin.store.list_projects() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            format!("Failed to list projects: {e}"),
-                        ));
-                    }
-                };
-                let items: Vec<Value> = projects
-                    .into_iter()
-                    .map(|p| {
-                        json!({
-                            "id": p.id,
-                            "name": p.name,
-                            "path": p.path.display().to_string(),
-                            "created_at": p.created_at.to_rfc3339(),
-                        })
-                    })
-                    .collect();
-                Ok(ToolResult::text(
-                    &call.id,
-                    &call.name,
-                    serde_json::to_string_pretty(&json!({ "projects": items })).unwrap_or_default(),
-                ))
-            }
-            "create" => {
-                let path_str = call
-                    .arguments
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if path_str.is_empty() {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        "Missing required 'path' parameter.",
-                    ));
-                }
-                let name = call
-                    .arguments
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                match self
-                    .admin
-                    .store
-                    .create_project(name, PathBuf::from(path_str))
-                {
-                    Ok(p) => {
-                        self.admin.emit(TiStateChange::ProjectsUpdated);
-                        Ok(ToolResult::text(
-                            &call.id,
-                            &call.name,
-                            serde_json::to_string_pretty(&json!({
-                                "ok": true,
-                                "project": {
-                                    "id": p.id,
-                                    "name": p.name,
-                                    "path": p.path.display().to_string(),
-                                }
-                            }))
-                            .unwrap_or_default(),
-                        ))
-                    }
-                    Err(e) => Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Failed to create project: {e}"),
-                    )),
-                }
-            }
-            "delete" => {
-                let pid = call
-                    .arguments
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if pid.is_empty() {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        "Missing required 'project_id' parameter.",
-                    ));
-                }
-                match self.admin.store.delete_project(pid) {
-                    Ok(()) => {
-                        self.admin.emit(TiStateChange::ProjectsUpdated);
-                        Ok(ToolResult::text(
-                            &call.id,
-                            &call.name,
-                            serde_json::to_string_pretty(&json!({ "ok": true, "deleted_project_id": pid }))
-                                .unwrap_or_default(),
-                        ))
-                    }
-                    Err(e) => Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Failed to delete project: {e}"),
-                    )),
-                }
-            }
-            other => Ok(ToolResult::error(
-                &call.id,
-                &call.name,
-                format!("Unsupported action '{other}'."),
-            )),
-        }
-    }
-}
-
-// ============================================================================
-// 6. ti_bots
+// 5. ti_bots
 // ============================================================================
 
 struct TiBotsTool {
@@ -1302,14 +1128,6 @@ impl Tool for TiBotsTool {
                         "type": "string",
                         "enum": ["off", "low", "medium", "high"]
                     },
-                    "project_id": {
-                        "type": "string",
-                        "description": "Project ID to derive working_dir from."
-                    },
-                    "working_dir": {
-                        "type": "string",
-                        "description": "Explicit working directory path."
-                    },
                     "auto_compact_threshold": {
                         "type": "integer",
                         "minimum": 5,
@@ -1364,7 +1182,6 @@ impl Tool for TiBotsTool {
                                 "model_id": b.model_id,
                                 "target": b.target,
                                 "thinking_level": thinking_level_str(b.thinking_level),
-                                "working_dir": b.working_dir.display().to_string(),
                                 "memory_dir": memory_dir.display().to_string(),
                                 "memory_index_path": memory_index_path.display().to_string(),
                                 "paused": b.paused,
@@ -1446,39 +1263,6 @@ impl Tool for TiBotsTool {
                     .or_else(|| space_meta.as_ref().and_then(|s| s.default_thinking_level))
                     .unwrap_or(settings.thinking_level);
 
-                let working_dir = if let Some(wd) = call
-                    .arguments
-                    .get("working_dir")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    PathBuf::from(wd)
-                } else {
-                    let project_id = call
-                        .arguments
-                        .get("project_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            space_meta
-                                .as_ref()
-                                .and_then(|s| s.default_project_id.clone())
-                        });
-                    let proj_path = project_id.and_then(|pid| {
-                        self.admin
-                            .store
-                            .list_projects()
-                            .ok()
-                            .and_then(|ps| ps.into_iter().find(|p| p.id == pid))
-                            .map(|p| p.path)
-                    });
-                    proj_path.unwrap_or_else(|| {
-                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                    })
-                };
-
                 let icon = call
                     .arguments
                     .get("icon")
@@ -1498,7 +1282,6 @@ impl Tool for TiBotsTool {
                     initial_prompt,
                     target,
                     thinking_level,
-                    working_dir,
                 ) {
                     Ok(bot) => {
                         self.admin.emit(TiStateChange::BotsUpdated);
@@ -1517,7 +1300,6 @@ impl Tool for TiBotsTool {
                                     "model_id": bot.model_id,
                                     "target": bot.target,
                                     "thinking_level": thinking_level_str(bot.thinking_level),
-                                    "working_dir": bot.working_dir.display().to_string(),
                                 }
                             }))
                             .unwrap_or_default(),
@@ -1711,11 +1493,6 @@ impl Tool for TiBotsTool {
                     {
                         bot.thinking_level = tl;
                     }
-                    if let Some(wd) = call.arguments.get("working_dir").and_then(|v| v.as_str()) {
-                        if !wd.trim().is_empty() {
-                            bot.working_dir = PathBuf::from(wd.trim());
-                        }
-                    }
                     if let Some(th) = call
                         .arguments
                         .get("auto_compact_threshold")
@@ -1773,7 +1550,7 @@ impl Tool for TiBotsTool {
 }
 
 // ============================================================================
-// 7. ti_sessions
+// 6. ti_sessions
 // ============================================================================
 
 struct TiSessionsTool {
@@ -1805,10 +1582,6 @@ impl Tool for TiSessionsTool {
                         "type": "string",
                         "description": "Title for the new session (defaults to 'New Session')."
                     },
-                    "project_id": {
-                        "type": "string",
-                        "description": "Optional project ID to associate with the session."
-                    },
                     "provider_id": {
                         "type": "string",
                         "description": "Legacy native model provider ID."
@@ -1820,10 +1593,6 @@ impl Tool for TiSessionsTool {
                     "target": {
                         "type": "object",
                         "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
-                    },
-                    "working_dir": {
-                        "type": "string",
-                        "description": "Working directory path."
                     },
                     "open_in_ui": {
                         "type": "boolean",
@@ -1871,12 +1640,10 @@ impl Tool for TiSessionsTool {
                         json!({
                             "id": s.id,
                             "space_id": s.space_id,
-                            "project_id": s.project_id,
                             "title": s.title,
                             "provider_id": s.provider_id,
                             "model_id": s.model_id,
                             "target": s.target,
-                            "working_dir": s.working_dir.display().to_string(),
                             "message_count": s.message_count,
                             "updated_at": s.updated_at.to_rfc3339(),
                         })
@@ -1933,40 +1700,6 @@ impl Tool for TiSessionsTool {
                     ti_core::AgentTarget::native(provider_id, model_id)
                 };
 
-                let project_id = call
-                    .arguments
-                    .get("project_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        space_meta
-                            .as_ref()
-                            .and_then(|s| s.default_project_id.clone())
-                    });
-
-                let working_dir = if let Some(wd) = call
-                    .arguments
-                    .get("working_dir")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    PathBuf::from(wd)
-                } else if let Some(ref pid) = project_id {
-                    self.admin
-                        .store
-                        .list_projects()
-                        .ok()
-                        .and_then(|ps| ps.into_iter().find(|p| &p.id == pid))
-                        .map(|p| p.path)
-                        .unwrap_or_else(|| {
-                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                        })
-                } else {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                };
-
                 let open_in_ui = call
                     .arguments
                     .get("open_in_ui")
@@ -1983,10 +1716,8 @@ impl Tool for TiSessionsTool {
 
                 match self.admin.store.create_session_with_target(
                     &space_id,
-                    project_id,
                     Some(title.to_string()),
                     target,
-                    working_dir,
                 ) {
                     Ok(sess) => {
                         if let Some(msg) = crate::bot_inbox_tool::enqueue_space_session_event(
@@ -2020,12 +1751,10 @@ impl Tool for TiSessionsTool {
                                 "session": {
                                     "id": sess.id,
                                     "space_id": sess.space_id,
-                                    "project_id": sess.project_id,
                                     "title": sess.title,
                                     "provider_id": sess.provider_id,
                                     "model_id": sess.model_id,
                                     "target": sess.target,
-                                    "working_dir": sess.working_dir.display().to_string(),
                                 }
                             }))
                             .unwrap_or_default(),
@@ -2181,9 +1910,6 @@ impl Extension for TiAdminExtension {
         ctx.register_tool(Arc::new(TiModelsTool {
             admin: self.admin.clone(),
         }));
-        ctx.register_tool(Arc::new(TiProjectsTool {
-            admin: self.admin.clone(),
-        }));
         ctx.register_tool(Arc::new(TiBotsTool {
             admin: self.admin.clone(),
         }));
@@ -2271,7 +1997,7 @@ mod tests {
         hook.before_model_request(BUILTIN_TI_SESSION_ID, &mut req_ti)
             .await
             .unwrap();
-        assert!(req_ti.tools.len() >= 7);
+        assert!(req_ti.tools.len() >= 6);
 
         let mut call = ToolCall {
             id: "c1".to_string(),
@@ -2462,11 +2188,9 @@ mod tests {
             .store
             .create_session_in_space(
                 &space_id,
-                None,
                 Some("To Archive".into()),
                 "openai",
                 "gpt-4.1",
-                dir.clone(),
             )
             .unwrap();
         admin
@@ -2516,11 +2240,9 @@ mod tests {
             .store
             .create_session_in_space(
                 &space_id,
-                None,
                 Some("To Delete".into()),
                 "openai",
                 "gpt-4.1",
-                dir.clone(),
             )
             .unwrap();
         admin

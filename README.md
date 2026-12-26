@@ -27,6 +27,7 @@ ti-agent/
 - **Hybrid Persistence (`SessionStoreExtension`)**:
   - Session list & metadata stored in SQLite (`~/.ti/ti.db`).
   - Session history stored as append-only local JSONL files (`~/.ti/sessions/<id>.jsonl`).
+- **Spaces & workspaces**: a space is created with just a name and gets a short id (e.g. `k7x2m9qa`). Every session and bot in it runs in the space's workspace folder, `~/.ti/workspaces/<space_id>`; agents clone repos or create files there. Space memory and plugins stay under `~/.ti/spaces/<space_id>/`.
 - **Desktop UI (`ti-app`)**:
   - Create, switch, and delete sessions.
   - Attach images and files (`+ Attach`) with inline image thumbnails.

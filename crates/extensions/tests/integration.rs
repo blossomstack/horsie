@@ -4,7 +4,7 @@ use ti_core::{
     ProviderRegistry, QuestionAnswer, StopReason, ToolRegistry, new_id,
 };
 use ti_extensions::{
-    CoreToolsExtension, ProjectContextExtension, SessionStore, SessionStoreExtension,
+    CoreToolsExtension, SessionContextExtension, SessionStore, SessionStoreExtension,
 };
 use ti_providers::DemoProvider;
 use std::sync::Arc;
@@ -16,10 +16,9 @@ fn new_session(
     title: Option<String>,
     provider_id: &str,
     model_id: &str,
-    working_dir: std::path::PathBuf,
 ) -> ti_core::Result<ti_core::SessionMeta> {
     let space_id = store.list_spaces()?[0].id.clone();
-    store.create_session_in_space(&space_id, None, title, provider_id, model_id, working_dir)
+    store.create_session_in_space(&space_id, title, provider_id, model_id)
 }
 
 fn is_short_space_id(id: &str) -> bool {
@@ -62,7 +61,7 @@ async fn test_session_store_sqlite_index_and_jsonl_persistence() {
         .unwrap();
 
     let agent = Agent::new(host);
-    let session = new_session(&store, None, "demo", "ti-demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "ti-demo-v1")
         .unwrap();
 
     assert!(session.jsonl_path.exists());
@@ -132,7 +131,7 @@ async fn test_interactive_question_flow() {
         .unwrap();
 
     let agent = Agent::new(host);
-    let session = new_session(&store, None, "demo", "ti-demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "ti-demo-v1")
         .unwrap();
 
     // Listen for QuestionAsked and answer it automatically
@@ -204,7 +203,7 @@ async fn test_interrupt_session() {
         .unwrap();
 
     let agent = Agent::new(host);
-    let session = new_session(&store, None, "demo", "ti-demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "ti-demo-v1")
         .unwrap();
 
     let cancel = CancellationToken::new();
@@ -248,7 +247,7 @@ async fn test_interrupt_session() {
 }
 
 #[tokio::test]
-async fn test_project_context_loads_agent_md() {
+async fn test_session_context_loads_agent_md() {
     let dir = temp_dir("agent_md");
     std::fs::write(dir.join("agent.md"), "Always prefer concise Rust idioms.").unwrap();
 
@@ -256,10 +255,10 @@ async fn test_project_context_loads_agent_md() {
     let tools = ToolRegistry::new();
     let providers = ProviderRegistry::new();
     let host = ExtensionHost::new(tools, providers);
-    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+    host.register_extension(Arc::new(SessionContextExtension::new(store.clone())))
         .unwrap();
 
-    let session = new_session(&store, None, "demo", "ti-demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "ti-demo-v1")
         .unwrap();
 
     let mut req = ModelRequest {
@@ -288,8 +287,8 @@ async fn test_project_context_loads_agent_md() {
 }
 
 #[test]
-fn test_spaces_and_decoupled_projects() {
-    let dir = temp_dir("spaces_projects");
+fn test_spaces_sessions_and_workspaces() {
+    let dir = temp_dir("spaces_workspaces");
     let store = SessionStore::open(&dir).unwrap();
 
     // First run creates one ordinary space
@@ -308,33 +307,16 @@ fn test_spaces_and_decoupled_projects() {
     assert!(store.rename_space("nonexistent-space", "Nope").is_err());
     assert!(store.rename_space(ti_extensions::ROOT_SPACE_ID, "Hacked").is_err());
 
-    let proj_dir = dir.join("my-repo");
-    std::fs::create_dir_all(&proj_dir).unwrap();
-    let project = store.create_project(None, proj_dir.clone()).unwrap();
-    assert_eq!(project.name, "my-repo");
-
-    // Create session inside Work space using project
+    // A space's sessions all run in its workspace folder
+    assert!(work.workspace_dir.is_dir());
+    assert_eq!(work.workspace_dir, dir.join("workspaces").join(&work.id));
     let sess = store
-        .create_session_in_space(
-            &work.id,
-            Some(project.id.clone()),
-            None,
-            "demo",
-            "ti-demo-v1",
-            project.path.clone(),
-        )
+        .create_session_in_space(&work.id, None, "demo", "ti-demo-v1")
         .unwrap();
     assert_eq!(sess.space_id, work.id);
     assert_eq!(store.list_sessions_in_space(&work.id).unwrap().len(), 1);
     let first_space_id = store.list_spaces().unwrap()[0].id.clone();
     assert_eq!(store.list_sessions_in_space(&first_space_id).unwrap().len(), 0);
-
-    // Deleting project keeps the session intact (decoupled)
-    store.delete_project(&project.id).unwrap();
-    assert!(store.list_projects().unwrap().is_empty());
-    let loaded = store.get_session(&sess.id).unwrap().unwrap();
-    assert_eq!(loaded.project_id, None);
-    assert_eq!(loaded.working_dir, proj_dir);
 
     // Deleting Work space removes it cleanly
     store.delete_space(&work.id).unwrap();
@@ -350,11 +332,11 @@ fn test_session_archiving_and_retention_purge() {
     let dir = temp_dir("archive_retention");
     let store = SessionStore::open(&dir).unwrap();
 
-    let s_active = new_session(&store, Some("Active".into()), "demo", "ti-demo-v1", dir.clone())
+    let s_active = new_session(&store, Some("Active".into()), "demo", "ti-demo-v1")
         .unwrap();
-    let s_recent = new_session(&store, Some("Recent Archive".into()), "demo", "ti-demo-v1", dir.clone())
+    let s_recent = new_session(&store, Some("Recent Archive".into()), "demo", "ti-demo-v1")
         .unwrap();
-    let s_old = new_session(&store, Some("Old Archive".into()), "demo", "ti-demo-v1", dir.clone())
+    let s_old = new_session(&store, Some("Old Archive".into()), "demo", "ti-demo-v1")
         .unwrap();
 
     let now = Utc::now();
@@ -399,7 +381,7 @@ fn test_pending_messages_persist_across_reopen() {
     let dir = temp_dir("pending_messages");
     let session_id = {
         let store = SessionStore::open(&dir).unwrap();
-        let sess = new_session(&store, Some("Queued".into()), "demo", "ti-demo-v1", dir.clone())
+        let sess = new_session(&store, Some("Queued".into()), "demo", "ti-demo-v1")
             .unwrap();
 
         let m1 = Message::user_text("first queued");
@@ -451,16 +433,13 @@ fn test_fork_session_from_message() {
     let dir = temp_dir("fork");
     let store = SessionStore::open(&dir).unwrap();
     let space = store.create_space("Work").unwrap();
-    let project = store.create_project(Some("Repo".into()), dir.clone()).unwrap();
 
     let sess = store
         .create_session_in_space(
             space.id.clone(),
-            Some(project.id.clone()),
             Some("Main Chat".into()),
             "demo",
             "ti-demo-v1",
-            dir.clone(),
         )
         .unwrap();
 
@@ -493,7 +472,6 @@ fn test_fork_session_from_message() {
     let fork_u1 = store.fork_session_from_message(&sess.id, &u1.id).unwrap();
     assert_ne!(fork_u1.id, sess.id);
     assert_eq!(fork_u1.space_id, space.id);
-    assert_eq!(fork_u1.project_id, Some(project.id.clone()));
     assert_eq!(fork_u1.title, "Main Chat (Fork)");
     assert_eq!(fork_u1.message_count, 1);
     let msgs_u1 = store.load_messages(&fork_u1.id).unwrap();
@@ -544,11 +522,9 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
     let coding_sess = store
         .create_session_in_space(
             space.id.clone(),
-            None,
             Some("Coding Chat".into()),
             "demo",
             "ti-demo-v1",
-            dir.clone(),
         )
         .unwrap();
     let coding_msg = Message::user_text("hello coding");
@@ -569,7 +545,6 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
             "demo",
             "ti-demo-v1",
             ThinkingLevel::Medium,
-            dir.clone(),
         )
         .unwrap();
     let bot_msg = Message::user_text("hello manager");
@@ -586,7 +561,7 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
 
     // 3. Built-in root Ti Agent bot session cannot be forked
     let ti_bot = store
-        .ensure_builtin_ti_bot("demo", "ti-demo-v1", ThinkingLevel::Medium, dir.clone())
+        .ensure_builtin_ti_bot("demo", "ti-demo-v1", ThinkingLevel::Medium)
         .unwrap();
     let ti_msg = Message::user_text("hello ti");
     store
@@ -625,7 +600,6 @@ fn test_bots_folder_compaction_and_issues_kanban() {
             "demo",
             "ti-demo-v1",
             ThinkingLevel::High,
-            dir.clone(),
         )
         .unwrap();
 
@@ -694,7 +668,6 @@ fn test_bots_folder_compaction_and_issues_kanban() {
                 "demo",
                 "ti-demo-v1",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .is_err()
     );
@@ -879,7 +852,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
         .unwrap();
 
     let agent = Agent::new(host.clone());
-    let session = new_session(&store, None, "mock-subagent", "mock-v1", dir.clone())
+    let session = new_session(&store, None, "mock-subagent", "mock-v1")
         .unwrap();
 
     // Capture SubagentStarted / SubagentFinished events
@@ -1030,7 +1003,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
     );
 
     // A different session gets its own independent subagent budget
-    let session2 = new_session(&store, None, "mock-subagent", "mock-v1", dir.clone())
+    let session2 = new_session(&store, None, "mock-subagent", "mock-v1")
         .unwrap();
     let mut config2 = config.clone();
     config2.session_id = session2.id.clone();
@@ -1056,7 +1029,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
     );
 
     // When max_subagents == 0, the `subagent` tool is omitted from model requests
-    let session3 = new_session(&store, None, "mock-subagent", "mock-v1", dir.clone())
+    let session3 = new_session(&store, None, "mock-subagent", "mock-v1")
         .unwrap();
     let mut config3 = config.clone();
     config3.session_id = session3.id.clone();
@@ -1126,7 +1099,6 @@ fn test_hidden_root_space_and_builtin_ti_bot() {
             "vertex",
             "gemini-2.5-pro",
             ThinkingLevel::Medium,
-            dir.clone(),
         )
         .unwrap();
     assert_eq!(bot1.id, BUILTIN_TI_BOT_ID);
@@ -1137,7 +1109,7 @@ fn test_hidden_root_space_and_builtin_ti_bot() {
     assert!(!bot1.bot_dir.join("memory.md").exists());
 
     let bot2 = store
-        .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::High, dir.clone())
+        .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::High)
         .unwrap();
     assert_eq!(bot2.id, bot1.id);
     assert_eq!(bot2.provider_id, "vertex");
@@ -1269,7 +1241,7 @@ async fn test_schedule_tool_and_persistence() {
 
     let dir = temp_dir("schedule-tool");
     let store = SessionStore::open(&dir).expect("open store");
-    let session = new_session(&store, None, "demo", "demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "demo-v1")
         .unwrap();
 
     let tools = ToolRegistry::new();
@@ -1427,13 +1399,13 @@ fn test_session_list_sorted_by_created_at_desc() {
     let dir = temp_dir("sort_created_at");
     let store = SessionStore::open(&dir).unwrap();
 
-    let s1 = new_session(&store, Some("First".into()), "demo", "ti-demo-v1", dir.clone())
+    let s1 = new_session(&store, Some("First".into()), "demo", "ti-demo-v1")
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let s2 = new_session(&store, Some("Second".into()), "demo", "ti-demo-v1", dir.clone())
+    let s2 = new_session(&store, Some("Second".into()), "demo", "ti-demo-v1")
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let s3 = new_session(&store, Some("Third".into()), "demo", "ti-demo-v1", dir.clone())
+    let s3 = new_session(&store, Some("Third".into()), "demo", "ti-demo-v1")
         .unwrap();
 
     // Update the oldest session so its updated_at is the newest; sorting must still follow created_at DESC.
@@ -1518,18 +1490,18 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
         ]
     );
 
-    // Register ProjectContextExtension and verify system prompt injection for Work vs Default sessions
+    // Register SessionContextExtension and verify system prompt injection for Work vs Default sessions
     let tools = ToolRegistry::new();
     let providers = ProviderRegistry::new();
     let host = ExtensionHost::new(tools, providers);
-    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+    host.register_extension(Arc::new(SessionContextExtension::new(store.clone())))
         .unwrap();
 
     let work_session = store
-        .create_session_in_space(&work.id, None, None, "demo", "ti-demo-v1", dir.clone())
+        .create_session_in_space(&work.id, None, "demo", "ti-demo-v1")
         .unwrap();
     let default_session = store
-        .create_session_in_space(&first_space_id, None, None, "demo", "ti-demo-v1", dir.clone())
+        .create_session_in_space(&first_space_id, None, "demo", "ti-demo-v1")
         .unwrap();
 
     let mut work_req = ModelRequest {
@@ -1595,7 +1567,6 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
             "demo",
             "ti-demo-v1",
             ti_core::ThinkingLevel::Medium,
-            dir.clone(),
         )
         .unwrap();
     let bot_mem_dir = store.bot_memory_dir(&bot.id);
@@ -1644,11 +1615,11 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
     )
     .unwrap();
 
-    // 4. Verify ProjectContextHook for space bot vs regular coding session in same space
+    // 4. Verify SessionContextHook for space bot vs regular coding session in same space
     let tools = ToolRegistry::new();
     let providers = ProviderRegistry::new();
     let host = ExtensionHost::new(tools, providers);
-    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+    host.register_extension(Arc::new(SessionContextExtension::new(store.clone())))
         .unwrap();
 
     let mut bot_req = ModelRequest {
@@ -1681,7 +1652,7 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
 
     // Regular coding session in Alpha space still receives <space_memory>
     let coding_session = store
-        .create_session_in_space(&space.id, None, None, "demo", "ti-demo-v1", dir.clone())
+        .create_session_in_space(&space.id, None, "demo", "ti-demo-v1")
         .unwrap();
     let mut coding_req = ModelRequest {
         model: "ti-demo-v1".to_string(),
@@ -1722,7 +1693,6 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
             "demo",
             "ti-demo-v1",
             ThinkingLevel::Medium,
-            dir.clone(),
         )
         .unwrap();
 
@@ -1843,7 +1813,6 @@ fn bot_pause_persists_across_store_reload_and_reconciliation() {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         bot_id = bot.id.clone();
@@ -1867,7 +1836,6 @@ fn bot_pause_persists_across_store_reload_and_reconciliation() {
             "openai",
             "gpt-4o",
             ThinkingLevel::Medium,
-            dir.clone(),
         )
         .unwrap();
     assert!(
@@ -1917,7 +1885,6 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
         bot_id = bot.id.clone();
@@ -1927,11 +1894,9 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
         let other_sess = store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("Normal".to_string()),
                 "openai",
                 "gpt-4o",
-                dir.clone(),
             )
             .unwrap();
 
@@ -2213,7 +2178,7 @@ async fn test_schedule_severity_migration_persistence_and_tool_io() {
     assert_eq!(migrated_again.severity, InboxSeverity::Urgent);
 
     // 3. Test `schedule` tool `create` (default & explicit severities + invalid severity) and `list`
-    let session = new_session(&store, Some("Severity Tool Test".into()), "openai", "gpt-4o", dir.clone())
+    let session = new_session(&store, Some("Severity Tool Test".into()), "openai", "gpt-4o")
         .unwrap();
 
     let tools = ToolRegistry::new();
@@ -2401,11 +2366,11 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     use ti_core::ThinkingLevel;
 
     let dir = temp_dir("agent_skills_isolation");
-    let repo_dir = dir.join("repo");
-    std::fs::create_dir_all(&repo_dir).unwrap();
 
     let store = SessionStore::open(&dir).unwrap();
     let alpha = store.create_space("Alpha").unwrap();
+    // Alpha's sessions run in its workspace, so repo skills are read from there.
+    let repo_dir = alpha.workspace_dir.clone();
     let beta = store.create_space("Beta").unwrap();
 
     let bot_a = store
@@ -2414,7 +2379,6 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
             "demo",
             "ti-demo-v1",
             ThinkingLevel::Medium,
-            repo_dir.clone(),
         )
         .unwrap();
     let bot_b = store
@@ -2423,20 +2387,17 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
             "demo",
             "ti-demo-v1",
             ThinkingLevel::Medium,
-            repo_dir.clone(),
         )
         .unwrap();
     let root_bot = store
-        .ensure_builtin_ti_bot("demo", "ti-demo-v1", ThinkingLevel::Medium, repo_dir.clone())
+        .ensure_builtin_ti_bot("demo", "ti-demo-v1", ThinkingLevel::Medium)
         .unwrap();
     let coding_session = store
         .create_session_in_space(
             &alpha.id,
             None,
-            None,
             "demo",
             "ti-demo-v1",
-            repo_dir.clone(),
         )
         .unwrap();
 
@@ -2476,7 +2437,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
         "BETA_BODY_SECRET",
     );
 
-    // 3. Project repo `.agents/skills/`: colliding `deploy` + repo-only `repo-lint`
+    // 3. Workspace `.agents/skills/`: colliding `deploy` + repo-only `repo-lint`
     let repo_skills = repo_dir.join(".agents").join("skills");
     write_skill(
         repo_skills.join("deploy"),
@@ -2528,7 +2489,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     );
 
     let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
-    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+    host.register_extension(Arc::new(SessionContextExtension::new(store.clone())))
         .unwrap();
 
     let run_hook = |session_id: String| {
@@ -2558,7 +2519,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     assert!(coding_prompt.contains("<available_skills>"));
     assert!(coding_prompt.contains("**deploy** (`space`) — Alpha space deploy workflow."));
     assert!(!coding_prompt.contains("Repo deploy workflow (overridden by space)."));
-    assert!(coding_prompt.contains("**repo-lint** (`project`) — Run project lint checks."));
+    assert!(coding_prompt.contains("**repo-lint** (`workspace`) — Run project lint checks."));
     assert!(coding_prompt.contains(
         "**space-bundle-skill** (`space:claude-pack`) — Bundled space skill from Claude Code plugin."
     ));
@@ -2618,7 +2579,7 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
         ModelStreamEvent, SUBAGENT_TOOL_NAME,
     };
     use ti_extensions::{
-        PluginHooksExtension, ProjectContextExtension, resolve_session_subagent_profile,
+        PluginHooksExtension, SessionContextExtension, resolve_session_subagent_profile,
     };
     use std::sync::Mutex;
 
@@ -2750,7 +2711,7 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
     let host = ExtensionHost::new(tools, providers);
     host.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
         .unwrap();
-    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+    host.register_extension(Arc::new(SessionContextExtension::new(store.clone())))
         .unwrap();
     host.register_extension(Arc::new(CoreToolsExtension)).unwrap();
     host.register_extension(Arc::new(PluginHooksExtension::new(store.clone())))
@@ -2766,10 +2727,8 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
         .create_session_in_space(
             &space_a.id,
             None,
-            None,
             "inspect-mock",
             "parent-model",
-            dir.clone(),
         )
         .unwrap();
     let config_a = AgentRunConfig {
@@ -2825,10 +2784,8 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
         .create_session_in_space(
             &space_b.id,
             None,
-            None,
             "inspect-mock",
             "parent-model",
-            dir.clone(),
         )
         .unwrap();
     assert!(resolve_session_subagent_profile(&store, &sess_b.id, "auditor").is_none());
@@ -3063,10 +3020,10 @@ for raw in sys.stdin:
     .unwrap();
 
     let sess_a = store
-        .create_session_in_space(&space_a.id, None, None, "mcp-mock", "mock-1", dir.clone())
+        .create_session_in_space(&space_a.id, None, "mcp-mock", "mock-1")
         .unwrap();
     let sess_b = store
-        .create_session_in_space(&space_b.id, None, None, "mcp-mock", "mock-1", dir.clone())
+        .create_session_in_space(&space_b.id, None, "mcp-mock", "mock-1")
         .unwrap();
 
     let seen_tools = Arc::new(Mutex::new(Vec::new()));
@@ -3224,7 +3181,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
     let beta = store.create_space("Beta").unwrap();
 
     let sess_alpha = store
-        .create_session_in_space(&alpha.id, None, None, "mock", "mock-1", work_dir.clone())
+        .create_session_in_space(&alpha.id, None, "mock", "mock-1")
         .unwrap();
     let bot_alpha = store
         .ensure_space_bot(
@@ -3232,7 +3189,6 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
             "mock",
             "mock-1",
             ti_core::ThinkingLevel::Off,
-            work_dir.clone(),
         )
         .unwrap();
     let root_bot = store
@@ -3240,7 +3196,6 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
             "mock",
             "mock-1",
             ti_core::ThinkingLevel::Off,
-            work_dir.clone(),
         )
         .unwrap();
 
@@ -3292,7 +3247,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
     let host = ExtensionHost::new(ToolRegistry::new(), providers);
     host.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
         .unwrap();
-    host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
+    host.register_extension(Arc::new(SessionContextExtension::new(store.clone())))
         .unwrap();
     let agent = Agent::new(host);
 
@@ -3567,7 +3522,7 @@ async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
         .unwrap();
 
     let agent = Agent::new(host);
-    let session = new_session(&store, None, "mock-async-subagent", "mock-v1", dir.clone())
+    let session = new_session(&store, None, "mock-async-subagent", "mock-v1")
         .unwrap();
 
     let finished_events: Arc<Mutex<Vec<(String, String, StopReason, bool)>>> =

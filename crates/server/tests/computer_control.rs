@@ -61,7 +61,7 @@ impl Extension for FakeComputerControl {
 const TOKEN: &str = "computer-control-test-token";
 
 /// Tools a session in a computer-control-enabled space would be offered.
-async fn visible_tools(state: &ServerState, project: PathBuf) -> Vec<String> {
+async fn visible_tools(state: &ServerState) -> Vec<String> {
     let space = state.store.create_space("Desktop").expect("create space");
     state
         .store
@@ -69,7 +69,7 @@ async fn visible_tools(state: &ServerState, project: PathBuf) -> Vec<String> {
         .expect("enable computer control");
     let session = state
         .store
-        .create_session_in_space(&space.id, None, Some("s".into()), "demo", "demo-1", project)
+        .create_session_in_space(&space.id, Some("s".into()), "demo", "demo-1")
         .expect("create session");
     let mut request = ModelRequest {
         model: "demo-1".into(),
@@ -104,7 +104,6 @@ async fn health(handle: &ServerHandle) -> HealthResponse {
 #[tokio::test]
 async fn headless_server_offers_no_computer_control() {
     let data = TempDir::new("ti-srv-cc-headless");
-    let project = TempDir::new("ti-srv-cc-headless-proj");
     let handle = start_server(ServerConfig::local_ephemeral(
         data.0.clone(),
         Some(TOKEN.to_string()),
@@ -112,7 +111,7 @@ async fn headless_server_offers_no_computer_control() {
     .await
     .expect("start server");
 
-    let visible = visible_tools(&handle.state, project.0.clone()).await;
+    let visible = visible_tools(&handle.state).await;
     assert!(!visible.is_empty());
     assert!(
         !visible.iter().any(|t| t == COMPUTER_CONTROL_TOOL_NAME),
@@ -126,7 +125,6 @@ async fn headless_server_offers_no_computer_control() {
 #[tokio::test]
 async fn embedder_computer_control_registers_before_metrics_and_plugin_hooks() {
     let data = TempDir::new("ti-srv-cc-embedded");
-    let project = TempDir::new("ti-srv-cc-embedded-proj");
     let state = ServerState::initialize(data.0.clone(), |_store| {
         vec![Arc::new(FakeComputerControl) as Arc<dyn Extension>]
     })
@@ -155,7 +153,7 @@ async fn embedder_computer_control_registers_before_metrics_and_plugin_hooks() {
         ],
         "unexpected extension order: {names:?}"
     );
-    let visible = visible_tools(&handle.state, project.0.clone()).await;
+    let visible = visible_tools(&handle.state).await;
     assert!(visible.iter().any(|t| t == COMPUTER_CONTROL_TOOL_NAME));
     assert!(health(&handle).await.capabilities.computer_control);
 

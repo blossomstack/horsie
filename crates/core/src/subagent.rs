@@ -3,7 +3,6 @@ use crate::types::{ContentBlock, Message, SessionId, StopReason};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -37,7 +36,6 @@ pub struct SubagentRequest {
     pub system_prompt: Option<String>,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
-    pub working_dir: Option<PathBuf>,
     pub max_steps: Option<usize>,
     pub allowed_tools: Option<Vec<String>>,
 }

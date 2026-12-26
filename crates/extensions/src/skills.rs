@@ -7,11 +7,11 @@
 //! - Bot plugins: `<data_dir>/bots/<bot_id>/plugins/skills/<name>/SKILL.md`
 //!   and `<data_dir>/bots/<bot_id>/plugins/<bundle>/skills/<name>/SKILL.md`
 //!   (strictly isolated per bot — bots do NOT inherit space plugins or repo skills)
-//! - Project repo skills: `<working_dir>/.agents/skills/<name>/SKILL.md`
+//! - Workspace skills: `<data_dir>/workspaces/<space_id>/.agents/skills/<name>/SKILL.md`
 //!
 //! Precedence for coding sessions:
 //! 1. Space plugins (direct `skills/` > lexicographically first `<bundle>/skills/`)
-//! 2. Project repo `.agents/skills/`
+//! 2. Workspace `.agents/skills/`
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ pub enum SkillSource {
         bundle: Option<String>,
     },
     /// `<working_dir>/.agents/skills/<name>/SKILL.md`
-    ProjectRepo,
+    Workspace,
 }
 
 impl SkillSource {
@@ -44,7 +44,7 @@ impl SkillSource {
             SkillSource::SpacePlugin { bundle: Some(b) } => format!("space:{b}"),
             SkillSource::BotPlugin { bundle: None } => "bot".to_string(),
             SkillSource::BotPlugin { bundle: Some(b) } => format!("bot:{b}"),
-            SkillSource::ProjectRepo => "project".to_string(),
+            SkillSource::Workspace => "workspace".to_string(),
         }
     }
 }
@@ -771,14 +771,14 @@ pub fn discover_skills_in_plugins_dir(plugins_dir: &Path, is_bot: bool) -> Vec<D
     skills
 }
 
-/// Discovers project-level skills in `<working_dir>/.agents/skills/<name>/SKILL.md`.
-pub fn discover_project_skills(working_dir: &Path) -> Vec<DiscoveredSkill> {
+/// Discovers workspace skills in `<working_dir>/.agents/skills/<name>/SKILL.md`.
+pub fn discover_workspace_skills(working_dir: &Path) -> Vec<DiscoveredSkill> {
     let repo_skills_dir = working_dir.join(".agents").join("skills");
     let mut skills = Vec::new();
     let mut seen_names = HashSet::new();
     scan_skills_container(
         &repo_skills_dir,
-        &|| SkillSource::ProjectRepo,
+        &|| SkillSource::Workspace,
         &mut seen_names,
         &mut skills,
     );
@@ -788,9 +788,9 @@ pub fn discover_project_skills(working_dir: &Path) -> Vec<DiscoveredSkill> {
 
 /// Discovers skills for a coding session:
 /// - Space plugins (`<data_dir>/spaces/<space_id>/plugins/`) if `space_plugins_dir` is `Some`
-/// - Project-level skills (`<working_dir>/.agents/skills/`)
+/// - Workspace skills (`<working_dir>/.agents/skills/`)
 ///
-/// Precedence: space plugins override project-level `.agents/skills/` on `name` collision.
+/// Precedence: space plugins override workspace `.agents/skills/` on `name` collision.
 /// Returned skills are sorted deterministically by `name`.
 pub fn discover_coding_session_skills(
     space_plugins_dir: Option<&Path>,
@@ -807,7 +807,7 @@ pub fn discover_coding_session_skills(
         }
     }
 
-    for skill in discover_project_skills(working_dir) {
+    for skill in discover_workspace_skills(working_dir) {
         if seen_names.insert(skill.frontmatter.name.clone()) {
             skills.push(skill);
         }
@@ -820,7 +820,7 @@ pub fn discover_coding_session_skills(
 /// Discovers skills for a bot session (Space Manager Bot or root Ti Agent Bot).
 ///
 /// Strictly isolated to `<data_dir>/bots/<bot_id>/plugins/` — never loads space plugins
-/// or project-level `.agents/skills/`.
+/// or workspace `.agents/skills/`.
 pub fn discover_bot_session_skills(bot_plugins_dir: &Path) -> Vec<DiscoveredSkill> {
     discover_skills_in_plugins_dir(bot_plugins_dir, true)
 }
@@ -1062,7 +1062,7 @@ Body.
         assert_eq!(skills[0].source, SkillSource::SpacePlugin { bundle: None });
 
         assert_eq!(skills[1].frontmatter.name, "lint");
-        assert_eq!(skills[1].source, SkillSource::ProjectRepo);
+        assert_eq!(skills[1].source, SkillSource::Workspace);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1083,11 +1083,11 @@ Body.
 
         assert_eq!(build_available_skills_prompt(&[]), None);
 
-        let skills = discover_project_skills(&root);
+        let skills = discover_workspace_skills(&root);
         let prompt = build_available_skills_prompt(&skills).unwrap();
         assert!(prompt.contains("<available_skills>"));
         assert!(prompt.contains("</available_skills>"));
-        assert!(prompt.contains("**issue-triage** (`project`) — Classify and prioritize incoming issues."));
+        assert!(prompt.contains("**issue-triage** (`workspace`) — Classify and prioritize incoming issues."));
         assert!(prompt.contains(&skills[0].skill_md_path.display().to_string()));
         assert!(!prompt.contains(body_sentinel));
 

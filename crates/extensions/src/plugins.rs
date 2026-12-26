@@ -1026,7 +1026,7 @@ impl PluginHooksHook {
     fn resolve_session_scope(&self, session_id: &str) -> Option<(PathBuf, Option<PathBuf>)> {
         // 1. Direct bot session
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            return Some((self.store.bot_plugins_dir(&bot.id), Some(bot.working_dir)));
+            return Some((self.store.bot_plugins_dir(&bot.id), Some(self.store.workspace_dir(&bot.space_id))));
         }
 
         // 2. Session metadata (coding session or subagent session)
@@ -1035,13 +1035,13 @@ impl PluginHooksHook {
         // If this is a subagent session, inherit its parent session's strict scope.
         if let Some(ref parent_id) = meta.parent_session_id {
             if let Ok(Some(bot)) = self.store.get_bot_by_session_id(parent_id) {
-                return Some((self.store.bot_plugins_dir(&bot.id), Some(meta.working_dir)));
+                return Some((self.store.bot_plugins_dir(&bot.id), Some(self.store.workspace_dir(&meta.space_id))));
             }
             if let Ok(Some(parent_meta)) = self.store.get_session(parent_id) {
                 if parent_meta.space_id != ROOT_SPACE_ID {
                     return Some((
                         self.store.space_plugins_dir(&parent_meta.space_id),
-                        Some(meta.working_dir),
+                        Some(self.store.workspace_dir(&meta.space_id)),
                     ));
                 }
                 return None;
@@ -1053,7 +1053,7 @@ impl PluginHooksHook {
         }
         Some((
             self.store.space_plugins_dir(&meta.space_id),
-            Some(meta.working_dir),
+            Some(self.store.workspace_dir(&meta.space_id)),
         ))
     }
 
@@ -1125,12 +1125,16 @@ impl Hook for PluginHooksHook {
     }
 
     async fn on_session_created(&self, meta: &SessionMeta) -> Result<()> {
+        let wd = self
+            .resolve_session_scope(&meta.id)
+            .and_then(|(_, wd)| wd)
+            .map(|p| p.to_string_lossy().to_string());
         let payload = json!({
             "event": HookEventKind::SessionStart.as_str(),
             "hook_event_name": HookEventKind::SessionStart.as_str(),
             "session_id": meta.id,
             "space_id": meta.space_id,
-            "working_dir": meta.working_dir.to_string_lossy(),
+            "working_dir": wd,
         });
         let _ = self
             .run_hooks_for_event(
@@ -1994,10 +1998,10 @@ Explore files quickly.
         let space_a = store.create_space("Space A").unwrap();
         let space_b = store.create_space("Space B").unwrap();
         let sess_a = store
-            .create_session_in_space(&space_a.id, None, None, "p", "m", work_dir.clone())
+            .create_session_in_space(&space_a.id, None, "p", "m")
             .unwrap();
         let sess_b = store
-            .create_session_in_space(&space_b.id, None, None, "p", "m", work_dir.clone())
+            .create_session_in_space(&space_b.id, None, "p", "m")
             .unwrap();
         let bot_a = store
             .ensure_space_bot(
@@ -2005,7 +2009,6 @@ Explore files quickly.
                 "p",
                 "m",
                 ti_core::ThinkingLevel::Off,
-                work_dir.clone(),
             )
             .unwrap();
 

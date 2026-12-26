@@ -203,7 +203,7 @@ mod tests {
         assert!(out_dir.join("ti/common/AgentTarget.swift").exists());
         assert!(out_dir.join("ti/events/ServerEvent.swift").exists());
         assert!(out_dir.join("ti/spaces/Space.swift").exists());
-        assert!(out_dir.join("ti/spaces/WorkspaceResponse.swift").exists());
+        assert!(out_dir.join("ti/spaces/SpaceViewResponse.swift").exists());
         assert!(out_dir.join("ti/sessions/Session.swift").exists());
         assert!(out_dir.join("ti/sessions/SessionViewResponse.swift").exists());
         assert!(out_dir.join("ti/issues/Issue.swift").exists());
