@@ -84,3 +84,30 @@ struct Usage {
     #[skip_if_none]
     cache_write_tokens: Option<u64>,
 }
+
+/// Native Jarvis agent target (provider + model).
+struct NativeAgentTarget {
+    provider_id: String,
+    model_id: String,
+}
+
+/// Claude Code CLI external agent target.
+struct ClaudeCodeAgentTarget {
+    #[skip_if_none]
+    model: Option<String>,
+}
+
+/// Pi CLI external agent target.
+struct PiAgentTarget {
+    #[skip_if_none]
+    model: Option<String>,
+}
+
+/// Strongly typed sum-type selecting which agent runtime & model executes a session or bot.
+#[type_tag = "type"]
+#[content_tag = "value"]
+union AgentTarget {
+    Native(NativeAgentTarget),
+    ClaudeCode(ClaudeCodeAgentTarget),
+    Pi(PiAgentTarget),
+}

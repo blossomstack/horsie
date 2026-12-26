@@ -139,6 +139,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some("Client Session".into()),
             None,
             None,
+            None,
             Some(dir.path().to_string_lossy().into_owned()),
         ))
         .await
@@ -148,7 +149,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     let sess_updated = client
         .update_session(
             &sess.id,
-            &UpdateSessionRequest::new(Some("Updated Title".into()), None, None, None, None),
+            &UpdateSessionRequest::new(Some("Updated Title".into()), None, None, None, None, None),
         )
         .await
         .expect("update session");
@@ -262,6 +263,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("create bot");
@@ -272,6 +274,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             &bot.id,
             &UpdateBotRequest::new(
                 Some("Ops Bot v2".into()),
+                None,
                 None,
                 None,
                 None,
@@ -351,6 +354,9 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     let settings = client
         .update_settings(&UpdateSettingsRequest::new(
             Some("light".into()),
+            None,
+            None,
+            None,
             None,
             None,
             None,

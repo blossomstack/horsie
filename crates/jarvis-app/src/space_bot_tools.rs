@@ -333,11 +333,15 @@ impl Tool for SpaceSessionsTool {
                     },
                     "provider_id": {
                         "type": "string",
-                        "description": "Optional provider ID override for a newly created session."
+                        "description": "Optional legacy provider ID override for a newly created native session."
                     },
                     "model_id": {
                         "type": "string",
-                        "description": "Optional model ID override for a newly created session."
+                        "description": "Optional legacy model ID override for a newly created native session."
+                    },
+                    "target": {
+                        "type": "object",
+                        "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
                     },
                     "open": {
                         "type": "boolean",
@@ -408,6 +412,7 @@ impl Tool for SpaceSessionsTool {
                             "working_dir": s.working_dir.display().to_string(),
                             "provider_id": s.provider_id,
                             "model_id": s.model_id,
+                            "target": s.target,
                             "message_count": s.message_count,
                             "archived": s.archived_at.is_some(),
                             "created_at": s.created_at.to_rfc3339(),
@@ -491,6 +496,7 @@ impl Tool for SpaceSessionsTool {
                             "working_dir": sess.working_dir.display().to_string(),
                             "provider_id": sess.provider_id,
                             "model_id": sess.model_id,
+                            "target": sess.target,
                             "message_count": sess.message_count,
                             "archived": sess.archived_at.is_some(),
                             "updated_at": sess.updated_at.to_rfc3339(),
@@ -503,29 +509,43 @@ impl Tool for SpaceSessionsTool {
             }
             "create" => {
                 let space_meta = self.admin.store.get_space(&space_id).ok().flatten();
-                let (def_prov, def_model) = self.admin.default_provider_model();
-                let provider_id = call
-                    .arguments
-                    .get("provider_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .or_else(|| {
-                        space_meta
-                            .as_ref()
-                            .and_then(|s| s.default_provider_id.clone())
-                    })
-                    .unwrap_or(def_prov);
-                let model_id = call
-                    .arguments
-                    .get("model_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
-                    .unwrap_or(def_model);
+                let target = if let Some(raw_target) = call.arguments.get("target") {
+                    match serde_json::from_value::<jarvis_core::AgentTarget>(raw_target.clone()) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Invalid 'target' parameter: {e}"),
+                            ));
+                        }
+                    }
+                } else {
+                    let (def_prov, def_model) = self.admin.default_provider_model();
+                    let provider_id = call
+                        .arguments
+                        .get("provider_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| {
+                            space_meta
+                                .as_ref()
+                                .and_then(|s| s.default_provider_id.clone())
+                        })
+                        .unwrap_or(def_prov);
+                    let model_id = call
+                        .arguments
+                        .get("model_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
+                        .unwrap_or(def_model);
+                    jarvis_core::AgentTarget::native(provider_id, model_id)
+                };
                 let title = call
                     .arguments
                     .get("title")
@@ -583,12 +603,11 @@ impl Tool for SpaceSessionsTool {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
 
-                match self.admin.store.create_session_in_space(
+                match self.admin.store.create_session_with_target(
                     &space_id,
                     project_id,
                     Some(title),
-                    provider_id,
-                    model_id,
+                    target,
                     working_dir,
                 ) {
                     Ok(sess) => {
@@ -636,6 +655,7 @@ impl Tool for SpaceSessionsTool {
                                     "title": sess.title,
                                     "provider_id": sess.provider_id,
                                     "model_id": sess.model_id,
+                                    "target": sess.target,
                                     "working_dir": sess.working_dir.display().to_string(),
                                 }
                             }))
@@ -3053,6 +3073,63 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&project_dir);
+    }
+
+    #[tokio::test]
+    async fn space_sessions_typed_target_roundtrip() {
+        let (data_dir, project_dir, store, host, _rx) = make_test_env("typed-target");
+        let space = store.create_space("TypedTargetSpace").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "vertex",
+                "gemini-2.5-pro",
+                ThinkingLevel::Medium,
+                project_dir.clone(),
+            )
+            .unwrap();
+        let tctx = tool_ctx(&bot.session_id, project_dir.clone());
+        let tool = host.tools.get("space_sessions").unwrap();
+
+        let res = tool
+            .execute(
+                &mk_call(
+                    "cc-1",
+                    "space_sessions",
+                    json!({
+                        "action": "create",
+                        "title": "Claude Code Task",
+                        "target": { "type": "claude_code", "model": "sonnet" }
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+        let body: serde_json::Value = serde_json::from_str(&result_text(&res)).unwrap();
+        assert_eq!(body["session"]["target"]["type"], "claude_code");
+        assert_eq!(body["session"]["target"]["model"], "sonnet");
+
+        let sid = body["session"]["id"].as_str().unwrap().to_string();
+        let get_res = tool
+            .execute(
+                &mk_call(
+                    "cc-2",
+                    "space_sessions",
+                    json!({ "action": "get", "session_id": sid }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!get_res.is_error, "{}", result_text(&get_res));
+        let get_body: serde_json::Value = serde_json::from_str(&result_text(&get_res)).unwrap();
+        assert_eq!(get_body["session"]["target"]["type"], "claude_code");
+        assert_eq!(get_body["session"]["target"]["model"], "sonnet");
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&project_dir);

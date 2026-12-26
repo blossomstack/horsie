@@ -1,5 +1,6 @@
 use crate::convert::{
-    from_api_classifier_config, from_api_permission_mode, from_api_thinking_level,
+    from_api_agent_target, from_api_classifier_config, from_api_external_agents_config,
+    from_api_permission_mode, from_api_thinking_level, from_api_title_model_config,
     to_api_mcp_snapshot, to_api_model_info, to_api_plugin_info, to_api_settings,
 };
 use crate::error::{ApiResult, ServerError};
@@ -37,6 +38,15 @@ pub async fn update_settings(
         }
         if let Some(classifier) = req.classifier {
             guard.classifier = from_api_classifier_config(&classifier);
+        }
+        if let Some(title_model) = req.title_model {
+            guard.title_model = from_api_title_model_config(&title_model);
+        }
+        if let Some(default_target) = req.default_target {
+            guard.default_target = Some(from_api_agent_target(&default_target));
+        }
+        if let Some(external_agents) = req.external_agents {
+            guard.external_agents = from_api_external_agents_config(&external_agents);
         }
         if let Some(last_space_id) = req.last_space_id {
             guard.last_space_id = Some(last_space_id);

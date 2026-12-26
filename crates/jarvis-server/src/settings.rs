@@ -1,6 +1,6 @@
 use jarvis_core::{
-    ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, PermissionMode, ProviderRegistry,
-    ThinkingLevel,
+    AgentTarget, ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, ExternalAgentsConfig,
+    PermissionMode, ProviderRegistry, ThinkingLevel, TitleModelConfig,
 };
 use jarvis_providers::{
     AnthropicConfig, AnthropicProvider, DemoProvider, OpenAiCompatibleProvider, OpenAiConfig,
@@ -41,6 +41,12 @@ pub struct ServerSettings {
     #[serde(default)]
     pub classifier: ClassifierConfig,
     #[serde(default)]
+    pub title_model: TitleModelConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_target: Option<AgentTarget>,
+    #[serde(default)]
+    pub external_agents: ExternalAgentsConfig,
+    #[serde(default)]
     pub last_space_id: Option<String>,
     #[serde(default = "default_archive_retention_days")]
     pub archive_retention_days: u32,
@@ -65,6 +71,9 @@ impl Default for ServerSettings {
             thinking_level: ThinkingLevel::Medium,
             permission_mode: PermissionMode::Ask,
             classifier: ClassifierConfig::default(),
+            title_model: TitleModelConfig::default(),
+            default_target: None,
+            external_agents: ExternalAgentsConfig::default(),
             last_space_id: None,
             archive_retention_days: DEFAULT_ARCHIVE_RETENTION_DAYS,
             max_subagents_per_session: DEFAULT_MAX_SUBAGENTS_PER_SESSION,

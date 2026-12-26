@@ -218,6 +218,10 @@ impl Agent {
         self.events.subscribe()
     }
 
+    pub fn event_sender(&self) -> broadcast::Sender<AgentEvent> {
+        self.events.clone()
+    }
+
     async fn emit(&self, event: AgentEvent) {
         let _ = self.events.send(event.clone());
         for hook in self.extensions.hooks() {
@@ -1098,6 +1102,8 @@ impl Agent {
             updated_at: now,
             provider_id: provider_id.clone(),
             model_id: model_id.clone(),
+            target: crate::types::AgentTarget::native(provider_id.clone(), model_id.clone()),
+            external_session_id: None,
             working_dir: working_dir.clone(),
             jsonl_path: PathBuf::new(),
             message_count: 0,

@@ -15,7 +15,8 @@ use crate::quick_switcher::{
 };
 use crate::server_bridge::{
     self, ClientEvent, from_api_bot, from_api_issue, from_api_session, from_api_space,
-    to_api_approval_decision, to_api_issue_status, to_api_permission_mode, to_api_thinking_level,
+    to_api_agent_target, to_api_approval_decision, to_api_external_agents_config,
+    to_api_issue_status, to_api_permission_mode, to_api_thinking_level, to_api_title_model_config,
 };
 use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use crate::stats_view::{StatsViewCallbacks, render_stats_view};
@@ -95,13 +96,14 @@ use gpui_kit::component::{
     TitleBar, WindowExt as _,
 };
 use jarvis_core::{
-    Agent, AgentEvent, AgentRunConfig, ApprovalDecision, ApprovalRequest, BotInboxSettings,
-    BotMeta, BotWorkingHours, ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment,
-    InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef, IssueSessionLink, IssueStatus,
-    JarvisLink,
-    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, ProviderRegistry,
-    QuestionAnswer, QuestionOption, QuestionRequest, Role, SUBAGENT_TOOL_NAME, SessionMeta,
-    SpaceMeta, StopReason, ThinkingLevel, TitleKind, ToolCall, ToolResult, WorkingHoursTransition,
+    Agent, AgentEvent, AgentRunConfig, AgentTarget, ApprovalDecision, ApprovalRequest,
+    BotInboxSettings, BotMeta, BotWorkingHours, ClassifierConfig, ContentBlock,
+    ExternalAgentsConfig, FileAttachment, ImageAttachment, InboxMessage, InboxSeverity,
+    IssueComment, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, JarvisLink, Message,
+    NativeAgentRuntime, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta,
+    ProviderRegistry, QuestionAnswer, QuestionOption, QuestionRequest, Role, RuntimeRegistry,
+    SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, TitleKind,
+    TitleModelConfig, ToolCall, ToolResult, WorkingHoursTransition,
     evaluate_working_hours_transition, generate_title, is_image_path, is_in_working_hours,
 };
 use jarvis_extensions::{
@@ -1095,6 +1097,7 @@ struct IssueAutocompleteState {
 
 pub struct JarvisApp {
     agent: Arc<Agent>,
+    runtimes: Arc<RuntimeRegistry>,
     store: Arc<SessionStore>,
     metrics: Arc<dyn jarvis_core::MetricsStore>,
     data_dir: PathBuf,
@@ -1117,6 +1120,9 @@ pub struct JarvisApp {
     thinking_level: ThinkingLevel,
     permission_mode: PermissionMode,
     classifier: ClassifierConfig,
+    title_model: TitleModelConfig,
+    default_target: Option<AgentTarget>,
+    external_agents: ExternalAgentsConfig,
     archive_retention_days: u32,
     max_subagents_per_session: usize,
 
@@ -1255,6 +1261,14 @@ pub struct JarvisApp {
     thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
     permission_mode_select: Entity<SelectState<Vec<PermissionModeOption>>>,
     classifier_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    title_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    bot_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    cc_binary_path_input: Entity<InputState>,
+    cc_default_model_input: Entity<InputState>,
+    cc_models_input: Entity<InputState>,
+    pi_binary_path_input: Entity<InputState>,
+    pi_default_model_input: Entity<InputState>,
+    pi_models_input: Entity<InputState>,
     vertex_discovered_models: Vec<String>,
     vertex_discovery_started: bool,
     openai_discovered_models: Vec<String>,
@@ -1646,13 +1660,106 @@ impl JarvisApp {
         };
         let classifier_model_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(classifier_model_opts),
+                SearchableVec::new(classifier_model_opts.clone()),
                 classifier_model_ix,
                 window,
                 cx,
             )
             .searchable(true)
         });
+
+        let loaded_extra_settings = AppSettings::load(&data_dir);
+        let initial_title_model = loaded_extra_settings.title_model;
+        let initial_default_target = loaded_extra_settings.default_target;
+        let initial_external_agents = loaded_extra_settings.external_agents;
+
+        let mut title_model_opts = vec![ModelOption {
+            value: (String::new(), String::new()),
+            label: SharedString::from("Use classifier model"),
+        }];
+        title_model_opts.extend(candidate_models.iter().cloned());
+        let title_model_ix = match (
+            initial_title_model.provider_id.as_deref(),
+            initial_title_model.model_id.as_deref(),
+        ) {
+            (Some(pid), Some(mid)) if !pid.is_empty() && !mid.is_empty() => title_model_opts
+                .iter()
+                .position(|o| o.value.0 == pid && o.value.1 == mid)
+                .map(IndexPath::new)
+                .or(Some(IndexPath::new(0))),
+            _ => Some(IndexPath::new(0)),
+        };
+        let title_model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(title_model_opts),
+                title_model_ix,
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+
+        let bot_model_ix = active_bot.as_ref().and_then(|b| {
+            candidate_models
+                .iter()
+                .position(|o| o.value.0 == b.provider_id && o.value.1 == b.model_id)
+                .map(IndexPath::new)
+        });
+        let bot_model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(candidate_models.clone()),
+                bot_model_ix,
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+
+        let cc_binary_path_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("claude");
+            input.set_value(initial_external_agents.claude_code.binary_path.clone(), window, cx);
+            input
+        });
+        let cc_default_model_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("sonnet");
+            if let Some(ref m) = initial_external_agents.claude_code.default_model {
+                input.set_value(m.clone(), window, cx);
+            }
+            input
+        });
+        let cc_models_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("sonnet, opus, haiku");
+            input.set_value(
+                initial_external_agents.claude_code.models.join(", "),
+                window,
+                cx,
+            );
+            input
+        });
+
+        let pi_binary_path_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("pi");
+            input.set_value(initial_external_agents.pi.binary_path.clone(), window, cx);
+            input
+        });
+        let pi_default_model_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("optional default model");
+            if let Some(ref m) = initial_external_agents.pi.default_model {
+                input.set_value(m.clone(), window, cx);
+            }
+            input
+        });
+        let pi_models_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("e.g. pi-pro, pi-fast");
+            input.set_value(initial_external_agents.pi.models.join(", "), window, cx);
+            input
+        });
+
+        let runtimes = RuntimeRegistry::new();
+        {
+            let _guard = runtime.enter();
+            runtimes.register(NativeAgentRuntime::new(agent.clone()));
+        }
 
         let classifier_configured = initial_classifier.is_configured();
         let initial_permission_mode = if !classifier_configured
@@ -1917,6 +2024,36 @@ impl JarvisApp {
                     }
                     this.sync_permission_mode_select(window, cx);
                     this.persist_all_settings(cx);
+                }
+            },
+        );
+
+        let sub_title_model = cx.subscribe_in(
+            &title_model_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some((pid, mid))) = event {
+                    if pid.is_empty() || mid.is_empty() {
+                        this.title_model.provider_id = None;
+                        this.title_model.model_id = None;
+                    } else {
+                        this.title_model.provider_id = Some(pid.clone());
+                        this.title_model.model_id = Some(mid.clone());
+                    }
+                    this.persist_all_settings(cx);
+                }
+            },
+        );
+
+        let sub_bot_model = cx.subscribe_in(
+            &bot_model_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some((pid, mid))) = event {
+                    this.set_active_bot_target(
+                        AgentTarget::native(pid.clone(), mid.clone()),
+                        cx,
+                    );
                 }
             },
         );
@@ -2446,6 +2583,7 @@ impl JarvisApp {
 
         let mut app = Self {
             agent,
+            runtimes,
             store,
             metrics,
             data_dir,
@@ -2466,6 +2604,9 @@ impl JarvisApp {
             thinking_level: initial_thinking,
             permission_mode: initial_permission_mode,
             classifier: initial_classifier,
+            title_model: initial_title_model,
+            default_target: initial_default_target,
+            external_agents: initial_external_agents,
             archive_retention_days: initial_archive_retention_days,
             max_subagents_per_session: initial_max_subagents_per_session,
             spaces,
@@ -2575,6 +2716,14 @@ impl JarvisApp {
             thinking_select,
             permission_mode_select,
             classifier_model_select,
+            title_model_select,
+            bot_model_select,
+            cc_binary_path_input,
+            cc_default_model_input,
+            cc_models_input,
+            pi_binary_path_input,
+            pi_default_model_input,
+            pi_models_input,
             vertex_discovered_models: Vec::new(),
             vertex_discovery_started: false,
             openai_discovered_models: Vec::new(),
@@ -2625,6 +2774,8 @@ impl JarvisApp {
                 sub_session_thinking,
                 sub_permission_mode,
                 sub_classifier_model,
+                sub_title_model,
+                sub_bot_model,
                 sub_theme,
                 sub_global_hotkey,
                 sub_v_model,
@@ -2926,6 +3077,36 @@ impl JarvisApp {
         self.classifier_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(classifier_model_opts), window, cx);
             state.set_selected_index(classifier_model_ix, window, cx);
+        });
+        let mut title_model_opts = vec![ModelOption {
+            value: (String::new(), String::new()),
+            label: SharedString::from("Use classifier model"),
+        }];
+        title_model_opts.extend(candidate_models.iter().cloned());
+        let title_model_ix = match (
+            self.title_model.provider_id.as_deref(),
+            self.title_model.model_id.as_deref(),
+        ) {
+            (Some(pid), Some(mid)) if !pid.is_empty() && !mid.is_empty() => title_model_opts
+                .iter()
+                .position(|o| o.value.0 == pid && o.value.1 == mid)
+                .map(IndexPath::new)
+                .or(Some(IndexPath::new(0))),
+            _ => Some(IndexPath::new(0)),
+        };
+        self.title_model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(title_model_opts), window, cx);
+            state.set_selected_index(title_model_ix, window, cx);
+        });
+        let bot_model_ix = self.active_bot.as_ref().and_then(|b| {
+            candidate_models
+                .iter()
+                .position(|o| o.value.0 == b.provider_id && o.value.1 == b.model_id)
+                .map(IndexPath::new)
+        });
+        self.bot_model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
+            state.set_selected_index(bot_model_ix, window, cx);
         });
         self.sync_permission_mode_select(window, cx);
         self.vertex_model_select.update(cx, |state, cx| {
@@ -6237,15 +6418,82 @@ impl JarvisApp {
             _ => String::new(),
         });
 
+        let target = AgentTarget::native(provider_id, resolved_model.clone());
         if let Some(session) = &mut self.active_session {
             session.provider_id = provider_id.to_string();
             session.model_id = resolved_model.clone();
-            let _ = self
-                .store
-                .update_session_model(&session.id, provider_id, &resolved_model);
+            session.target = target.clone();
+            let _ = self.store.set_session_target(&session.id, &target);
             self.refresh_sessions();
         }
         cx.notify();
+    }
+
+    fn switch_active_session_target(
+        &mut self,
+        target: AgentTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (p, m) = target.legacy_provider_model();
+        if let Some(session) = &mut self.active_session {
+            session.target = target.clone();
+            session.provider_id = p;
+            session.model_id = m;
+            let _ = self.store.set_session_target(&session.id, &target);
+            self.refresh_sessions();
+        }
+        self.sync_model_select(window, cx);
+        cx.notify();
+    }
+
+    fn set_active_bot_target(&mut self, target: AgentTarget, cx: &mut Context<Self>) {
+        let Some(mut bot) = self.active_bot.clone() else {
+            return;
+        };
+        let (p, m) = target.legacy_provider_model();
+        bot.target = target;
+        bot.provider_id = p;
+        bot.model_id = m;
+        if let Err(err) = self.store.update_bot(&bot) {
+            self.bot_settings_feedback = Some(format!("Failed to update bot target: {err}"));
+        } else {
+            self.active_bot = Some(bot.clone());
+            self.refresh_bots();
+            self.bot_settings_feedback = Some(format!(
+                "Agent target updated: {}",
+                bot.target.display_label()
+            ));
+        }
+        cx.notify();
+    }
+
+    fn active_session_capabilities(&self) -> jarvis_core::RuntimeCapabilities {
+        if let Some(ref s) = self.active_session {
+            self.runtimes.capabilities_for(&s.target)
+        } else {
+            jarvis_core::RuntimeCapabilities::native()
+        }
+    }
+
+    fn effective_title_classifier_config(&self) -> ClassifierConfig {
+        if self.title_model.is_configured() {
+            ClassifierConfig {
+                provider_id: self.title_model.provider_id.clone(),
+                model_id: self.title_model.model_id.clone(),
+                timeout_secs: self.classifier.timeout_secs,
+            }
+        } else {
+            self.classifier.clone()
+        }
+    }
+
+    fn parse_comma_models(raw: &str) -> Vec<String> {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
     }
 
     fn persist_all_settings(&mut self, cx: &mut Context<Self>) {
@@ -6321,11 +6569,45 @@ impl JarvisApp {
             self.max_subagents_per_session = limit;
         }
 
+        // Sync External Agents (Section 3) inputs
+        let cc_bin = self.cc_binary_path_input.read(cx).value().trim().to_string();
+        self.external_agents.claude_code.binary_path = if cc_bin.is_empty() {
+            "claude".to_string()
+        } else {
+            cc_bin
+        };
+        let cc_def = self.cc_default_model_input.read(cx).value().trim().to_string();
+        self.external_agents.claude_code.default_model = if cc_def.is_empty() {
+            None
+        } else {
+            Some(cc_def)
+        };
+        self.external_agents.claude_code.models =
+            Self::parse_comma_models(&self.cc_models_input.read(cx).value());
+
+        let pi_bin = self.pi_binary_path_input.read(cx).value().trim().to_string();
+        self.external_agents.pi.binary_path = if pi_bin.is_empty() {
+            "pi".to_string()
+        } else {
+            pi_bin
+        };
+        let pi_def = self.pi_default_model_input.read(cx).value().trim().to_string();
+        self.external_agents.pi.default_model = if pi_def.is_empty() {
+            None
+        } else {
+            Some(pi_def)
+        };
+        self.external_agents.pi.models =
+            Self::parse_comma_models(&self.pi_models_input.read(cx).value());
+
         let settings = AppSettings {
             theme: self.theme_mode.clone(),
             thinking_level: self.thinking_level,
             permission_mode: self.permission_mode,
             classifier: self.classifier.clone(),
+            title_model: self.title_model.clone(),
+            default_target: self.default_target.clone(),
+            external_agents: self.external_agents.clone(),
             last_space_id: Some(self.active_space_id.clone()),
             archive_retention_days: self.archive_retention_days,
             max_subagents_per_session: self.max_subagents_per_session,
@@ -6342,6 +6624,9 @@ impl JarvisApp {
                 Some(to_api_thinking_level(self.thinking_level)),
                 Some(to_api_permission_mode(self.permission_mode)),
                 None,
+                Some(to_api_title_model_config(&self.title_model)),
+                self.default_target.as_ref().map(to_api_agent_target),
+                Some(to_api_external_agents_config(&self.external_agents)),
                 Some(self.active_space_id.clone()),
                 Some(self.archive_retention_days),
                 Some(self.max_subagents_per_session as u64),
@@ -6985,7 +7270,8 @@ impl JarvisApp {
                 }
             });
         } else {
-            let agent = self.agent.clone();
+            let runtimes = self.runtimes.clone();
+            let target = session.target.clone();
             let mut history = self.store.load_messages(&session.id).unwrap_or_else(|_| {
                 if self
                     .active_session
@@ -6998,11 +7284,21 @@ impl JarvisApp {
                     Vec::new()
                 }
             });
-            self.runtime.spawn(async move {
-                let _ = agent
-                    .run_turn_with_messages(&config, &mut history, user_messages, cancel)
-                    .await;
-            });
+            match runtimes.get_for_target(&target) {
+                Ok(rt) => {
+                    self.runtime.spawn(async move {
+                        let _ = rt
+                            .run_turn_with_messages(&config, &mut history, user_messages, cancel)
+                            .await;
+                    });
+                }
+                Err(err) => {
+                    let run_state = self.session_runs.entry(session.id.clone()).or_default();
+                    run_state.is_running = false;
+                    run_state.cancel_token = None;
+                    run_state.notices.push((err.to_string(), true));
+                }
+            }
         }
 
         if self
@@ -9485,12 +9781,66 @@ impl JarvisApp {
             .map(|entry| self.render_custom_openai_settings(entry, cx).into_any_element())
             .collect();
 
+        let section_header = |num: &'static str, title: &'static str, desc: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .pt_2()
+                .child(
+                    div()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded_full()
+                        .bg(theme.primary.opacity(0.15))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.4))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme.primary)
+                        .child(num),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(desc),
+                        ),
+                )
+        };
+
+        let cc_enabled = self.external_agents.claude_code.enabled;
+        let pi_enabled = self.external_agents.pi.enabled;
+
         div()
             .max_w(px(760.0))
             .w_full()
             .flex()
             .flex_col()
             .gap_4()
+            // Section 1 — Native Agent (Providers & Models)
+            .child(section_header(
+                "1",
+                "Native Agent (Providers & Models)",
+                "Direct LLM API providers powering Jarvis's built-in agent loop (Vertex AI, OpenAI-compatible, Anthropic).",
+            ))
             .when(!any_shown, |el| {
                 el.child(
                     GroupBox::new().outline().child(
@@ -9504,13 +9854,13 @@ impl JarvisApp {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("No AI providers configured yet"),
+                                    .child("No Native AI providers configured yet"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("Pick a provider below to enter your credentials and select models for your sessions."),
+                                    .child("Pick a provider below to enter your credentials and select models for Native Agent sessions."),
                             ),
                     ),
                 )
@@ -9528,7 +9878,7 @@ impl JarvisApp {
             .child(
                 GroupBox::new()
                     .outline()
-                    .title("Add Provider")
+                    .title("Add Native Provider")
                     .child(
                         div()
                             .flex()
@@ -9559,46 +9909,319 @@ impl JarvisApp {
                             }),
                     ),
             )
+            // Section 2 — Classifier & Utility Models
+            .child(div().w_full().h(px(1.0)).bg(theme.border.opacity(0.6)))
+            .child(section_header(
+                "2",
+                "Classifier & Utility Models",
+                "Lightweight Native models used for Auto-mode safety classification and automatic title generation.",
+            ))
             .child(
-                GroupBox::new()
-                    .outline()
-                    .title("Auto Mode Safety Classifier")
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child("Classifier model"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Optional fast model used for Auto mode safety classification and generating session/issue titles. Auto mode is disabled when unset."),
+                GroupBox::new().outline().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child("Auto Mode Safety Classifier (Native Agent)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Fast model used by Jarvis's Tier-2 safety classifier in Auto mode for Native sessions. Auto mode is disabled for Native sessions when unset."),
+                                        ),
+                                )
+                                .child(
+                                    div().w(px(260.0)).flex_shrink_0().child(
+                                        Select::new(&self.classifier_model_select)
+                                            .small()
+                                            .menu_width(px(260.0)),
                                     ),
-                            )
-                            .child(
-                                div().w(px(260.0)).flex_shrink_0().child(
-                                    Select::new(&self.classifier_model_select)
-                                        .small()
-                                        .menu_width(px(260.0)),
                                 ),
-                            ),
-                    ),
+                        )
+                        .child(div().w_full().h(px(1.0)).bg(theme.border.opacity(0.5)))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child("Title Generation Model"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Optional dedicated model for generating session & issue titles. Falls back to the Safety Classifier model when unset."),
+                                        ),
+                                )
+                                .child(
+                                    div().w(px(260.0)).flex_shrink_0().child(
+                                        Select::new(&self.title_model_select)
+                                            .small()
+                                            .menu_width(px(260.0)),
+                                    ),
+                                ),
+                        ),
+                ),
+            )
+            // Section 3 — External Agents
+            .child(div().w_full().h(px(1.0)).bg(theme.border.opacity(0.6)))
+            .child(section_header(
+                "3",
+                "External Agents",
+                "Configure external CLI agent runtimes (Claude Code, Pi Agent) with their own CLI binary paths and model lists.",
+            ))
+            // Claude Code Card
+            .child(
+                GroupBox::new().outline().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child("Claude Code"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .bg(if cc_enabled {
+                                                    gpui::Hsla::from(rgb(0x238636)).opacity(0.2)
+                                                } else {
+                                                    theme.secondary
+                                                })
+                                                .text_color(if cc_enabled {
+                                                    gpui::Hsla::from(rgb(0x3fb950))
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .child(if cc_enabled { "Enabled" } else { "Disabled" }),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("toggle-claude-code-enabled-btn")
+                                        .outline()
+                                        .small()
+                                        .label(if cc_enabled { "Disable" } else { "Enable" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.external_agents.claude_code.enabled =
+                                                !this.external_agents.claude_code.enabled;
+                                            this.persist_all_settings(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("CLI Binary Path"),
+                                        )
+                                        .child(Input::new(&self.cc_binary_path_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(200.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Default Model"),
+                                        )
+                                        .child(Input::new(&self.cc_default_model_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Available Models (comma-separated)"),
+                                )
+                                .child(Input::new(&self.cc_models_input).small()),
+                        ),
+                ),
+            )
+            // Pi Agent Card
+            .child(
+                GroupBox::new().outline().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child("Pi Agent"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .bg(if pi_enabled {
+                                                    gpui::Hsla::from(rgb(0x238636)).opacity(0.2)
+                                                } else {
+                                                    theme.secondary
+                                                })
+                                                .text_color(if pi_enabled {
+                                                    gpui::Hsla::from(rgb(0x3fb950))
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .child(if pi_enabled { "Enabled" } else { "Disabled" }),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("toggle-pi-agent-enabled-btn")
+                                        .outline()
+                                        .small()
+                                        .label(if pi_enabled { "Disable" } else { "Enable" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.external_agents.pi.enabled =
+                                                !this.external_agents.pi.enabled;
+                                            this.persist_all_settings(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("CLI Binary Path"),
+                                        )
+                                        .child(Input::new(&self.pi_binary_path_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(200.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Default Model"),
+                                        )
+                                        .child(Input::new(&self.pi_default_model_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Available Models (comma-separated)"),
+                                )
+                                .child(Input::new(&self.pi_models_input).small()),
+                        ),
+                ),
             )
     }
 
@@ -13688,6 +14311,343 @@ impl JarvisApp {
                             }),
                     ),
             )
+            // Agent Target (enum-driven 1-to-1 mirror of AgentTarget)
+            .child({
+                let bot_target = bot.target.clone();
+                let is_native = bot_target.is_native();
+                let is_cc = matches!(bot_target, AgentTarget::ClaudeCode { .. });
+                let is_pi = matches!(bot_target, AgentTarget::Pi { .. });
+
+                let cc_models: Vec<String> = if self.external_agents.claude_code.models.is_empty() {
+                    vec!["sonnet".to_string(), "opus".to_string(), "haiku".to_string()]
+                } else {
+                    self.external_agents.claude_code.models.clone()
+                };
+                let pi_models: Vec<String> = self.external_agents.pi.models.clone();
+                let cc_default = self.external_agents.claude_code.default_model.clone();
+                let pi_default = self.external_agents.pi.default_model.clone();
+                let (default_native_p, default_native_m) =
+                    self.resolve_space_default_model(&bot.space_id);
+
+                let runtime_pill = |id: &'static str,
+                                    label: &'static str,
+                                    selected: bool,
+                                    next_target: AgentTarget| {
+                    div()
+                        .id(SharedString::from(id))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(if selected {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .bg(if selected {
+                            theme.background
+                        } else {
+                            theme.secondary
+                        })
+                        .text_color(if selected {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .border_1()
+                        .border_color(if selected { theme.primary } else { theme.border })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_active_bot_target(next_target.clone(), cx);
+                        }))
+                        .child(label)
+                };
+
+                div()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Agent Target"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .child("Runtime"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child(runtime_pill(
+                                                "bot-target-native",
+                                                "Native",
+                                                is_native,
+                                                AgentTarget::native(
+                                                    default_native_p,
+                                                    default_native_m,
+                                                ),
+                                            ))
+                                            .child(runtime_pill(
+                                                "bot-target-claude-code",
+                                                "Claude Code",
+                                                is_cc,
+                                                AgentTarget::claude_code(cc_default),
+                                            ))
+                                            .child(runtime_pill(
+                                                "bot-target-pi",
+                                                "Pi",
+                                                is_pi,
+                                                AgentTarget::pi(pi_default),
+                                            )),
+                                    ),
+                            )
+                            .when(is_native, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.muted_foreground)
+                                                .child("Native Provider & Model"),
+                                        )
+                                        .child(
+                                            Select::new(&self.bot_model_select)
+                                                .small()
+                                                .menu_width(px(320.0)),
+                                        ),
+                                )
+                            })
+                            .when(is_cc, |el| {
+                                let cur_model = match &bot_target {
+                                    AgentTarget::ClaudeCode { model } => model.clone(),
+                                    _ => None,
+                                };
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.muted_foreground)
+                                                .child("Claude Code Model"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .child({
+                                                    let is_sel = cur_model.is_none();
+                                                    div()
+                                                        .id("bot-cc-model-default")
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if is_sel {
+                                                            theme.background
+                                                        } else {
+                                                            theme.secondary
+                                                        })
+                                                        .text_color(if is_sel {
+                                                            theme.foreground
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_sel {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.border
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.set_active_bot_target(
+                                                                AgentTarget::claude_code(None),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("Default")
+                                                })
+                                                .children(cc_models.into_iter().map(|m| {
+                                                    let is_sel =
+                                                        cur_model.as_deref() == Some(m.as_str());
+                                                    let m_click = m.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "bot-cc-model-{m}"
+                                                        )))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if is_sel {
+                                                            theme.background
+                                                        } else {
+                                                            theme.secondary
+                                                        })
+                                                        .text_color(if is_sel {
+                                                            theme.foreground
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_sel {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.border
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_active_bot_target(
+                                                                    AgentTarget::claude_code(Some(
+                                                                        m_click.clone(),
+                                                                    )),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(m)
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(is_pi, |el| {
+                                let cur_model = match &bot_target {
+                                    AgentTarget::Pi { model } => model.clone(),
+                                    _ => None,
+                                };
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.muted_foreground)
+                                                .child("Pi Model"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .child({
+                                                    let is_sel = cur_model.is_none();
+                                                    div()
+                                                        .id("bot-pi-model-default")
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if is_sel {
+                                                            theme.background
+                                                        } else {
+                                                            theme.secondary
+                                                        })
+                                                        .text_color(if is_sel {
+                                                            theme.foreground
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_sel {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.border
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.set_active_bot_target(
+                                                                AgentTarget::pi(None),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("Default")
+                                                })
+                                                .children(pi_models.into_iter().map(|m| {
+                                                    let is_sel =
+                                                        cur_model.as_deref() == Some(m.as_str());
+                                                    let m_click = m.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "bot-pi-model-{m}"
+                                                        )))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if is_sel {
+                                                            theme.background
+                                                        } else {
+                                                            theme.secondary
+                                                        })
+                                                        .text_color(if is_sel {
+                                                            theme.foreground
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_sel {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.border
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_active_bot_target(
+                                                                    AgentTarget::pi(Some(
+                                                                        m_click.clone(),
+                                                                    )),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(m)
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+            })
             // Bot Identity (Name & Icon) section
             .child(
                 div()
@@ -17273,10 +18233,20 @@ impl JarvisApp {
             .map(|s| s.working_dir.display().to_string())
             .unwrap_or_else(|| "Select a project with + to create a session in this space".to_string());
 
+        let active_target = self
+            .active_session
+            .as_ref()
+            .map(|s| s.target.clone())
+            .unwrap_or_default();
+        let active_caps = self.active_session_capabilities();
         let active_supports_thinking = self
             .active_session
             .as_ref()
-            .map(|s| model_supports_thinking(&s.provider_id, &s.model_id))
+            .map(|s| {
+                active_caps.supports_thinking
+                    && s.target.is_native()
+                    && model_supports_thinking(&s.provider_id, &s.model_id)
+            })
             .unwrap_or(false);
 
         let session_usage = self.active_session.as_ref().map(|s| {
@@ -17344,6 +18314,35 @@ impl JarvisApp {
                                             .text_color(theme.foreground)
                                             .child(header_title),
                                     )
+                                    .when(self.active_session.is_some(), |el| {
+                                        let target_label = active_target.display_label();
+                                        let is_ext = !active_target.is_native();
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .bg(if is_ext {
+                                                    theme.primary.opacity(0.15)
+                                                } else {
+                                                    theme.secondary
+                                                })
+                                                .border_1()
+                                                .border_color(if is_ext {
+                                                    theme.primary.opacity(0.4)
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .text_xs()
+                                                .text_color(if is_ext {
+                                                    theme.primary
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .child(target_label),
+                                        )
+                                    })
                                     .when(is_archived_session, |el| {
                                         el.child(
                                             div()
@@ -17538,14 +18537,79 @@ impl JarvisApp {
                                                     ),
                                             ),
                                     )
-                                    .child(
+                                    .child({
+                                        let is_native = active_target.is_native();
+                                        let is_cc =
+                                            matches!(active_target, AgentTarget::ClaudeCode { .. });
+                                        let is_pi = matches!(active_target, AgentTarget::Pi { .. });
+                                        let (def_p, def_m) =
+                                            self.resolve_space_default_model(&self.active_space_id);
+                                        let cc_def =
+                                            self.external_agents.claude_code.default_model.clone();
+                                        let pi_def = self.external_agents.pi.default_model.clone();
+                                        let cc_models: Vec<String> =
+                                            if self.external_agents.claude_code.models.is_empty() {
+                                                vec![
+                                                    "sonnet".to_string(),
+                                                    "opus".to_string(),
+                                                    "haiku".to_string(),
+                                                ]
+                                            } else {
+                                                self.external_agents.claude_code.models.clone()
+                                            };
+                                        let pi_models: Vec<String> =
+                                            self.external_agents.pi.models.clone();
+
+                                        let rt_pill = |id: &'static str,
+                                                       label: &'static str,
+                                                       selected: bool,
+                                                       next_target: AgentTarget| {
+                                            div()
+                                                .id(SharedString::from(id))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(if selected {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .bg(if selected {
+                                                    theme.background
+                                                } else {
+                                                    theme.secondary
+                                                })
+                                                .text_color(if selected {
+                                                    theme.foreground
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    theme.primary
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.switch_active_session_target(
+                                                            next_target.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(label)
+                                        };
+
                                         div()
                                             .flex()
-                                            .items_end()
+                                            .flex_col()
                                             .gap_3()
                                             .child(
                                                 div()
-                                                    .flex_1()
                                                     .flex()
                                                     .flex_col()
                                                     .gap_1()
@@ -17553,20 +18617,107 @@ impl JarvisApp {
                                                         div()
                                                             .text_xs()
                                                             .text_color(
-                                                                theme.muted_foreground.opacity(0.8),
+                                                                theme
+                                                                    .muted_foreground
+                                                                    .opacity(0.8),
                                                             )
-                                                            .child("Model"),
+                                                            .child("Agent Runtime"),
                                                     )
                                                     .child(
-                                                        Select::new(&self.session_model_select)
-                                                            .small()
-                                                            .menu_width(px(380.0)),
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap_1p5()
+                                                            .child(rt_pill(
+                                                                "session-target-native",
+                                                                "Native",
+                                                                is_native,
+                                                                AgentTarget::native(def_p, def_m),
+                                                            ))
+                                                            .child(rt_pill(
+                                                                "session-target-claude-code",
+                                                                "Claude Code",
+                                                                is_cc,
+                                                                AgentTarget::claude_code(cc_def),
+                                                            ))
+                                                            .child(rt_pill(
+                                                                "session-target-pi",
+                                                                "Pi",
+                                                                is_pi,
+                                                                AgentTarget::pi(pi_def),
+                                                            )),
                                                     ),
                                             )
-                                            .when(active_supports_thinking, |el| {
+                                            .when(is_native, |el| {
                                                 el.child(
                                                     div()
-                                                        .w(px(180.0))
+                                                        .flex()
+                                                        .items_end()
+                                                        .gap_3()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme
+                                                                                .muted_foreground
+                                                                                .opacity(0.8),
+                                                                        )
+                                                                        .child(
+                                                                            "Native Provider & Model",
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    Select::new(
+                                                                        &self.session_model_select,
+                                                                    )
+                                                                    .small()
+                                                                    .menu_width(px(380.0)),
+                                                                ),
+                                                        )
+                                                        .when(active_supports_thinking, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .w(px(180.0))
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                theme
+                                                                                    .muted_foreground
+                                                                                    .opacity(0.8),
+                                                                            )
+                                                                            .child("Thinking Level"),
+                                                                    )
+                                                                    .child(
+                                                                        Select::new(
+                                                                            &self.session_thinking_select,
+                                                                        )
+                                                                        .small()
+                                                                        .menu_width(px(200.0)),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                )
+                                            })
+                                            .when(is_cc, |el| {
+                                                let cur_model = match &active_target {
+                                                    AgentTarget::ClaudeCode { model } => {
+                                                        model.clone()
+                                                    }
+                                                    _ => None,
+                                                };
+                                                el.child(
+                                                    div()
                                                         .flex()
                                                         .flex_col()
                                                         .gap_1()
@@ -17578,18 +18729,201 @@ impl JarvisApp {
                                                                         .muted_foreground
                                                                         .opacity(0.8),
                                                                 )
-                                                                .child("Thinking Level"),
+                                                                .child("Claude Code Model"),
                                                         )
                                                         .child(
-                                                            Select::new(
-                                                                &self.session_thinking_select,
-                                                            )
-                                                            .small()
-                                                            .menu_width(px(200.0)),
+                                                            div()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .gap_1p5()
+                                                                .child({
+                                                                    let is_sel =
+                                                                        cur_model.is_none();
+                                                                    div()
+                                                                        .id("session-cc-model-default")
+                                                                        .px_2()
+                                                                        .py_1()
+                                                                        .rounded_md()
+                                                                        .cursor_pointer()
+                                                                        .text_xs()
+                                                                        .bg(if is_sel {
+                                                                            theme.background
+                                                                        } else {
+                                                                            theme.secondary
+                                                                        })
+                                                                        .text_color(if is_sel {
+                                                                            theme.foreground
+                                                                        } else {
+                                                                            theme.muted_foreground
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if is_sel {
+                                                                            theme.primary
+                                                                        } else {
+                                                                            theme.border
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, window, cx| {
+                                                                                this.switch_active_session_target(
+                                                                                    AgentTarget::claude_code(None),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child("Default")
+                                                                })
+                                                                .children(cc_models.into_iter().map(|m| {
+                                                                    let is_sel =
+                                                                        cur_model.as_deref()
+                                                                            == Some(m.as_str());
+                                                                    let m_click = m.clone();
+                                                                    div()
+                                                                        .id(SharedString::from(format!(
+                                                                            "session-cc-model-{m}"
+                                                                        )))
+                                                                        .px_2()
+                                                                        .py_1()
+                                                                        .rounded_md()
+                                                                        .cursor_pointer()
+                                                                        .text_xs()
+                                                                        .bg(if is_sel {
+                                                                            theme.background
+                                                                        } else {
+                                                                            theme.secondary
+                                                                        })
+                                                                        .text_color(if is_sel {
+                                                                            theme.foreground
+                                                                        } else {
+                                                                            theme.muted_foreground
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if is_sel {
+                                                                            theme.primary
+                                                                        } else {
+                                                                            theme.border
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.switch_active_session_target(
+                                                                                    AgentTarget::claude_code(Some(m_click.clone())),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(m)
+                                                                })),
                                                         ),
                                                 )
-                                            }),
-                                    )
+                                            })
+                                            .when(is_pi, |el| {
+                                                let cur_model = match &active_target {
+                                                    AgentTarget::Pi { model } => model.clone(),
+                                                    _ => None,
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    theme
+                                                                        .muted_foreground
+                                                                        .opacity(0.8),
+                                                                )
+                                                                .child("Pi Model"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .gap_1p5()
+                                                                .child({
+                                                                    let is_sel =
+                                                                        cur_model.is_none();
+                                                                    div()
+                                                                        .id("session-pi-model-default")
+                                                                        .px_2()
+                                                                        .py_1()
+                                                                        .rounded_md()
+                                                                        .cursor_pointer()
+                                                                        .text_xs()
+                                                                        .bg(if is_sel {
+                                                                            theme.background
+                                                                        } else {
+                                                                            theme.secondary
+                                                                        })
+                                                                        .text_color(if is_sel {
+                                                                            theme.foreground
+                                                                        } else {
+                                                                            theme.muted_foreground
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if is_sel {
+                                                                            theme.primary
+                                                                        } else {
+                                                                            theme.border
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, window, cx| {
+                                                                                this.switch_active_session_target(
+                                                                                    AgentTarget::pi(None),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child("Default")
+                                                                })
+                                                                .children(pi_models.into_iter().map(|m| {
+                                                                    let is_sel =
+                                                                        cur_model.as_deref()
+                                                                            == Some(m.as_str());
+                                                                    let m_click = m.clone();
+                                                                    div()
+                                                                        .id(SharedString::from(format!(
+                                                                            "session-pi-model-{m}"
+                                                                        )))
+                                                                        .px_2()
+                                                                        .py_1()
+                                                                        .rounded_md()
+                                                                        .cursor_pointer()
+                                                                        .text_xs()
+                                                                        .bg(if is_sel {
+                                                                            theme.background
+                                                                        } else {
+                                                                            theme.secondary
+                                                                        })
+                                                                        .text_color(if is_sel {
+                                                                            theme.foreground
+                                                                        } else {
+                                                                            theme.muted_foreground
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if is_sel {
+                                                                            theme.primary
+                                                                        } else {
+                                                                            theme.border
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.switch_active_session_target(
+                                                                                    AgentTarget::pi(Some(m_click.clone())),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(m)
+                                                                })),
+                                                        ),
+                                                )
+                                            })
+                                    })
                                     .child(
                                         div()
                                             .pt_2()
@@ -18023,19 +19357,77 @@ impl JarvisApp {
                                             ),
                                     )
                                     .child(
-                                        // Right controls: Model Select + Thinking Select + Send/Queue + Stop when running
+                                        // Right controls: Runtime + Model Select + Thinking Select + Send/Queue + Stop when running
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .child(
-                                                div().w(px(210.0)).child(
-                                                    Select::new(&self.model_select)
-                                                        .appearance(false)
-                                                        .xsmall()
-                                                        .menu_width(px(280.0)),
-                                                ),
-                                            )
+                                            .child({
+                                                let (def_p, def_m) = self
+                                                    .resolve_space_default_model(
+                                                        &self.active_space_id,
+                                                    );
+                                                let cc_def = self
+                                                    .external_agents
+                                                    .claude_code
+                                                    .default_model
+                                                    .clone();
+                                                let pi_def =
+                                                    self.external_agents.pi.default_model.clone();
+                                                let next_target = match &active_target {
+                                                    AgentTarget::Native { .. } => {
+                                                        AgentTarget::claude_code(cc_def)
+                                                    }
+                                                    AgentTarget::ClaudeCode { .. } => {
+                                                        AgentTarget::pi(pi_def)
+                                                    }
+                                                    AgentTarget::Pi { .. } => {
+                                                        AgentTarget::native(def_p, def_m)
+                                                    }
+                                                };
+                                                let rt_label = active_target.runtime_label();
+                                                Button::new("composer-runtime-cycle-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(rt_label)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.switch_active_session_target(
+                                                                next_target.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            })
+                                            .when(active_target.is_native(), |el| {
+                                                el.child(
+                                                    div().w(px(210.0)).child(
+                                                        Select::new(&self.model_select)
+                                                            .appearance(false)
+                                                            .xsmall()
+                                                            .menu_width(px(280.0)),
+                                                    ),
+                                                )
+                                            })
+                                            .when(!active_target.is_native(), |el| {
+                                                let model_badge = active_target
+                                                    .model_label()
+                                                    .unwrap_or("default")
+                                                    .to_string();
+                                                el.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(theme.secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(model_badge),
+                                                )
+                                            })
                                             .when(active_supports_thinking, |el| {
                                                 el.child(
                                                     div()
@@ -20066,7 +21458,11 @@ impl JarvisApp {
     }
 
     fn effective_permission_mode(&self) -> PermissionMode {
-        if self.permission_mode == PermissionMode::Auto && !self.classifier.is_configured() {
+        let caps = self.active_session_capabilities();
+        if self.permission_mode == PermissionMode::Auto
+            && caps.requires_jarvis_classifier
+            && !self.classifier.is_configured()
+        {
             PermissionMode::Ask
         } else {
             self.permission_mode
@@ -20074,11 +21470,12 @@ impl JarvisApp {
     }
 
     fn sync_permission_mode_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let classifier_configured = self.classifier.is_configured();
-        if !classifier_configured && self.permission_mode == PermissionMode::Auto {
+        let caps = self.active_session_capabilities();
+        let auto_allowed = !caps.requires_jarvis_classifier || self.classifier.is_configured();
+        if !auto_allowed && self.permission_mode == PermissionMode::Auto {
             self.permission_mode = PermissionMode::Ask;
         }
-        let opts = Self::build_permission_mode_options(classifier_configured);
+        let opts = Self::build_permission_mode_options(auto_allowed);
         let selected_ix = opts
             .iter()
             .position(|o| o.mode == self.permission_mode)
@@ -20118,12 +21515,13 @@ impl JarvisApp {
         prompt: String,
         cx: &mut Context<Self>,
     ) {
-        if prompt.trim().is_empty() || !self.classifier.is_configured() {
+        let title_cfg = self.effective_title_classifier_config();
+        if prompt.trim().is_empty() || !title_cfg.is_configured() {
             return;
         }
 
         let providers = self.providers.clone();
-        let classifier_cfg = self.classifier.clone();
+        let classifier_cfg = title_cfg;
         let fallback_title = SessionStore::default_title_from_text(&prompt);
         let (tx, mut rx) = futures_mpsc::unbounded::<Option<String>>();
 
@@ -20210,12 +21608,14 @@ impl JarvisApp {
         }
 
         let created_meta = if let Some(ref client) = self.server_client {
+            let target = AgentTarget::native(provider_id.clone(), model_id.clone());
             let req = CreateSessionRequest::new(
                 Some(space_id.clone()),
                 project_id.clone(),
                 None,
                 Some(provider_id.clone()),
                 Some(model_id.clone()),
+                Some(to_api_agent_target(&target)),
                 Some(working_dir.to_string_lossy().into_owned()),
             );
             self.runtime

@@ -1373,11 +1373,15 @@ impl Tool for JarvisBotsTool {
                     },
                     "provider_id": {
                         "type": "string",
-                        "description": "Model provider ID (e.g. 'vertex', 'openai', 'anthropic')."
+                        "description": "Legacy native model provider ID (e.g. 'vertex', 'openai', 'anthropic')."
                     },
                     "model_id": {
                         "type": "string",
-                        "description": "Model ID."
+                        "description": "Legacy native model ID."
+                    },
+                    "target": {
+                        "type": "object",
+                        "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
                     },
                     "thinking_level": {
                         "type": "string",
@@ -1443,6 +1447,7 @@ impl Tool for JarvisBotsTool {
                                 "icon": b.icon,
                                 "provider_id": b.provider_id,
                                 "model_id": b.model_id,
+                                "target": b.target,
                                 "thinking_level": thinking_level_str(b.thinking_level),
                                 "working_dir": b.working_dir.display().to_string(),
                                 "memory_dir": memory_dir.display().to_string(),
@@ -1481,29 +1486,42 @@ impl Tool for JarvisBotsTool {
                 };
                 let space_meta = self.admin.store.get_space(&space_id).ok().flatten();
                 let settings = self.admin.load_settings();
-                let (fallback_p, fallback_m) = self.admin.default_provider_model();
+                let target = if let Some(raw_target) = call.arguments.get("target") {
+                    match serde_json::from_value::<jarvis_core::AgentTarget>(raw_target.clone()) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Invalid 'target' parameter: {e}"),
+                            ));
+                        }
+                    }
+                } else {
+                    let (fallback_p, fallback_m) = self.admin.default_provider_model();
+                    let provider_id = call
+                        .arguments
+                        .get("provider_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            space_meta
+                                .as_ref()
+                                .and_then(|s| s.default_provider_id.clone())
+                        })
+                        .unwrap_or(fallback_p);
 
-                let provider_id = call
-                    .arguments
-                    .get("provider_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        space_meta
-                            .as_ref()
-                            .and_then(|s| s.default_provider_id.clone())
-                    })
-                    .unwrap_or(fallback_p);
-
-                let model_id = call
-                    .arguments
-                    .get("model_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
-                    .unwrap_or(fallback_m);
+                    let model_id = call
+                        .arguments
+                        .get("model_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
+                        .unwrap_or(fallback_m);
+                    jarvis_core::AgentTarget::native(provider_id, model_id)
+                };
 
                 let thinking_level = call
                     .arguments
@@ -1558,13 +1576,12 @@ impl Tool for JarvisBotsTool {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                match self.admin.store.create_bot(
+                match self.admin.store.create_bot_with_target(
                     &space_id,
                     name,
                     icon,
                     initial_prompt,
-                    provider_id,
-                    model_id,
+                    target,
                     thinking_level,
                     working_dir,
                 ) {
@@ -1583,6 +1600,7 @@ impl Tool for JarvisBotsTool {
                                     "icon": bot.icon,
                                     "provider_id": bot.provider_id,
                                     "model_id": bot.model_id,
+                                    "target": bot.target,
                                     "thinking_level": thinking_level_str(bot.thinking_level),
                                     "working_dir": bot.working_dir.display().to_string(),
                                 }
@@ -1732,14 +1750,42 @@ impl Tool for JarvisBotsTool {
                             bot.icon = ic.trim().to_string();
                         }
                     }
-                    if let Some(p) = call.arguments.get("provider_id").and_then(|v| v.as_str()) {
-                        if !p.trim().is_empty() {
-                            bot.provider_id = p.trim().to_string();
+                    if let Some(raw_target) = call.arguments.get("target") {
+                        match serde_json::from_value::<jarvis_core::AgentTarget>(raw_target.clone())
+                        {
+                            Ok(t) => {
+                                let (p, m) = t.legacy_provider_model();
+                                bot.provider_id = p;
+                                bot.model_id = m;
+                                bot.target = t;
+                            }
+                            Err(e) => {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    format!("Invalid 'target' parameter: {e}"),
+                                ));
+                            }
                         }
-                    }
-                    if let Some(m) = call.arguments.get("model_id").and_then(|v| v.as_str()) {
-                        if !m.trim().is_empty() {
-                            bot.model_id = m.trim().to_string();
+                    } else {
+                        let mut legacy_changed = false;
+                        if let Some(p) = call.arguments.get("provider_id").and_then(|v| v.as_str()) {
+                            if !p.trim().is_empty() {
+                                bot.provider_id = p.trim().to_string();
+                                legacy_changed = true;
+                            }
+                        }
+                        if let Some(m) = call.arguments.get("model_id").and_then(|v| v.as_str()) {
+                            if !m.trim().is_empty() {
+                                bot.model_id = m.trim().to_string();
+                                legacy_changed = true;
+                            }
+                        }
+                        if legacy_changed {
+                            bot.target = jarvis_core::AgentTarget::native(
+                                bot.provider_id.clone(),
+                                bot.model_id.clone(),
+                            );
                         }
                     }
                     if let Some(tl) = call
@@ -1795,6 +1841,7 @@ impl Tool for JarvisBotsTool {
                             "icon": bot.icon,
                             "provider_id": bot.provider_id,
                             "model_id": bot.model_id,
+                            "target": bot.target,
                             "paused": bot.paused,
                         }
                     }))
@@ -1849,11 +1896,15 @@ impl Tool for JarvisSessionsTool {
                     },
                     "provider_id": {
                         "type": "string",
-                        "description": "Model provider ID."
+                        "description": "Legacy native model provider ID."
                     },
                     "model_id": {
                         "type": "string",
-                        "description": "Model ID."
+                        "description": "Legacy native model ID."
+                    },
+                    "target": {
+                        "type": "object",
+                        "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
                     },
                     "working_dir": {
                         "type": "string",
@@ -1909,6 +1960,7 @@ impl Tool for JarvisSessionsTool {
                             "title": s.title,
                             "provider_id": s.provider_id,
                             "model_id": s.model_id,
+                            "target": s.target,
                             "working_dir": s.working_dir.display().to_string(),
                             "message_count": s.message_count,
                             "updated_at": s.updated_at.to_rfc3339(),
@@ -1929,37 +1981,42 @@ impl Tool for JarvisSessionsTool {
                     Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
                 };
                 let space_meta = self.admin.store.get_space(&space_id).ok().flatten();
-                let (fallback_p, fallback_m) = self.admin.default_provider_model();
+                let target = if let Some(raw_target) = call.arguments.get("target") {
+                    match serde_json::from_value::<jarvis_core::AgentTarget>(raw_target.clone()) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Invalid 'target' parameter: {e}"),
+                            ));
+                        }
+                    }
+                } else {
+                    let (fallback_p, fallback_m) = self.admin.default_provider_model();
+                    let provider_id = call
+                        .arguments
+                        .get("provider_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            space_meta
+                                .as_ref()
+                                .and_then(|s| s.default_provider_id.clone())
+                        })
+                        .unwrap_or(fallback_p);
 
-                let title = call
-                    .arguments
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("New Session");
-
-                let provider_id = call
-                    .arguments
-                    .get("provider_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        space_meta
-                            .as_ref()
-                            .and_then(|s| s.default_provider_id.clone())
-                    })
-                    .unwrap_or(fallback_p);
-
-                let model_id = call
-                    .arguments
-                    .get("model_id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
-                    .unwrap_or(fallback_m);
+                    let model_id = call
+                        .arguments
+                        .get("model_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
+                        .unwrap_or(fallback_m);
+                    jarvis_core::AgentTarget::native(provider_id, model_id)
+                };
 
                 let project_id = call
                     .arguments
@@ -2001,12 +2058,19 @@ impl Tool for JarvisSessionsTool {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                match self.admin.store.create_session_in_space(
+                let title = call
+                    .arguments
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("New Session");
+
+                match self.admin.store.create_session_with_target(
                     &space_id,
                     project_id,
                     Some(title.to_string()),
-                    provider_id,
-                    model_id,
+                    target,
                     working_dir,
                 ) {
                     Ok(sess) => {
@@ -2045,6 +2109,7 @@ impl Tool for JarvisSessionsTool {
                                     "title": sess.title,
                                     "provider_id": sess.provider_id,
                                     "model_id": sess.model_id,
+                                    "target": sess.target,
                                     "working_dir": sess.working_dir.display().to_string(),
                                 }
                             }))
@@ -2592,6 +2657,87 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn jarvis_sessions_and_bots_typed_target_roundtrip() {
+        let (dir, admin, _host) = make_test_ctx("typed-target");
+        let space = admin.store.create_space("ExternalSpace").unwrap();
+        let tctx = dummy_tool_ctx(BUILTIN_JARVIS_SESSION_ID);
+
+        let sessions_tool = JarvisSessionsTool {
+            admin: admin.clone(),
+        };
+        let s_res = sessions_tool
+            .execute(
+                &ToolCall {
+                    id: "s1".to_string(),
+                    name: "jarvis_sessions".to_string(),
+                    arguments: json!({
+                        "action": "create",
+                        "space_id": space.id,
+                        "title": "Pi Session",
+                        "target": { "type": "pi", "model": "pi-pro" }
+                    }),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!s_res.is_error, "{}", s_res.text_summary());
+        let s_body: serde_json::Value = serde_json::from_str(&s_res.text_summary()).unwrap();
+        assert_eq!(s_body["session"]["target"]["type"], "pi");
+        assert_eq!(s_body["session"]["target"]["model"], "pi-pro");
+
+        let bots_tool = JarvisBotsTool {
+            admin: admin.clone(),
+        };
+        let b_res = bots_tool
+            .execute(
+                &ToolCall {
+                    id: "b1".to_string(),
+                    name: "jarvis_bots".to_string(),
+                    arguments: json!({
+                        "action": "create",
+                        "space_id": space.id,
+                        "name": "CC Manager",
+                        "target": { "type": "claude_code", "model": "opus" }
+                    }),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!b_res.is_error, "{}", b_res.text_summary());
+        let b_body: serde_json::Value = serde_json::from_str(&b_res.text_summary()).unwrap();
+        assert_eq!(b_body["bot"]["target"]["type"], "claude_code");
+        assert_eq!(b_body["bot"]["target"]["model"], "opus");
+
+        let bot_id = b_body["bot"]["id"].as_str().unwrap().to_string();
+        let u_res = bots_tool
+            .execute(
+                &ToolCall {
+                    id: "b2".to_string(),
+                    name: "jarvis_bots".to_string(),
+                    arguments: json!({
+                        "action": "update",
+                        "bot_id": bot_id,
+                        "target": { "type": "pi", "model": "pi-fast" }
+                    }),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!u_res.is_error, "{}", u_res.text_summary());
+        let u_body: serde_json::Value = serde_json::from_str(&u_res.text_summary()).unwrap();
+        assert_eq!(u_body["bot"]["target"]["type"], "pi");
+        assert_eq!(u_body["bot"]["target"]["model"], "pi-fast");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

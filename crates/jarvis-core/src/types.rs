@@ -13,6 +13,281 @@ pub fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+pub const RUNTIME_NATIVE: &str = "native";
+pub const RUNTIME_CLAUDE_CODE: &str = "claude_code";
+pub const RUNTIME_PI: &str = "pi";
+
+/// Strongly typed sum-type representing which agent runtime & model executes a session or bot.
+///
+/// Using an enum instead of loose `runtime_id` + `provider_id` + `model_id` strings makes
+/// impossible combinations unrepresentable at compile time and drives the UI 1-to-1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentTarget {
+    Native {
+        provider_id: String,
+        model_id: String,
+    },
+    ClaudeCode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    Pi {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+}
+
+impl Default for AgentTarget {
+    fn default() -> Self {
+        Self::Native {
+            provider_id: String::new(),
+            model_id: String::new(),
+        }
+    }
+}
+
+impl AgentTarget {
+    pub fn native(provider_id: impl Into<String>, model_id: impl Into<String>) -> Self {
+        Self::Native {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+        }
+    }
+
+    pub fn claude_code(model: Option<String>) -> Self {
+        Self::ClaudeCode {
+            model: model.and_then(|m| {
+                let t = m.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }),
+        }
+    }
+
+    pub fn pi(model: Option<String>) -> Self {
+        Self::Pi {
+            model: model.and_then(|m| {
+                let t = m.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }),
+        }
+    }
+
+    /// Canonical runtime identifier for `RuntimeRegistry` lookup.
+    pub fn runtime_id(&self) -> &'static str {
+        match self {
+            Self::Native { .. } => RUNTIME_NATIVE,
+            Self::ClaudeCode { .. } => RUNTIME_CLAUDE_CODE,
+            Self::Pi { .. } => RUNTIME_PI,
+        }
+    }
+
+    /// Human-readable runtime name for UI badges and pickers.
+    pub fn runtime_label(&self) -> &'static str {
+        match self {
+            Self::Native { .. } => "Native",
+            Self::ClaudeCode { .. } => "Claude Code",
+            Self::Pi { .. } => "Pi",
+        }
+    }
+
+    pub fn is_native(&self) -> bool {
+        matches!(self, Self::Native { .. })
+    }
+
+    /// Returns `(provider_id, model_id)` if this target is `AgentTarget::Native`.
+    pub fn native_provider_model(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Native {
+                provider_id,
+                model_id,
+            } => Some((provider_id.as_str(), model_id.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Returns a legacy `(provider_id, model_id)` pair kept synchronized in SQLite
+    /// and legacy API fields for backward compatibility.
+    pub fn legacy_provider_model(&self) -> (String, String) {
+        match self {
+            Self::Native {
+                provider_id,
+                model_id,
+            } => (provider_id.clone(), model_id.clone()),
+            Self::ClaudeCode { model } => (
+                RUNTIME_CLAUDE_CODE.to_string(),
+                model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("default")
+                    .to_string(),
+            ),
+            Self::Pi { model } => (
+                RUNTIME_PI.to_string(),
+                model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("default")
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Returns the configured model string, if any.
+    pub fn model_label(&self) -> Option<&str> {
+        match self {
+            Self::Native { model_id, .. } if !model_id.trim().is_empty() => Some(model_id.as_str()),
+            Self::ClaudeCode { model } | Self::Pi { model } => {
+                model.as_deref().filter(|s| !s.trim().is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    /// Concise display label for headers, badges, and logs.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Native {
+                provider_id,
+                model_id,
+            } => match (provider_id.trim().is_empty(), model_id.trim().is_empty()) {
+                (false, false) => format!("{provider_id} / {model_id}"),
+                (true, false) => model_id.clone(),
+                (false, true) => provider_id.clone(),
+                (true, true) => "Native".to_string(),
+            },
+            Self::ClaudeCode { model } => match model.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(m) => format!("Claude Code · {m}"),
+                None => "Claude Code".to_string(),
+            },
+            Self::Pi { model } => match model.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(m) => format!("Pi · {m}"),
+                None => "Pi".to_string(),
+            },
+        }
+    }
+
+    /// Resolves a persisted target JSON string, falling back to `Native { provider_id, model_id }`.
+    pub fn from_json_or_legacy(
+        target_json: Option<&str>,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Self {
+        if let Some(raw) = target_json {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if let Ok(parsed) = serde_json::from_str::<Self>(trimmed) {
+                    return parsed;
+                }
+            }
+        }
+        Self::Native {
+            provider_id: provider_id.to_string(),
+            model_id: model_id.to_string(),
+        }
+    }
+}
+
+/// Configuration for a single external CLI agent runtime (e.g. Claude Code or Pi).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAgentConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub binary_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+}
+
+impl ExternalAgentConfig {
+    pub fn default_claude_code() -> Self {
+        Self {
+            enabled: false,
+            binary_path: "claude".to_string(),
+            default_model: Some("sonnet".to_string()),
+            models: vec![
+                "sonnet".to_string(),
+                "opus".to_string(),
+                "haiku".to_string(),
+            ],
+            extra_args: Vec::new(),
+        }
+    }
+
+    pub fn default_pi() -> Self {
+        Self {
+            enabled: false,
+            binary_path: "pi".to_string(),
+            default_model: None,
+            models: Vec::new(),
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+impl Default for ExternalAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary_path: String::new(),
+            default_model: None,
+            models: Vec::new(),
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+/// Grouped settings for all external agent runtimes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAgentsConfig {
+    #[serde(default = "ExternalAgentConfig::default_claude_code")]
+    pub claude_code: ExternalAgentConfig,
+    #[serde(default = "ExternalAgentConfig::default_pi")]
+    pub pi: ExternalAgentConfig,
+}
+
+impl Default for ExternalAgentsConfig {
+    fn default() -> Self {
+        Self {
+            claude_code: ExternalAgentConfig::default_claude_code(),
+            pi: ExternalAgentConfig::default_pi(),
+        }
+    }
+}
+
+/// Optional utility model override used for generating session and space titles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TitleModelConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+impl TitleModelConfig {
+    pub fn is_configured(&self) -> bool {
+        self.provider_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .model_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingLevel {
@@ -582,6 +857,10 @@ pub struct SessionMeta {
     pub updated_at: DateTime<Utc>,
     pub provider_id: String,
     pub model_id: String,
+    #[serde(default)]
+    pub target: AgentTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
     pub working_dir: PathBuf,
     pub jsonl_path: PathBuf,
     pub message_count: usize,
@@ -855,6 +1134,8 @@ pub struct BotMeta {
     pub icon: String,
     pub provider_id: String,
     pub model_id: String,
+    #[serde(default)]
+    pub target: AgentTarget,
     pub thinking_level: ThinkingLevel,
     pub working_dir: PathBuf,
     pub bot_dir: PathBuf,
@@ -1324,5 +1605,67 @@ mod inbox_tests {
         u.merge(Usage::default());
         assert_eq!(u.input_tokens, 42_000);
         assert_eq!(u.output_tokens, 850);
+    }
+
+    #[test]
+    fn agent_target_serde_and_helpers_roundtrip() {
+        let native = AgentTarget::native("vertex", "gemini-2.5-pro");
+        let native_json = serde_json::to_value(&native).unwrap();
+        assert_eq!(
+            native_json,
+            serde_json::json!({
+                "type": "native",
+                "provider_id": "vertex",
+                "model_id": "gemini-2.5-pro"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentTarget>(native_json).unwrap(),
+            native
+        );
+        assert_eq!(native.runtime_id(), RUNTIME_NATIVE);
+        assert!(native.is_native());
+        assert_eq!(
+            native.native_provider_model(),
+            Some(("vertex", "gemini-2.5-pro"))
+        );
+        assert_eq!(native.display_label(), "vertex / gemini-2.5-pro");
+
+        let cc = AgentTarget::claude_code(Some("sonnet".to_string()));
+        let cc_json = serde_json::to_value(&cc).unwrap();
+        assert_eq!(
+            cc_json,
+            serde_json::json!({
+                "type": "claude_code",
+                "model": "sonnet"
+            })
+        );
+        assert_eq!(serde_json::from_value::<AgentTarget>(cc_json).unwrap(), cc);
+        assert_eq!(cc.runtime_id(), RUNTIME_CLAUDE_CODE);
+        assert!(!cc.is_native());
+        assert_eq!(cc.native_provider_model(), None);
+        assert_eq!(cc.display_label(), "Claude Code · sonnet");
+        assert_eq!(
+            cc.legacy_provider_model(),
+            ("claude_code".to_string(), "sonnet".to_string())
+        );
+
+        let pi = AgentTarget::pi(None);
+        let pi_json = serde_json::to_value(&pi).unwrap();
+        assert_eq!(pi_json, serde_json::json!({ "type": "pi" }));
+        assert_eq!(serde_json::from_value::<AgentTarget>(pi_json).unwrap(), pi);
+        assert_eq!(pi.runtime_id(), RUNTIME_PI);
+        assert_eq!(pi.display_label(), "Pi");
+        assert_eq!(
+            pi.legacy_provider_model(),
+            ("pi".to_string(), "default".to_string())
+        );
+
+        // Fallback from legacy columns when target_json is missing or invalid
+        let fallback = AgentTarget::from_json_or_legacy(None, "anthropic", "claude-sonnet-4-5");
+        assert_eq!(
+            fallback,
+            AgentTarget::native("anthropic", "claude-sonnet-4-5")
+        );
     }
 }

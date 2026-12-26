@@ -1,6 +1,7 @@
 use crate::system_tray::GlobalHotkeyPreset;
 use jarvis_core::{
-    ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, PermissionMode, ThinkingLevel,
+    AgentTarget, ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, ExternalAgentsConfig,
+    PermissionMode, ThinkingLevel, TitleModelConfig,
 };
 use jarvis_providers::{AnthropicConfig, OpenAiConfig, VertexConfig};
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub classifier: ClassifierConfig,
     #[serde(default)]
+    pub title_model: TitleModelConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_target: Option<AgentTarget>,
+    #[serde(default)]
+    pub external_agents: ExternalAgentsConfig,
+    #[serde(default)]
     pub last_space_id: Option<String>,
     #[serde(default = "default_archive_retention_days")]
     pub archive_retention_days: u32,
@@ -87,6 +94,9 @@ impl Default for AppSettings {
             thinking_level: ThinkingLevel::Medium,
             permission_mode: PermissionMode::Ask,
             classifier: ClassifierConfig::default(),
+            title_model: TitleModelConfig::default(),
+            default_target: None,
+            external_agents: ExternalAgentsConfig::default(),
             last_space_id: None,
             archive_retention_days: DEFAULT_ARCHIVE_RETENTION_DAYS,
             max_subagents_per_session: DEFAULT_MAX_SUBAGENTS_PER_SESSION,
@@ -244,5 +254,52 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(raw).expect("parse legacy settings");
         assert_eq!(parsed.server, ServerConnectionConfig::default());
         assert_eq!(parsed.server.mode, ServerMode::Local);
+        assert_eq!(parsed.title_model, TitleModelConfig::default());
+        assert_eq!(parsed.default_target, None);
+        assert_eq!(parsed.external_agents, ExternalAgentsConfig::default());
+        assert_eq!(parsed.external_agents.claude_code.binary_path, "claude");
+        assert_eq!(parsed.external_agents.pi.binary_path, "pi");
+    }
+
+    #[test]
+    fn round_trips_external_agents_title_model_and_default_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-settings-external-agents-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut settings = AppSettings::default();
+        settings.title_model = TitleModelConfig {
+            provider_id: Some("vertex".to_string()),
+            model_id: Some("gemini-2.5-flash".to_string()),
+        };
+        settings.default_target = Some(AgentTarget::claude_code(Some("opus".to_string())));
+        settings.external_agents.claude_code.enabled = true;
+        settings.external_agents.claude_code.binary_path = "/usr/local/bin/claude".to_string();
+        settings.external_agents.claude_code.default_model = Some("opus".to_string());
+        settings.external_agents.pi.enabled = true;
+        settings.external_agents.pi.models = vec!["pi-pro".to_string(), "pi-fast".to_string()];
+        settings.save(&dir).expect("save settings");
+
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(loaded.title_model.provider_id.as_deref(), Some("vertex"));
+        assert_eq!(
+            loaded.title_model.model_id.as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        assert_eq!(
+            loaded.default_target,
+            Some(AgentTarget::claude_code(Some("opus".to_string())))
+        );
+        assert!(loaded.external_agents.claude_code.enabled);
+        assert_eq!(
+            loaded.external_agents.claude_code.binary_path,
+            "/usr/local/bin/claude"
+        );
+        assert!(loaded.external_agents.pi.enabled);
+        assert_eq!(loaded.external_agents.pi.models, vec!["pi-pro", "pi-fast"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

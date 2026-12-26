@@ -1,5 +1,6 @@
 package jarvis.settings;
 
+use jarvis.common.AgentTarget;
 use jarvis.common.PermissionMode;
 use jarvis.common.ThinkingLevel;
 
@@ -11,11 +12,38 @@ struct ClassifierConfig {
     timeout_secs: u64,
 }
 
+struct TitleModelConfig {
+    #[skip_if_none]
+    provider_id: Option<String>,
+    #[skip_if_none]
+    model_id: Option<String>,
+}
+
+struct ExternalAgentConfig {
+    enabled: bool,
+    binary_path: String,
+    #[skip_if_none]
+    default_model: Option<String>,
+    models: Vec<String>,
+    extra_args: Vec<String>,
+}
+
+struct ExternalAgentsConfig {
+    claude_code: ExternalAgentConfig,
+    pi: ExternalAgentConfig,
+}
+
 struct Settings {
     theme: String,
     thinking_level: ThinkingLevel,
     permission_mode: PermissionMode,
     classifier: ClassifierConfig,
+    #[skip_if_none]
+    title_model: Option<TitleModelConfig>,
+    #[skip_if_none]
+    default_target: Option<AgentTarget>,
+    #[skip_if_none]
+    external_agents: Option<ExternalAgentsConfig>,
     #[skip_if_none]
     last_space_id: Option<String>,
     archive_retention_days: u32,
@@ -31,6 +59,12 @@ struct UpdateSettingsRequest {
     permission_mode: Option<PermissionMode>,
     #[skip_if_none]
     classifier: Option<ClassifierConfig>,
+    #[skip_if_none]
+    title_model: Option<TitleModelConfig>,
+    #[skip_if_none]
+    default_target: Option<AgentTarget>,
+    #[skip_if_none]
+    external_agents: Option<ExternalAgentsConfig>,
     #[skip_if_none]
     last_space_id: Option<String>,
     #[skip_if_none]

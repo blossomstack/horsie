@@ -1,12 +1,13 @@
 use crate::settings::ServerSettings;
 use jarvis_api::{bots, common, events, issues, sessions, settings, spaces};
 use jarvis_core::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta, BotWorkingHours,
-    ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, InboxMessage, InboxSeverity,
-    IssueComment, IssueMeta, IssueSessionLink, IssueStatus, Message, MetricsSummary, ModelInfo,
-    ModelUsageBreakdown, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta,
-    QuestionAnswer, QuestionOption, QuestionRequest, Role, SessionMeta, SourceUsageBreakdown,
-    SpaceMeta, SpaceUsageBreakdown, StopReason, ThinkingLevel, ToolCall, ToolResult, Usage,
+    AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
+    BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig,
+    FileAttachment, ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta,
+    IssueSessionLink, IssueStatus, Message, MetricsSummary, ModelInfo, ModelUsageBreakdown,
+    PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, QuestionAnswer,
+    QuestionOption, QuestionRequest, Role, SessionMeta, SourceUsageBreakdown, SpaceMeta,
+    SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig, ToolCall, ToolResult, Usage,
 };
 use jarvis_extensions::{
     DiscoveredPlugin, McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask,
@@ -175,6 +176,39 @@ fn to_api_source_usage(v: &SourceUsageBreakdown) -> spaces::SourceUsageBreakdown
     )
 }
 
+pub fn to_api_agent_target(v: &AgentTarget) -> common::AgentTarget {
+    match v {
+        AgentTarget::Native {
+            provider_id,
+            model_id,
+        } => common::AgentTarget::Native(common::NativeAgentTarget::new(
+            provider_id.clone(),
+            model_id.clone(),
+        )),
+        AgentTarget::ClaudeCode { model } => {
+            common::AgentTarget::ClaudeCode(common::ClaudeCodeAgentTarget::new(model.clone()))
+        }
+        AgentTarget::Pi { model } => {
+            common::AgentTarget::Pi(common::PiAgentTarget::new(model.clone()))
+        }
+    }
+}
+
+pub fn from_api_agent_target(v: &common::AgentTarget) -> AgentTarget {
+    match v {
+        common::AgentTarget::Native(n) => AgentTarget::Native {
+            provider_id: n.provider_id.clone(),
+            model_id: n.model_id.clone(),
+        },
+        common::AgentTarget::ClaudeCode(c) => AgentTarget::ClaudeCode {
+            model: c.model.clone(),
+        },
+        common::AgentTarget::Pi(p) => AgentTarget::Pi {
+            model: p.model.clone(),
+        },
+    }
+}
+
 pub fn to_api_session(v: &SessionMeta, is_running: bool) -> sessions::Session {
     sessions::Session::new(
         v.id.clone(),
@@ -187,6 +221,8 @@ pub fn to_api_session(v: &SessionMeta, is_running: bool) -> sessions::Session {
         v.updated_at.to_rfc3339(),
         v.provider_id.clone(),
         v.model_id.clone(),
+        to_api_agent_target(&v.target),
+        v.external_session_id.clone(),
         v.working_dir.to_string_lossy().into_owned(),
         v.message_count as u64,
         v.archived_at.map(|dt| dt.to_rfc3339()),
@@ -574,6 +610,7 @@ pub fn to_api_bot(v: &BotMeta) -> bots::Bot {
         v.icon.clone(),
         v.provider_id.clone(),
         v.model_id.clone(),
+        to_api_agent_target(&v.target),
         to_api_thinking_level(v.thinking_level),
         v.working_dir.to_string_lossy().into_owned(),
         v.bot_dir.to_string_lossy().into_owned(),
@@ -672,12 +709,60 @@ pub fn from_api_classifier_config(v: &settings::ClassifierConfig) -> ClassifierC
     }
 }
 
+pub fn to_api_title_model_config(v: &TitleModelConfig) -> settings::TitleModelConfig {
+    settings::TitleModelConfig::new(v.provider_id.clone(), v.model_id.clone())
+}
+
+pub fn from_api_title_model_config(v: &settings::TitleModelConfig) -> TitleModelConfig {
+    TitleModelConfig {
+        provider_id: v.provider_id.clone(),
+        model_id: v.model_id.clone(),
+    }
+}
+
+pub fn to_api_external_agent_config(v: &ExternalAgentConfig) -> settings::ExternalAgentConfig {
+    settings::ExternalAgentConfig::new(
+        v.enabled,
+        v.binary_path.clone(),
+        v.default_model.clone(),
+        v.models.clone(),
+        v.extra_args.clone(),
+    )
+}
+
+pub fn from_api_external_agent_config(v: &settings::ExternalAgentConfig) -> ExternalAgentConfig {
+    ExternalAgentConfig {
+        enabled: v.enabled,
+        binary_path: v.binary_path.clone(),
+        default_model: v.default_model.clone(),
+        models: v.models.clone(),
+        extra_args: v.extra_args.clone(),
+    }
+}
+
+pub fn to_api_external_agents_config(v: &ExternalAgentsConfig) -> settings::ExternalAgentsConfig {
+    settings::ExternalAgentsConfig::new(
+        to_api_external_agent_config(&v.claude_code),
+        to_api_external_agent_config(&v.pi),
+    )
+}
+
+pub fn from_api_external_agents_config(v: &settings::ExternalAgentsConfig) -> ExternalAgentsConfig {
+    ExternalAgentsConfig {
+        claude_code: from_api_external_agent_config(&v.claude_code),
+        pi: from_api_external_agent_config(&v.pi),
+    }
+}
+
 pub fn to_api_settings(v: &ServerSettings) -> settings::Settings {
     settings::Settings::new(
         v.theme.clone(),
         to_api_thinking_level(v.thinking_level),
         to_api_permission_mode(v.permission_mode),
         to_api_classifier_config(&v.classifier),
+        Some(to_api_title_model_config(&v.title_model)),
+        v.default_target.as_ref().map(to_api_agent_target),
+        Some(to_api_external_agents_config(&v.external_agents)),
         v.last_space_id.clone(),
         v.archive_retention_days,
         v.max_subagents_per_session as u64,

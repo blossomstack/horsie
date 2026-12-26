@@ -1,5 +1,6 @@
 package jarvis.bots;
 
+use jarvis.common.AgentTarget;
 use jarvis.common.ThinkingLevel;
 
 struct BotWorkingHours {
@@ -17,6 +18,7 @@ struct Bot {
     icon: String,
     provider_id: String,
     model_id: String,
+    target: AgentTarget,
     thinking_level: ThinkingLevel,
     working_dir: String,
     bot_dir: String,
@@ -41,6 +43,8 @@ struct CreateBotRequest {
     #[skip_if_none]
     model_id: Option<String>,
     #[skip_if_none]
+    target: Option<AgentTarget>,
+    #[skip_if_none]
     thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]
     working_dir: Option<String>,
@@ -57,6 +61,8 @@ struct UpdateBotRequest {
     provider_id: Option<String>,
     #[skip_if_none]
     model_id: Option<String>,
+    #[skip_if_none]
+    target: Option<AgentTarget>,
     #[skip_if_none]
     thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]

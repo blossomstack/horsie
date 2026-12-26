@@ -1,4 +1,6 @@
-use crate::convert::{from_api_thinking_level, to_api_message, to_api_session};
+use crate::convert::{
+    from_api_agent_target, from_api_thinking_level, to_api_message, to_api_session,
+};
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
@@ -80,17 +82,21 @@ pub async fn create_session(
     let space_id = req
         .space_id
         .unwrap_or_else(|| DEFAULT_SPACE_ID.to_string());
-    let (default_provider, default_model) = state.resolve_default_provider_and_model();
-
-    let space_defaults = state.store.get_space(&space_id).ok().flatten();
-    let provider_id = req
-        .provider_id
-        .or_else(|| space_defaults.as_ref().and_then(|s| s.default_provider_id.clone()))
-        .unwrap_or(default_provider);
-    let model_id = req
-        .model_id
-        .or_else(|| space_defaults.as_ref().and_then(|s| s.default_model_id.clone()))
-        .unwrap_or(default_model);
+    let target = if let Some(ref api_target) = req.target {
+        from_api_agent_target(api_target)
+    } else {
+        let (default_provider, default_model) = state.resolve_default_provider_and_model();
+        let space_defaults = state.store.get_space(&space_id).ok().flatten();
+        let provider_id = req
+            .provider_id
+            .or_else(|| space_defaults.as_ref().and_then(|s| s.default_provider_id.clone()))
+            .unwrap_or(default_provider);
+        let model_id = req
+            .model_id
+            .or_else(|| space_defaults.as_ref().and_then(|s| s.default_model_id.clone()))
+            .unwrap_or(default_model);
+        jarvis_core::AgentTarget::native(provider_id, model_id)
+    };
 
     let working_dir = req
         .working_dir
@@ -99,12 +105,11 @@ pub async fn create_session(
 
     let title = req.title.unwrap_or_else(|| "New Session".to_string());
 
-    let sess = state.store.create_session_in_space(
+    let sess = state.store.create_session_with_target(
         &space_id,
         req.project_id,
         Some(title),
-        &provider_id,
-        &model_id,
+        target,
         working_dir,
     )?;
 
@@ -130,7 +135,10 @@ pub async fn update_session(
         state.store.update_session_title(&session_id, trimmed)?;
     }
 
-    if req.provider_id.is_some() || req.model_id.is_some() {
+    if let Some(ref api_target) = req.target {
+        let target = from_api_agent_target(api_target);
+        state.store.set_session_target(&session_id, &target)?;
+    } else if req.provider_id.is_some() || req.model_id.is_some() {
         let provider = req
             .provider_id
             .unwrap_or_else(|| existing.provider_id.clone());

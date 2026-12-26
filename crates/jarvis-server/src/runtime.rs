@@ -4,8 +4,8 @@ use chrono::{DateTime, Local, Utc};
 use jarvis_api::events::{ServerEvent, StateChangePayload};
 use jarvis_core::{
     Agent, AgentEvent, AgentRunConfig, ExtensionHost, InboxSeverity, Message, MetricsStore,
-    ProviderRegistry, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
-    evaluate_working_hours_transition, is_in_working_hours,
+    NativeAgentRuntime, ProviderRegistry, RuntimeRegistry, ThinkingLevel, ToolRegistry,
+    WorkingHoursTransition, evaluate_working_hours_transition, is_in_working_hours,
 };
 use jarvis_extensions::{
     CoreToolsExtension, McpManager, MetricsExtension, PluginHooksExtension,
@@ -32,6 +32,7 @@ pub struct ServerState {
     pub providers: Arc<ProviderRegistry>,
     pub extensions: Arc<ExtensionHost>,
     pub agent: Arc<Agent>,
+    pub runtimes: Arc<RuntimeRegistry>,
     pub settings: Arc<RwLock<ServerSettings>>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -120,6 +121,8 @@ impl ServerState {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(4096);
         let shutdown = CancellationToken::new();
+        let runtimes = RuntimeRegistry::new();
+        runtimes.register(NativeAgentRuntime::new(agent.clone()));
 
         let state = Arc::new(Self {
             data_dir,
@@ -130,6 +133,7 @@ impl ServerState {
             providers,
             extensions,
             agent,
+            runtimes,
             settings: Arc::new(RwLock::new(settings)),
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -206,6 +210,13 @@ impl ServerState {
             .cloned();
         self.agent.question_broker.cancel_session(session_id);
         self.agent.approval_broker.cancel_session(session_id);
+        let runtimes = self.runtimes.clone();
+        let sid = session_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                runtimes.cancel_session_resources(&sid).await;
+            });
+        }
         if let Some(tok) = token {
             tok.cancel();
             true
@@ -343,10 +354,31 @@ impl ServerState {
                 allowed_tools: None,
             };
 
-            let _ = self
-                .agent
-                .run_turn(&run_cfg, &mut history, msg.content, cancel.clone())
-                .await;
+            match self.runtimes.get_for_target(&sess.target) {
+                Ok(runtime) => {
+                    if let Err(err) = runtime
+                        .run_turn_with_messages(&run_cfg, &mut history, vec![msg], cancel.clone())
+                        .await
+                    {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            runtime = %runtime.id(),
+                            error = %err,
+                            "runtime turn returned error"
+                        );
+                    }
+                }
+                Err(err) => {
+                    let api_ev = to_api_server_event(
+                        &AgentEvent::Error {
+                            session_id: session_id.clone(),
+                            message: err.to_string(),
+                        },
+                        Some(space_id.clone()),
+                    );
+                    let _ = self.event_tx.send(api_ev);
+                }
+            }
 
             // Drain next queued pending message if any arrived while running.
             next_message = self
@@ -364,7 +396,7 @@ impl ServerState {
     }
 
     fn spawn_agent_event_bridge(self: &Arc<Self>) {
-        let mut rx = self.agent.subscribe();
+        let mut rx = self.runtimes.subscribe();
         let event_tx = self.event_tx.clone();
         let store = self.store.clone();
         let shutdown = self.shutdown.clone();

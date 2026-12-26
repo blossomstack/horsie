@@ -224,6 +224,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some("Initial Session".to_string()),
             Some("demo".to_string()),
             Some("demo-1".to_string()),
+            None,
             Some(project_path.to_string_lossy().into_owned()),
         ))
         .send()
@@ -234,12 +235,20 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .unwrap();
     assert_eq!(created_session.title, "Initial Session");
     assert_eq!(created_session.space_id, created_space.id);
+    assert_eq!(
+        created_session.target,
+        common::AgentTarget::Native(common::NativeAgentTarget::new(
+            "demo".to_string(),
+            "demo-1".to_string(),
+        ))
+    );
 
     let renamed_session: sessions::Session = client
         .patch(format!("{base}/api/v1/sessions/{}", created_session.id))
         .bearer_auth(&token)
         .json(&sessions::UpdateSessionRequest::new(
             Some("Renamed Session".to_string()),
+            None,
             None,
             None,
             Some(common::ThinkingLevel::Low),
@@ -336,6 +345,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some("🤖".to_string()),
             Some("demo".to_string()),
             Some("demo-1".to_string()),
+            None,
             Some(common::ThinkingLevel::Medium),
             Some(project_path.to_string_lossy().into_owned()),
             Some("Manage this space".to_string()),
@@ -439,6 +449,9 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some(common::ThinkingLevel::High),
             Some(common::PermissionMode::Auto),
             None,
+            None,
+            None,
+            None,
             Some(created_space.id.clone()),
             Some(14),
             Some(6),
@@ -513,6 +526,7 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
             Some("SSE Live Turn".to_string()),
             Some("demo".to_string()),
             Some("demo-1".to_string()),
+            None,
             Some(dir.path().to_string_lossy().into_owned()),
         ))
         .send()

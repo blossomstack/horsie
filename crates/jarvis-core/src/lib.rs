@@ -10,6 +10,7 @@ pub mod paths;
 pub mod policy;
 pub mod provider;
 pub mod question;
+pub mod runtime;
 pub mod subagent;
 pub mod title;
 pub mod tool;
@@ -48,6 +49,9 @@ pub use provider::{
     ProviderRegistry,
 };
 pub use question::QuestionBroker;
+pub use runtime::{
+    AgentRuntime, NativeAgentRuntime, RuntimeCapabilities, RuntimeInfo, RuntimeRegistry,
+};
 pub use subagent::{
     DEFAULT_MAX_SUBAGENTS_PER_SESSION, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_SYSTEM_PROMPT,
     SUBAGENT_TOOL_NAME, SubagentExecutor, SubagentOutcome, SubagentProfile,
@@ -57,12 +61,13 @@ pub use subagent::{
 pub use title::{TitleKind, generate_title, sanitize_generated_title};
 pub use tool::{SessionToolProvider, Tool, ToolContext, ToolDefinition, ToolRegistry, ToolRisk};
 pub use types::{
-    ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta, BotWorkingHours,
-    ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, InboxMessage, InboxSeverity,
-    IssueComment, IssueMeta, IssueSessionLink, IssueStatus, Message, MessageId, PermissionMode,
-    PolicyDecisionSource, PolicyVerdict, ProjectMeta, QuestionAnswer, QuestionOption,
-    QuestionRequest, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta, StopReason,
-    ThinkingLevel, ToolCall, ToolCallId, ToolResult, Usage, WorkingHoursTransition,
-    evaluate_working_hours_transition, guess_media_type, is_image_path, is_in_working_hours,
-    is_in_working_hours_at, new_id, parse_hhmm,
+    AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta, BotWorkingHours,
+    ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig, FileAttachment,
+    ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueSessionLink,
+    IssueStatus, Message, MessageId, PermissionMode, PolicyDecisionSource, PolicyVerdict,
+    ProjectMeta, QuestionAnswer, QuestionOption, QuestionRequest, RUNTIME_CLAUDE_CODE,
+    RUNTIME_NATIVE, RUNTIME_PI, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta, StopReason,
+    ThinkingLevel, TitleModelConfig, ToolCall, ToolCallId, ToolResult, Usage,
+    WorkingHoursTransition, evaluate_working_hours_transition, guess_media_type, is_image_path,
+    is_in_working_hours, is_in_working_hours_at, new_id, parse_hhmm,
 };

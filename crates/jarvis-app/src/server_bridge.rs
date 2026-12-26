@@ -2,14 +2,15 @@
 
 use chrono::{DateTime, Utc};
 use futures::channel::mpsc as futures_mpsc;
-use jarvis_api::{bots, common, events, issues, sessions, spaces};
+use jarvis_api::{bots, common, events, issues, sessions, settings, spaces};
 use jarvis_client::{ConnectionState, JarvisClient, StreamItem};
 use jarvis_core::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, BotMeta, BotWorkingHours, ContentBlock,
-    FileAttachment, ImageAttachment, IssueComment, IssueMeta, IssueSessionLink, IssueStatus,
-    Message, PermissionMode, PolicyDecisionSource, PolicyVerdict, QuestionAnswer,
-    QuestionOption, QuestionRequest, Role, SessionMeta, SpaceMeta, StopReason, ThinkingLevel,
-    ToolCall, ToolResult, Usage,
+    AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotMeta, BotWorkingHours,
+    ContentBlock, ExternalAgentConfig, ExternalAgentsConfig, FileAttachment, ImageAttachment,
+    IssueComment, IssueMeta, IssueSessionLink, IssueStatus, Message, PermissionMode,
+    PolicyDecisionSource, PolicyVerdict, QuestionAnswer, QuestionOption, QuestionRequest, Role,
+    SessionMeta, SpaceMeta, StopReason, ThinkingLevel, TitleModelConfig, ToolCall, ToolResult,
+    Usage,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -302,6 +303,56 @@ pub fn from_api_space(v: spaces::Space) -> SpaceMeta {
     }
 }
 
+pub fn to_api_agent_target(v: &AgentTarget) -> common::AgentTarget {
+    match v {
+        AgentTarget::Native {
+            provider_id,
+            model_id,
+        } => common::AgentTarget::Native(common::NativeAgentTarget::new(
+            provider_id.clone(),
+            model_id.clone(),
+        )),
+        AgentTarget::ClaudeCode { model } => {
+            common::AgentTarget::ClaudeCode(common::ClaudeCodeAgentTarget::new(model.clone()))
+        }
+        AgentTarget::Pi { model } => {
+            common::AgentTarget::Pi(common::PiAgentTarget::new(model.clone()))
+        }
+    }
+}
+
+pub fn from_api_agent_target(v: common::AgentTarget) -> AgentTarget {
+    match v {
+        common::AgentTarget::Native(n) => AgentTarget::Native {
+            provider_id: n.provider_id,
+            model_id: n.model_id,
+        },
+        common::AgentTarget::ClaudeCode(c) => AgentTarget::ClaudeCode { model: c.model },
+        common::AgentTarget::Pi(p) => AgentTarget::Pi { model: p.model },
+    }
+}
+
+pub fn to_api_title_model_config(v: &TitleModelConfig) -> settings::TitleModelConfig {
+    settings::TitleModelConfig::new(v.provider_id.clone(), v.model_id.clone())
+}
+
+pub fn to_api_external_agent_config(v: &ExternalAgentConfig) -> settings::ExternalAgentConfig {
+    settings::ExternalAgentConfig::new(
+        v.enabled,
+        v.binary_path.clone(),
+        v.default_model.clone(),
+        v.models.clone(),
+        v.extra_args.clone(),
+    )
+}
+
+pub fn to_api_external_agents_config(v: &ExternalAgentsConfig) -> settings::ExternalAgentsConfig {
+    settings::ExternalAgentsConfig::new(
+        to_api_external_agent_config(&v.claude_code),
+        to_api_external_agent_config(&v.pi),
+    )
+}
+
 pub fn from_api_session(v: sessions::Session) -> SessionMeta {
     SessionMeta {
         id: v.id,
@@ -314,6 +365,8 @@ pub fn from_api_session(v: sessions::Session) -> SessionMeta {
         updated_at: parse_dt(&v.updated_at),
         provider_id: v.provider_id,
         model_id: v.model_id,
+        target: from_api_agent_target(v.target),
+        external_session_id: v.external_session_id,
         working_dir: PathBuf::from(v.working_dir),
         jsonl_path: PathBuf::new(),
         message_count: v.message_count as usize,
@@ -376,6 +429,7 @@ pub fn from_api_bot(v: bots::Bot) -> BotMeta {
         bot_dir: PathBuf::from(v.bot_dir),
         provider_id: v.provider_id,
         model_id: v.model_id,
+        target: from_api_agent_target(v.target),
         thinking_level: from_api_thinking_level(v.thinking_level),
         working_dir: PathBuf::from(v.working_dir),
         auto_compact_threshold: v.auto_compact_threshold as usize,

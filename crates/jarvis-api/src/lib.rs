@@ -71,6 +71,28 @@ mod tests {
         let decoded_event: events::ServerEvent =
             serde_json::from_value(event_json).expect("deserialize server event");
         assert_eq!(decoded_event, event);
+
+        let target_native = common::AgentTarget::Native(common::NativeAgentTarget::new(
+            "vertex".to_string(),
+            "gemini-2.5-pro".to_string(),
+        ));
+        let target_json = serde_json::to_value(&target_native).expect("serialize target");
+        assert_eq!(target_json["type"], "Native");
+        assert_eq!(target_json["value"]["providerId"], "vertex");
+        assert_eq!(target_json["value"]["modelId"], "gemini-2.5-pro");
+        let decoded_target: common::AgentTarget =
+            serde_json::from_value(target_json).expect("deserialize target");
+        assert_eq!(decoded_target, target_native);
+
+        let target_cc = common::AgentTarget::ClaudeCode(common::ClaudeCodeAgentTarget::new(Some(
+            "sonnet".to_string(),
+        )));
+        let cc_json = serde_json::to_value(&target_cc).expect("serialize cc target");
+        assert_eq!(cc_json["type"], "ClaudeCode");
+        assert_eq!(cc_json["value"]["model"], "sonnet");
+        let decoded_cc: common::AgentTarget =
+            serde_json::from_value(cc_json).expect("deserialize cc target");
+        assert_eq!(decoded_cc, target_cc);
     }
 
     #[test]
@@ -102,6 +124,7 @@ mod tests {
             .expect("Swift codegen for api/*.fl must succeed");
 
         assert!(out_dir.join("jarvis/common/HealthResponse.swift").exists());
+        assert!(out_dir.join("jarvis/common/AgentTarget.swift").exists());
         assert!(out_dir.join("jarvis/events/ServerEvent.swift").exists());
         assert!(out_dir.join("jarvis/spaces/Space.swift").exists());
         assert!(out_dir.join("jarvis/sessions/Session.swift").exists());

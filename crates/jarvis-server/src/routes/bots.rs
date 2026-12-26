@@ -1,6 +1,7 @@
 use crate::convert::{
-    from_api_inbox_severity, from_api_thinking_level, from_api_working_hours, to_api_bot,
-    to_api_bot_inbox_settings, to_api_inbox_message, to_api_schedule,
+    from_api_agent_target, from_api_inbox_severity, from_api_thinking_level,
+    from_api_working_hours, to_api_bot, to_api_bot_inbox_settings, to_api_inbox_message,
+    to_api_schedule,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
@@ -68,9 +69,14 @@ pub async fn create_bot(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<CreateBotRequest>,
 ) -> ApiResult<(StatusCode, Json<Bot>)> {
-    let (default_provider, default_model) = state.resolve_default_provider_and_model();
-    let provider_id = req.provider_id.unwrap_or(default_provider);
-    let model_id = req.model_id.unwrap_or(default_model);
+    let target = if let Some(ref api_target) = req.target {
+        from_api_agent_target(api_target)
+    } else {
+        let (default_provider, default_model) = state.resolve_default_provider_and_model();
+        let provider_id = req.provider_id.unwrap_or(default_provider);
+        let model_id = req.model_id.unwrap_or(default_model);
+        jarvis_core::AgentTarget::native(provider_id, model_id)
+    };
     let thinking = req
         .thinking_level
         .map(from_api_thinking_level)
@@ -82,13 +88,12 @@ pub async fn create_bot(
     let icon = req.icon.unwrap_or_else(|| "🤖".to_string());
     let agent_md = req.agent_md.unwrap_or_default();
 
-    let bot = state.store.create_bot(
+    let bot = state.store.create_bot_with_target(
         &req.space_id,
         &req.name,
         &icon,
         &agent_md,
-        &provider_id,
-        &model_id,
+        target,
         thinking,
         working_dir,
     )?;
@@ -117,11 +122,20 @@ pub async fn update_bot(
     if let Some(icon) = req.icon {
         bot.icon = icon;
     }
-    if let Some(provider_id) = req.provider_id {
-        bot.provider_id = provider_id;
-    }
-    if let Some(model_id) = req.model_id {
-        bot.model_id = model_id;
+    if let Some(ref api_target) = req.target {
+        let target = from_api_agent_target(api_target);
+        let (p, m) = target.legacy_provider_model();
+        bot.provider_id = p;
+        bot.model_id = m;
+        bot.target = target;
+    } else if req.provider_id.is_some() || req.model_id.is_some() {
+        if let Some(provider_id) = req.provider_id {
+            bot.provider_id = provider_id;
+        }
+        if let Some(model_id) = req.model_id {
+            bot.model_id = model_id;
+        }
+        bot.target = jarvis_core::AgentTarget::native(bot.provider_id.clone(), bot.model_id.clone());
     }
     if let Some(thinking) = req.thinking_level {
         bot.thinking_level = from_api_thinking_level(thinking);
