@@ -22,8 +22,9 @@ use crate::server_bridge::{
 use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use crate::settings_ui::{
     StatusBadgeTone, settings_content_scroll, settings_divider, settings_feedback_banner,
-    settings_page_header, settings_row, settings_section_card, settings_shell, settings_sidebar,
-    settings_sidebar_group, settings_sidebar_item, settings_status_badge,
+    settings_header_card, settings_page_header, settings_row, settings_section_card,
+    settings_shell, settings_sidebar, settings_sidebar_group, settings_sidebar_item,
+    settings_status_badge,
 };
 use crate::stats_view::{StatsViewCallbacks, render_stats_view};
 use crate::system_tray::{
@@ -668,12 +669,13 @@ enum SettingsTab {
     ClassifierAndUtility,
     Spaces,
     Projects,
+    Bots,
     Stats,
 }
 
 impl SettingsTab {
     #[cfg(test)]
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::ServerConnection,
         Self::NativeAgent,
@@ -681,6 +683,7 @@ impl SettingsTab {
         Self::ClassifierAndUtility,
         Self::Spaces,
         Self::Projects,
+        Self::Bots,
         Self::Stats,
     ];
 
@@ -693,7 +696,8 @@ impl SettingsTab {
             Self::ClassifierAndUtility => 4,
             Self::Spaces => 5,
             Self::Projects => 6,
-            Self::Stats => 7,
+            Self::Bots => 7,
+            Self::Stats => 8,
         }
     }
 
@@ -707,6 +711,7 @@ impl SettingsTab {
             4 => Self::ClassifierAndUtility,
             5 => Self::Spaces,
             6 => Self::Projects,
+            7 => Self::Bots,
             _ => Self::Stats,
         }
     }
@@ -720,20 +725,22 @@ impl SettingsTab {
             Self::ClassifierAndUtility => "Classifier & Utility",
             Self::Spaces => "Spaces",
             Self::Projects => "Projects",
+            Self::Bots => "Bots",
             Self::Stats => "Stats",
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "Appearance, global hotkey, session archiving, subagent limits, and local storage",
-            Self::ServerConnection => "Switch between the local auto-managed daemon and a remote Jarvis server",
-            Self::NativeAgent => "Direct LLM API providers powering Jarvis's built-in agent loop (Vertex AI, OpenAI-compatible, Anthropic)",
-            Self::ExternalAgents => "Auto-detect local CLI runtimes (Claude Code and Pi Agent), inspect versions, and pick default models",
-            Self::ClassifierAndUtility => "Lightweight Native models for Auto-mode safety classification and automatic title generation",
-            Self::Spaces => "Active space defaults, space memory, Computer Control permissions, and space plugins & MCP",
-            Self::Projects => "Manage local project folders available to spaces and coding sessions",
-            Self::Stats => "Token usage, estimated cost, and session/issue productivity metrics",
+            Self::General => "Theme, hotkey, retention, and local storage",
+            Self::ServerConnection => "Local daemon or remote Jarvis server",
+            Self::NativeAgent => "Direct LLM API providers for Native Agent",
+            Self::ExternalAgents => "Local CLI runtimes (Claude Code, Pi Agent)",
+            Self::ClassifierAndUtility => "Models for Auto-mode safety and title generation",
+            Self::Spaces => "Space defaults, memory, Computer Control, and plugins",
+            Self::Projects => "Local project folders for spaces and sessions",
+            Self::Bots => "Configure bots across all spaces",
+            Self::Stats => "Token usage, cost, and session metrics",
         }
     }
 }
@@ -786,12 +793,12 @@ impl BotSettingsTab {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "Bot lifecycle, identity, agent target, working hours, and auto-compact preferences",
-            Self::Instructions => "System prompt and behavioral guidelines stored in this bot's agent.md file",
-            Self::Memory => "Persistent markdown memory files scoped exclusively to this bot",
-            Self::Plugins => "Isolated Claude Code plugins and MCP servers available only to this bot",
-            Self::Inbox => "Incoming event queue, immediate wake-up severity, digest cadence, and muted events",
-            Self::Schedules => "Recurring timers, cron expressions, and one-shot wake-ups for this bot",
+            Self::General => "Lifecycle, identity, agent target, and working hours",
+            Self::Instructions => "System prompt in agent.md",
+            Self::Memory => "Markdown memory files for this bot",
+            Self::Plugins => "Plugins and MCP servers for this bot",
+            Self::Inbox => "Incoming events and notification rules",
+            Self::Schedules => "Timers, cron schedules, and one-shot wake-ups",
         }
     }
 }
@@ -1219,6 +1226,7 @@ pub struct JarvisApp {
     // Bots (persistent background agents scoped to a space)
     bots: Vec<BotMeta>,
     active_bot: Option<BotMeta>,
+    settings_bot_id: Option<String>,
     sessions_section_collapsed: bool,
     bot_settings_open: bool,
     bot_settings_tab: BotSettingsTab,
@@ -2750,6 +2758,7 @@ impl JarvisApp {
             resizing_subagent_panel: false,
             bots,
             active_bot,
+            settings_bot_id: None,
             sessions_section_collapsed: false,
             bot_settings_open: false,
             bot_settings_tab: BotSettingsTab::General,
@@ -3224,7 +3233,7 @@ impl JarvisApp {
             state.set_items(SearchableVec::new(title_model_opts), window, cx);
             state.set_selected_index(title_model_ix, window, cx);
         });
-        let bot_model_ix = self.active_bot.as_ref().and_then(|b| {
+        let bot_model_ix = self.settings_target_bot().and_then(|b| {
             candidate_models
                 .iter()
                 .position(|o| o.value.0 == b.provider_id && o.value.1 == b.model_id)
@@ -4856,10 +4865,40 @@ impl JarvisApp {
             .unwrap_or_default();
     }
 
+    fn is_in_app_bots_settings(&self) -> bool {
+        self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Bots
+    }
+
+    /// Returns the bot currently targeted by Bot Settings — either the selected bot in
+    /// App Settings → Workspace → Bots, or the active bot in Bot view.
+    fn settings_target_bot(&self) -> Option<BotMeta> {
+        if self.is_in_app_bots_settings() {
+            let id = self.settings_bot_id.as_deref()?;
+            self.store.get_bot(id).ok().flatten()
+        } else {
+            self.active_bot.clone()
+        }
+    }
+
+    fn all_bots_ordered(&self) -> Vec<BotMeta> {
+        let mut all = self.store.list_all_bots().unwrap_or_default();
+        let space_order: HashMap<&str, usize> = self
+            .spaces
+            .iter()
+            .enumerate()
+            .map(|(ix, s)| (s.id.as_str(), ix))
+            .collect();
+        all.sort_by(|a, b| {
+            let sa = space_order.get(a.space_id.as_str()).copied().unwrap_or(usize::MAX);
+            let sb = space_order.get(b.space_id.as_str()).copied().unwrap_or(usize::MAX);
+            sa.cmp(&sb).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        all
+    }
+
     fn refresh_active_bot_schedules(&mut self) {
         self.bot_schedules = self
-            .active_bot
-            .as_ref()
+            .settings_target_bot()
             .and_then(|bot| self.store.list_schedules(&bot.session_id, true).ok())
             .unwrap_or_default();
     }
@@ -4873,7 +4912,7 @@ impl JarvisApp {
     }
 
     fn refresh_active_bot_inbox(&mut self) {
-        let Some(bot_id) = self.active_bot.as_ref().map(|b| b.id.clone()) else {
+        let Some(bot_id) = self.settings_target_bot().map(|b| b.id) else {
             self.clear_active_bot_inbox();
             return;
         };
@@ -4900,7 +4939,7 @@ impl JarvisApp {
     }
 
     fn refresh_bot_inbox_if_active(&mut self, bot_id: &str) -> bool {
-        if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot_id) {
+        if self.settings_target_bot().as_ref().map(|b| b.id.as_str()) == Some(bot_id) {
             self.refresh_active_bot_inbox();
             true
         } else {
@@ -4909,7 +4948,7 @@ impl JarvisApp {
     }
 
     fn ack_bot_inbox_message_ui(&mut self, message_id: String, cx: &mut Context<Self>) {
-        let Some(bot_id) = self.active_bot.as_ref().map(|b| b.id.clone()) else {
+        let Some(bot_id) = self.settings_target_bot().map(|b| b.id) else {
             return;
         };
         let _ = self.store.ack_bot_inbox_message(&bot_id, &message_id);
@@ -4918,7 +4957,7 @@ impl JarvisApp {
     }
 
     fn ack_all_bot_inbox_messages_ui(&mut self, cx: &mut Context<Self>) {
-        let Some(bot_id) = self.active_bot.as_ref().map(|b| b.id.clone()) else {
+        let Some(bot_id) = self.settings_target_bot().map(|b| b.id) else {
             return;
         };
         let _ = self.store.ack_all_bot_inbox_messages(&bot_id);
@@ -4948,7 +4987,7 @@ impl JarvisApp {
     }
 
     fn refresh_active_bot_memory_files(&mut self) {
-        let Some(bot) = self.active_bot.as_ref() else {
+        let Some(bot) = self.settings_target_bot() else {
             self.bot_memory_files.clear();
             return;
         };
@@ -4962,7 +5001,7 @@ impl JarvisApp {
     }
 
     fn refresh_active_bot_plugins(&mut self, force_reload_mcp: bool, cx: &mut Context<Self>) {
-        let Some(bot) = self.active_bot.as_ref() else {
+        let Some(bot) = self.settings_target_bot() else {
             self.bot_plugins.clear();
             self.bot_mcp_servers.clear();
             self.bot_mcp_loading = false;
@@ -5011,7 +5050,7 @@ impl JarvisApp {
     }
 
     fn sync_bot_mcp_servers(&mut self, force_reload: bool, cx: &mut Context<Self>) {
-        let Some(bot) = self.active_bot.as_ref() else {
+        let Some(bot) = self.settings_target_bot() else {
             self.bot_mcp_servers.clear();
             self.bot_mcp_loading = false;
             return;
@@ -5035,7 +5074,9 @@ impl JarvisApp {
         cx.spawn(async move |this, cx| {
             if let Some(snapshots) = rx.next().await {
                 let _ = this.update(cx, |app, cx| {
-                    if app.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot_id.as_str()) {
+                    if app.settings_target_bot().as_ref().map(|b| b.id.as_str())
+                        == Some(bot_id.as_str())
+                    {
                         app.bot_mcp_servers = snapshots;
                         app.bot_mcp_loading = false;
                         cx.notify();
@@ -5047,7 +5088,7 @@ impl JarvisApp {
     }
 
     fn toggle_bot_plugin(&mut self, plugin_id: String, enabled: bool, cx: &mut Context<Self>) {
-        let Some(bot) = self.active_bot.as_ref() else {
+        let Some(bot) = self.settings_target_bot() else {
             return;
         };
         let dir = self.store.bot_plugins_dir(&bot.id);
@@ -5086,7 +5127,7 @@ impl JarvisApp {
     }
 
     fn install_bot_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bot) = self.active_bot.as_ref() else {
+        let Some(bot) = self.settings_target_bot() else {
             return;
         };
         let source = self.bot_plugin_install_input.read(cx).value().to_string();
@@ -5127,16 +5168,14 @@ impl JarvisApp {
         cx.notify();
     }
 
-    fn open_bot_settings(
+    fn load_bot_settings_form(
         &mut self,
+        bot: &BotMeta,
         tab: BotSettingsTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(bot) = self.active_bot.clone() else {
-            return;
-        };
-        let agent_md = self.store.read_bot_agent_md(&bot);
+        let agent_md = self.store.read_bot_agent_md(bot);
         self.bot_edit_name_input
             .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
         self.bot_edit_icon = bot.icon.clone();
@@ -5160,12 +5199,69 @@ impl JarvisApp {
         self.bot_settings_feedback = None;
         self.bot_settings_tab = tab;
         self.usage_dropdown_open = false;
+        self.sync_model_select(window, cx);
         self.refresh_active_bot_schedules();
         self.refresh_active_bot_inbox();
         self.refresh_active_bot_memory_files();
         self.refresh_active_bot_plugins(false, cx);
+    }
+
+    fn open_bot_settings(
+        &mut self,
+        tab: BotSettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.active_bot.clone() else {
+            return;
+        };
+        self.load_bot_settings_form(&bot, tab, window, cx);
         self.bot_settings_open = true;
         cx.notify();
+    }
+
+    fn select_settings_bot(
+        &mut self,
+        bot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_bot_id = Some(bot_id.clone());
+        if let Ok(Some(bot)) = self.store.get_bot(&bot_id) {
+            let tab = self.bot_settings_tab;
+            self.load_bot_settings_form(&bot, tab, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_settings_bot_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let all_bots = self.all_bots_ordered();
+        let valid_current = self
+            .settings_bot_id
+            .as_ref()
+            .filter(|id| all_bots.iter().any(|b| &b.id == *id))
+            .cloned();
+        let chosen = valid_current
+            .or_else(|| {
+                self.active_bot
+                    .as_ref()
+                    .filter(|ab| all_bots.iter().any(|b| b.id == ab.id))
+                    .map(|ab| ab.id.clone())
+            })
+            .or_else(|| {
+                self.bots
+                    .first()
+                    .filter(|sb| all_bots.iter().any(|b| b.id == sb.id))
+                    .map(|sb| sb.id.clone())
+            })
+            .or_else(|| all_bots.first().map(|b| b.id.clone()));
+
+        if let Some(bot_id) = chosen {
+            self.select_settings_bot(bot_id, window, cx);
+        } else {
+            self.settings_bot_id = None;
+            cx.notify();
+        }
     }
 
     fn open_bot_settings_for_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5280,11 +5376,12 @@ impl JarvisApp {
             self.refresh_active_bot_schedules();
             self.refresh_active_bot_inbox();
             if show_manual_feedback
-                && self.bot_settings_open
-                && self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str())
+                && (self.bot_settings_open || self.is_in_app_bots_settings())
+                && self.settings_target_bot().as_ref().map(|b| b.id.as_str())
+                    == Some(bot.id.as_str())
             {
                 self.bot_settings_feedback = Some(if bot.paused {
-                    "Bot paused. Background wake-ups, schedules, and auto-compaction suspended (direct messages allowed).".to_string()
+                    "Bot paused.".to_string()
                 } else {
                     "Bot resumed.".to_string()
                 });
@@ -5369,7 +5466,7 @@ impl JarvisApp {
     }
 
     fn save_bot_working_hours(&mut self, cx: &mut Context<Self>) {
-        let Some(bot) = self.active_bot.clone() else {
+        let Some(bot) = self.settings_target_bot() else {
             return;
         };
         let start_at = self
@@ -5410,7 +5507,9 @@ impl JarvisApp {
                 } else {
                     updated.working_hours.days.clone()
                 };
-                self.active_bot = Some(updated.clone());
+                if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(updated.id.as_str()) {
+                    self.active_bot = Some(updated.clone());
+                }
                 self.refresh_bots();
                 self.check_bot_working_hours(cx);
                 self.bot_settings_feedback = Some(if updated.working_hours.enabled {
@@ -5443,8 +5542,8 @@ impl JarvisApp {
         let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
             return;
         };
-        let is_active_bot_settings = self.bot_settings_open
-            && self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str());
+        let is_active_bot_settings = (self.bot_settings_open || self.is_in_app_bots_settings())
+            && self.settings_target_bot().as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str());
         match self.store.compact_session_history(&bot.session_id, 8, None) {
             Ok(0) => {
                 let msg = "History is already compact (nothing to compact yet).".to_string();
@@ -5624,7 +5723,7 @@ impl JarvisApp {
     }
 
     fn save_bot_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = self.active_bot.as_ref() else {
+        let Some(active) = self.settings_target_bot() else {
             return;
         };
         let Ok(Some(mut bot)) = self.store.get_bot(&active.id) else {
@@ -5642,15 +5741,17 @@ impl JarvisApp {
             return;
         }
         self.refresh_bots();
-        if let Ok(Some(sess)) = self.store.get_session(&bot.session_id) {
-            self.active_session = Some(sess);
+        if self.active_session.as_ref().map(|s| s.id.as_str()) == Some(bot.session_id.as_str()) {
+            if let Ok(Some(sess)) = self.store.get_session(&bot.session_id) {
+                self.active_session = Some(sess);
+            }
         }
         self.bot_settings_feedback = Some("Saved bot identity.".to_string());
         cx.notify();
     }
 
     fn start_editing_bot_agent_md(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bot) = self.active_bot.clone() else {
+        let Some(bot) = self.settings_target_bot() else {
             return;
         };
         let agent_md = self.store.read_bot_agent_md(&bot);
@@ -5665,7 +5766,7 @@ impl JarvisApp {
     }
 
     fn save_bot_agent_md(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = self.active_bot.as_ref() else {
+        let Some(active) = self.settings_target_bot() else {
             return;
         };
         let Ok(Some(bot)) = self.store.get_bot(&active.id) else {
@@ -6574,7 +6675,7 @@ impl JarvisApp {
     }
 
     fn set_active_bot_target(&mut self, target: AgentTarget, cx: &mut Context<Self>) {
-        let Some(mut bot) = self.active_bot.clone() else {
+        let Some(mut bot) = self.settings_target_bot() else {
             return;
         };
         let (p, m) = target.legacy_provider_model();
@@ -6584,7 +6685,9 @@ impl JarvisApp {
         if let Err(err) = self.store.update_bot(&bot) {
             self.bot_settings_feedback = Some(format!("Failed to update bot target: {err}"));
         } else {
-            self.active_bot = Some(bot.clone());
+            if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str()) {
+                self.active_bot = Some(bot.clone());
+            }
             self.refresh_bots();
             self.bot_settings_feedback = Some(format!(
                 "Agent target updated: {}",
@@ -9662,6 +9765,8 @@ impl JarvisApp {
                                         this.refresh_stats_summary();
                                     } else if this.settings_tab == SettingsTab::Spaces {
                                         this.refresh_active_space_plugins(false, cx);
+                                    } else if this.settings_tab == SettingsTab::Bots {
+                                        this.ensure_settings_bot_selected(window, cx);
                                     }
                                     ActiveView::Settings
                                 };
@@ -9703,7 +9808,12 @@ impl JarvisApp {
         has_key || custom_url
     }
 
-    fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+    fn select_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_tab = tab;
         self.settings_feedback = None;
         match tab {
@@ -9713,6 +9823,9 @@ impl JarvisApp {
             }
             SettingsTab::Projects => {
                 self.refresh_projects();
+            }
+            SettingsTab::Bots => {
+                self.ensure_settings_bot_selected(window, cx);
             }
             SettingsTab::Stats => {
                 self.refresh_stats_summary();
@@ -9752,8 +9865,8 @@ impl JarvisApp {
                 badge,
                 selected,
                 &theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.select_settings_tab(tab, cx);
+                cx.listener(move |this, _, window, cx| {
+                    this.select_settings_tab(tab, window, cx);
                 }),
             )
         };
@@ -9864,6 +9977,11 @@ impl JarvisApp {
                             nav_icon(IconName::FolderOpen, active_tab == SettingsTab::Projects),
                             None,
                         ),
+                        make_item(
+                            SettingsTab::Bots,
+                            nav_icon(IconName::Bot, active_tab == SettingsTab::Bots),
+                            None,
+                        ),
                     ],
                     &theme,
                 ),
@@ -9884,6 +10002,8 @@ impl JarvisApp {
             self.render_stats_page(cx)
         } else if active_tab == SettingsTab::Spaces {
             self.render_spaces_page(cx)
+        } else if active_tab == SettingsTab::Bots {
+            self.render_bots_page(cx)
         } else {
             let save_btn = Button::new("save-all-settings-btn")
                 .primary()
@@ -9950,7 +10070,7 @@ impl JarvisApp {
                     .render_classifier_and_utility_settings(cx)
                     .into_any_element(),
                 SettingsTab::Projects => self.render_projects_settings(cx).into_any_element(),
-                SettingsTab::Spaces | SettingsTab::Stats => unreachable!(),
+                SettingsTab::Spaces | SettingsTab::Bots | SettingsTab::Stats => unreachable!(),
             };
             page_children.push(body);
 
@@ -10109,14 +10229,10 @@ impl JarvisApp {
             .flex_col()
             .gap_4()
             .when(!any_shown, |el| {
-                el.child(settings_section_card(
-                    "No Native AI providers configured yet",
-                    Some(
-                        "Pick a provider below to enter your credentials and select models for Native Agent sessions."
-                            .into(),
-                    ),
+                el.child(settings_header_card(
+                    "No Native providers configured",
+                    Some("Add a provider below to enable Native Agent models.".into()),
                     None,
-                    div().into_any_element(),
                     &theme,
                 ))
             })
@@ -10132,7 +10248,7 @@ impl JarvisApp {
             })
             .child(settings_section_card(
                 "Add Native Provider",
-                Some("Enable additional direct LLM API endpoints for Jarvis's built-in agent loop.".into()),
+                None,
                 None,
                 div()
                     .flex()
@@ -10247,420 +10363,434 @@ impl JarvisApp {
         let cc_selected_default = self.external_agents.claude_code.default_model.clone();
         let cc_advanced = self.cc_advanced_expanded;
 
-        let cc_card = settings_section_card(
-            "Claude Code",
-            Some("Anthropic's Claude Code CLI runtime for coding sessions and bots.".into()),
-            Some(
+        let cc_header_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(probe_badge(&cc_probe))
+            .child(
+                Button::new("toggle-claude-code-enabled-btn")
+                    .outline()
+                    .small()
+                    .label(if cc_enabled { "Disable" } else { "Enable" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.external_agents.claude_code.enabled =
+                            !this.external_agents.claude_code.enabled;
+                        this.persist_all_settings(cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+
+        let cc_card = if !cc_enabled {
+            settings_header_card("Claude Code", None, Some(cc_header_right), &theme)
+        } else {
+            settings_section_card(
+                "Claude Code",
+                None,
+                Some(cc_header_right),
                 div()
+                    .w_full()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(probe_badge(&cc_probe))
+                    .flex_col()
+                    .gap_3()
+                    .child(probe_meta_line(&cc_probe))
                     .child(
-                        Button::new("toggle-claude-code-enabled-btn")
-                            .outline()
-                            .small()
-                            .label(if cc_enabled { "Disable" } else { "Enable" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.external_agents.claude_code.enabled =
-                                    !this.external_agents.claude_code.enabled;
-                                this.persist_all_settings(cx);
-                                cx.notify();
-                            })),
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "Default Model · {} available",
+                                        cc_models.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child({
+                                        let is_sel = cc_selected_default.is_none();
+                                        div()
+                                            .id("settings-cc-default-model-auto")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if is_sel {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .bg(if is_sel {
+                                                theme.background
+                                            } else {
+                                                theme.secondary
+                                            })
+                                            .text_color(if is_sel {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .border_1()
+                                            .border_color(if is_sel {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.external_agents.claude_code.default_model =
+                                                    None;
+                                                this.persist_all_settings(cx);
+                                                cx.notify();
+                                            }))
+                                            .child("CLI Default")
+                                    })
+                                    .children(cc_models.into_iter().map(|m| {
+                                        let is_sel =
+                                            cc_selected_default.as_deref() == Some(m.as_str());
+                                        let m_click = m.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-cc-default-model-{m}"
+                                            )))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if is_sel {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .bg(if is_sel {
+                                                theme.background
+                                            } else {
+                                                theme.secondary
+                                            })
+                                            .text_color(if is_sel {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .border_1()
+                                            .border_color(if is_sel {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.external_agents.claude_code.default_model =
+                                                    Some(m_click.clone());
+                                                this.persist_all_settings(cx);
+                                                cx.notify();
+                                            }))
+                                            .child(m)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("toggle-cc-advanced-btn")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cc_advanced_expanded = !this.cc_advanced_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(if cc_advanced {
+                                        "▾ Advanced"
+                                    } else {
+                                        "▸ Advanced"
+                                    }),
+                            )
+                            .when(cc_advanced, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(theme.secondary.opacity(0.5))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Binary Path Override"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.cc_binary_path_input).small(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Extra CLI Arguments"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.cc_extra_args_input).small(),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                     .into_any_element(),
-            ),
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(probe_meta_line(&cc_probe))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "Default Model · {} available",
-                                    cc_models.len()
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child({
-                                    let is_sel = cc_selected_default.is_none();
-                                    div()
-                                        .id("settings-cc-default-model-auto")
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .font_weight(if is_sel {
-                                            gpui::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .bg(if is_sel {
-                                            theme.background
-                                        } else {
-                                            theme.secondary
-                                        })
-                                        .text_color(if is_sel {
-                                            theme.foreground
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .border_1()
-                                        .border_color(if is_sel {
-                                            theme.primary
-                                        } else {
-                                            theme.border
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.external_agents.claude_code.default_model = None;
-                                            this.persist_all_settings(cx);
-                                            cx.notify();
-                                        }))
-                                        .child("CLI Default")
-                                })
-                                .children(cc_models.into_iter().map(|m| {
-                                    let is_sel =
-                                        cc_selected_default.as_deref() == Some(m.as_str());
-                                    let m_click = m.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "settings-cc-default-model-{m}"
-                                        )))
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .font_weight(if is_sel {
-                                            gpui::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .bg(if is_sel {
-                                            theme.background
-                                        } else {
-                                            theme.secondary
-                                        })
-                                        .text_color(if is_sel {
-                                            theme.foreground
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .border_1()
-                                        .border_color(if is_sel {
-                                            theme.primary
-                                        } else {
-                                            theme.border
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.external_agents.claude_code.default_model =
-                                                Some(m_click.clone());
-                                            this.persist_all_settings(cx);
-                                            cx.notify();
-                                        }))
-                                        .child(m)
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("toggle-cc-advanced-btn")
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .hover(|s| s.text_color(theme.foreground))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cc_advanced_expanded = !this.cc_advanced_expanded;
-                                    cx.notify();
-                                }))
-                                .child(if cc_advanced {
-                                    "▾ Advanced (Binary Path Override & Extra Args)"
-                                } else {
-                                    "▸ Advanced (Binary Path Override & Extra Args)"
-                                }),
-                        )
-                        .when(cc_advanced, |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(theme.secondary.opacity(0.5))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .flex()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("Binary Path Override (leave blank to auto-detect)"),
-                                            )
-                                            .child(Input::new(&self.cc_binary_path_input).small()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("Extra CLI Arguments"),
-                                            )
-                                            .child(Input::new(&self.cc_extra_args_input).small()),
-                                    ),
-                            )
-                        }),
-                )
-                .into_any_element(),
-            &theme,
-        );
+                &theme,
+            )
+        };
 
         let pi_models = self.available_external_models(jarvis_core::RUNTIME_PI);
         let pi_selected_default = self.external_agents.pi.default_model.clone();
         let pi_advanced = self.pi_advanced_expanded;
 
-        let pi_card = settings_section_card(
-            "Pi Agent",
-            Some("Pi CLI agent runtime with automatic version and model catalog discovery.".into()),
-            Some(
+        let pi_header_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(probe_badge(&pi_probe))
+            .child(
+                Button::new("toggle-pi-agent-enabled-btn")
+                    .outline()
+                    .small()
+                    .label(if pi_enabled { "Disable" } else { "Enable" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.external_agents.pi.enabled = !this.external_agents.pi.enabled;
+                        this.persist_all_settings(cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+
+        let pi_card = if !pi_enabled {
+            settings_header_card("Pi Agent", None, Some(pi_header_right), &theme)
+        } else {
+            settings_section_card(
+                "Pi Agent",
+                None,
+                Some(pi_header_right),
                 div()
+                    .w_full()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(probe_badge(&pi_probe))
+                    .flex_col()
+                    .gap_3()
+                    .child(probe_meta_line(&pi_probe))
                     .child(
-                        Button::new("toggle-pi-agent-enabled-btn")
-                            .outline()
-                            .small()
-                            .label(if pi_enabled { "Disable" } else { "Enable" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.external_agents.pi.enabled = !this.external_agents.pi.enabled;
-                                this.persist_all_settings(cx);
-                                cx.notify();
-                            })),
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if pi_models.is_empty() {
+                                        "Default Model · None detected".to_string()
+                                    } else {
+                                        format!("Default Model · {} available", pi_models.len())
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-pi-models-list")
+                                    .w_full()
+                                    .max_h(px(156.0))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child({
+                                        let is_sel = pi_selected_default.is_none();
+                                        div()
+                                            .id("settings-pi-default-model-auto")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if is_sel {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .bg(if is_sel {
+                                                theme.background
+                                            } else {
+                                                theme.secondary
+                                            })
+                                            .text_color(if is_sel {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .border_1()
+                                            .border_color(if is_sel {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.external_agents.pi.default_model = None;
+                                                this.persist_all_settings(cx);
+                                                cx.notify();
+                                            }))
+                                            .child("CLI Default")
+                                    })
+                                    .children(pi_models.into_iter().map(|m| {
+                                        let is_sel =
+                                            pi_selected_default.as_deref() == Some(m.as_str());
+                                        let m_click = m.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-pi-default-model-{m}"
+                                            )))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if is_sel {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .bg(if is_sel {
+                                                theme.background
+                                            } else {
+                                                theme.secondary
+                                            })
+                                            .text_color(if is_sel {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .border_1()
+                                            .border_color(if is_sel {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.external_agents.pi.default_model =
+                                                    Some(m_click.clone());
+                                                this.persist_all_settings(cx);
+                                                cx.notify();
+                                            }))
+                                            .child(m)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("toggle-pi-advanced-btn")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pi_advanced_expanded = !this.pi_advanced_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(if pi_advanced {
+                                        "▾ Advanced"
+                                    } else {
+                                        "▸ Advanced"
+                                    }),
+                            )
+                            .when(pi_advanced, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(theme.secondary.opacity(0.5))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Binary Path Override"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.pi_binary_path_input).small(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Extra CLI Arguments"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.pi_extra_args_input).small(),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                     .into_any_element(),
-            ),
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(probe_meta_line(&pi_probe))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(if pi_models.is_empty() {
-                                    "Default Model · No models discovered yet".to_string()
-                                } else {
-                                    format!(
-                                        "Default Model · {} models detected",
-                                        pi_models.len()
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("settings-pi-models-list")
-                                .w_full()
-                                .max_h(px(156.0))
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child({
-                                    let is_sel = pi_selected_default.is_none();
-                                    div()
-                                        .id("settings-pi-default-model-auto")
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .font_weight(if is_sel {
-                                            gpui::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .bg(if is_sel {
-                                            theme.background
-                                        } else {
-                                            theme.secondary
-                                        })
-                                        .text_color(if is_sel {
-                                            theme.foreground
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .border_1()
-                                        .border_color(if is_sel {
-                                            theme.primary
-                                        } else {
-                                            theme.border
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.external_agents.pi.default_model = None;
-                                            this.persist_all_settings(cx);
-                                            cx.notify();
-                                        }))
-                                        .child("CLI Default")
-                                })
-                                .children(pi_models.into_iter().map(|m| {
-                                    let is_sel =
-                                        pi_selected_default.as_deref() == Some(m.as_str());
-                                    let m_click = m.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "settings-pi-default-model-{m}"
-                                        )))
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .font_weight(if is_sel {
-                                            gpui::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .bg(if is_sel {
-                                            theme.background
-                                        } else {
-                                            theme.secondary
-                                        })
-                                        .text_color(if is_sel {
-                                            theme.foreground
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .border_1()
-                                        .border_color(if is_sel {
-                                            theme.primary
-                                        } else {
-                                            theme.border
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.external_agents.pi.default_model =
-                                                Some(m_click.clone());
-                                            this.persist_all_settings(cx);
-                                            cx.notify();
-                                        }))
-                                        .child(m)
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("toggle-pi-advanced-btn")
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .hover(|s| s.text_color(theme.foreground))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pi_advanced_expanded = !this.pi_advanced_expanded;
-                                    cx.notify();
-                                }))
-                                .child(if pi_advanced {
-                                    "▾ Advanced (Binary Path Override & Extra Args)"
-                                } else {
-                                    "▸ Advanced (Binary Path Override & Extra Args)"
-                                }),
-                        )
-                        .when(pi_advanced, |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(theme.secondary.opacity(0.5))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .flex()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("Binary Path Override (leave blank to auto-detect)"),
-                                            )
-                                            .child(Input::new(&self.pi_binary_path_input).small()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("Extra CLI Arguments"),
-                                            )
-                                            .child(Input::new(&self.pi_extra_args_input).small()),
-                                    ),
-                            )
-                        }),
-                )
-                .into_any_element(),
-            &theme,
-        );
+                &theme,
+            )
+        };
 
         div()
             .w_full()
@@ -10681,10 +10811,7 @@ impl JarvisApp {
             .gap_4()
             .child(settings_section_card(
                 "Utility & Safety Models",
-                Some(
-                    "Fast Native Agent models used for Auto-mode safety checks and automatic title generation."
-                        .into(),
-                ),
+                None,
                 None,
                 div()
                     .w_full()
@@ -10692,11 +10819,8 @@ impl JarvisApp {
                     .flex_col()
                     .gap_3()
                     .child(settings_row(
-                        "Auto Mode Safety Classifier (Native Agent)",
-                        Some(
-                            "Fast model used by Jarvis's Tier-2 safety classifier in Auto mode for Native sessions. Auto mode is disabled for Native sessions when unset."
-                                .into(),
-                        ),
+                        "Auto Mode Safety Classifier",
+                        Some("Native Auto-mode safety model (unset disables Auto mode).".into()),
                         div()
                             .w(px(260.0))
                             .child(
@@ -10710,10 +10834,7 @@ impl JarvisApp {
                     .child(settings_divider(&theme))
                     .child(settings_row(
                         "Title Generation Model",
-                        Some(
-                            "Optional dedicated model for generating session & issue titles. Falls back to the Safety Classifier model when unset."
-                                .into(),
-                        ),
+                        Some("Falls back to Safety Classifier when unset.".into()),
                         div()
                             .w(px(260.0))
                             .child(
@@ -11710,7 +11831,7 @@ impl JarvisApp {
 
         let mut detail_children: Vec<AnyElement> = vec![settings_page_header(
             active_space_name.clone(),
-            "Defaults, space memory, Computer Control permissions, and plugins & MCP for this space",
+            "Defaults, memory, Computer Control, and plugins",
             Some(header_actions),
             &theme,
         )];
@@ -11916,13 +12037,18 @@ impl JarvisApp {
                                             .text_color(theme.foreground)
                                             .child("Computer Control (macOS)"),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(
-                                                "Allow sessions and bots in this space to capture screenshots, focus windows, and send mouse/keyboard input. Requires macOS Screen Recording & Accessibility permissions in System Settings → Privacy & Security.",
-                                            ),
+                                    .when(
+                                        active_space_computer_control_enabled || cc_prompt_open,
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        "Screenshots, window focus, and mouse/keyboard input for this space.",
+                                                    ),
+                                            )
+                                        },
                                     ),
                             )
                             .child(
@@ -11945,180 +12071,193 @@ impl JarvisApp {
                                 }),
                             ),
                     )
-                    .child(
-                        // Live macOS permission status strip
-                        div()
-                            .w_full()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
+                    .when(
+                        active_space_computer_control_enabled || cc_prompt_open,
+                        |el| {
+                            el.child(
+                                // Live macOS permission status strip
                                 div()
                                     .w_full()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
+                                    .flex_col()
+                                    .gap_1p5()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.muted_foreground)
-                                            .child("macOS Permission Status"),
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("macOS Permission Status"),
+                                            )
+                                            .child(
+                                                Button::new("refresh-cc-permissions")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Refresh")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_computer_control_permissions(
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
                                     )
-                                    .child(
-                                        Button::new("refresh-cc-permissions")
-                                            .outline()
-                                            .xsmall()
-                                            .label("Refresh")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.refresh_computer_control_permissions(cx);
-                                            })),
-                                    ),
+                                    .when(!cc_perms.supported, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Supported on macOS only."),
+                                        )
+                                    })
+                                    .when(cc_perms.supported, |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .size(px(7.0))
+                                                                .rounded_full()
+                                                                .bg(if cc_perms.screen_recording {
+                                                                    cc_granted_color
+                                                                } else {
+                                                                    cc_missing_color
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.foreground)
+                                                                .child("Screen Recording"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .text_xs()
+                                                                .bg(if cc_perms.screen_recording {
+                                                                    cc_granted_color.opacity(0.14)
+                                                                } else {
+                                                                    cc_missing_color.opacity(0.14)
+                                                                })
+                                                                .text_color(
+                                                                    if cc_perms.screen_recording {
+                                                                        cc_granted_color
+                                                                    } else {
+                                                                        cc_missing_color
+                                                                    },
+                                                                )
+                                                                .child(
+                                                                    if cc_perms.screen_recording {
+                                                                        "Granted"
+                                                                    } else {
+                                                                        "Not Granted"
+                                                                    },
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new("open-cc-screen-recording-settings")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label("Open Settings")
+                                                        .on_click(cx.listener(|_, _, _, _| {
+                                                            open_macos_privacy_settings(
+                                                                MACOS_SCREEN_RECORDING_SETTINGS_URL,
+                                                            );
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .size(px(7.0))
+                                                                .rounded_full()
+                                                                .bg(if cc_perms.accessibility {
+                                                                    cc_granted_color
+                                                                } else {
+                                                                    cc_missing_color
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.foreground)
+                                                                .child("Accessibility"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .text_xs()
+                                                                .bg(if cc_perms.accessibility {
+                                                                    cc_granted_color.opacity(0.14)
+                                                                } else {
+                                                                    cc_missing_color.opacity(0.14)
+                                                                })
+                                                                .text_color(
+                                                                    if cc_perms.accessibility {
+                                                                        cc_granted_color
+                                                                    } else {
+                                                                        cc_missing_color
+                                                                    },
+                                                                )
+                                                                .child(if cc_perms.accessibility {
+                                                                    "Granted"
+                                                                } else {
+                                                                    "Not Granted"
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new("open-cc-accessibility-settings")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label("Open Settings")
+                                                        .on_click(cx.listener(|_, _, _, _| {
+                                                            open_macos_privacy_settings(
+                                                                MACOS_ACCESSIBILITY_SETTINGS_URL,
+                                                            );
+                                                        })),
+                                                ),
+                                        )
+                                    }),
                             )
-                            .when(!cc_perms.supported, |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Computer Control is currently supported on macOS only."),
-                                )
-                            })
-                            .when(cc_perms.supported, |el| {
-                                el.child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .size(px(7.0))
-                                                        .rounded_full()
-                                                        .bg(if cc_perms.screen_recording {
-                                                            cc_granted_color
-                                                        } else {
-                                                            cc_missing_color
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.foreground)
-                                                        .child("Screen Recording"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .text_xs()
-                                                        .bg(if cc_perms.screen_recording {
-                                                            cc_granted_color.opacity(0.14)
-                                                        } else {
-                                                            cc_missing_color.opacity(0.14)
-                                                        })
-                                                        .text_color(if cc_perms.screen_recording {
-                                                            cc_granted_color
-                                                        } else {
-                                                            cc_missing_color
-                                                        })
-                                                        .child(if cc_perms.screen_recording {
-                                                            "Granted"
-                                                        } else {
-                                                            "Not Granted"
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new("open-cc-screen-recording-settings")
-                                                .outline()
-                                                .xsmall()
-                                                .label("Open Settings")
-                                                .on_click(cx.listener(|_, _, _, _| {
-                                                    open_macos_privacy_settings(
-                                                        MACOS_SCREEN_RECORDING_SETTINGS_URL,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .size(px(7.0))
-                                                        .rounded_full()
-                                                        .bg(if cc_perms.accessibility {
-                                                            cc_granted_color
-                                                        } else {
-                                                            cc_missing_color
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.foreground)
-                                                        .child("Accessibility"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .text_xs()
-                                                        .bg(if cc_perms.accessibility {
-                                                            cc_granted_color.opacity(0.14)
-                                                        } else {
-                                                            cc_missing_color.opacity(0.14)
-                                                        })
-                                                        .text_color(if cc_perms.accessibility {
-                                                            cc_granted_color
-                                                        } else {
-                                                            cc_missing_color
-                                                        })
-                                                        .child(if cc_perms.accessibility {
-                                                            "Granted"
-                                                        } else {
-                                                            "Not Granted"
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new("open-cc-accessibility-settings")
-                                                .outline()
-                                                .xsmall()
-                                                .label("Open Settings")
-                                                .on_click(cx.listener(|_, _, _, _| {
-                                                    open_macos_privacy_settings(
-                                                        MACOS_ACCESSIBILITY_SETTINGS_URL,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                            }),
+                        },
                     )
                     .when(show_cc_permission_banner, |el| {
                         let missing = cc_perms.missing_labels();
@@ -12292,7 +12431,7 @@ impl JarvisApp {
                 // Plugins & MCP for the active space (isolated per space)
                 self.render_plugins_card(
                     &format!("Plugins & MCP for Space \"{active_space_name}\""),
-                    "Skills, custom subagents (agents/*.md), lifecycle hooks (hooks/hooks.json), and MCP servers (.mcp.json) scoped to coding sessions in this space.",
+                    "Skills, subagents, hooks, and MCP servers for this space.",
                     &self.store.space_plugins_dir(&self.active_space_id),
                     &self.space_plugins,
                     &self.space_mcp_servers,
@@ -12358,7 +12497,7 @@ impl JarvisApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("No projects registered yet. Add a local folder to start creating sessions."),
+                                .child("No projects registered. Add a local folder to get started."),
                         )
                     })
                     .children(self.projects.iter().map(|proj| {
@@ -12570,11 +12709,11 @@ impl JarvisApp {
             .gap_4()
             .child(settings_section_card(
                 "Appearance",
-                Some("Customize the application color theme.".into()),
+                None,
                 None,
                 settings_row(
                     "Theme Mode",
-                    Some("Choose light or dark mode across all panes and dialogs.".into()),
+                    None,
                     div()
                         .w(px(160.0))
                         .child(
@@ -12589,7 +12728,7 @@ impl JarvisApp {
             ))
             .child(settings_section_card(
                 "Quick Switcher & Menu Bar",
-                Some("Global shortcut and background window behavior.".into()),
+                None,
                 None,
                 div()
                     .w_full()
@@ -12598,10 +12737,7 @@ impl JarvisApp {
                     .gap_2p5()
                     .child(settings_row(
                         "Global Quick Switcher Hotkey",
-                        Some(
-                            "Open the floating Quick Switcher from anywhere to search spaces, sessions, bots, and settings."
-                                .into(),
-                        ),
+                        None,
                         div()
                             .w(px(210.0))
                             .child(
@@ -12617,9 +12753,7 @@ impl JarvisApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(
-                                    "Closing the window hides Jarvis to the macOS menu bar while active sessions keep running. Use ⌘Q or “Quit Jarvis” in the menu bar to exit.",
-                                ),
+                                .child("Closing the window hides Jarvis to the menu bar. Press ⌘Q to quit."),
                         )
                     })
                     .into_any_element(),
@@ -12627,7 +12761,7 @@ impl JarvisApp {
             ))
             .child(settings_section_card(
                 "Session Archive & Subagents",
-                Some("Configure archived session retention and per-session subagent limits.".into()),
+                None,
                 None,
                 div()
                     .w_full()
@@ -12636,12 +12770,7 @@ impl JarvisApp {
                     .gap_3()
                     .child(settings_row(
                         "Delete archived sessions after (days)",
-                        Some(
-                            format!(
-                                "Deleted sessions are archived instead of immediately removed ({archived_count} currently archived)."
-                            )
-                            .into(),
-                        ),
+                        Some(format!("{archived_count} currently archived.").into()),
                         div()
                             .w(px(96.0))
                             .child(Input::new(&self.archive_retention_days_input).small())
@@ -12651,10 +12780,7 @@ impl JarvisApp {
                     .child(settings_divider(&theme))
                     .child(settings_row(
                         "Max subagents per session",
-                        Some(
-                            "Maximum number of subagents the assistant can spawn in a single session (0 disables subagents)."
-                                .into(),
-                        ),
+                        Some("0 disables subagents.".into()),
                         div()
                             .w(px(96.0))
                             .child(Input::new(&self.max_subagents_per_session_input).small())
@@ -12666,7 +12792,7 @@ impl JarvisApp {
             ))
             .child(settings_section_card(
                 "Local Storage",
-                Some("On-disk data directories used by this Jarvis instance.".into()),
+                None,
                 None,
                 div()
                     .flex()
@@ -12676,13 +12802,13 @@ impl JarvisApp {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!("SQLite Session Index: {}", db_path.display())),
+                            .child(format!("SQLite Index: {}", db_path.display())),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!("JSONL Session Data: {}", jsonl_dir.display())),
+                            .child(format!("Session Data: {}", jsonl_dir.display())),
                     )
                     .child(
                         div()
@@ -12695,7 +12821,7 @@ impl JarvisApp {
             ))
             .child(settings_section_card(
                 "Loaded Extensions",
-                Some("Built-in runtime extensions currently active in this session.".into()),
+                None,
                 None,
                 div()
                     .flex()
@@ -13553,8 +13679,8 @@ impl JarvisApp {
                 }
                 BotSettingsTab::Instructions => {
                     if !self.bot_agent_md_editing {
-                        if let Some(active) = self.active_bot.as_ref() {
-                            self.bot_agent_md_content = self.store.read_bot_agent_md(active);
+                        if let Some(active) = self.settings_target_bot() {
+                            self.bot_agent_md_content = self.store.read_bot_agent_md(&active);
                         }
                     }
                 }
@@ -13682,16 +13808,7 @@ impl JarvisApp {
             _ => None,
         };
 
-        let tab_content = match active_tab {
-            BotSettingsTab::General => {
-                self.render_bot_settings_general_tab(bot, status_color, status_text, cx)
-            }
-            BotSettingsTab::Instructions => self.render_bot_settings_instructions_tab(bot, cx),
-            BotSettingsTab::Memory => self.render_bot_settings_memory_tab(bot, cx),
-            BotSettingsTab::Plugins => self.render_bot_settings_plugins_tab(bot, cx),
-            BotSettingsTab::Inbox => self.render_bot_inbox_section(bot, cx),
-            BotSettingsTab::Schedules => self.render_bot_settings_schedules_tab(cx),
-        };
+        let tab_content = self.render_bot_settings_tab_body(bot, status_color, status_text, cx);
 
         let mut page_children: Vec<AnyElement> = vec![settings_page_header(
             active_tab.title(),
@@ -13723,6 +13840,352 @@ impl JarvisApp {
             .into_any_element()
     }
 
+    fn render_bot_settings_tab_body(
+        &self,
+        bot: &BotMeta,
+        status_color: gpui::Hsla,
+        status_text: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        match self.bot_settings_tab {
+            BotSettingsTab::General => {
+                self.render_bot_settings_general_tab(bot, status_color, status_text, cx)
+            }
+            BotSettingsTab::Instructions => self.render_bot_settings_instructions_tab(bot, cx),
+            BotSettingsTab::Memory => self.render_bot_settings_memory_tab(bot, cx),
+            BotSettingsTab::Plugins => self.render_bot_settings_plugins_tab(bot, cx),
+            BotSettingsTab::Inbox => self.render_bot_inbox_section(bot, cx),
+            BotSettingsTab::Schedules => self.render_bot_settings_schedules_tab(cx),
+        }
+    }
+
+    fn render_bots_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let all_bots = self.all_bots_ordered();
+        let space_names: HashMap<&str, &str> = self
+            .spaces
+            .iter()
+            .map(|s| (s.id.as_str(), s.name.as_str()))
+            .collect();
+        let selected_bot_id = self.settings_bot_id.clone();
+        let warn_color = gpui::Hsla::from(rgb(0xd29922));
+
+        let bot_items: Vec<AnyElement> = all_bots
+            .iter()
+            .map(|bot| {
+                let is_selected = selected_bot_id.as_deref() == Some(bot.id.as_str());
+                let space_name = space_names.get(bot.space_id.as_str()).copied().unwrap_or(
+                    if bot.space_id == jarvis_extensions::ROOT_SPACE_ID {
+                        "Global"
+                    } else {
+                        "Space"
+                    },
+                );
+                let bot_id_click = bot.id.clone();
+                let icon_text = if bot.icon.trim().is_empty() {
+                    "🤖".to_string()
+                } else {
+                    bot.icon.clone()
+                };
+
+                div()
+                    .id(SharedString::from(format!("settings-bot-row-{}", bot.id)))
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(if is_selected {
+                        theme.secondary
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme.secondary.opacity(0.65)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_settings_bot(bot_id_click.clone(), window, cx);
+                    }))
+                    .child(div().text_sm().flex_shrink_0().child(icon_text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(if is_selected {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(theme.foreground)
+                                            .child(bot.name.clone()),
+                                    )
+                                    .when(bot.paused, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(warn_color.opacity(0.16))
+                                                .text_size(px(9.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(warn_color)
+                                                .child("Paused"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(space_name.to_string()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let bots_sidebar = div()
+            .w(px(190.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar.opacity(0.5))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("BOTS"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(theme.secondary)
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(all_bots.len().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-bots-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .py_2p5()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .when(bot_items.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("No bots yet."),
+                        )
+                    })
+                    .children(bot_items),
+            )
+            .into_any_element();
+
+        let detail = if let Some(bot) = self.settings_target_bot() {
+            let space_name = space_names.get(bot.space_id.as_str()).copied().unwrap_or(
+                if bot.space_id == jarvis_extensions::ROOT_SPACE_ID {
+                    "Global"
+                } else {
+                    "Space"
+                },
+            );
+            let is_running = self
+                .session_runs
+                .get(&bot.session_id)
+                .map(|r| r.is_running)
+                .unwrap_or(false);
+            let (status_color, status_text) = if bot.paused {
+                (warn_color, "Paused")
+            } else if is_running {
+                (theme.primary, "Working…")
+            } else {
+                (gpui::Hsla::from(rgb(0x3fb950)), "Idle")
+            };
+
+            let active_tab = self.bot_settings_tab;
+            let inbox_unread = self.bot_inbox_unread_count;
+            let schedule_count = self.bot_schedules.len();
+            let tabs = [
+                (BotSettingsTab::General, None),
+                (BotSettingsTab::Instructions, None),
+                (BotSettingsTab::Memory, None),
+                (BotSettingsTab::Plugins, None),
+                (
+                    BotSettingsTab::Inbox,
+                    (inbox_unread > 0).then(|| inbox_unread.to_string()),
+                ),
+                (
+                    BotSettingsTab::Schedules,
+                    (schedule_count > 0).then(|| schedule_count.to_string()),
+                ),
+            ];
+
+            let tab_strip = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_1p5()
+                .children(tabs.into_iter().map(|(tab, badge)| {
+                    let selected = active_tab == tab;
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-bots-tab-{}",
+                            tab.index()
+                        )))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(if selected {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .bg(if selected {
+                            theme.secondary
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_color(if selected {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            theme.primary
+                        } else {
+                            theme.border
+                        })
+                        .hover(|s| s.bg(theme.secondary.opacity(0.65)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_bot_settings_tab(tab, cx);
+                        }))
+                        .child(tab.title())
+                        .when_some(badge, |el, count| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(theme.primary.opacity(0.15))
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.primary)
+                                    .child(count),
+                            )
+                        })
+                }))
+                .into_any_element();
+
+            let icon_prefix = if bot.icon.trim().is_empty() {
+                "🤖".to_string()
+            } else {
+                bot.icon.clone()
+            };
+            let mut detail_children: Vec<AnyElement> = vec![
+                settings_page_header(
+                    format!("{icon_prefix} {}", bot.name),
+                    format!("Space: {space_name} · {}", active_tab.subtitle()),
+                    Some(settings_status_badge(
+                        status_text.to_string(),
+                        if bot.paused {
+                            StatusBadgeTone::Warning
+                        } else {
+                            StatusBadgeTone::Success
+                        },
+                        &theme,
+                    )),
+                    &theme,
+                ),
+                tab_strip,
+            ];
+
+            if let Some(fb) = self.bot_settings_feedback.clone() {
+                let is_err = fb.starts_with("Failed") || fb.starts_with("Invalid");
+                detail_children.push(settings_feedback_banner(fb, is_err, &theme));
+            }
+
+            detail_children.push(self.render_bot_settings_tab_body(
+                &bot,
+                status_color,
+                status_text,
+                cx,
+            ));
+
+            settings_content_scroll(
+                SharedString::from(format!(
+                    "settings-bot-detail-{}-{}",
+                    bot.id,
+                    active_tab.index()
+                )),
+                detail_children,
+            )
+        } else {
+            settings_content_scroll(
+                "settings-bot-detail-empty",
+                vec![settings_page_header(
+                    "Bots",
+                    "No bots configured yet.",
+                    None,
+                    &theme,
+                )],
+            )
+        };
+
+        settings_shell(bots_sidebar, detail).into_any_element()
+    }
+
     fn render_bot_settings_plugins_tab(
         &self,
         bot: &BotMeta,
@@ -13731,7 +14194,7 @@ impl JarvisApp {
         let plugins_dir = self.store.bot_plugins_dir(&bot.id);
         self.render_plugins_card(
             &format!("Plugins for Bot \"{}\"", bot.name),
-            "Isolated to this bot only — bot plugins & MCP servers never leak into coding sessions or other bots.",
+            "Isolated to this bot.",
             &plugins_dir,
             &self.bot_plugins,
             &self.bot_mcp_servers,
@@ -14427,9 +14890,9 @@ impl JarvisApp {
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
                                                     .child(if bot.paused {
-                                                        "Background wake-ups, scheduled tasks, and auto-compaction are suspended until resumed. Direct user messages are still allowed."
+                                                        "Background wake-ups and schedules are paused. Direct messages still work."
                                                     } else {
-                                                        "Pause to suspend background wake-ups, schedules, and auto-compaction (direct messages remain allowed), or compact older context now."
+                                                        "Pause background wake-ups and schedules, or compact context."
                                                     }),
                                             ),
                                     ),
@@ -14493,8 +14956,7 @@ impl JarvisApp {
                                             .to_string()
                                     }
                                 } else {
-                                    "Working hours are off. Enable to run this bot only during local working hours."
-                                        .to_string()
+                                    "Off".to_string()
                                 };
                                 let day_options: [(u8, &str); 7] = [
                                     (1, "Mon"),
@@ -21809,12 +22271,25 @@ impl JarvisApp {
             "settings:projects",
             QuickSwitchKind::Settings,
             "Settings — Projects",
-            "Manage local project folders available to spaces and sessions",
+            "Local project folders for spaces and sessions",
             false,
             self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Projects,
             recency,
             QuickSwitchTarget::Settings {
                 tab: QuickSettingsTab::Projects,
+            },
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "settings:bots",
+            QuickSwitchKind::Settings,
+            "Settings — Bots",
+            "Configure bots across all spaces",
+            false,
+            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Bots,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::Bots,
             },
         ));
         recency += 1;
@@ -22296,8 +22771,9 @@ impl JarvisApp {
                     QuickSettingsTab::ClassifierAndUtility => SettingsTab::ClassifierAndUtility,
                     QuickSettingsTab::Spaces => SettingsTab::Spaces,
                     QuickSettingsTab::Projects => SettingsTab::Projects,
+                    QuickSettingsTab::Bots => SettingsTab::Bots,
                 };
-                self.select_settings_tab(target_tab, cx);
+                self.select_settings_tab(target_tab, window, cx);
             }
             QuickSwitchTarget::NewSession => {
                 self.open_new_session_view(window, cx);
@@ -23991,6 +24467,7 @@ fn main() {
             (SettingsTab::ClassifierAndUtility, "Classifier & Utility"),
             (SettingsTab::Spaces, "Spaces"),
             (SettingsTab::Projects, "Projects"),
+            (SettingsTab::Bots, "Bots"),
             (SettingsTab::Stats, "Stats"),
         ];
         assert_eq!(SettingsTab::ALL.len(), expected.len());
@@ -24005,6 +24482,7 @@ fn main() {
             assert_eq!(tab.label(), *label);
             assert!(!tab.subtitle().is_empty());
         }
+        assert!(SettingsTab::ALL.contains(&SettingsTab::Bots));
         assert!(SettingsTab::ALL.contains(&SettingsTab::Stats));
         assert_eq!(SettingsTab::from_index(99), SettingsTab::Stats);
         assert_ne!(SettingsTab::NativeAgent, SettingsTab::ExternalAgents);

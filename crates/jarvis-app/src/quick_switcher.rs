@@ -101,6 +101,7 @@ pub enum QuickSettingsTab {
     ClassifierAndUtility,
     Spaces,
     Projects,
+    Bots,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1815,6 +1816,32 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn quick_switcher_matches_settings_bots_tab() {
+        let mut items = sample_items();
+        items.push(QuickSwitchItem::new(
+            "settings:bots",
+            QuickSwitchKind::Settings,
+            "Settings — Bots",
+            "Configure bots across all spaces",
+            false,
+            false,
+            5,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::Bots,
+            },
+        ));
+        let res = filter_and_rank_items(&items, "settings bots");
+        assert!(!res.is_empty());
+        assert_eq!(items[res[0]].id, "settings:bots");
+        assert_eq!(
+            items[res[0]].target,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::Bots
+            }
+        );
     }
 
     #[test]

@@ -257,12 +257,32 @@ pub fn settings_page_header(
         .into_any_element()
 }
 
-/// Uniform rounded settings section card with optional title, subtitle, and right header slot.
+/// Uniform rounded settings section card with optional title, subtitle, right header slot, and optional body.
 pub fn settings_section_card(
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,
     header_right: Option<AnyElement>,
     body: AnyElement,
+    theme: &Theme,
+) -> AnyElement {
+    settings_section_card_inner(title, subtitle, header_right, Some(body), theme)
+}
+
+/// Compact header-only settings card (used for progressive disclosure when a feature is disabled).
+pub fn settings_header_card(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    header_right: Option<AnyElement>,
+    theme: &Theme,
+) -> AnyElement {
+    settings_section_card_inner(title, subtitle, header_right, None, theme)
+}
+
+fn settings_section_card_inner(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    header_right: Option<AnyElement>,
+    body: Option<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
     let title_str: SharedString = title.into();
@@ -285,7 +305,7 @@ pub fn settings_section_card(
                     .w_full()
                     .min_w_0()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .justify_between()
                     .gap_3()
                     .child(
@@ -325,7 +345,7 @@ pub fn settings_section_card(
                     }),
             )
         })
-        .child(body)
+        .when_some(body, |el, b| el.child(b))
         .into_any_element()
 }
 
