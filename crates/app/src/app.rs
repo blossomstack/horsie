@@ -125,6 +125,7 @@ use ti_extensions::{
     ComputerControlPermissions, DiscoveredPlugin, MACOS_ACCESSIBILITY_SETTINGS_URL,
     MACOS_SCREEN_RECORDING_SETTINGS_URL, McpServerSnapshot, McpServerStatus, ScheduleKind,
     ScheduledTask, check_computer_control_permissions, open_macos_privacy_settings,
+    PermissionPromptRequest, request_computer_control_permissions,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -4232,6 +4233,7 @@ impl TiApp {
         let perms = check_computer_control_permissions();
         self.computer_control_permissions = perms;
         if !perms.all_granted() {
+            prompt_for_missing_permissions(perms);
             self.computer_control_permission_prompt_open = true;
             self.settings_feedback = Some(if !perms.supported {
                 "Computer Control is currently supported only on macOS.".to_string()
@@ -4269,6 +4271,7 @@ impl TiApp {
         let perms = check_computer_control_permissions();
         self.computer_control_permissions = perms;
         if !perms.all_granted() {
+            prompt_for_missing_permissions(perms);
             self.computer_control_permission_prompt_open = true;
             self.settings_feedback = Some(if !perms.supported {
                 "Computer Control is currently supported only on macOS.".to_string()
@@ -25531,5 +25534,19 @@ mod provider_settings_tests {
         assert!(!is_provider_configured(&vertex));
         vertex.project_id = Some("proj".to_string());
         assert!(is_provider_configured(&vertex));
+    }
+}
+
+/// macOS shows its permission dialogs only when the app asks; checking alone never prompts.
+fn prompt_for_missing_permissions(perms: ComputerControlPermissions) {
+    if !perms.supported {
+        return;
+    }
+    let req = PermissionPromptRequest {
+        request_screen_recording: !perms.screen_recording,
+        request_accessibility: !perms.accessibility,
+    };
+    if req.any() {
+        request_computer_control_permissions(req);
     }
 }
