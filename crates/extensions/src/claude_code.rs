@@ -2,7 +2,7 @@ use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, discover_local_claude_models, parse_claude_version, resolve_cli_binary,
     run_cli_capture,
 };
-use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
+use crate::mcp_bridge::{LocalMcpBridge, prepare_bridge_context};
 use crate::plugins::discover_plugins;
 use crate::session_store::{ROOT_SPACE_ID, SessionStore};
 use async_trait::async_trait;
@@ -32,8 +32,6 @@ pub type ExternalAgentConfigResolver = Arc<dyn Fn() -> ExternalAgentConfig + Sen
 /// External [`AgentRuntime`] backed by the locally installed `claude` CLI (`stream-json`).
 pub struct ClaudeCodeRuntime {
     store: Arc<SessionStore>,
-    // Bridged ti tools are authorized through the native agent's decision path.
-    agent: Arc<Agent>,
     extensions: Arc<ExtensionHost>,
     question_broker: Arc<QuestionBroker>,
     approval_broker: Arc<ApprovalBroker>,
@@ -55,7 +53,6 @@ impl ClaudeCodeRuntime {
             extensions: agent.extensions.clone(),
             question_broker: agent.question_broker.clone(),
             approval_broker: agent.approval_broker.clone(),
-            agent,
             config_resolver,
             pending_messages_drainer: RwLock::new(None),
             events,
@@ -380,8 +377,8 @@ impl AgentRuntime for ClaudeCodeRuntime {
         };
 
         let mcp_bridge = if !prepared.bridge_tools.is_empty() {
-            let policy = BridgePolicy::new(self.agent.clone(), config.clone(), history.clone());
-            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, policy).await?)
+            // Claude Code's own permission mode decides every call; ti adds no rules.
+            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, None).await?)
         } else {
             None
         };
@@ -1202,20 +1199,13 @@ impl ClaudeCodeRuntime {
     }
 }
 
-/// ti chose which of its tools this session gets and gates every bridged call itself
-/// (`BridgePolicy`), so Claude Code must not second-guess them: unattended `dontAsk`
-/// otherwise denies every unlisted tool.
+/// Claude Code's permission mode judges ti's tools like any other; only `ask_user` is
+/// pre-allowed, since it just routes a question back to the user.
 fn bridge_allowed_tools(tool_names: &[String]) -> Option<String> {
-    if tool_names.is_empty() {
-        return None;
-    }
-    Some(
-        tool_names
-            .iter()
-            .map(|n| format!("mcp__ti__{n}"))
-            .collect::<Vec<_>>()
-            .join(","),
-    )
+    tool_names
+        .iter()
+        .any(|n| n == "ask_user")
+        .then(|| "mcp__ti__ask_user".to_string())
 }
 
 pub fn map_permission_mode(mode: PermissionMode, unattended: bool) -> &'static str {
@@ -1228,7 +1218,7 @@ pub fn map_permission_mode(mode: PermissionMode, unattended: bool) -> &'static s
                 "manual"
             }
         }
-        PermissionMode::Auto => "acceptEdits",
+        PermissionMode::Auto => "auto",
         PermissionMode::FullAuto => "bypassPermissions",
     }
 }
@@ -1492,16 +1482,19 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn every_bridged_ti_tool_is_allowed() {
-        let names: Vec<String> = ["ask_user", "space_issues", "space_sessions", "bot_inbox"]
+    fn only_ask_user_is_pre_allowed() {
+        let names: Vec<String> = ["ask_user", "space_issues", "computer_control"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(
-            bridge_allowed_tools(&names).as_deref(),
-            Some("mcp__ti__ask_user,mcp__ti__space_issues,mcp__ti__space_sessions,mcp__ti__bot_inbox")
-        );
-        assert_eq!(bridge_allowed_tools(&[]), None);
+        assert_eq!(bridge_allowed_tools(&names).as_deref(), Some("mcp__ti__ask_user"));
+        assert_eq!(bridge_allowed_tools(&names[1..]), None);
+    }
+
+    #[test]
+    fn ti_auto_maps_to_claude_code_auto() {
+        assert_eq!(map_permission_mode(PermissionMode::Auto, false), "auto");
+        assert_eq!(map_permission_mode(PermissionMode::Auto, true), "auto");
     }
 
     fn make_temp_dir(prefix: &str) -> PathBuf {

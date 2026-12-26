@@ -108,7 +108,8 @@ struct BridgeState {
     mcp_session_id: String,
     tools: BTreeMap<String, Arc<dyn Tool>>,
     tool_ctx: ToolContext,
-    policy: BridgePolicy,
+    /// `None`: the runtime's own permission system already decided the call (Claude Code).
+    policy: Option<BridgePolicy>,
 }
 
 /// The native agent's per-call permission decision, applied to every bridged call: the
@@ -163,7 +164,7 @@ impl LocalMcpBridge {
     pub async fn start(
         tools: Vec<Arc<dyn Tool>>,
         tool_ctx: ToolContext,
-        policy: BridgePolicy,
+        policy: Option<BridgePolicy>,
     ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -526,11 +527,15 @@ async fn dispatch_jsonrpc(req: &Value, state: &BridgeState) -> Option<Value> {
                 provider_meta: BTreeMap::new(),
             };
 
-            if let Some(msg) = state
-                .policy
-                .authorize(&mut call, tool.as_ref(), state.tool_ctx.cancel.clone())
-                .await
-            {
+            let refusal = match state.policy {
+                Some(ref policy) => {
+                    policy
+                        .authorize(&mut call, tool.as_ref(), state.tool_ctx.cancel.clone())
+                        .await
+                }
+                None => None,
+            };
+            if let Some(msg) = refusal {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -877,11 +882,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bridge_without_policy_leaves_the_decision_to_the_runtime() {
+        // Claude Code already applied its own permission mode before calling.
+        let runs = Arc::new(AtomicUsize::new(0));
+        let bridge = LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-cc"), None)
+            .await
+            .expect("bridge starts");
+        let resp = call_tool(&bridge, "computer_control", json!({})).await;
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn bridged_ask_call_is_denied_when_unattended() {
         let runs = Arc::new(AtomicUsize::new(0));
         let (_agent, policy) = make_policy("sess-unattended", PermissionMode::Ask, true);
         let bridge =
-            LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-unattended"), policy)
+            LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-unattended"), Some(policy))
                 .await
                 .expect("bridge starts");
 
@@ -901,7 +919,7 @@ mod tests {
         let (agent, policy) = make_policy("sess-attended", PermissionMode::Ask, false);
         let mut events = agent.subscribe();
         let bridge = Arc::new(
-            LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-attended"), policy)
+            LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-attended"), Some(policy))
                 .await
                 .expect("bridge starts"),
         );
@@ -945,7 +963,7 @@ mod tests {
             rule: None,
             runs: runs.clone(),
         });
-        let bridge = LocalMcpBridge::start(vec![tool], make_tool_ctx("sess-allowed"), policy)
+        let bridge = LocalMcpBridge::start(vec![tool], make_tool_ctx("sess-allowed"), Some(policy))
             .await
             .expect("bridge starts");
 
@@ -967,7 +985,7 @@ mod tests {
             name: "space_issues".to_string(),
         });
         let (_agent, policy) = make_policy("sess-space-a", PermissionMode::FullAuto, false);
-        let bridge = LocalMcpBridge::start(vec![tool_a], make_tool_ctx("sess-space-a"), policy)
+        let bridge = LocalMcpBridge::start(vec![tool_a], make_tool_ctx("sess-space-a"), Some(policy))
             .await
             .expect("bridge starts");
 
@@ -1226,7 +1244,7 @@ mod tests {
         };
 
         let (_agent, policy) = make_policy("sess-ask-user", PermissionMode::Ask, false);
-        let bridge = LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, policy)
+        let bridge = LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy))
             .await
             .expect("bridge starts");
 

@@ -493,7 +493,7 @@ impl AgentRuntime for PiAgentRuntime {
 
         let mcp_bridge = if !prepared.bridge_tools.is_empty() {
             let policy = BridgePolicy::new(self.agent.clone(), config.clone(), history.clone());
-            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, policy).await?)
+            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy)).await?)
         } else {
             None
         };
