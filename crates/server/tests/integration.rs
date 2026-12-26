@@ -222,7 +222,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .post(format!("{base}/api/v1/sessions"))
         .bearer_auth(&token)
         .json(&sessions::CreateSessionRequest::new(
-            Some(created_space.id.clone()),
+            created_space.id.clone(),
             Some(created_project.id.clone()),
             Some("Initial Session".to_string()),
             Some("demo".to_string()),
@@ -523,12 +523,22 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
     let base = handle.base_url();
     let client = Client::new();
 
+    let spaces: spaces::SpaceListResponse = client
+        .get(format!("{base}/api/v1/spaces"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
     // Create a session using the built-in deterministic DemoProvider
     let sess: sessions::Session = client
         .post(format!("{base}/api/v1/sessions"))
         .bearer_auth(&token)
         .json(&sessions::CreateSessionRequest::new(
-            None,
+            spaces.spaces[0].id.clone(),
             None,
             Some("SSE Live Turn".to_string()),
             Some("demo".to_string()),
@@ -793,7 +803,7 @@ async fn composite_workspace_view_board_and_rich_sse_deltas() {
         .post(format!("{base}/api/v1/sessions"))
         .bearer_auth(&token)
         .json(&sessions::CreateSessionRequest::new(
-            Some(space.id.clone()),
+            space.id.clone(),
             None,
             Some("Composite Session".to_string()),
             None,

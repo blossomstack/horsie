@@ -15,7 +15,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub const DEFAULT_SPACE_ID: &str = "default";
 pub const ROOT_SPACE_ID: &str = "__ti_root__";
 pub const BUILTIN_TI_BOT_ID: &str = "ti-root-bot";
 pub const BUILTIN_TI_SESSION_ID: &str = "bot-ti-root-bot";
@@ -32,6 +31,41 @@ pub fn space_bot_session_id(space_id: &str) -> String {
 
 pub fn is_space_bot(bot: &BotMeta) -> bool {
     bot.space_id != ROOT_SPACE_ID
+}
+
+pub const FIRST_SPACE_NAME: &str = "Main";
+const SPACE_ID_LEN: usize = 8;
+const SPACE_ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+
+/// Random 8-char `[a-z0-9]` id, short enough to read in paths like `workspaces/<id>`.
+pub fn new_space_id() -> String {
+    let mut out = String::with_capacity(SPACE_ID_LEN);
+    while out.len() < SPACE_ID_LEN {
+        for b in uuid::Uuid::new_v4().into_bytes() {
+            // 252 = 7 * 36: rejecting the tail keeps every character equally likely.
+            if b < 252 && out.len() < SPACE_ID_LEN {
+                out.push(SPACE_ID_ALPHABET[(b % 36) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+/// Draws space ids until one is free (hidden spaces included).
+fn unused_space_id(conn: &Connection) -> Result<String> {
+    loop {
+        let id = new_space_id();
+        let taken: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM spaces WHERE id = ?1)",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to check space id: {e}")))?;
+        if !taken {
+            return Ok(id);
+        }
+    }
 }
 
 /// Ensures `<custom_dir>/{skills,agents,hooks}` subdirectories exist cleanly.
@@ -97,7 +131,7 @@ impl SessionStore {
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
-                space_id TEXT NOT NULL DEFAULT 'default',
+                space_id TEXT NOT NULL,
                 project_id TEXT,
                 title TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -126,7 +160,7 @@ impl SessionStore {
             CREATE INDEX IF NOT EXISTS idx_pending_messages_session ON pending_messages(session_id, seq ASC);
             CREATE TABLE IF NOT EXISTS bots (
                 id TEXT PRIMARY KEY,
-                space_id TEXT NOT NULL DEFAULT 'default',
+                space_id TEXT NOT NULL,
                 session_id TEXT NOT NULL UNIQUE,
                 name TEXT NOT NULL,
                 icon TEXT NOT NULL DEFAULT '🤖',
@@ -145,7 +179,7 @@ impl SessionStore {
             CREATE INDEX IF NOT EXISTS idx_bots_space ON bots(space_id, created_at ASC);
             CREATE TABLE IF NOT EXISTS issues (
                 id TEXT PRIMARY KEY,
-                space_id TEXT NOT NULL DEFAULT 'default',
+                space_id TEXT NOT NULL,
                 number INTEGER NOT NULL DEFAULT 0,
                 title TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
@@ -245,10 +279,6 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE spaces ADD COLUMN next_issue_number INTEGER NOT NULL DEFAULT 1",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE sessions ADD COLUMN space_id TEXT NOT NULL DEFAULT 'default'",
             [],
         );
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN project_id TEXT", []);
@@ -515,19 +545,20 @@ impl SessionStore {
             params![ROOT_SPACE_ID],
         );
 
-        // Ensure at least one visible default space exists
+        // First run: start with one ordinary space so the UI always has somewhere to land.
         let visible_space_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM spaces WHERE hidden = 0", [], |r| {
                 r.get(0)
             })
             .unwrap_or(0);
         if visible_space_count == 0 {
+            let id = unused_space_id(&conn)?;
             let now = Utc::now().to_rfc3339();
             conn.execute(
                 "INSERT INTO spaces (id, name, created_at, hidden) VALUES (?1, ?2, ?3, 0)",
-                params![DEFAULT_SPACE_ID, "Default", now],
+                params![id, FIRST_SPACE_NAME, now],
             )
-            .map_err(|e| AgentError::Storage(format!("failed to create default space: {e}")))?;
+            .map_err(|e| AgentError::Storage(format!("failed to create first space: {e}")))?;
         }
 
         let store = Arc::new(Self {
@@ -635,16 +666,17 @@ impl SessionStore {
         if name.is_empty() {
             return Err(AgentError::Storage("Space name cannot be empty".to_string()));
         }
-        let id = new_id();
         let now = Utc::now();
-        {
+        let id = {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
+            let id = unused_space_id(&conn)?;
             conn.execute(
                 "INSERT INTO spaces (id, name, created_at) VALUES (?1, ?2, ?3)",
                 params![id, name, now.to_rfc3339()],
             )
             .map_err(|e| AgentError::Storage(format!("failed to create space: {e}")))?;
-        }
+            id
+        };
         self.ensure_space_memory(&id, &name)?;
         Ok(SpaceMeta {
             id,
@@ -1079,23 +1111,6 @@ impl SessionStore {
     }
 
     // ---- Sessions ----
-
-    pub fn create_session(
-        &self,
-        title: Option<String>,
-        provider_id: impl Into<String>,
-        model_id: impl Into<String>,
-        working_dir: PathBuf,
-    ) -> Result<SessionMeta> {
-        self.create_session_in_space(
-            DEFAULT_SPACE_ID,
-            None,
-            title,
-            provider_id,
-            model_id,
-            working_dir,
-        )
-    }
 
     pub fn create_session_in_space(
         &self,
@@ -5134,7 +5149,7 @@ mod tests {
 
         let session = store
             .create_session_in_space(
-                DEFAULT_SPACE_ID,
+                &store.list_spaces().unwrap()[0].id,
                 Some(proj_a.id.clone()),
                 None,
                 "vertex",
@@ -5168,7 +5183,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let session = store
             .create_session_in_space(
-                DEFAULT_SPACE_ID,
+                &store.list_spaces().unwrap()[0].id,
                 None,
                 None,
                 "vertex",
@@ -5355,7 +5370,7 @@ mod tests {
                 );
                 CREATE TABLE issues (
                     id TEXT PRIMARY KEY,
-                    space_id TEXT NOT NULL DEFAULT 'default',
+                    space_id TEXT NOT NULL,
                     title TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'todo',
@@ -5523,7 +5538,7 @@ mod tests {
                 );
                 CREATE TABLE issues (
                     id TEXT PRIMARY KEY,
-                    space_id TEXT NOT NULL DEFAULT 'default',
+                    space_id TEXT NOT NULL,
                     number INTEGER NOT NULL DEFAULT 0,
                     title TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',

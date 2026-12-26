@@ -16,6 +16,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 portable-pty = "0.9.0"
 vt100 = "0.18.1"
 

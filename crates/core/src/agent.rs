@@ -1113,7 +1113,8 @@ impl Agent {
 
         let meta = SessionMeta {
             id: subagent_id.clone(),
-            space_id: "default".to_string(),
+            // The session store files subagents under the parent's space.
+            space_id: String::new(),
             project_id: None,
             parent_session_id: Some(parent_config.session_id.clone()),
             parent_tool_call_id: Some(tool_call_id.to_string()),

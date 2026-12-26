@@ -1641,7 +1641,7 @@ mod tests {
             .unwrap();
         let default_bot = store
             .ensure_space_bot(
-                ti_extensions::DEFAULT_SPACE_ID,
+                &store.list_spaces().unwrap()[0].id,
                 "openai",
                 "gpt-4o",
                 ThinkingLevel::Medium,

@@ -5,7 +5,7 @@ use ti_core::{
     ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use ti_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, DEFAULT_SPACE_ID, ROOT_SPACE_ID, SessionStore,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, SessionStore,
 };
 use ti_providers::detect_adc_status;
 use serde_json::{Value, json};
@@ -2072,8 +2072,12 @@ impl Tool for TiSessionsTool {
 
                 match action {
                     "open" => {
+                        // Root-space sessions have no visible space; show them in the current one.
                         let target_space = if sess.space_id == ROOT_SPACE_ID {
-                            DEFAULT_SPACE_ID.to_string()
+                            match self.admin.resolve_target_space_id(None) {
+                                Ok(id) => id,
+                                Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+                            }
                         } else {
                             sess.space_id.clone()
                         };
@@ -2452,11 +2456,12 @@ mod tests {
         let mut rx = admin.changes_tx.subscribe();
         let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
         let sessions_tool = host.tools.get("ti_sessions").unwrap();
+        let space_id = admin.store.list_spaces().unwrap()[0].id.clone();
 
         let s_archive = admin
             .store
             .create_session_in_space(
-                DEFAULT_SPACE_ID,
+                &space_id,
                 None,
                 Some("To Archive".into()),
                 "openai",
@@ -2510,7 +2515,7 @@ mod tests {
         let s_delete = admin
             .store
             .create_session_in_space(
-                DEFAULT_SPACE_ID,
+                &space_id,
                 None,
                 Some("To Delete".into()),
                 "openai",

@@ -10,6 +10,36 @@ use ti_providers::DemoProvider;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// Creates a session in the store's first-run space.
+fn new_session(
+    store: &SessionStore,
+    title: Option<String>,
+    provider_id: &str,
+    model_id: &str,
+    working_dir: std::path::PathBuf,
+) -> ti_core::Result<ti_core::SessionMeta> {
+    let space_id = store.list_spaces()?[0].id.clone();
+    store.create_session_in_space(&space_id, None, title, provider_id, model_id, working_dir)
+}
+
+fn is_short_space_id(id: &str) -> bool {
+    regex::Regex::new("^[a-z0-9]{8}$").unwrap().is_match(id)
+}
+
+#[test]
+fn test_create_space_with_only_a_name_gets_short_unique_id() {
+    let dir = temp_dir("short_space_ids");
+    let store = SessionStore::open(&dir).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for i in 0..50 {
+        let space = store.create_space(format!("Space {i}")).unwrap();
+        assert!(is_short_space_id(&space.id), "{}", space.id);
+        assert!(ids.insert(space.id.clone()), "duplicate id {}", space.id);
+        assert_eq!(store.get_space(&space.id).unwrap().unwrap().name, format!("Space {i}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("ti-test-{name}-{}", new_id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -32,8 +62,7 @@ async fn test_session_store_sqlite_index_and_jsonl_persistence() {
         .unwrap();
 
     let agent = Agent::new(host);
-    let session = store
-        .create_session(None, "demo", "ti-demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "ti-demo-v1", dir.clone())
         .unwrap();
 
     assert!(session.jsonl_path.exists());
@@ -103,8 +132,7 @@ async fn test_interactive_question_flow() {
         .unwrap();
 
     let agent = Agent::new(host);
-    let session = store
-        .create_session(None, "demo", "ti-demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "ti-demo-v1", dir.clone())
         .unwrap();
 
     // Listen for QuestionAsked and answer it automatically
@@ -176,8 +204,7 @@ async fn test_interrupt_session() {
         .unwrap();
 
     let agent = Agent::new(host);
-    let session = store
-        .create_session(None, "demo", "ti-demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "ti-demo-v1", dir.clone())
         .unwrap();
 
     let cancel = CancellationToken::new();
@@ -232,8 +259,7 @@ async fn test_project_context_loads_agent_md() {
     host.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
         .unwrap();
 
-    let session = store
-        .create_session(None, "demo", "ti-demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "ti-demo-v1", dir.clone())
         .unwrap();
 
     let mut req = ModelRequest {
@@ -266,10 +292,11 @@ fn test_spaces_and_decoupled_projects() {
     let dir = temp_dir("spaces_projects");
     let store = SessionStore::open(&dir).unwrap();
 
-    // Default space auto-created
+    // First run creates one ordinary space
     let spaces = store.list_spaces().unwrap();
     assert_eq!(spaces.len(), 1);
-    assert_eq!(spaces[0].name, "Default");
+    assert_eq!(spaces[0].name, ti_extensions::FIRST_SPACE_NAME);
+    assert!(is_short_space_id(&spaces[0].id), "{}", spaces[0].id);
 
     // Create a second space and rename it
     let work = store.create_space("Work").unwrap();
@@ -299,7 +326,8 @@ fn test_spaces_and_decoupled_projects() {
         .unwrap();
     assert_eq!(sess.space_id, work.id);
     assert_eq!(store.list_sessions_in_space(&work.id).unwrap().len(), 1);
-    assert_eq!(store.list_sessions_in_space("default").unwrap().len(), 0);
+    let first_space_id = store.list_spaces().unwrap()[0].id.clone();
+    assert_eq!(store.list_sessions_in_space(&first_space_id).unwrap().len(), 0);
 
     // Deleting project keeps the session intact (decoupled)
     store.delete_project(&project.id).unwrap();
@@ -322,14 +350,11 @@ fn test_session_archiving_and_retention_purge() {
     let dir = temp_dir("archive_retention");
     let store = SessionStore::open(&dir).unwrap();
 
-    let s_active = store
-        .create_session(Some("Active".into()), "demo", "ti-demo-v1", dir.clone())
+    let s_active = new_session(&store, Some("Active".into()), "demo", "ti-demo-v1", dir.clone())
         .unwrap();
-    let s_recent = store
-        .create_session(Some("Recent Archive".into()), "demo", "ti-demo-v1", dir.clone())
+    let s_recent = new_session(&store, Some("Recent Archive".into()), "demo", "ti-demo-v1", dir.clone())
         .unwrap();
-    let s_old = store
-        .create_session(Some("Old Archive".into()), "demo", "ti-demo-v1", dir.clone())
+    let s_old = new_session(&store, Some("Old Archive".into()), "demo", "ti-demo-v1", dir.clone())
         .unwrap();
 
     let now = Utc::now();
@@ -374,8 +399,7 @@ fn test_pending_messages_persist_across_reopen() {
     let dir = temp_dir("pending_messages");
     let session_id = {
         let store = SessionStore::open(&dir).unwrap();
-        let sess = store
-            .create_session(Some("Queued".into()), "demo", "ti-demo-v1", dir.clone())
+        let sess = new_session(&store, Some("Queued".into()), "demo", "ti-demo-v1", dir.clone())
             .unwrap();
 
         let m1 = Message::user_text("first queued");
@@ -855,8 +879,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
         .unwrap();
 
     let agent = Agent::new(host.clone());
-    let session = store
-        .create_session(None, "mock-subagent", "mock-v1", dir.clone())
+    let session = new_session(&store, None, "mock-subagent", "mock-v1", dir.clone())
         .unwrap();
 
     // Capture SubagentStarted / SubagentFinished events
@@ -1007,8 +1030,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
     );
 
     // A different session gets its own independent subagent budget
-    let session2 = store
-        .create_session(None, "mock-subagent", "mock-v1", dir.clone())
+    let session2 = new_session(&store, None, "mock-subagent", "mock-v1", dir.clone())
         .unwrap();
     let mut config2 = config.clone();
     config2.session_id = session2.id.clone();
@@ -1034,8 +1056,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
     );
 
     // When max_subagents == 0, the `subagent` tool is omitted from model requests
-    let session3 = store
-        .create_session(None, "mock-subagent", "mock-v1", dir.clone())
+    let session3 = new_session(&store, None, "mock-subagent", "mock-v1", dir.clone())
         .unwrap();
     let mut config3 = config.clone();
     config3.session_id = session3.id.clone();
@@ -1248,8 +1269,7 @@ async fn test_schedule_tool_and_persistence() {
 
     let dir = temp_dir("schedule-tool");
     let store = SessionStore::open(&dir).expect("open store");
-    let session = store
-        .create_session(None, "demo", "demo-v1", dir.clone())
+    let session = new_session(&store, None, "demo", "demo-v1", dir.clone())
         .unwrap();
 
     let tools = ToolRegistry::new();
@@ -1407,16 +1427,13 @@ fn test_session_list_sorted_by_created_at_desc() {
     let dir = temp_dir("sort_created_at");
     let store = SessionStore::open(&dir).unwrap();
 
-    let s1 = store
-        .create_session(Some("First".into()), "demo", "ti-demo-v1", dir.clone())
+    let s1 = new_session(&store, Some("First".into()), "demo", "ti-demo-v1", dir.clone())
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let s2 = store
-        .create_session(Some("Second".into()), "demo", "ti-demo-v1", dir.clone())
+    let s2 = new_session(&store, Some("Second".into()), "demo", "ti-demo-v1", dir.clone())
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let s3 = store
-        .create_session(Some("Third".into()), "demo", "ti-demo-v1", dir.clone())
+    let s3 = new_session(&store, Some("Third".into()), "demo", "ti-demo-v1", dir.clone())
         .unwrap();
 
     // Update the oldest session so its updated_at is the newest; sorting must still follow created_at DESC.
@@ -1431,7 +1448,7 @@ fn test_session_list_sorted_by_created_at_desc() {
     assert_eq!(all[1].id, s2.id);
     assert_eq!(all[2].id, s1.id);
 
-    let in_space = store.list_sessions_in_space("default").unwrap();
+    let in_space = store.list_sessions_in_space(&s1.space_id).unwrap();
     assert_eq!(in_space.len(), 3);
     assert_eq!(in_space[0].id, s3.id);
     assert_eq!(in_space[1].id, s2.id);
@@ -1445,11 +1462,12 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
     let dir = temp_dir("space_memory");
     let store = SessionStore::open(&dir).unwrap();
 
-    // Default space should automatically get <data_dir>/spaces/default/memory/index.md
-    let default_index = store.space_memory_index_path("default");
+    // The first-run space should automatically get <data_dir>/spaces/<id>/memory/index.md
+    let first_space_id = store.list_spaces().unwrap()[0].id.clone();
+    let default_index = store.space_memory_index_path(&first_space_id);
     assert_eq!(
         default_index,
-        dir.join("spaces").join("default").join("memory").join("index.md")
+        dir.join("spaces").join(&first_space_id).join("memory").join("index.md")
     );
     assert!(default_index.is_file());
 
@@ -1511,7 +1529,7 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
         .create_session_in_space(&work.id, None, None, "demo", "ti-demo-v1", dir.clone())
         .unwrap();
     let default_session = store
-        .create_session_in_space("default", None, None, "demo", "ti-demo-v1", dir.clone())
+        .create_session_in_space(&first_space_id, None, None, "demo", "ti-demo-v1", dir.clone())
         .unwrap();
 
     let mut work_req = ModelRequest {
@@ -2195,8 +2213,7 @@ async fn test_schedule_severity_migration_persistence_and_tool_io() {
     assert_eq!(migrated_again.severity, InboxSeverity::Urgent);
 
     // 3. Test `schedule` tool `create` (default & explicit severities + invalid severity) and `list`
-    let session = store
-        .create_session(Some("Severity Tool Test".into()), "openai", "gpt-4o", dir.clone())
+    let session = new_session(&store, Some("Severity Tool Test".into()), "openai", "gpt-4o", dir.clone())
         .unwrap();
 
     let tools = ToolRegistry::new();
@@ -3550,8 +3567,7 @@ async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
         .unwrap();
 
     let agent = Agent::new(host);
-    let session = store
-        .create_session(None, "mock-async-subagent", "mock-v1", dir.clone())
+    let session = new_session(&store, None, "mock-async-subagent", "mock-v1", dir.clone())
         .unwrap();
 
     let finished_events: Arc<Mutex<Vec<(String, String, StopReason, bool)>>> =

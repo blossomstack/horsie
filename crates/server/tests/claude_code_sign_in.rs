@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use ti_api::events::ServerEvent;
-use ti_api::{common, sessions, settings};
+use ti_api::{common, sessions, settings, spaces};
 use ti_extensions::{ClaudeCodeSignIn, SignInError, SignInTimings};
 use ti_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
@@ -265,11 +265,12 @@ async fn sign_in_stores_token_and_claude_code_turns_use_it() {
     assert!(!settings_body.contains(&fake.token));
 
     // The next Claude Code turn gets the token without a restart.
+    let spaces: spaces::SpaceListResponse = api.get("spaces").await.json().await.unwrap();
     let sess: sessions::Session = api
         .post(
             "sessions",
             Some(&sessions::CreateSessionRequest::new(
-                None,
+                spaces.spaces[0].id.clone(),
                 None,
                 Some("CC sign-in".to_string()),
                 None,

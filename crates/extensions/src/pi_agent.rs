@@ -1476,7 +1476,7 @@ async fn write_jsonl_line(stdin: &mut ChildStdin, payload: &Value) -> std::io::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_store::{DEFAULT_SPACE_ID, SessionStoreExtension};
+    use crate::session_store::SessionStoreExtension;
     use ti_core::{AgentTarget, ProviderRegistry, ToolRegistry};
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -1510,7 +1510,7 @@ mod tests {
 
         let meta = store
             .create_session_with_target(
-                DEFAULT_SPACE_ID,
+                &store.list_spaces().unwrap()[0].id,
                 None,
                 Some("Pi Test".to_string()),
                 AgentTarget::Pi {
