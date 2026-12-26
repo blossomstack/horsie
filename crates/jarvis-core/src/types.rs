@@ -205,6 +205,8 @@ pub struct ExternalAgentConfig {
     pub binary_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_level: Option<ThinkingLevel>,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -217,6 +219,7 @@ impl ExternalAgentConfig {
             enabled: false,
             binary_path: "claude".to_string(),
             default_model: Some("sonnet".to_string()),
+            default_thinking_level: None,
             models: vec![
                 "sonnet".to_string(),
                 "opus".to_string(),
@@ -231,8 +234,77 @@ impl ExternalAgentConfig {
             enabled: false,
             binary_path: "pi".to_string(),
             default_model: None,
+            default_thinking_level: None,
             models: Vec::new(),
             extra_args: Vec::new(),
+        }
+    }
+
+    /// Returns the user's curated candidate models when non-empty; otherwise falls back to
+    /// `discovered`. Always includes `active_model` (if non-empty and not `"default"`) so an
+    /// active session/bot's model remains visible even if outside the curated list.
+    pub fn curated_or_discovered_models(
+        &self,
+        discovered: &[String],
+        active_model: Option<&str>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for m in &self.models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+
+        if out.is_empty() {
+            for m in discovered {
+                let trimmed = m.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+
+        if let Some(active) = active_model.map(str::trim)
+            && !active.is_empty()
+            && !active.eq_ignore_ascii_case("default")
+            && seen.insert(active.to_string())
+        {
+            out.push(active.to_string());
+        }
+
+        out
+    }
+
+    /// Case-insensitive substring filter over deduplicated model names.
+    pub fn filter_discovered_models(discovered: &[String], query: &str) -> Vec<String> {
+        let needle = query.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for m in discovered {
+            let trimmed = m.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+                continue;
+            }
+            if needle.is_empty() || trimmed.to_ascii_lowercase().contains(&needle) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Toggles `model` in the curated `models` list (preserving order on insert).
+    pub fn toggle_candidate_model(&mut self, model: &str) {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.models.iter().position(|m| m.trim() == trimmed) {
+            self.models.remove(pos);
+        } else {
+            self.models.push(trimmed.to_string());
         }
     }
 }
@@ -243,6 +315,7 @@ impl Default for ExternalAgentConfig {
             enabled: false,
             binary_path: String::new(),
             default_model: None,
+            default_thinking_level: None,
             models: Vec::new(),
             extra_args: Vec::new(),
         }
@@ -1666,6 +1739,67 @@ mod inbox_tests {
         assert_eq!(
             fallback,
             AgentTarget::native("anthropic", "claude-sonnet-4-5")
+        );
+    }
+
+    #[test]
+    fn external_agent_config_default_thinking_level_and_candidate_curation() {
+        // Legacy JSON without default_thinking_level deserializes cleanly.
+        let legacy: ExternalAgentConfig = serde_json::from_str(
+            r#"{"enabled":true,"binary_path":"pi","default_model":"openai/gpt-5","models":["openai/gpt-5"]}"#,
+        )
+        .expect("deserialize legacy ExternalAgentConfig");
+        assert_eq!(legacy.default_thinking_level, None);
+
+        // Round-trip with default_thinking_level set.
+        let mut cfg = ExternalAgentConfig::default_pi();
+        cfg.enabled = true;
+        cfg.default_model = Some("anthropic/claude-opus-4-6".to_string());
+        cfg.default_thinking_level = Some(ThinkingLevel::High);
+        cfg.toggle_candidate_model("anthropic/claude-opus-4-6");
+        cfg.toggle_candidate_model("openai/gpt-5");
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: ExternalAgentConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, cfg);
+        assert_eq!(parsed.default_thinking_level, Some(ThinkingLevel::High));
+
+        // Curated models take precedence over discovered models, while preserving active_model.
+        let discovered = vec![
+            "anthropic/claude-opus-4-6".to_string(),
+            "anthropic/claude-sonnet-4-6".to_string(),
+            "openai/gpt-5".to_string(),
+            "google/gemini-2.5-pro".to_string(),
+        ];
+        assert_eq!(
+            cfg.curated_or_discovered_models(&discovered, None),
+            vec!["anthropic/claude-opus-4-6", "openai/gpt-5"]
+        );
+        assert_eq!(
+            cfg.curated_or_discovered_models(&discovered, Some("google/gemini-2.5-pro")),
+            vec![
+                "anthropic/claude-opus-4-6",
+                "openai/gpt-5",
+                "google/gemini-2.5-pro"
+            ]
+        );
+
+        // Toggling off both curated models falls back to discovered list.
+        cfg.toggle_candidate_model("anthropic/claude-opus-4-6");
+        cfg.toggle_candidate_model("openai/gpt-5");
+        assert!(cfg.models.is_empty());
+        assert_eq!(
+            cfg.curated_or_discovered_models(&discovered, None),
+            discovered
+        );
+
+        // Case-insensitive substring filter over discovered models.
+        assert_eq!(
+            ExternalAgentConfig::filter_discovered_models(&discovered, "OPUS"),
+            vec!["anthropic/claude-opus-4-6"]
+        );
+        assert_eq!(
+            ExternalAgentConfig::filter_discovered_models(&discovered, "claude"),
+            vec!["anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-6"]
         );
     }
 }

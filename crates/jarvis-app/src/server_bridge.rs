@@ -341,6 +341,7 @@ pub fn to_api_external_agent_config(v: &ExternalAgentConfig) -> settings::Extern
         v.enabled,
         v.binary_path.clone(),
         v.default_model.clone(),
+        v.default_thinking_level.map(to_api_thinking_level),
         v.models.clone(),
         v.extra_args.clone(),
     )

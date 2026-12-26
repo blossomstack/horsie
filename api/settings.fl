@@ -24,6 +24,8 @@ struct ExternalAgentConfig {
     binary_path: String,
     #[skip_if_none]
     default_model: Option<String>,
+    #[skip_if_none]
+    default_thinking_level: Option<ThinkingLevel>,
     models: Vec<String>,
     extra_args: Vec<String>,
 }

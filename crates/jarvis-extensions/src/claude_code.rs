@@ -12,7 +12,8 @@ use jarvis_core::{
     ApprovalRequest, ContentBlock, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionAnswer, QuestionBroker,
     QuestionOption, QuestionRequest, RUNTIME_CLAUDE_CODE, Result, Role, RuntimeCapabilities,
-    RuntimeInfo, RuntimeProbeInfo, StopReason, ToolCall, ToolContext, ToolResult, Usage, new_id,
+    RuntimeInfo, RuntimeProbeInfo, StopReason, ThinkingLevel, ToolCall, ToolContext, ToolResult,
+    Usage, new_id,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -233,6 +234,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             capabilities: RuntimeCapabilities {
                 supports_streaming: true,
                 supports_thinking: true,
+                supports_thinking_level: true,
                 supports_tools: true,
                 supports_subagents: false,
                 supports_mcp: true,
@@ -418,6 +420,10 @@ impl AgentRuntime for ClaudeCodeRuntime {
 
         if let Some(ref m) = model {
             cmd.arg("--model").arg(m);
+        }
+        let effective_thinking = config.thinking_level.or(ext_cfg.default_thinking_level);
+        for arg in thinking_cli_args(effective_thinking) {
+            cmd.arg(arg);
         }
         if let Some(ref ext_id) = existing_external_id {
             cmd.arg("--resume").arg(ext_id);
@@ -1191,6 +1197,26 @@ pub fn map_permission_mode(mode: PermissionMode, unattended: bool) -> &'static s
     }
 }
 
+/// Maps Jarvis `ThinkingLevel` to Claude Code's `--effort <level>` value.
+/// `ThinkingLevel::Off` returns `None` because `claude --effort` only accepts
+/// `low | medium | high | xhigh | max`.
+pub fn map_effort_level(level: ThinkingLevel) -> Option<&'static str> {
+    match level {
+        ThinkingLevel::Off => None,
+        ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High => Some("high"),
+    }
+}
+
+/// Builds `--effort <level>` CLI args for `claude` when applicable.
+pub fn thinking_cli_args(level: Option<ThinkingLevel>) -> Vec<String> {
+    match level.and_then(map_effort_level) {
+        Some(effort) => vec!["--effort".to_string(), effort.to_string()],
+        None => Vec::new(),
+    }
+}
+
 fn map_stop_reason(reason: Option<&str>) -> StopReason {
     match reason {
         Some("end_turn") => StopReason::EndTurn,
@@ -1469,6 +1495,7 @@ mod tests {
             enabled: true,
             binary_path: bin_str.clone(),
             default_model: Some("sonnet".to_string()),
+            default_thinking_level: None,
             models: vec!["sonnet".to_string()],
             extra_args: Vec::new(),
         });
@@ -1772,6 +1799,73 @@ time.sleep(30)
         assert!(text.contains("live-claude-ok"));
         assert!(usage.input_tokens > 0);
         assert!(usage.output_tokens > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_thinking_cli_args_map_all_levels() {
+        assert_eq!(map_effort_level(ThinkingLevel::Off), None);
+        assert_eq!(map_effort_level(ThinkingLevel::Low), Some("low"));
+        assert_eq!(map_effort_level(ThinkingLevel::Medium), Some("medium"));
+        assert_eq!(map_effort_level(ThinkingLevel::High), Some("high"));
+
+        assert!(thinking_cli_args(None).is_empty());
+        assert!(thinking_cli_args(Some(ThinkingLevel::Off)).is_empty());
+        assert_eq!(
+            thinking_cli_args(Some(ThinkingLevel::Low)),
+            vec!["--effort", "low"]
+        );
+        assert_eq!(
+            thinking_cli_args(Some(ThinkingLevel::Medium)),
+            vec!["--effort", "medium"]
+        );
+        assert_eq!(
+            thinking_cli_args(Some(ThinkingLevel::High)),
+            vec!["--effort", "high"]
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_code_runtime_passes_effort_flag_for_thinking_level() {
+        let dir = make_temp_dir("jarvis-cc-effort");
+        let args_log = dir.join("args.log");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+with open({args_log:?}, "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+
+_ = sys.stdin.readline()
+print(json.dumps({{"type":"system","subtype":"init","session_id":"cc-eff-1","model":"claude-sonnet"}}), flush=True)
+print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-eff-1","stop_reason":"end_turn","is_error":False,"result":"ok"}}), flush=True)
+"#
+        );
+        let mock_bin = write_executable_script(&dir, "mock-claude-effort.py", &script);
+        let (_store, runtime, session_id) = build_runtime(&dir, mock_bin);
+
+        assert!(runtime.info().capabilities.supports_thinking_level);
+
+        let mut cfg = make_run_config(&session_id, &dir);
+        cfg.thinking_level = Some(ThinkingLevel::High);
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Hi")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn succeeds");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let logged = std::fs::read_to_string(&args_log).expect("read args.log");
+        assert!(
+            logged.contains("--effort high"),
+            "expected --effort high in args, got: {logged}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

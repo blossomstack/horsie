@@ -116,6 +116,33 @@ mod tests {
         let decoded_probe: settings::ProbeExternalAgentsResponse =
             serde_json::from_value(probe_json).expect("deserialize probe response");
         assert_eq!(decoded_probe, probe_resp);
+
+        // ExternalAgentConfig with default_thinking_level round-trip & skip_if_none
+        let ext_cfg = settings::ExternalAgentConfig::new(
+            true,
+            "pi".to_string(),
+            Some("anthropic/claude-opus-4-6".to_string()),
+            Some(common::ThinkingLevel::High),
+            vec!["anthropic/claude-opus-4-6".to_string()],
+            vec![],
+        );
+        let ext_json = serde_json::to_value(&ext_cfg).expect("serialize ExternalAgentConfig");
+        assert_eq!(ext_json["defaultThinkingLevel"], "High");
+        let decoded_ext: settings::ExternalAgentConfig =
+            serde_json::from_value(ext_json).expect("deserialize ExternalAgentConfig");
+        assert_eq!(decoded_ext, ext_cfg);
+
+        let ext_none = settings::ExternalAgentConfig::new(
+            false,
+            "claude".to_string(),
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let ext_none_json =
+            serde_json::to_value(&ext_none).expect("serialize ExternalAgentConfig without defaults");
+        assert!(ext_none_json.get("defaultThinkingLevel").is_none());
     }
 
     #[test]

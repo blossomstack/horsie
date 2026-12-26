@@ -725,6 +725,7 @@ pub fn to_api_external_agent_config(v: &ExternalAgentConfig) -> settings::Extern
         v.enabled,
         v.binary_path.clone(),
         v.default_model.clone(),
+        v.default_thinking_level.map(to_api_thinking_level),
         v.models.clone(),
         v.extra_args.clone(),
     )
@@ -735,6 +736,7 @@ pub fn from_api_external_agent_config(v: &settings::ExternalAgentConfig) -> Exte
         enabled: v.enabled,
         binary_path: v.binary_path.clone(),
         default_model: v.default_model.clone(),
+        default_thinking_level: v.default_thinking_level.clone().map(from_api_thinking_level),
         models: v.models.clone(),
         extra_args: v.extra_args.clone(),
     }

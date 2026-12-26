@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 pub struct RuntimeCapabilities {
     pub supports_streaming: bool,
     pub supports_thinking: bool,
+    #[serde(default)]
+    pub supports_thinking_level: bool,
     pub supports_tools: bool,
     pub supports_subagents: bool,
     pub supports_mcp: bool,
@@ -34,6 +36,7 @@ impl RuntimeCapabilities {
         Self {
             supports_streaming: true,
             supports_thinking: true,
+            supports_thinking_level: true,
             supports_tools: true,
             supports_subagents: true,
             supports_mcp: true,
@@ -45,6 +48,7 @@ impl RuntimeCapabilities {
         Self {
             supports_streaming: true,
             supports_thinking: true,
+            supports_thinking_level: true,
             supports_tools: true,
             supports_subagents: false,
             supports_mcp: false,

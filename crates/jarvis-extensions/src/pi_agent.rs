@@ -340,6 +340,7 @@ impl AgentRuntime for PiAgentRuntime {
             capabilities: RuntimeCapabilities {
                 supports_streaming: true,
                 supports_thinking: true,
+                supports_thinking_level: true,
                 supports_tools: true,
                 supports_subagents: false,
                 supports_mcp: true,
@@ -531,10 +532,9 @@ impl AgentRuntime for PiAgentRuntime {
         if let Some(ref m) = model {
             cmd.arg("--model").arg(m);
         }
-        if let Some(level) = config.thinking_level
-            && !model.as_deref().is_some_and(|m| m.contains(':'))
-        {
-            cmd.arg("--thinking").arg(map_thinking_level(level));
+        let effective_thinking = config.thinking_level.or(ext_cfg.default_thinking_level);
+        for arg in thinking_cli_args(effective_thinking, model.as_deref()) {
+            cmd.arg(arg);
         }
         if let Some(ref ext_id) = existing_external_id {
             cmd.arg("--session").arg(ext_id);
@@ -1218,6 +1218,17 @@ pub fn map_thinking_level(level: ThinkingLevel) -> &'static str {
     }
 }
 
+/// Builds `--thinking <level>` CLI args for `pi` unless `model` already specifies `:thinking`.
+pub fn thinking_cli_args(level: Option<ThinkingLevel>, model: Option<&str>) -> Vec<String> {
+    if let Some(lvl) = level
+        && !model.is_some_and(|m| m.contains(':'))
+    {
+        vec!["--thinking".to_string(), map_thinking_level(lvl).to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
 fn map_pi_stop_reason(raw: Option<&str>) -> StopReason {
     match raw {
         Some("stop") => StopReason::EndTurn,
@@ -1511,6 +1522,7 @@ mod tests {
             enabled: true,
             binary_path,
             default_model: model.clone(),
+            default_thinking_level: None,
             models: model.into_iter().collect(),
             extra_args: Vec::new(),
         };
@@ -1899,5 +1911,28 @@ done
         assert!(meta.external_session_id.is_some());
         assert!(!streamed_text.trim().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pi_thinking_cli_args_map_all_levels_and_skip_model_suffix() {
+        assert!(thinking_cli_args(None, Some("anthropic/claude-sonnet")).is_empty());
+        assert_eq!(
+            thinking_cli_args(Some(ThinkingLevel::Off), Some("anthropic/claude-sonnet")),
+            vec!["--thinking", "off"]
+        );
+        assert_eq!(
+            thinking_cli_args(Some(ThinkingLevel::Low), Some("anthropic/claude-sonnet")),
+            vec!["--thinking", "low"]
+        );
+        assert_eq!(
+            thinking_cli_args(Some(ThinkingLevel::Medium), Some("anthropic/claude-sonnet")),
+            vec!["--thinking", "medium"]
+        );
+        assert_eq!(
+            thinking_cli_args(Some(ThinkingLevel::High), Some("anthropic/claude-sonnet")),
+            vec!["--thinking", "high"]
+        );
+        // If model already embeds `:<thinking>`, omit redundant `--thinking`.
+        assert!(thinking_cli_args(Some(ThinkingLevel::High), Some("sonnet:low")).is_empty());
     }
 }

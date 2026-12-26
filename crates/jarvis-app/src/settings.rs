@@ -278,7 +278,9 @@ mod tests {
         settings.external_agents.claude_code.enabled = true;
         settings.external_agents.claude_code.binary_path = "/usr/local/bin/claude".to_string();
         settings.external_agents.claude_code.default_model = Some("opus".to_string());
+        settings.external_agents.claude_code.default_thinking_level = Some(ThinkingLevel::High);
         settings.external_agents.pi.enabled = true;
+        settings.external_agents.pi.default_thinking_level = Some(ThinkingLevel::Low);
         settings.external_agents.pi.models = vec!["pi-pro".to_string(), "pi-fast".to_string()];
         settings.save(&dir).expect("save settings");
 
@@ -297,7 +299,15 @@ mod tests {
             loaded.external_agents.claude_code.binary_path,
             "/usr/local/bin/claude"
         );
+        assert_eq!(
+            loaded.external_agents.claude_code.default_thinking_level,
+            Some(ThinkingLevel::High)
+        );
         assert!(loaded.external_agents.pi.enabled);
+        assert_eq!(
+            loaded.external_agents.pi.default_thinking_level,
+            Some(ThinkingLevel::Low)
+        );
         assert_eq!(loaded.external_agents.pi.models, vec!["pi-pro", "pi-fast"]);
 
         let _ = std::fs::remove_dir_all(&dir);
