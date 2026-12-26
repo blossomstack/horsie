@@ -68,6 +68,9 @@ struct CreateIssueRequest {
     assigned_bot_id: Option<String>,
     #[skip_if_none]
     image_paths: Option<Vec<String>>,
+    /// Have the server replace `title` with a generated one and move the text into the description.
+    #[skip_if_none]
+    generate_title: Option<bool>,
 }
 
 struct UpdateIssueRequest {

@@ -334,7 +334,6 @@ fn main() {
         let data_dir = data_dir.clone();
         let window_title = window_title.clone();
         let runtime = runtime.clone();
-        let providers = providers.clone();
         let extension_names = extension_names.clone();
         let initial_theme = initial_theme.clone();
         let initial_server_config = initial_server_config.clone();
@@ -372,7 +371,6 @@ fn main() {
                         data_dir,
                         window_title,
                         runtime,
-                        providers,
                         extension_names,
                         state_changes_tx,
                         initial_theme,

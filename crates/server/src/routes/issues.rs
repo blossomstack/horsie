@@ -70,6 +70,9 @@ pub async fn create_space_issue(
         )?
     };
     state.emit_issue_updated(&issue);
+    if req.generate_title == Some(true) && issue.description.is_empty() {
+        state.spawn_issue_title(issue.id.clone(), issue.title.clone());
+    }
     Ok((StatusCode::CREATED, Json(to_api_issue(&issue))))
 }
 
