@@ -28,6 +28,9 @@ struct ExternalAgentConfig {
     default_thinking_level: Option<ThinkingLevel>,
     models: Vec<String>,
     extra_args: Vec<String>,
+    /// Claude Code only: seconds a CLI idle with background tasks is kept alive (default 7200).
+    #[skip_if_none]
+    background_task_timeout_secs: Option<u64>,
 }
 
 struct ExternalAgentsConfig {

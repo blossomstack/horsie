@@ -14,7 +14,10 @@ pub mod session_store;
 pub mod skills;
 
 pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
-pub use claude_code::{ClaudeCodeRuntime, ExternalAgentConfigResolver, map_permission_mode};
+pub use claude_code::{
+    ClaudeCodeRuntime, ExternalAgentConfigResolver, ParkedCliEvent, ParkedCliHandler,
+    map_permission_mode,
+};
 pub use claude_code_auth::{
     CLAUDE_CODE_OAUTH_TOKEN_ENV, CLAUDE_CODE_TOKEN_FILENAME, ClaudeCodeSignIn, ClaudeCodeTokenStatus,
     SignInError, SignInStarted, SignInTimings, delete_token as delete_claude_code_token,

@@ -1525,6 +1525,7 @@ mod tests {
             default_thinking_level: None,
             models: model.into_iter().collect(),
             extra_args: Vec::new(),
+            background_task_timeout_secs: None,
         };
 
         let runtime = PiAgentRuntime::new(

@@ -1689,7 +1689,10 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
     assert_eq!(defaults.bot_id, bot.id);
     assert_eq!(defaults.immediate_min_severity, InboxSeverity::Urgent);
     assert_eq!(defaults.digest_interval_secs, 60);
-    assert_eq!(defaults.muted_event_types, vec!["session_created"]);
+    assert_eq!(
+        defaults.muted_event_types,
+        vec!["session_created", "issue_reordered"]
+    );
     assert!(defaults.last_digest_at.is_none());
 
     // Partial update persists and preserves unchanged fields
@@ -1705,7 +1708,10 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
         .unwrap();
     assert_eq!(updated.immediate_min_severity, InboxSeverity::Warning);
     assert_eq!(updated.digest_interval_secs, 30);
-    assert_eq!(updated.muted_event_types, vec!["session_created"]);
+    assert_eq!(
+        updated.muted_event_types,
+        vec!["session_created", "issue_reordered"]
+    );
     assert!(updated.last_digest_at.is_some());
 
     // Enqueue messages & verify listing / unnotified / mark_notified / ack

@@ -211,9 +211,23 @@ pub struct ExternalAgentConfig {
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
+    /// Claude Code only: how long a CLI that is idle with background tasks still running is kept
+    /// alive before it is stopped. `None` means [`DEFAULT_BACKGROUND_TASK_TIMEOUT_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_task_timeout_secs: Option<u64>,
 }
 
+/// Default for [`ExternalAgentConfig::background_task_timeout_secs`]: 2 hours.
+pub const DEFAULT_BACKGROUND_TASK_TIMEOUT_SECS: u64 = 2 * 60 * 60;
+
 impl ExternalAgentConfig {
+    pub fn background_task_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.background_task_timeout_secs
+                .unwrap_or(DEFAULT_BACKGROUND_TASK_TIMEOUT_SECS),
+        )
+    }
+
     pub fn default_claude_code() -> Self {
         Self {
             enabled: false,
@@ -226,6 +240,7 @@ impl ExternalAgentConfig {
                 "haiku".to_string(),
             ],
             extra_args: Vec::new(),
+            background_task_timeout_secs: None,
         }
     }
 
@@ -237,6 +252,7 @@ impl ExternalAgentConfig {
             default_thinking_level: None,
             models: Vec::new(),
             extra_args: Vec::new(),
+            background_task_timeout_secs: None,
         }
     }
 
@@ -318,6 +334,7 @@ impl Default for ExternalAgentConfig {
             default_thinking_level: None,
             models: Vec::new(),
             extra_args: Vec::new(),
+            background_task_timeout_secs: None,
         }
     }
 }

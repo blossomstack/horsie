@@ -23,6 +23,11 @@ pub enum AgentError {
     #[error("session interrupted")]
     Interrupted,
 
+    /// The runtime had nothing to do (e.g. an empty wake-up turn whose CLI never woke); no
+    /// `TurnStart` / `TurnEnd` was emitted and no outcome should be recorded.
+    #[error("no turn ran")]
+    NoTurn,
+
     #[error("storage error: {0}")]
     Storage(String),
 

@@ -107,6 +107,10 @@ pub trait AgentRuntime: Send + Sync {
     /// Cancels any runtime-owned interactive brokers, child processes, or pending handles for a session.
     async fn cancel_session_resources(&self, session_id: &str);
 
+    /// Stops anything the runtime keeps alive between turns (e.g. idle CLI processes) on
+    /// server shutdown.
+    async fn shutdown(&self) {}
+
     /// Optional interactive question broker exposed by this runtime.
     fn question_broker(&self) -> Option<Arc<QuestionBroker>> {
         None
@@ -300,6 +304,20 @@ impl RuntimeRegistry {
             .collect();
         for rt in runtimes {
             rt.cancel_session_resources(session_id).await;
+        }
+    }
+
+    /// Stops what every registered runtime keeps alive between turns; see [`AgentRuntime::shutdown`].
+    pub async fn shutdown_all(&self) {
+        let runtimes: Vec<Arc<dyn AgentRuntime>> = self
+            .runtimes
+            .read()
+            .expect("runtime registry poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for rt in runtimes {
+            rt.shutdown().await;
         }
     }
 
