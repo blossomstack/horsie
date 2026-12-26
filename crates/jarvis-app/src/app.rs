@@ -19,6 +19,11 @@ use crate::server_bridge::{
     to_api_issue_status, to_api_permission_mode, to_api_thinking_level, to_api_title_model_config,
 };
 use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
+use crate::settings_ui::{
+    StatusBadgeTone, settings_content_scroll, settings_divider, settings_feedback_banner,
+    settings_page_header, settings_row, settings_section_card, settings_shell, settings_sidebar,
+    settings_sidebar_group, settings_sidebar_item, settings_status_badge,
+};
 use crate::stats_view::{StatsViewCallbacks, render_stats_view};
 use crate::system_tray::{
     GlobalHotkeyPreset, TrayCommand, activate_app_only, allow_quit, hide_main_windows,
@@ -89,7 +94,6 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, Theme, ThemeMode,
@@ -657,33 +661,51 @@ enum ActiveView {
 enum SettingsTab {
     #[default]
     General,
-    Models,
-    SpacesAndProjects,
+    ServerConnection,
+    NativeAgent,
+    ExternalAgents,
+    ClassifierAndUtility,
+    Spaces,
+    Projects,
     Stats,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [
+    #[cfg(test)]
+    const ALL: [Self; 8] = [
         Self::General,
-        Self::Models,
-        Self::SpacesAndProjects,
+        Self::ServerConnection,
+        Self::NativeAgent,
+        Self::ExternalAgents,
+        Self::ClassifierAndUtility,
+        Self::Spaces,
+        Self::Projects,
         Self::Stats,
     ];
 
     fn index(self) -> usize {
         match self {
             Self::General => 0,
-            Self::Models => 1,
-            Self::SpacesAndProjects => 2,
-            Self::Stats => 3,
+            Self::ServerConnection => 1,
+            Self::NativeAgent => 2,
+            Self::ExternalAgents => 3,
+            Self::ClassifierAndUtility => 4,
+            Self::Spaces => 5,
+            Self::Projects => 6,
+            Self::Stats => 7,
         }
     }
 
+    #[cfg(test)]
     fn from_index(ix: usize) -> Self {
         match ix {
             0 => Self::General,
-            1 => Self::Models,
-            2 => Self::SpacesAndProjects,
+            1 => Self::ServerConnection,
+            2 => Self::NativeAgent,
+            3 => Self::ExternalAgents,
+            4 => Self::ClassifierAndUtility,
+            5 => Self::Spaces,
+            6 => Self::Projects,
             _ => Self::Stats,
         }
     }
@@ -691,9 +713,26 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             Self::General => "General",
-            Self::Models => "Models",
-            Self::SpacesAndProjects => "Spaces & Projects",
+            Self::ServerConnection => "Server Connection",
+            Self::NativeAgent => "Native Agent",
+            Self::ExternalAgents => "External Agents",
+            Self::ClassifierAndUtility => "Classifier & Utility",
+            Self::Spaces => "Spaces",
+            Self::Projects => "Projects",
             Self::Stats => "Stats",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "Appearance, global hotkey, session archiving, subagent limits, and local storage",
+            Self::ServerConnection => "Switch between the local auto-managed daemon and a remote Jarvis server",
+            Self::NativeAgent => "Direct LLM API providers powering Jarvis's built-in agent loop (Vertex AI, OpenAI-compatible, Anthropic)",
+            Self::ExternalAgents => "Configure external CLI agent runtimes (Claude Code and Pi Agent) with binary paths and model lists",
+            Self::ClassifierAndUtility => "Lightweight Native models for Auto-mode safety classification and automatic title generation",
+            Self::Spaces => "Active space defaults, space memory, Computer Control permissions, and space plugins & MCP",
+            Self::Projects => "Manage local project folders available to spaces and coding sessions",
+            Self::Stats => "Token usage, estimated cost, and session/issue productivity metrics",
         }
     }
 }
@@ -702,34 +741,61 @@ impl SettingsTab {
 enum BotSettingsTab {
     #[default]
     General,
+    Instructions,
+    Memory,
+    Plugins,
     Inbox,
     Schedules,
-    InstructionsAndMemory,
-    Plugins,
 }
 
 impl BotSettingsTab {
     fn index(self) -> usize {
         match self {
             Self::General => 0,
-            Self::Inbox => 1,
-            Self::Schedules => 2,
-            Self::InstructionsAndMemory => 3,
-            Self::Plugins => 4,
+            Self::Instructions => 1,
+            Self::Memory => 2,
+            Self::Plugins => 3,
+            Self::Inbox => 4,
+            Self::Schedules => 5,
         }
     }
 
+    #[cfg(test)]
     fn from_index(ix: usize) -> Self {
         match ix {
             0 => Self::General,
-            1 => Self::Inbox,
-            2 => Self::Schedules,
-            3 => Self::InstructionsAndMemory,
-            _ => Self::Plugins,
+            1 => Self::Instructions,
+            2 => Self::Memory,
+            3 => Self::Plugins,
+            4 => Self::Inbox,
+            _ => Self::Schedules,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Instructions => "Instructions",
+            Self::Memory => "Memory",
+            Self::Plugins => "Plugins & MCP",
+            Self::Inbox => "Inbox",
+            Self::Schedules => "Schedules",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "Bot lifecycle, identity, agent target, working hours, and auto-compact preferences",
+            Self::Instructions => "System prompt and behavioral guidelines stored in this bot's agent.md file",
+            Self::Memory => "Persistent markdown memory files scoped exclusively to this bot",
+            Self::Plugins => "Isolated Claude Code plugins and MCP servers available only to this bot",
+            Self::Inbox => "Incoming event queue, immediate wake-up severity, digest cadence, and muted events",
+            Self::Schedules => "Recurring timers, cron expressions, and one-shot wake-ups for this bot",
         }
     }
 }
 
+#[cfg(test)]
 fn bot_settings_tab_label(
     tab: BotSettingsTab,
     inbox_unread_count: usize,
@@ -737,6 +803,9 @@ fn bot_settings_tab_label(
 ) -> String {
     match tab {
         BotSettingsTab::General => "General".to_string(),
+        BotSettingsTab::Instructions => "Instructions".to_string(),
+        BotSettingsTab::Memory => "Memory".to_string(),
+        BotSettingsTab::Plugins => "Plugins & MCP".to_string(),
         BotSettingsTab::Inbox => {
             if inbox_unread_count > 0 {
                 format!("Inbox ({inbox_unread_count})")
@@ -751,8 +820,6 @@ fn bot_settings_tab_label(
                 "Schedules".to_string()
             }
         }
-        BotSettingsTab::InstructionsAndMemory => "Instructions & Memory".to_string(),
-        BotSettingsTab::Plugins => "Plugins".to_string(),
     }
 }
 
@@ -9499,7 +9566,7 @@ impl JarvisApp {
                                     this.sync_space_select(window, cx);
                                     if this.settings_tab == SettingsTab::Stats {
                                         this.refresh_stats_summary();
-                                    } else if this.settings_tab == SettingsTab::SpacesAndProjects {
+                                    } else if this.settings_tab == SettingsTab::Spaces {
                                         this.refresh_active_space_plugins(false, cx);
                                     }
                                     ActiveView::Settings
@@ -9542,160 +9609,233 @@ impl JarvisApp {
         has_key || custom_url
     }
 
-    fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_tab_ix = self.settings_tab.index();
-        let theme = cx.theme();
+    fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        self.settings_feedback = None;
+        match tab {
+            SettingsTab::Spaces => {
+                self.computer_control_permissions = check_computer_control_permissions();
+                self.refresh_active_space_plugins(false, cx);
+            }
+            SettingsTab::Projects => {
+                self.refresh_projects();
+            }
+            SettingsTab::Stats => {
+                self.refresh_stats_summary();
+            }
+            SettingsTab::General
+            | SettingsTab::ServerConnection
+            | SettingsTab::NativeAgent
+            | SettingsTab::ExternalAgents
+            | SettingsTab::ClassifierAndUtility => {}
+        }
+        cx.notify();
+    }
 
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .min_h_0()
-            .overflow_hidden()
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let active_tab = self.settings_tab;
+
+        let nav_icon = |icon: IconName, selected: bool| {
+            Icon::new(icon)
+                .xsmall()
+                .text_color(if selected {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                })
+                .into_any_element()
+        };
+
+        let make_item = |tab: SettingsTab, icon: AnyElement, badge: Option<String>| {
+            let selected = active_tab == tab;
+            settings_sidebar_item(
+                SharedString::from(format!("settings-nav-{}", tab.index())),
+                tab.label(),
+                icon,
+                badge,
+                selected,
+                &theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_settings_tab(tab, cx);
+                }),
+            )
+        };
+
+        let sidebar_header = div()
+            .px_3p5()
+            .py_3()
+            .border_b_1()
+            .border_color(theme.border)
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(
                 div()
-                    .px_6()
-                    .pt_4()
-                    .pb_3()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(match self.settings_tab {
-                                        SettingsTab::General => {
-                                            "Appearance, session archiving, and subagent limits"
-                                        }
-                                        SettingsTab::Models => {
-                                            "Manage AI providers, credentials, and available session models"
-                                        }
-                                        SettingsTab::SpacesAndProjects => {
-                                            "Organize workspaces, default models, and local project folders"
-                                        }
-                                        SettingsTab::Stats => {
-                                            "Token usage, estimated cost, and session/issue productivity metrics"
-                                        }
-                                    }),
-                            ),
+                        Icon::new(IconName::Settings)
+                            .xsmall()
+                            .text_color(theme.muted_foreground),
                     )
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(self.settings_tab != SettingsTab::Stats, |el| {
-                                el.child(
-                                    Button::new("save-all-settings-btn")
-                                        .primary()
-                                        .small()
-                                        .label("Save")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.persist_all_settings(cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("back-to-chat-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_view = ActiveView::Chat;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Settings"),
                     ),
             )
             .child(
-                div()
-                    .px_6()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        TabBar::new("settings-tab-bar")
-                            .underline()
-                            .selected_index(selected_tab_ix)
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.settings_tab = SettingsTab::from_index(*ix);
-                                match this.settings_tab {
-                                    SettingsTab::SpacesAndProjects => {
-                                        this.computer_control_permissions =
-                                            check_computer_control_permissions();
-                                        this.refresh_active_space_plugins(false, cx);
-                                    }
-                                    SettingsTab::Stats => {
-                                        this.refresh_stats_summary();
-                                    }
-                                    SettingsTab::General | SettingsTab::Models => {}
-                                }
-                                cx.notify();
-                            }))
-                            .children(
-                                SettingsTab::ALL
-                                    .into_iter()
-                                    .map(|tab| Tab::new().label(tab.label())),
-                            ),
-                    ),
+                Button::new("back-to-chat-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_view = ActiveView::Chat;
+                        cx.notify();
+                    })),
             )
-            .when_some(self.settings_feedback.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .mx_6()
-                        .mt_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.primary)
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(msg),
-                )
-            })
-            .child(if self.settings_tab == SettingsTab::Stats {
-                self.render_stats_page(cx)
-            } else {
-                div()
-                    .id("settings-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_6()
-                    .py_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(match self.settings_tab {
-                        SettingsTab::General => self.render_general_settings(cx).into_any_element(),
-                        SettingsTab::Models => self.render_models_settings(cx).into_any_element(),
-                        SettingsTab::SpacesAndProjects => self
-                            .render_spaces_and_projects_settings(cx)
-                            .into_any_element(),
-                        SettingsTab::Stats => unreachable!(),
-                    })
-                    .into_any_element()
-            })
+            .into_any_element();
+
+        let sidebar = settings_sidebar(
+            "app-settings-sidebar",
+            Some(sidebar_header),
+            vec![
+                settings_sidebar_group(
+                    "GENERAL",
+                    vec![
+                        make_item(
+                            SettingsTab::General,
+                            nav_icon(IconName::Settings, active_tab == SettingsTab::General),
+                            None,
+                        ),
+                        make_item(
+                            SettingsTab::ServerConnection,
+                            nav_icon(
+                                IconName::Settings2,
+                                active_tab == SettingsTab::ServerConnection,
+                            ),
+                            None,
+                        ),
+                    ],
+                    &theme,
+                ),
+                settings_sidebar_group(
+                    "AGENTS & MODELS",
+                    vec![
+                        make_item(
+                            SettingsTab::NativeAgent,
+                            nav_icon(IconName::Bot, active_tab == SettingsTab::NativeAgent),
+                            None,
+                        ),
+                        make_item(
+                            SettingsTab::ExternalAgents,
+                            nav_icon(
+                                IconName::SquareTerminal,
+                                active_tab == SettingsTab::ExternalAgents,
+                            ),
+                            None,
+                        ),
+                        make_item(
+                            SettingsTab::ClassifierAndUtility,
+                            brain_icon()
+                                .xsmall()
+                                .text_color(if active_tab == SettingsTab::ClassifierAndUtility {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .into_any_element(),
+                            None,
+                        ),
+                    ],
+                    &theme,
+                ),
+                settings_sidebar_group(
+                    "WORKSPACE",
+                    vec![
+                        make_item(
+                            SettingsTab::Spaces,
+                            nav_icon(IconName::Folder, active_tab == SettingsTab::Spaces),
+                            None,
+                        ),
+                        make_item(
+                            SettingsTab::Projects,
+                            nav_icon(IconName::FolderOpen, active_tab == SettingsTab::Projects),
+                            None,
+                        ),
+                    ],
+                    &theme,
+                ),
+                settings_sidebar_group(
+                    "INSIGHTS",
+                    vec![make_item(
+                        SettingsTab::Stats,
+                        nav_icon(IconName::Info, active_tab == SettingsTab::Stats),
+                        None,
+                    )],
+                    &theme,
+                ),
+            ],
+            &theme,
+        );
+
+        let content = if active_tab == SettingsTab::Stats {
+            self.render_stats_page(cx)
+        } else if active_tab == SettingsTab::Spaces {
+            self.render_spaces_page(cx)
+        } else {
+            let save_btn = Button::new("save-all-settings-btn")
+                .primary()
+                .small()
+                .label("Save")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.persist_all_settings(cx);
+                }))
+                .into_any_element();
+
+            let mut page_children: Vec<AnyElement> = vec![settings_page_header(
+                active_tab.label(),
+                active_tab.subtitle(),
+                Some(save_btn),
+                &theme,
+            )];
+
+            if let Some(msg) = self.settings_feedback.clone() {
+                let is_err = msg.starts_with("Failed") || msg.starts_with("Invalid");
+                page_children.push(settings_feedback_banner(msg, is_err, &theme));
+            }
+
+            let body = match active_tab {
+                SettingsTab::General => self.render_general_settings(cx).into_any_element(),
+                SettingsTab::ServerConnection => {
+                    self.render_server_connection_settings(cx).into_any_element()
+                }
+                SettingsTab::NativeAgent => {
+                    self.render_native_agent_settings(cx).into_any_element()
+                }
+                SettingsTab::ExternalAgents => {
+                    self.render_external_agents_settings(cx).into_any_element()
+                }
+                SettingsTab::ClassifierAndUtility => self
+                    .render_classifier_and_utility_settings(cx)
+                    .into_any_element(),
+                SettingsTab::Projects => self.render_projects_settings(cx).into_any_element(),
+                SettingsTab::Spaces | SettingsTab::Stats => unreachable!(),
+            };
+            page_children.push(body);
+
+            settings_content_scroll(
+                SharedString::from(format!("settings-scroll-{}", active_tab.index())),
+                page_children,
+            )
+        };
+
+        settings_shell(sidebar, content)
     }
 
     fn render_provider_header(
@@ -9796,7 +9936,7 @@ impl JarvisApp {
             )
     }
 
-    fn render_models_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_native_agent_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let vertex_configured = self.is_vertex_configured();
         let openai_configured = self.is_openai_configured();
@@ -9838,89 +9978,22 @@ impl JarvisApp {
             .map(|entry| self.render_custom_openai_settings(entry, cx).into_any_element())
             .collect();
 
-        let section_header = |num: &'static str, title: &'static str, desc: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2p5()
-                .pt_2()
-                .child(
-                    div()
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded_full()
-                        .bg(theme.primary.opacity(0.15))
-                        .border_1()
-                        .border_color(theme.primary.opacity(0.4))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.primary)
-                        .child(num),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(desc),
-                        ),
-                )
-        };
-
-        let cc_enabled = self.external_agents.claude_code.enabled;
-        let pi_enabled = self.external_agents.pi.enabled;
-
         div()
-            .max_w(px(760.0))
             .w_full()
             .flex()
             .flex_col()
             .gap_4()
-            // Section 1 — Native Agent (Providers & Models)
-            .child(section_header(
-                "1",
-                "Native Agent (Providers & Models)",
-                "Direct LLM API providers powering Jarvis's built-in agent loop (Vertex AI, OpenAI-compatible, Anthropic).",
-            ))
             .when(!any_shown, |el| {
-                el.child(
-                    GroupBox::new().outline().child(
-                        div()
-                            .py_3()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("No Native AI providers configured yet"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Pick a provider below to enter your credentials and select models for Native Agent sessions."),
-                            ),
+                el.child(settings_section_card(
+                    "No Native AI providers configured yet",
+                    Some(
+                        "Pick a provider below to enter your credentials and select models for Native Agent sessions."
+                            .into(),
                     ),
-                )
+                    None,
+                    div().into_any_element(),
+                    &theme,
+                ))
             })
             .when(show_vertex, |el| {
                 el.child(self.render_vertex_settings(vertex_configured, cx))
@@ -9932,232 +10005,92 @@ impl JarvisApp {
             .when(show_anthropic, |el| {
                 el.child(self.render_anthropic_settings(anthropic_configured, cx))
             })
-            .child(
-                GroupBox::new()
-                    .outline()
-                    .title("Add Native Provider")
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(hidden_providers.into_iter().map(|(id, name, desc)| {
-                                Button::new(SharedString::from(format!("add-provider-{id}")))
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label(format!("{name} · {desc}"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.revealed_providers.insert(id);
-                                        cx.notify();
-                                    }))
+            .child(settings_section_card(
+                "Add Native Provider",
+                Some("Enable additional direct LLM API endpoints for Jarvis's built-in agent loop.".into()),
+                None,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(hidden_providers.into_iter().map(|(id, name, desc)| {
+                        Button::new(SharedString::from(format!("add-provider-{id}")))
+                            .outline()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(format!("{name} · {desc}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.revealed_providers.insert(id);
+                                cx.notify();
                             }))
-                            .when(show_openai, |el| {
-                                el.child(
-                                    Button::new("add-custom-openai-provider-btn")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("OpenAI Compatible · Add another endpoint")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.add_custom_openai_provider(window, cx);
-                                        })),
-                                )
-                            }),
-                    ),
-            )
-            // Section 2 — Classifier & Utility Models
-            .child(div().w_full().h(px(1.0)).bg(theme.border.opacity(0.6)))
-            .child(section_header(
-                "2",
-                "Classifier & Utility Models",
-                "Lightweight Native models used for Auto-mode safety classification and automatic title generation.",
+                    }))
+                    .when(show_openai, |el| {
+                        el.child(
+                            Button::new("add-custom-openai-provider-btn")
+                                .outline()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label("OpenAI Compatible · Add another endpoint")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_custom_openai_provider(window, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+                &theme,
             ))
-            .child(
-                GroupBox::new().outline().child(
+    }
+
+    fn render_external_agents_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let cc_enabled = self.external_agents.claude_code.enabled;
+        let pi_enabled = self.external_agents.pi.enabled;
+
+        let cc_card = settings_section_card(
+            "Claude Code",
+            Some("Anthropic's Claude Code CLI runtime for coding sessions and bots.".into()),
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(settings_status_badge(
+                        if cc_enabled { "Enabled" } else { "Disabled" },
+                        if cc_enabled {
+                            StatusBadgeTone::Success
+                        } else {
+                            StatusBadgeTone::Muted
+                        },
+                        &theme,
+                    ))
+                    .child(
+                        Button::new("toggle-claude-code-enabled-btn")
+                            .outline()
+                            .small()
+                            .label(if cc_enabled { "Disable" } else { "Enable" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.external_agents.claude_code.enabled =
+                                    !this.external_agents.claude_code.enabled;
+                                this.persist_all_settings(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
                     div()
                         .w_full()
                         .flex()
-                        .flex_col()
                         .gap_3()
                         .child(
                             div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_4()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .child("Auto Mode Safety Classifier (Native Agent)"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Fast model used by Jarvis's Tier-2 safety classifier in Auto mode for Native sessions. Auto mode is disabled for Native sessions when unset."),
-                                        ),
-                                )
-                                .child(
-                                    div().w(px(260.0)).flex_shrink_0().child(
-                                        Select::new(&self.classifier_model_select)
-                                            .small()
-                                            .menu_width(px(260.0)),
-                                    ),
-                                ),
-                        )
-                        .child(div().w_full().h(px(1.0)).bg(theme.border.opacity(0.5)))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_4()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .child("Title Generation Model"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Optional dedicated model for generating session & issue titles. Falls back to the Safety Classifier model when unset."),
-                                        ),
-                                )
-                                .child(
-                                    div().w(px(260.0)).flex_shrink_0().child(
-                                        Select::new(&self.title_model_select)
-                                            .small()
-                                            .menu_width(px(260.0)),
-                                    ),
-                                ),
-                        ),
-                ),
-            )
-            // Section 3 — External Agents
-            .child(div().w_full().h(px(1.0)).bg(theme.border.opacity(0.6)))
-            .child(section_header(
-                "3",
-                "External Agents",
-                "Configure external CLI agent runtimes (Claude Code, Pi Agent) with their own CLI binary paths and model lists.",
-            ))
-            // Claude Code Card
-            .child(
-                GroupBox::new().outline().child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child("Claude Code"),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.0))
-                                                .rounded_sm()
-                                                .text_xs()
-                                                .bg(if cc_enabled {
-                                                    gpui::Hsla::from(rgb(0x238636)).opacity(0.2)
-                                                } else {
-                                                    theme.secondary
-                                                })
-                                                .text_color(if cc_enabled {
-                                                    gpui::Hsla::from(rgb(0x3fb950))
-                                                } else {
-                                                    theme.muted_foreground
-                                                })
-                                                .child(if cc_enabled { "Enabled" } else { "Disabled" }),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("toggle-claude-code-enabled-btn")
-                                        .outline()
-                                        .small()
-                                        .label(if cc_enabled { "Disable" } else { "Enable" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.external_agents.claude_code.enabled =
-                                                !this.external_agents.claude_code.enabled;
-                                            this.persist_all_settings(cx);
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("CLI Binary Path"),
-                                        )
-                                        .child(Input::new(&self.cc_binary_path_input).small()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(200.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Default Model"),
-                                        )
-                                        .child(Input::new(&self.cc_default_model_input).small()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -10165,108 +10098,14 @@ impl JarvisApp {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Available Models (comma-separated)"),
+                                        .child("CLI Binary Path"),
                                 )
-                                .child(Input::new(&self.cc_models_input).small()),
-                        ),
-                ),
-            )
-            // Pi Agent Card
-            .child(
-                GroupBox::new().outline().child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child("Pi Agent"),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.0))
-                                                .rounded_sm()
-                                                .text_xs()
-                                                .bg(if pi_enabled {
-                                                    gpui::Hsla::from(rgb(0x238636)).opacity(0.2)
-                                                } else {
-                                                    theme.secondary
-                                                })
-                                                .text_color(if pi_enabled {
-                                                    gpui::Hsla::from(rgb(0x3fb950))
-                                                } else {
-                                                    theme.muted_foreground
-                                                })
-                                                .child(if pi_enabled { "Enabled" } else { "Disabled" }),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("toggle-pi-agent-enabled-btn")
-                                        .outline()
-                                        .small()
-                                        .label(if pi_enabled { "Disable" } else { "Enable" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.external_agents.pi.enabled =
-                                                !this.external_agents.pi.enabled;
-                                            this.persist_all_settings(cx);
-                                            cx.notify();
-                                        })),
-                                ),
+                                .child(Input::new(&self.cc_binary_path_input).small()),
                         )
                         .child(
                             div()
-                                .w_full()
-                                .flex()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("CLI Binary Path"),
-                                        )
-                                        .child(Input::new(&self.pi_binary_path_input).small()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(200.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Default Model"),
-                                        )
-                                        .child(Input::new(&self.pi_default_model_input).small()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
+                                .w(px(200.0))
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -10274,12 +10113,183 @@ impl JarvisApp {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Available Models (comma-separated)"),
+                                        .child("Default Model"),
                                 )
-                                .child(Input::new(&self.pi_models_input).small()),
+                                .child(Input::new(&self.cc_default_model_input).small()),
                         ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Available Models (comma-separated)"),
+                        )
+                        .child(Input::new(&self.cc_models_input).small()),
+                )
+                .into_any_element(),
+            &theme,
+        );
+
+        let pi_card = settings_section_card(
+            "Pi Agent",
+            Some("Pi CLI agent runtime with configurable binary path and model roster.".into()),
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(settings_status_badge(
+                        if pi_enabled { "Enabled" } else { "Disabled" },
+                        if pi_enabled {
+                            StatusBadgeTone::Success
+                        } else {
+                            StatusBadgeTone::Muted
+                        },
+                        &theme,
+                    ))
+                    .child(
+                        Button::new("toggle-pi-agent-enabled-btn")
+                            .outline()
+                            .small()
+                            .label(if pi_enabled { "Disable" } else { "Enable" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.external_agents.pi.enabled = !this.external_agents.pi.enabled;
+                                this.persist_all_settings(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("CLI Binary Path"),
+                                )
+                                .child(Input::new(&self.pi_binary_path_input).small()),
+                        )
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Default Model"),
+                                )
+                                .child(Input::new(&self.pi_default_model_input).small()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Available Models (comma-separated)"),
+                        )
+                        .child(Input::new(&self.pi_models_input).small()),
+                )
+                .into_any_element(),
+            &theme,
+        );
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(cc_card)
+            .child(pi_card)
+    }
+
+    fn render_classifier_and_utility_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(settings_section_card(
+                "Utility & Safety Models",
+                Some(
+                    "Fast Native Agent models used for Auto-mode safety checks and automatic title generation."
+                        .into(),
                 ),
-            )
+                None,
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(settings_row(
+                        "Auto Mode Safety Classifier (Native Agent)",
+                        Some(
+                            "Fast model used by Jarvis's Tier-2 safety classifier in Auto mode for Native sessions. Auto mode is disabled for Native sessions when unset."
+                                .into(),
+                        ),
+                        div()
+                            .w(px(260.0))
+                            .child(
+                                Select::new(&self.classifier_model_select)
+                                    .small()
+                                    .menu_width(px(260.0)),
+                            )
+                            .into_any_element(),
+                        &theme,
+                    ))
+                    .child(settings_divider(&theme))
+                    .child(settings_row(
+                        "Title Generation Model",
+                        Some(
+                            "Optional dedicated model for generating session & issue titles. Falls back to the Safety Classifier model when unset."
+                                .into(),
+                        ),
+                        div()
+                            .w(px(260.0))
+                            .child(
+                                Select::new(&self.title_model_select)
+                                    .small()
+                                    .menu_width(px(260.0)),
+                            )
+                            .into_any_element(),
+                        &theme,
+                    ))
+                    .into_any_element(),
+                &theme,
+            ))
     }
 
     fn render_vertex_settings(
@@ -11039,9 +11049,252 @@ impl JarvisApp {
             })
     }
 
-    fn render_spaces_and_projects_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_spaces_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
         let can_delete_space = self.spaces.len() > 1;
+        let active_space_id = self.active_space_id.clone();
+        let active_space_name = self
+            .active_space()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Default".to_string());
+
+        let space_items: Vec<AnyElement> = self
+            .spaces
+            .iter()
+            .map(|sp| {
+                let is_active = sp.id == active_space_id;
+                let is_renaming = self.renaming_space_id.as_deref() == Some(sp.id.as_str());
+                if is_renaming {
+                    return div()
+                        .id(SharedString::from(format!("rename-sp-row-{}", sp.id)))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.primary)
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.rename_space_input).xsmall()),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("save-rename-sp-{}", sp.id)))
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::Check)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_rename_space(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("cancel-rename-sp-{}", sp.id)))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_rename_space(cx);
+                                })),
+                        )
+                        .into_any_element();
+                }
+
+                let sp_id_select = sp.id.clone();
+                settings_sidebar_item(
+                    SharedString::from(format!("sel-sp-{}", sp.id)),
+                    sp.name.clone(),
+                    Icon::new(IconName::Folder)
+                        .xsmall()
+                        .text_color(if is_active {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .into_any_element(),
+                    None,
+                    is_active,
+                    &theme,
+                    cx.listener(move |this, _, window, cx| {
+                        this.switch_space(sp_id_select.clone(), window, cx);
+                    }),
+                )
+            })
+            .collect();
+
+        let spaces_sidebar = div()
+            .w(px(200.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar.opacity(0.5))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("SPACES"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(theme.secondary)
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(self.spaces.len().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-spaces-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .py_2p5()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(space_items),
+            )
+            .child(
+                div()
+                    .p_2p5()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.new_space_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("add-space-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_space_from_input(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.muted_foreground)
+                            .child(if cfg!(target_os = "macos") {
+                                "Switch: ⌘1–⌘9 · Ctrl+Tab"
+                            } else {
+                                "Switch: Ctrl+1–Ctrl+9 · Ctrl+Tab"
+                            }),
+                    ),
+            )
+            .into_any_element();
+
+        let sp_id_rename = active_space_id.clone();
+        let sp_name_rename = active_space_name.clone();
+        let sp_id_del = active_space_id.clone();
+        let sp_name_del = active_space_name.clone();
+
+        let header_actions = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                Button::new("rename-active-space-btn")
+                    .outline()
+                    .small()
+                    .label("Rename")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_rename_space(
+                            sp_id_rename.clone(),
+                            sp_name_rename.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .when(can_delete_space, |el| {
+                el.child(
+                    Button::new("delete-active-space-btn")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Delete)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.request_delete(
+                                PendingDelete::Space {
+                                    space_id: sp_id_del.clone(),
+                                    space_name: sp_name_del.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .child(
+                Button::new("save-all-settings-btn")
+                    .primary()
+                    .small()
+                    .label("Save")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.persist_all_settings(cx);
+                    })),
+            )
+            .into_any_element();
+
+        let mut detail_children: Vec<AnyElement> = vec![settings_page_header(
+            active_space_name.clone(),
+            "Defaults, space memory, Computer Control permissions, and plugins & MCP for this space",
+            Some(header_actions),
+            &theme,
+        )];
+
+        if let Some(msg) = self.settings_feedback.clone() {
+            let is_err = msg.starts_with("Failed") || msg.starts_with("Invalid");
+            detail_children.push(settings_feedback_banner(msg, is_err, &theme));
+        }
+
+        detail_children.push(self.render_spaces_settings(cx).into_any_element());
+
+        let detail_scroll = settings_content_scroll(
+            SharedString::from(format!("settings-space-detail-{active_space_id}")),
+            detail_children,
+        );
+
+        settings_shell(spaces_sidebar, detail_scroll).into_any_element()
+    }
+
+    fn render_spaces_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         let active_space_name = self
             .active_space()
             .map(|s| s.name.clone())
@@ -11066,7 +11319,6 @@ impl JarvisApp {
         let active_space_name_for_mem = active_space_name.clone();
 
         div()
-            .max_w(px(640.0))
             .w_full()
             .flex()
             .flex_col()
@@ -11074,8 +11326,8 @@ impl JarvisApp {
             .child(
                 // Active Space Defaults (default project, default model, default thinking level)
                 div()
-                    .p_3()
-                    .rounded_md()
+                    .p_4()
+                    .rounded_lg()
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -11600,9 +11852,9 @@ impl JarvisApp {
                     }),
             )
             .child(
-                // Plugins for the active space (isolated per space)
+                // Plugins & MCP for the active space (isolated per space)
                 self.render_plugins_card(
-                    &format!("Plugins for Space \"{active_space_name}\""),
+                    &format!("Plugins & MCP for Space \"{active_space_name}\""),
                     "Skills, custom subagents (agents/*.md), lifecycle hooks (hooks/hooks.json), and MCP servers (.mcp.json) scoped to coding sessions in this space.",
                     &self.store.space_plugins_dir(&self.active_space_id),
                     &self.space_plugins,
@@ -11614,210 +11866,21 @@ impl JarvisApp {
                     cx,
                 ),
             )
-            .child(
-                // Spaces management
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Spaces"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(if cfg!(target_os = "macos") {
-                                        "Ctrl+Tab / Ctrl+Shift+Tab · ⌘1–⌘9"
-                                    } else {
-                                        "Ctrl+Tab / Ctrl+Shift+Tab · Ctrl+1–Ctrl+9"
-                                    }),
-                            ),
-                    )
-                    .children(self.spaces.iter().map(|sp| {
-                        let is_active = sp.id == self.active_space_id;
-                        let is_renaming =
-                            self.renaming_space_id.as_deref() == Some(sp.id.as_str());
-                        if is_renaming {
-                            return div()
-                                .id(SharedString::from(format!("rename-sp-row-{}", sp.id)))
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.primary)
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.rename_space_input).xsmall()),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "save-rename-sp-{}",
-                                        sp.id
-                                    )))
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::Check)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.commit_rename_space(window, cx);
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "cancel-rename-sp-{}",
-                                        sp.id
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_rename_space(cx);
-                                    })),
-                                )
-                                .into_any_element();
-                        }
+    }
 
-                        let sp_id_select = sp.id.clone();
-                        let sp_id_rename = sp.id.clone();
-                        let sp_name_rename = sp.name.clone();
-                        let sp_id_del = sp.id.clone();
-                        let sp_name_del = sp.name.clone();
-                        let label = if is_active {
-                            format!("{} (active)", sp.name)
-                        } else {
-                            sp.name.clone()
-                        };
-                        div()
-                            .id(SharedString::from(format!("sel-sp-{}", sp.id)))
-                            .px_3()
-                            .py_2()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(if is_active {
-                                theme.primary
-                            } else {
-                                theme.border
-                            })
-                            .hover(|s| s.border_color(theme.primary))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.switch_space(sp_id_select.clone(), window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "rename-sp-{}",
-                                            sp.id
-                                        )))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Rename")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.start_rename_space(
-                                                sp_id_rename.clone(),
-                                                sp_name_rename.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                    .when(can_delete_space, |el| {
-                                        el.child(
-                                            Button::new(SharedString::from(format!(
-                                                "del-sp-{}",
-                                                sp.id
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Delete)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.request_delete(
-                                                    PendingDelete::Space {
-                                                        space_id: sp_id_del.clone(),
-                                                        space_name: sp_name_del.clone(),
-                                                    },
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                    }),
-                            )
-                            .into_any_element()
-                    }))
-                    .child(
-                        div()
-                            .mt_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.new_space_input).small()),
-                            )
-                            .child(
-                                div().flex_shrink_0().child(
-                                    Button::new("add-space-btn")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("Add Space")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.create_space_from_input(window, cx);
-                                        })),
-                                ),
-                            ),
-                    ),
-            )
+    fn render_projects_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
             .child(
                 // Projects management (decoupled from sessions)
                 div()
-                    .p_3()
-                    .rounded_md()
+                    .p_4()
+                    .rounded_lg()
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -11924,37 +11987,21 @@ impl JarvisApp {
             )
     }
 
-    fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let extensions = self.agent.extensions.extension_names();
-        let db_path = self.data_dir.join("jarvis.db");
-        let jsonl_dir = self.data_dir.join("sessions");
-        let settings_path = AppSettings::file_path(&self.data_dir);
-        let archived_count = self
-            .store
-            .list_archived_sessions()
-            .map(|v| v.len())
-            .unwrap_or(0);
-        let theme = cx.theme();
-        let (conn_label, conn_dot_color, conn_bg_color) = match &self.server_connection_state {
-            ConnectionState::Connected => (
-                "Connected".to_string(),
-                rgb(0x22c55e),
-                rgba(0x22c55e22),
-            ),
+    fn render_server_connection_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (conn_label, conn_tone) = match &self.server_connection_state {
+            ConnectionState::Connected => ("Connected".to_string(), StatusBadgeTone::Success),
             ConnectionState::Reconnecting { attempt, .. } => (
                 if *attempt == 0 {
                     "Connecting…".to_string()
                 } else {
                     format!("Reconnecting (#{attempt})…")
                 },
-                rgb(0xf59e0b),
-                rgba(0xf59e0b22),
+                StatusBadgeTone::Warning,
             ),
-            ConnectionState::Disconnected { .. } => (
-                "Disconnected".to_string(),
-                rgb(0xef4444),
-                rgba(0xef444422),
-            ),
+            ConnectionState::Disconnected { .. } => {
+                ("Disconnected".to_string(), StatusBadgeTone::Error)
+            }
         };
         let active_server_url = self.active_server_url();
         let is_local_mode = self.server_config.mode == ServerMode::Local;
@@ -11962,77 +12009,30 @@ impl JarvisApp {
         let server_test_status = self.server_test_status.clone();
 
         div()
-            .max_w(px(640.0))
             .w_full()
             .flex()
             .flex_col()
             .gap_4()
-            .child(
+            .child(settings_section_card(
+                "Connection Mode",
+                Some(format!("Active endpoint: {active_server_url}").into()),
+                Some(settings_status_badge(conn_label, conn_tone, &theme)),
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .child(
                         div()
-                            .w_full()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Server Connection"),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded(px(999.0))
-                                    .bg(conn_bg_color)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded(px(999.0))
-                                            .bg(conn_dot_color),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child(conn_label),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Endpoint: {active_server_url}")),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .flex()
-                            .items_center()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 Button::new("server-mode-local")
                                     .small()
                                     .when(is_local_mode, |b| b.primary())
-                                    .when(!is_local_mode, |b| b.ghost())
+                                    .when(!is_local_mode, |b| b.outline())
                                     .label("Local (Auto-Managed)")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.server_test_status = None;
@@ -12043,7 +12043,7 @@ impl JarvisApp {
                                 Button::new("server-mode-remote")
                                     .small()
                                     .when(is_remote_mode, |b| b.primary())
-                                    .when(!is_remote_mode, |b| b.ghost())
+                                    .when(!is_remote_mode, |b| b.outline())
                                     .label("Remote Server")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.server_test_status = None;
@@ -12054,7 +12054,7 @@ impl JarvisApp {
                             .child(
                                 Button::new("server-test-reconnect")
                                     .small()
-                                    .ghost()
+                                    .outline()
                                     .label("Test Connection / Reconnect")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.test_server_connection(cx);
@@ -12062,12 +12062,11 @@ impl JarvisApp {
                             ),
                     )
                     .when(is_remote_mode, |el| {
-                        el.child(
+                        el.child(settings_divider(&theme)).child(
                             div()
-                                .mt_1()
                                 .flex()
                                 .flex_col()
-                                .gap_2()
+                                .gap_3()
                                 .child(
                                     div()
                                         .flex()
@@ -12076,7 +12075,8 @@ impl JarvisApp {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(theme.muted_foreground)
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
                                                 .child("Remote Server URL"),
                                         )
                                         .child(Input::new(&self.server_remote_url_input).small()),
@@ -12089,7 +12089,8 @@ impl JarvisApp {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(theme.muted_foreground)
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
                                                 .child("Bearer Token"),
                                         )
                                         .child(Input::new(&self.server_remote_token_input).small()),
@@ -12107,111 +12108,73 @@ impl JarvisApp {
                                 })
                                 .child(msg),
                         )
-                    }),
-            )
-            .child(
+                    })
+                    .into_any_element(),
+                &theme,
+            ))
+    }
+
+    fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let extensions = self.agent.extensions.extension_names();
+        let db_path = self.data_dir.join("jarvis.db");
+        let jsonl_dir = self.data_dir.join("sessions");
+        let settings_path = AppSettings::file_path(&self.data_dir);
+        let archived_count = self
+            .store
+            .list_archived_sessions()
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let theme = cx.theme().clone();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(settings_section_card(
+                "Appearance",
+                Some("Customize the application color theme.".into()),
+                None,
+                settings_row(
+                    "Theme Mode",
+                    Some("Choose light or dark mode across all panes and dialogs.".into()),
+                    div()
+                        .w(px(160.0))
+                        .child(
+                            Select::new(&self.theme_select)
+                                .small()
+                                .menu_width(px(160.0)),
+                        )
+                        .into_any_element(),
+                    &theme,
+                ),
+                &theme,
+            ))
+            .child(settings_section_card(
+                "Quick Switcher & Menu Bar",
+                Some("Global shortcut and background window behavior.".into()),
+                None,
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
+                    .gap_2p5()
+                    .child(settings_row(
+                        "Global Quick Switcher Hotkey",
+                        Some(
+                            "Open the floating Quick Switcher from anywhere to search spaces, sessions, bots, and settings."
+                                .into(),
+                        ),
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("Appearance"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
+                            .w(px(210.0))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(Icon::new(if self.theme_mode == "light" {
-                                        IconName::Sun
-                                    } else {
-                                        IconName::Moon
-                                    }).xsmall())
-                                    .child("Theme Mode"),
+                                Select::new(&self.global_hotkey_select)
+                                    .small()
+                                    .menu_width(px(210.0)),
                             )
-                            .child(
-                                div().w(px(160.0)).flex_shrink_0().child(
-                                    Select::new(&self.theme_select)
-                                        .small()
-                                        .menu_width(px(160.0)),
-                                ),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("Quick Switcher & Menu Bar"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child("Global Quick Switcher Hotkey"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(
-                                                "Open the floating Quick Switcher from anywhere to search spaces, sessions, bots, and settings.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div().w(px(210.0)).flex_shrink_0().child(
-                                    Select::new(&self.global_hotkey_select)
-                                        .small()
-                                        .menu_width(px(210.0)),
-                                ),
-                            ),
-                    )
+                            .into_any_element(),
+                        &theme,
+                    ))
                     .when(cfg!(target_os = "macos"), |el| {
                         el.child(
                             div()
@@ -12221,131 +12184,57 @@ impl JarvisApp {
                                     "Closing the window hides Jarvis to the macOS menu bar while active sessions keep running. Use ⌘Q or “Quit Jarvis” in the menu bar to exit.",
                                 ),
                         )
-                    }),
-            )
-            .child(
+                    })
+                    .into_any_element(),
+                &theme,
+            ))
+            .child(settings_section_card(
+                "Session Archive & Subagents",
+                Some("Configure archived session retention and per-session subagent limits.".into()),
+                None,
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("Session Archive"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child("Delete archived sessions after (days)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!(
-                                                "Deleted sessions are archived instead of immediately removed ({archived_count} currently archived)."
-                                            )),
-                                    ),
+                    .gap_3()
+                    .child(settings_row(
+                        "Delete archived sessions after (days)",
+                        Some(
+                            format!(
+                                "Deleted sessions are archived instead of immediately removed ({archived_count} currently archived)."
                             )
-                            .child(
-                                div()
-                                    .w(px(96.0))
-                                    .flex_shrink_0()
-                                    .child(Input::new(&self.archive_retention_days_input).small()),
-                            ),
-                    ),
-            )
-            .child(
+                            .into(),
+                        ),
+                        div()
+                            .w(px(96.0))
+                            .child(Input::new(&self.archive_retention_days_input).small())
+                            .into_any_element(),
+                        &theme,
+                    ))
+                    .child(settings_divider(&theme))
+                    .child(settings_row(
+                        "Max subagents per session",
+                        Some(
+                            "Maximum number of subagents the assistant can spawn in a single session (0 disables subagents)."
+                                .into(),
+                        ),
+                        div()
+                            .w(px(96.0))
+                            .child(Input::new(&self.max_subagents_per_session_input).small())
+                            .into_any_element(),
+                        &theme,
+                    ))
+                    .into_any_element(),
+                &theme,
+            ))
+            .child(settings_section_card(
+                "Local Storage",
+                Some("On-disk data directories used by this Jarvis instance.".into()),
+                None,
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("Subagents"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child("Max subagents per session"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Maximum number of subagents the assistant can spawn in a single session (0 disables subagents)."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(96.0))
-                                    .flex_shrink_0()
-                                    .child(Input::new(&self.max_subagents_per_session_input).small()),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("Local Storage"),
-                    )
+                    .gap_1p5()
                     .child(
                         div()
                             .text_xs()
@@ -12363,32 +12252,27 @@ impl JarvisApp {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(format!("Settings File: {}", settings_path.display())),
-                    ),
-            )
-            .child(
+                    )
+                    .into_any_element(),
+                &theme,
+            ))
+            .child(settings_section_card(
+                "Loaded Extensions",
+                Some("Built-in runtime extensions currently active in this session.".into()),
+                None,
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("Loaded Extensions"),
-                    )
                     .children(extensions.into_iter().map(|ext| {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(format!("• {ext}"))
-                    })),
-            )
+                    }))
+                    .into_any_element(),
+                &theme,
+            ))
     }
 
     /// Renders a chronologically ordered ActivityGroup using semantic icons (no expand chevrons).
@@ -13219,6 +13103,36 @@ impl JarvisApp {
             .into_any_element()
     }
 
+    fn select_bot_settings_tab(&mut self, next_tab: BotSettingsTab, cx: &mut Context<Self>) {
+        if self.bot_settings_tab != next_tab {
+            self.bot_settings_tab = next_tab;
+            self.bot_settings_feedback = None;
+            match next_tab {
+                BotSettingsTab::Inbox => {
+                    self.refresh_active_bot_inbox();
+                }
+                BotSettingsTab::Schedules => {
+                    self.refresh_active_bot_schedules();
+                }
+                BotSettingsTab::Instructions => {
+                    if !self.bot_agent_md_editing {
+                        if let Some(active) = self.active_bot.as_ref() {
+                            self.bot_agent_md_content = self.store.read_bot_agent_md(active);
+                        }
+                    }
+                }
+                BotSettingsTab::Memory => {
+                    self.refresh_active_bot_memory_files();
+                }
+                BotSettingsTab::Plugins => {
+                    self.refresh_active_bot_plugins(false, cx);
+                }
+                BotSettingsTab::General => {}
+            }
+            cx.notify();
+        }
+    }
+
     fn render_bot_settings_panel(
         &self,
         bot: &BotMeta,
@@ -13226,148 +13140,149 @@ impl JarvisApp {
         status_text: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let active_tab = self.bot_settings_tab;
         let inbox_unread = self.bot_inbox_unread_count;
         let schedule_count = self.bot_schedules.len();
-        let selected_tab_ix = self.bot_settings_tab.index();
 
-        let tab_content = match self.bot_settings_tab {
+        let nav_icon = |icon: IconName, selected: bool| {
+            Icon::new(icon)
+                .xsmall()
+                .text_color(if selected {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                })
+                .into_any_element()
+        };
+
+        let make_item = |tab: BotSettingsTab, icon: AnyElement, badge: Option<String>| {
+            let selected = active_tab == tab;
+            settings_sidebar_item(
+                SharedString::from(format!("bot-settings-nav-{}", tab.index())),
+                tab.title(),
+                icon,
+                badge,
+                selected,
+                &theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_bot_settings_tab(tab, cx);
+                }),
+            )
+        };
+
+        let sidebar = settings_sidebar(
+            "bot-settings-sidebar",
+            None,
+            vec![
+                settings_sidebar_group(
+                    "BOT",
+                    vec![
+                        make_item(
+                            BotSettingsTab::General,
+                            nav_icon(IconName::Settings, active_tab == BotSettingsTab::General),
+                            None,
+                        ),
+                        make_item(
+                            BotSettingsTab::Instructions,
+                            nav_icon(IconName::File, active_tab == BotSettingsTab::Instructions),
+                            None,
+                        ),
+                        make_item(
+                            BotSettingsTab::Memory,
+                            brain_icon()
+                                .xsmall()
+                                .text_color(if active_tab == BotSettingsTab::Memory {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .into_any_element(),
+                            None,
+                        ),
+                    ],
+                    &theme,
+                ),
+                settings_sidebar_group(
+                    "EXTENSIONS",
+                    vec![make_item(
+                        BotSettingsTab::Plugins,
+                        nav_icon(IconName::Settings2, active_tab == BotSettingsTab::Plugins),
+                        None,
+                    )],
+                    &theme,
+                ),
+                settings_sidebar_group(
+                    "AUTOMATION",
+                    vec![
+                        make_item(
+                            BotSettingsTab::Inbox,
+                            nav_icon(IconName::Info, active_tab == BotSettingsTab::Inbox),
+                            (inbox_unread > 0).then(|| inbox_unread.to_string()),
+                        ),
+                        make_item(
+                            BotSettingsTab::Schedules,
+                            nav_icon(IconName::Calendar, active_tab == BotSettingsTab::Schedules),
+                            (schedule_count > 0).then(|| schedule_count.to_string()),
+                        ),
+                    ],
+                    &theme,
+                ),
+            ],
+            &theme,
+        );
+
+        let header_right = match active_tab {
+            BotSettingsTab::General => Some(settings_status_badge(
+                status_text.to_string(),
+                if bot.paused {
+                    StatusBadgeTone::Warning
+                } else {
+                    StatusBadgeTone::Success
+                },
+                &theme,
+            )),
+            _ => None,
+        };
+
+        let tab_content = match active_tab {
             BotSettingsTab::General => {
                 self.render_bot_settings_general_tab(bot, status_color, status_text, cx)
             }
+            BotSettingsTab::Instructions => self.render_bot_settings_instructions_tab(bot, cx),
+            BotSettingsTab::Memory => self.render_bot_settings_memory_tab(bot, cx),
+            BotSettingsTab::Plugins => self.render_bot_settings_plugins_tab(bot, cx),
             BotSettingsTab::Inbox => self.render_bot_inbox_section(bot, cx),
             BotSettingsTab::Schedules => self.render_bot_settings_schedules_tab(cx),
-            BotSettingsTab::InstructionsAndMemory => {
-                self.render_bot_settings_instructions_tab(bot, cx)
-            }
-            BotSettingsTab::Plugins => self.render_bot_settings_plugins_tab(bot, cx),
         };
 
-        let theme = cx.theme();
+        let mut page_children: Vec<AnyElement> = vec![settings_page_header(
+            active_tab.title(),
+            active_tab.subtitle(),
+            header_right,
+            &theme,
+        )];
+
+        if let Some(fb) = self.bot_settings_feedback.clone() {
+            let is_err = fb.starts_with("Failed") || fb.starts_with("Invalid");
+            page_children.push(settings_feedback_banner(fb, is_err, &theme));
+        }
+
+        page_children.push(tab_content);
+
+        let content = settings_content_scroll(
+            SharedString::from(format!("bot-settings-tab-scroll-{}", active_tab.index())),
+            page_children,
+        );
 
         div()
             .id("bot-settings-panel")
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .flex()
-            .flex_col()
-            // Horizontal tab bar
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        TabBar::new("bot-settings-tab-bar")
-                            .underline()
-                            .selected_index(selected_tab_ix)
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                let next_tab = BotSettingsTab::from_index(*ix);
-                                if this.bot_settings_tab != next_tab {
-                                    this.bot_settings_tab = next_tab;
-                                    this.bot_settings_feedback = None;
-                                    match next_tab {
-                                        BotSettingsTab::Inbox => {
-                                            this.refresh_active_bot_inbox();
-                                        }
-                                        BotSettingsTab::Schedules => {
-                                            this.refresh_active_bot_schedules();
-                                        }
-                                        BotSettingsTab::InstructionsAndMemory => {
-                                            if !this.bot_agent_md_editing {
-                                                if let Some(active) = this.active_bot.as_ref() {
-                                                    this.bot_agent_md_content =
-                                                        this.store.read_bot_agent_md(active);
-                                                }
-                                            }
-                                            this.refresh_active_bot_memory_files();
-                                        }
-                                        BotSettingsTab::Plugins => {
-                                            this.refresh_active_bot_plugins(false, cx);
-                                        }
-                                        BotSettingsTab::General => {}
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .child(Tab::new().label(bot_settings_tab_label(
-                                BotSettingsTab::General,
-                                inbox_unread,
-                                schedule_count,
-                            )))
-                            .child(Tab::new().label(bot_settings_tab_label(
-                                BotSettingsTab::Inbox,
-                                inbox_unread,
-                                schedule_count,
-                            )))
-                            .child(Tab::new().label(bot_settings_tab_label(
-                                BotSettingsTab::Schedules,
-                                inbox_unread,
-                                schedule_count,
-                            )))
-                            .child(Tab::new().label(bot_settings_tab_label(
-                                BotSettingsTab::InstructionsAndMemory,
-                                inbox_unread,
-                                schedule_count,
-                            )))
-                            .child(Tab::new().label(bot_settings_tab_label(
-                                BotSettingsTab::Plugins,
-                                inbox_unread,
-                                schedule_count,
-                            ))),
-                    ),
-            )
-            // Optional feedback banner
-            .when_some(self.bot_settings_feedback.clone(), |el, fb| {
-                let is_err = fb.starts_with("Failed") || fb.starts_with("Invalid");
-                let accent = if is_err {
-                    gpui::Hsla::from(rgb(0xf85149))
-                } else {
-                    gpui::Hsla::from(rgb(0x3fb950))
-                };
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .mx_5()
-                        .mt_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(accent)
-                        .text_xs()
-                        .text_color(accent)
-                        .child(fb),
-                )
-            })
-            // Per-tab scrollable content
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "bot-settings-tab-scroll-{selected_tab_ix}"
-                    )))
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .max_w(px(760.0))
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap_5()
-                            .child(tab_content),
-                    ),
-            )
+            .child(settings_shell(sidebar, content))
             .into_any_element()
     }
 
@@ -14885,288 +14800,223 @@ impl JarvisApp {
         bot: &BotMeta,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let is_editing = self.bot_agent_md_editing;
         let has_content = bot_agent_md_has_content(&self.bot_agent_md_content);
         let agent_md_path = bot.bot_dir.join("agent.md").display().to_string();
 
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .when(!is_editing, |el| {
+                el.child(
+                    Button::new("edit-bot-agent-md-btn")
+                        .outline()
+                        .xsmall()
+                        .label("Edit")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_editing_bot_agent_md(window, cx);
+                        })),
+                )
+            })
+            .when(is_editing, |el| {
+                el.child(
+                    Button::new("cancel-bot-agent-md-btn")
+                        .ghost()
+                        .xsmall()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_editing_bot_agent_md(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("save-bot-agent-md-btn")
+                        .primary()
+                        .xsmall()
+                        .icon(IconName::Check)
+                        .label("Save")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_bot_agent_md(cx);
+                        })),
+                )
+            })
+            .into_any_element();
+
+        let body = if is_editing {
+            div()
+                .min_w_0()
+                .w_full()
+                .child(Textarea::new(&self.bot_edit_agent_md_input).small())
+                .into_any_element()
+        } else if has_content {
+            div()
+                .min_w_0()
+                .w_full()
+                .p_3()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .text_sm()
+                .text_color(theme.foreground)
+                .child(
+                    self.markdown_view(
+                        SharedString::from(format!("bot-agent-md-preview-{}", bot.id)),
+                        self.bot_agent_md_content.clone(),
+                        cx,
+                    )
+                    .h_auto()
+                    .w_full()
+                    .text_sm()
+                    .text_left()
+                    .selectable(true),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .w_full()
+                .px_3()
+                .py_4()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("No instructions in agent.md yet."),
+                )
+                .child(
+                    Button::new("add-bot-agent-md-btn")
+                        .outline()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .label("Add instructions")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_editing_bot_agent_md(window, cx);
+                        })),
+                )
+                .into_any_element()
+        };
+
+        settings_section_card(
+            "Instructions (agent.md)",
+            Some(agent_md_path.into()),
+            Some(actions),
+            body,
+            &theme,
+        )
+    }
+
+    fn render_bot_settings_memory_tab(
+        &self,
+        bot: &BotMeta,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
         let bot_memory_dir = self.store.bot_memory_dir(&bot.id);
         let bot_memory_dir_display = bot_memory_dir.display().to_string();
         let bot_memory_dir_open = bot_memory_dir.clone();
         let bot_id_for_mem = bot.id.clone();
         let bot_name_for_mem = bot.name.clone();
 
-        div()
-            .min_w_0()
-            .flex_shrink_0()
+        let title = if self.bot_memory_files.is_empty() {
+            "Bot Memory".to_string()
+        } else {
+            format!("Bot Memory ({})", self.bot_memory_files.len())
+        };
+
+        let header_actions = div()
             .flex()
-            .flex_col()
-            .gap_5()
-            // agent.md section (Markdown by default, Edit / Save / Cancel toggle)
+            .items_center()
+            .gap_1p5()
             .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child("Instructions (agent.md)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(agent_md_path),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .when(!is_editing, |el| {
-                                        el.child(
-                                            Button::new("edit-bot-agent-md-btn")
-                                                .outline()
-                                                .xsmall()
-                                                .label("Edit")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.start_editing_bot_agent_md(window, cx);
-                                                })),
-                                        )
-                                    })
-                                    .when(is_editing, |el| {
-                                        el.child(
-                                            Button::new("cancel-bot-agent-md-btn")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("Cancel")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.cancel_editing_bot_agent_md(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("save-bot-agent-md-btn")
-                                                .primary()
-                                                .xsmall()
-                                                .icon(IconName::Check)
-                                                .label("Save")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.save_bot_agent_md(cx);
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(if is_editing {
-                        div()
-                            .min_w_0()
-                            .w_full()
-                            .child(Textarea::new(&self.bot_edit_agent_md_input).small())
-                            .into_any_element()
-                    } else if has_content {
-                        div()
-                            .min_w_0()
-                            .w_full()
-                            .p_4()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_sm()
-                            .text_color(theme.foreground)
-                            .child(
-                                self.markdown_view(
-                                    SharedString::from(format!("bot-agent-md-preview-{}", bot.id)),
-                                    self.bot_agent_md_content.clone(),
-                                    cx,
-                                )
-                                .h_auto()
-                                .w_full()
-                                .text_sm()
-                                .text_left()
-                                .selectable(true),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .min_w_0()
-                            .w_full()
-                            .px_4()
-                            .py_5()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("No instructions in agent.md yet."),
-                            )
-                            .child(
-                                Button::new("add-bot-agent-md-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .label("Add instructions")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_editing_bot_agent_md(window, cx);
-                                    })),
-                            )
-                            .into_any_element()
-                    }),
+                Button::new("open-bot-memory-dir")
+                    .outline()
+                    .xsmall()
+                    .icon(IconName::FolderOpen)
+                    .label("Open Folder")
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        let _ = this
+                            .store
+                            .ensure_bot_memory(&bot_id_for_mem, &bot_name_for_mem);
+                        open_folder_in_os(&bot_memory_dir_open);
+                    })),
             )
-            // Bot Memory section (memory/ directory & files)
             .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(if self.bot_memory_files.is_empty() {
-                                        "Bot Memory".to_string()
-                                    } else {
-                                        format!("Bot Memory ({})", self.bot_memory_files.len())
-                                    }),
-                            )
-                            .child(
-                                Button::new("refresh-bot-memory-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Refresh")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_active_bot_memory_files();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .p_3()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(bot_memory_dir_display),
-                                    )
-                                    .child(
-                                        div().flex_shrink_0().child(
-                                            Button::new("open-bot-memory-dir")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::FolderOpen)
-                                                .label("Open Folder")
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    let _ = this.store.ensure_bot_memory(
-                                                        &bot_id_for_mem,
-                                                        &bot_name_for_mem,
-                                                    );
-                                                    open_folder_in_os(&bot_memory_dir_open);
-                                                })),
-                                        ),
-                                    ),
-                            )
-                            .child(if self.bot_memory_files.is_empty() {
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("No memory files created yet.")
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .children(self.bot_memory_files.iter().map(|rel| {
-                                        div()
-                                            .min_w_0()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(theme.background)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                Icon::new(IconName::File)
-                                                    .xsmall()
-                                                    .text_color(theme.muted_foreground),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .text_xs()
-                                                    .text_color(theme.foreground)
-                                                    .truncate()
-                                                    .child(rel.clone()),
-                                            )
-                                    }))
-                                    .into_any_element()
-                            }),
-                    ),
+                Button::new("refresh-bot-memory-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Redo2)
+                    .label("Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_active_bot_memory_files();
+                        cx.notify();
+                    })),
             )
-            .into_any_element()
+            .into_any_element();
+
+        let body = if self.bot_memory_files.is_empty() {
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("No memory files created yet.")
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .children(self.bot_memory_files.iter().map(|rel| {
+                    div()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::File)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(rel.clone()),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        settings_section_card(
+            title,
+            Some(bot_memory_dir_display.into()),
+            Some(header_actions),
+            body,
+            &theme,
+        )
     }
 
     fn render_bot_inbox_section(&self, bot: &BotMeta, cx: &Context<Self>) -> AnyElement {
@@ -19991,7 +19841,7 @@ impl JarvisApp {
                                 .hover(|s| s.bg(theme.accent).text_color(theme.accent_foreground))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.active_view = ActiveView::Settings;
-                                    this.settings_tab = SettingsTab::SpacesAndProjects;
+                                    this.settings_tab = SettingsTab::Spaces;
                                     this.computer_control_permissions =
                                         check_computer_control_permissions();
                                     this.sync_space_select(window, cx);
@@ -21445,7 +21295,7 @@ impl JarvisApp {
             "settings:general",
             QuickSwitchKind::Settings,
             "Settings — General",
-            "Theme, global hotkey, archive retention, subagent limits",
+            "Theme, global hotkey, archive retention, subagent limits, local storage",
             false,
             self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::General,
             recency,
@@ -21455,29 +21305,84 @@ impl JarvisApp {
         ));
         recency += 1;
         items.push(QuickSwitchItem::new(
-            "settings:models",
+            "settings:server",
             QuickSwitchKind::Settings,
-            "Settings — Models & Providers",
-            "Configure Vertex, OpenAI, Anthropic, and custom providers",
+            "Settings — Server Connection",
+            "Local auto-managed daemon vs remote Jarvis server endpoint and token",
             false,
-            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Models,
+            self.active_view == ActiveView::Settings
+                && self.settings_tab == SettingsTab::ServerConnection,
             recency,
             QuickSwitchTarget::Settings {
-                tab: QuickSettingsTab::Models,
+                tab: QuickSettingsTab::ServerConnection,
+            },
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "settings:native-agent",
+            QuickSwitchKind::Settings,
+            "Settings — Native Agent",
+            "Configure Vertex, OpenAI-compatible, Anthropic, and custom providers",
+            false,
+            self.active_view == ActiveView::Settings
+                && self.settings_tab == SettingsTab::NativeAgent,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::NativeAgent,
+            },
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "settings:external-agents",
+            QuickSwitchKind::Settings,
+            "Settings — External Agents",
+            "Configure Claude Code and Pi Agent CLI paths and models",
+            false,
+            self.active_view == ActiveView::Settings
+                && self.settings_tab == SettingsTab::ExternalAgents,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::ExternalAgents,
+            },
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "settings:classifier-utility",
+            QuickSwitchKind::Settings,
+            "Settings — Classifier & Utility",
+            "Auto-mode safety classifier and title generation models",
+            false,
+            self.active_view == ActiveView::Settings
+                && self.settings_tab == SettingsTab::ClassifierAndUtility,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::ClassifierAndUtility,
             },
         ));
         recency += 1;
         items.push(QuickSwitchItem::new(
             "settings:spaces",
             QuickSwitchKind::Settings,
-            "Settings — Spaces & Projects",
-            "Manage spaces, default models, and local project folders",
+            "Settings — Spaces",
+            "Active space defaults, memory, Computer Control permissions, and space plugins & MCP",
             false,
-            self.active_view == ActiveView::Settings
-                && self.settings_tab == SettingsTab::SpacesAndProjects,
+            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Spaces,
             recency,
             QuickSwitchTarget::Settings {
-                tab: QuickSettingsTab::SpacesAndProjects,
+                tab: QuickSettingsTab::Spaces,
+            },
+        ));
+        recency += 1;
+        items.push(QuickSwitchItem::new(
+            "settings:projects",
+            QuickSwitchKind::Settings,
+            "Settings — Projects",
+            "Manage local project folders available to spaces and sessions",
+            false,
+            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Projects,
+            recency,
+            QuickSwitchTarget::Settings {
+                tab: QuickSettingsTab::Projects,
             },
         ));
         recency += 1;
@@ -21951,14 +21856,16 @@ impl JarvisApp {
             }
             QuickSwitchTarget::Settings { tab } => {
                 self.active_view = ActiveView::Settings;
-                self.settings_tab = match tab {
-                    QuickSettingsTab::Models => SettingsTab::Models,
-                    QuickSettingsTab::SpacesAndProjects => {
-                        self.computer_control_permissions = check_computer_control_permissions();
-                        SettingsTab::SpacesAndProjects
-                    }
+                let target_tab = match tab {
                     QuickSettingsTab::General => SettingsTab::General,
+                    QuickSettingsTab::ServerConnection => SettingsTab::ServerConnection,
+                    QuickSettingsTab::NativeAgent => SettingsTab::NativeAgent,
+                    QuickSettingsTab::ExternalAgents => SettingsTab::ExternalAgents,
+                    QuickSettingsTab::ClassifierAndUtility => SettingsTab::ClassifierAndUtility,
+                    QuickSettingsTab::Spaces => SettingsTab::Spaces,
+                    QuickSettingsTab::Projects => SettingsTab::Projects,
                 };
+                self.select_settings_tab(target_tab, cx);
             }
             QuickSwitchTarget::NewSession => {
                 self.open_new_session_view(window, cx);
@@ -23646,8 +23553,12 @@ fn main() {
     fn settings_tab_order_starts_with_general_and_includes_stats() {
         let expected = [
             (SettingsTab::General, "General"),
-            (SettingsTab::Models, "Models"),
-            (SettingsTab::SpacesAndProjects, "Spaces & Projects"),
+            (SettingsTab::ServerConnection, "Server Connection"),
+            (SettingsTab::NativeAgent, "Native Agent"),
+            (SettingsTab::ExternalAgents, "External Agents"),
+            (SettingsTab::ClassifierAndUtility, "Classifier & Utility"),
+            (SettingsTab::Spaces, "Spaces"),
+            (SettingsTab::Projects, "Projects"),
             (SettingsTab::Stats, "Stats"),
         ];
         assert_eq!(SettingsTab::ALL.len(), expected.len());
@@ -23660,25 +23571,30 @@ fn main() {
             assert_eq!(tab.index(), expected_ix);
             assert_eq!(SettingsTab::from_index(expected_ix), *tab);
             assert_eq!(tab.label(), *label);
+            assert!(!tab.subtitle().is_empty());
         }
         assert!(SettingsTab::ALL.contains(&SettingsTab::Stats));
         assert_eq!(SettingsTab::from_index(99), SettingsTab::Stats);
+        assert_ne!(SettingsTab::NativeAgent, SettingsTab::ExternalAgents);
     }
 
     #[test]
     fn bot_settings_tab_index_round_trips() {
         let tabs = [
             BotSettingsTab::General,
+            BotSettingsTab::Instructions,
+            BotSettingsTab::Memory,
+            BotSettingsTab::Plugins,
             BotSettingsTab::Inbox,
             BotSettingsTab::Schedules,
-            BotSettingsTab::InstructionsAndMemory,
-            BotSettingsTab::Plugins,
         ];
         for (expected_ix, tab) in tabs.iter().enumerate() {
             assert_eq!(tab.index(), expected_ix);
             assert_eq!(BotSettingsTab::from_index(expected_ix), *tab);
+            assert!(!tab.title().is_empty());
+            assert!(!tab.subtitle().is_empty());
         }
-        assert_eq!(BotSettingsTab::from_index(99), BotSettingsTab::Plugins);
+        assert_eq!(BotSettingsTab::from_index(99), BotSettingsTab::Schedules);
         assert_eq!(BotSettingsTab::default(), BotSettingsTab::General);
     }
 
@@ -23687,6 +23603,18 @@ fn main() {
         assert_eq!(
             bot_settings_tab_label(BotSettingsTab::General, 3, 2),
             "General"
+        );
+        assert_eq!(
+            bot_settings_tab_label(BotSettingsTab::Instructions, 3, 2),
+            "Instructions"
+        );
+        assert_eq!(
+            bot_settings_tab_label(BotSettingsTab::Memory, 3, 2),
+            "Memory"
+        );
+        assert_eq!(
+            bot_settings_tab_label(BotSettingsTab::Plugins, 3, 2),
+            "Plugins & MCP"
         );
         assert_eq!(bot_settings_tab_label(BotSettingsTab::Inbox, 0, 2), "Inbox");
         assert_eq!(
@@ -23700,10 +23628,6 @@ fn main() {
         assert_eq!(
             bot_settings_tab_label(BotSettingsTab::Schedules, 3, 2),
             "Schedules (2)"
-        );
-        assert_eq!(
-            bot_settings_tab_label(BotSettingsTab::InstructionsAndMemory, 3, 2),
-            "Instructions & Memory"
         );
     }
 

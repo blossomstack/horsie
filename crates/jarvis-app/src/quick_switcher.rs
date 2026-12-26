@@ -94,9 +94,13 @@ impl QuickSwitchKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickSettingsTab {
-    Models,
-    SpacesAndProjects,
     General,
+    ServerConnection,
+    NativeAgent,
+    ExternalAgents,
+    ClassifierAndUtility,
+    Spaces,
+    Projects,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1807,7 +1811,7 @@ mod tests {
                 false,
                 4,
                 QuickSwitchTarget::Settings {
-                    tab: QuickSettingsTab::Models,
+                    tab: QuickSettingsTab::NativeAgent,
                 },
             ),
         ]
@@ -2069,7 +2073,7 @@ mod tests {
                 false,
                 11,
                 QuickSwitchTarget::Settings {
-                    tab: QuickSettingsTab::Models,
+                    tab: QuickSettingsTab::NativeAgent,
                 },
             ),
             QuickSwitchItem::new(

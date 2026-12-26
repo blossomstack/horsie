@@ -7,6 +7,7 @@ mod jarvis_tools;
 mod quick_switcher;
 mod server_bridge;
 mod settings;
+mod settings_ui;
 mod space_bot_tools;
 mod stats_view;
 mod system_tray;
