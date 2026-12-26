@@ -808,10 +808,6 @@ impl Tool for TiProvidersTool {
                     "api_key": {
                         "type": "string",
                         "description": "API key for openai or anthropic provider (pass empty string to clear)."
-                    },
-                    "thinking_budget": {
-                        "type": "integer",
-                        "description": "Thinking token budget for anthropic provider."
                     }
                 },
                 "required": ["action"]
@@ -857,7 +853,6 @@ impl Tool for TiProvidersTool {
                         "name": "Anthropic (Claude)",
                         "base_url": cfg.base_url,
                         "api_key": mask_secret(&cfg.api_key),
-                        "thinking_budget": cfg.thinking_budget,
                         "models": cfg.models,
                     })
                 }
@@ -958,13 +953,6 @@ impl Tool for TiProvidersTool {
                                 Value::String(s) if s.trim().is_empty() => None,
                                 Value::String(s) => Some(s.trim().to_string()),
                                 _ => cfg.api_key,
-                            };
-                        }
-                        if let Some(val) = call.arguments.get("thinking_budget") {
-                            cfg.thinking_budget = match val {
-                                Value::Null => None,
-                                Value::Number(n) => n.as_u64().map(|x| x as u32),
-                                _ => cfg.thinking_budget,
                             };
                         }
                         self.admin.anthropic_provider.set_config(cfg);
