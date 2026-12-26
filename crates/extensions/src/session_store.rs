@@ -34,39 +34,76 @@ pub fn is_space_bot(bot: &BotMeta) -> bool {
 }
 
 pub const FIRST_SPACE_NAME: &str = "Main";
-/// Suffix of default space bot names before the role became "Maintainer" (#TiAgent/18).
-const LEGACY_ROLE_NAME_SUFFIX: &str = " Manager";
-
-/// Rewrites the template lines of a space bot `agent.md` written before the role rename
-/// (#TiAgent/18): a first line `# <Space> Manager` and the line
-/// `You are the dedicated Space Manager Bot for "<Space>".`. Every other line is kept as is.
+/// Rewrites the exact default-template lines that the pre-#TiAgent/18 code wrote into a space
+/// bot's `agent.md` for the space label `label`: a first line `# {label} Manager` and the line
+/// `You are the dedicated Space Manager Bot for "{label}".`. Every other line, including user
+/// edits and custom headers, is kept byte for byte (CRLF line endings included).
 /// Returns `None` when nothing needs to change.
-fn migrate_agent_md_to_maintainer(content: &str) -> Option<String> {
-    const LEGACY_INTRO: &str = "You are the dedicated Space Manager Bot for \"";
+fn migrate_agent_md_to_maintainer(content: &str, label: &str) -> Option<String> {
+    let old_header = format!("# {label} Manager");
+    let new_header = format!("# {label} Maintainer");
+    let old_intro = format!("You are the dedicated Space Manager Bot for \"{label}\".");
+    let new_intro = format!("You are the dedicated Space Maintainer Bot for \"{label}\".");
     let mut changed = false;
     let lines: Vec<String> = content
         .split('\n')
         .enumerate()
         .map(|(i, line)| {
-            if i == 0 {
-                if let Some(label) = line
-                    .strip_prefix("# ")
-                    .and_then(|l| l.strip_suffix(LEGACY_ROLE_NAME_SUFFIX))
-                {
+            let (text, cr) = match line.strip_suffix('\r') {
+                Some(text) => (text, "\r"),
+                None => (line, ""),
+            };
+            let replacement = if i == 0 && text == old_header {
+                Some(&new_header)
+            } else if text == old_intro {
+                Some(&new_intro)
+            } else {
+                None
+            };
+            match replacement {
+                Some(new) => {
                     changed = true;
-                    return format!("# {label} Maintainer");
+                    format!("{new}{cr}")
                 }
+                None => line.to_string(),
             }
-            if let Some(rest) = line.strip_prefix(LEGACY_INTRO) {
-                if rest.ends_with("\".") {
-                    changed = true;
-                    return format!("You are the dedicated Space Maintainer Bot for \"{rest}");
-                }
-            }
-            line.to_string()
         })
         .collect();
     changed.then(|| lines.join("\n"))
+}
+
+/// Replaces `path` with `contents` atomically: writes a temp file in the same directory, syncs
+/// it, then renames it over `path`, so a crash never leaves a truncated file behind.
+fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("path has no file name"))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut file = File::create(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Reads a file for a startup migration: `None` (silently) when it doesn't exist, `None` with a
+/// warning on any other read error.
+fn read_for_migration(path: &Path, what: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "{what}: failed to read file");
+            None
+        }
+    }
 }
 
 const SPACE_ID_LEN: usize = 8;
@@ -282,6 +319,10 @@ impl SessionStore {
                 digest_interval_secs INTEGER NOT NULL DEFAULT 60,
                 muted_event_types TEXT NOT NULL DEFAULT '[\"session_created\"]',
                 last_digest_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
             );",
         )
         .map_err(|e| AgentError::Storage(format!("failed to init sqlite schema: {e}")))?;
@@ -603,60 +644,89 @@ impl SessionStore {
         Ok(store)
     }
 
-    /// One-time, idempotent rename of the space bot role from "Manager" to "Maintainer"
-    /// (#TiAgent/18). Renames default bot names (`"<Space> Manager"`), the template lines of each
-    /// space bot's `agent.md` (header and "You are the dedicated Space … Bot" line), and the header
-    /// of its memory index. Any other line, including user edits, is left untouched.
+    /// One-time rename of the space bot role from "Manager" to "Maintainer" (#TiAgent/18). Only
+    /// what the old code generated by default is changed, never anything the user chose:
+    /// - a bot named exactly `"<space> Manager"` (`"Space Manager"` for a blank space name), plus
+    ///   its session title and memory index header;
+    /// - the exact default-template header and intro lines of its `agent.md`.
+    ///
+    /// Recorded in the `migrations` table once it completes without errors, and skipped after
+    /// that; a run with errors is retried on the next start (it only touches exact defaults).
     fn migrate_space_bots_to_maintainer(&self) {
+        const MIGRATION: &str = "space_bot_maintainer_rename";
+        const LOG: &str = "maintainer rename";
+        if self.migration_applied(MIGRATION) {
+            return;
+        }
         let bots = match self.list_all_bots() {
             Ok(bots) => bots,
             Err(err) => {
-                tracing::warn!(error = %err, "maintainer rename: failed to list bots");
+                tracing::warn!(error = %err, "{LOG}: failed to list bots");
                 return;
             }
         };
+        let mut failed = false;
         for mut bot in bots {
             if bot.space_id == ROOT_SPACE_ID || bot.id != space_bot_id(&bot.space_id) {
                 continue;
             }
+            let space = match self.get_space(&bot.space_id) {
+                Ok(Some(space)) => space,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!(bot_id = %bot.id, error = %err, "{LOG}: failed to load space");
+                    failed = true;
+                    continue;
+                }
+            };
 
+            // Same labels as the pre-rename `default_space_bot_agent_md` / `ensure_space_bot`.
+            let space_name = space.name.trim();
+            let label = if space_name.is_empty() {
+                "this space"
+            } else {
+                space_name
+            };
             let agent_md_path = bot.bot_dir.join("agent.md");
-            if let Ok(content) = std::fs::read_to_string(&agent_md_path) {
-                if let Some(migrated) = migrate_agent_md_to_maintainer(&content) {
-                    let is_default = self
-                        .get_space(&bot.space_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|s| migrated == Self::default_space_bot_agent_md(&s.name));
-                    match std::fs::write(&agent_md_path, migrated) {
+            if let Some(content) = read_for_migration(&agent_md_path, LOG) {
+                if let Some(migrated) = migrate_agent_md_to_maintainer(&content, label) {
+                    let is_default = migrated == Self::default_space_bot_agent_md(&space.name);
+                    match write_file_atomically(&agent_md_path, &migrated) {
                         Ok(()) => tracing::info!(
                             bot_id = %bot.id,
                             path = %agent_md_path.display(),
                             default_template = is_default,
-                            "maintainer rename: migrated agent.md template lines"
+                            "{LOG}: migrated agent.md default template lines"
                         ),
-                        Err(err) => tracing::warn!(
-                            bot_id = %bot.id,
-                            error = %err,
-                            "maintainer rename: failed to write agent.md"
-                        ),
+                        Err(err) => {
+                            tracing::warn!(bot_id = %bot.id, error = %err, "{LOG}: failed to write agent.md");
+                            failed = true;
+                        }
                     }
                 }
             }
 
-            let Some(prefix) = bot.name.strip_suffix(LEGACY_ROLE_NAME_SUFFIX) else {
-                continue;
+            let (old_name, new_name) = if space_name.is_empty() {
+                ("Space Manager".to_string(), "Space Maintainer".to_string())
+            } else {
+                (
+                    format!("{space_name} Manager"),
+                    format!("{space_name} Maintainer"),
+                )
             };
-            let old_name = bot.name.clone();
-            bot.name = format!("{prefix} Maintainer");
-            if let Err(err) = self.update_bot(&bot) {
-                tracing::warn!(bot_id = %bot.id, error = %err, "maintainer rename: failed to rename bot");
+            if bot.name != old_name {
                 continue;
             }
-            tracing::info!(bot_id = %bot.id, from = %old_name, to = %bot.name, "maintainer rename: renamed bot");
+            bot.name = new_name;
+            if let Err(err) = self.update_bot(&bot) {
+                tracing::warn!(bot_id = %bot.id, error = %err, "{LOG}: failed to rename bot");
+                failed = true;
+                continue;
+            }
+            tracing::info!(bot_id = %bot.id, from = %old_name, to = %bot.name, "{LOG}: renamed bot");
 
             let index_path = self.bot_memory_index_path(&bot.id);
-            if let Ok(content) = std::fs::read_to_string(&index_path) {
+            if let Some(content) = read_for_migration(&index_path, LOG) {
                 let old_lines = [
                     format!("# Bot Memory Index — {old_name}"),
                     format!("Root memory index for bot `{old_name}`."),
@@ -677,20 +747,42 @@ impl SessionStore {
                     })
                     .collect();
                 if changed {
-                    match std::fs::write(&index_path, migrated.join("\n")) {
+                    match write_file_atomically(&index_path, &migrated.join("\n")) {
                         Ok(()) => tracing::info!(
                             bot_id = %bot.id,
                             path = %index_path.display(),
-                            "maintainer rename: migrated memory index header"
+                            "{LOG}: migrated memory index header"
                         ),
-                        Err(err) => tracing::warn!(
-                            bot_id = %bot.id,
-                            error = %err,
-                            "maintainer rename: failed to write memory index"
-                        ),
+                        Err(err) => {
+                            tracing::warn!(bot_id = %bot.id, error = %err, "{LOG}: failed to write memory index");
+                            failed = true;
+                        }
                     }
                 }
             }
+        }
+        if !failed {
+            self.record_migration(MIGRATION);
+        }
+    }
+
+    fn migration_applied(&self, name: &str) -> bool {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT 1 FROM migrations WHERE name = ?1",
+            params![name],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    fn record_migration(&self, name: &str) {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        if let Err(err) = conn.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![name, Utc::now().to_rfc3339()],
+        ) {
+            tracing::warn!(migration = name, error = %err, "failed to record migration");
         }
     }
 
@@ -5051,7 +5143,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn reopening_migrates_manager_bots_to_maintainer_and_keeps_user_edits() {
+    fn reopening_migrates_default_manager_bots_once_and_keeps_user_choices() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -5059,72 +5151,132 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ti-store-maintainer-mig-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
 
+        // Default header and intro lines, plus the user's own lines (one mentions a manager).
         let customized_legacy = "# Beta Manager\n\n\
              You are the dedicated Space Manager Bot for \"Beta\".\n\
              Always answer in French.\n\
              Escalate budget questions to the Engineering Manager.\n";
-        let (alpha_bot, beta_bot) = {
-            let store = SessionStore::open(&dir).unwrap();
-            let alpha = store.create_space("Alpha").unwrap();
-            let beta = store.create_space("Beta").unwrap();
-            let mut alpha_bot = store
-                .ensure_space_bot(&alpha.id, ThinkingLevel::Medium)
-                .unwrap();
-            let mut beta_bot = store
-                .ensure_space_bot(&beta.id, ThinkingLevel::Medium)
-                .unwrap();
+        // A name and header the user chose: never touched.
+        let user_named_agent_md = "# Ops Manager\n\nMy own prompt.\n";
+        let legacy_default = |label: &str| {
+            SessionStore::default_space_bot_agent_md(label)
+                .replace(
+                    &format!("# {label} Maintainer"),
+                    &format!("# {label} Manager"),
+                )
+                .replace("Space Maintainer Bot", "Space Manager Bot")
+        };
+        assert_ne!(
+            legacy_default("Alpha"),
+            SessionStore::default_space_bot_agent_md("Alpha")
+        );
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
 
-            // Put both bots back in their pre-rename state.
-            alpha_bot.name = "Alpha Manager".to_string();
-            store.update_bot(&alpha_bot).unwrap();
-            beta_bot.name = "Beta Manager".to_string();
-            store.update_bot(&beta_bot).unwrap();
-            let legacy_default = SessionStore::default_space_bot_agent_md("Alpha")
-                .replace("# Alpha Maintainer", "# Alpha Manager")
-                .replace("Space Maintainer Bot", "Space Manager Bot");
-            assert_ne!(
-                legacy_default,
-                SessionStore::default_space_bot_agent_md("Alpha")
-            );
-            std::fs::write(alpha_bot.bot_dir.join("agent.md"), legacy_default).unwrap();
+        let (alpha_bot, beta_bot, gamma_bot, delta_bot) = {
+            let store = SessionStore::open(&dir).unwrap();
+            let mut bots = Vec::new();
+            for (space_name, legacy_name) in [
+                ("Alpha", "Alpha Manager"),
+                ("Beta", "Beta Manager"),
+                ("Gamma", "Project Manager"),
+                ("Delta", "Delta Manager"),
+            ] {
+                let space = store.create_space(space_name).unwrap();
+                let mut bot = store
+                    .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+                    .unwrap();
+                // Put the bot back in its pre-rename state.
+                bot.name = legacy_name.to_string();
+                store.update_bot(&bot).unwrap();
+                bots.push(bot);
+            }
+            let [alpha_bot, beta_bot, gamma_bot, delta_bot]: [BotMeta; 4] =
+                bots.try_into().unwrap();
+            std::fs::write(alpha_bot.bot_dir.join("agent.md"), legacy_default("Alpha")).unwrap();
             std::fs::write(beta_bot.bot_dir.join("agent.md"), customized_legacy).unwrap();
+            std::fs::write(gamma_bot.bot_dir.join("agent.md"), user_named_agent_md).unwrap();
+            std::fs::write(
+                delta_bot.bot_dir.join("agent.md"),
+                legacy_default("Delta").replace('\n', "\r\n"),
+            )
+            .unwrap();
             std::fs::write(
                 store.bot_memory_index_path(&alpha_bot.id),
                 SessionStore::default_bot_memory_index("Alpha Manager"),
             )
             .unwrap();
-            (alpha_bot, beta_bot)
+            // Pretend this data predates the migration.
+            store
+                .db
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM migrations", [])
+                .unwrap();
+            (alpha_bot, beta_bot, gamma_bot, delta_bot)
         };
 
-        let check = || {
+        {
             let store = SessionStore::open(&dir).unwrap();
-            let alpha = store.get_bot(&alpha_bot.id).unwrap().unwrap();
-            let beta = store.get_bot(&beta_bot.id).unwrap().unwrap();
-            assert_eq!(alpha.name, "Alpha Maintainer");
-            assert_eq!(beta.name, "Beta Maintainer");
+            let name = |id: &str| store.get_bot(id).unwrap().unwrap().name;
+            assert_eq!(name(&alpha_bot.id), "Alpha Maintainer");
+            assert_eq!(name(&beta_bot.id), "Beta Maintainer");
+            assert_eq!(name(&gamma_bot.id), "Project Manager");
+            assert_eq!(name(&delta_bot.id), "Delta Maintainer");
             assert_eq!(
-                store.get_session(&alpha.session_id).unwrap().unwrap().title,
+                store
+                    .get_session(&alpha_bot.session_id)
+                    .unwrap()
+                    .unwrap()
+                    .title,
                 "Alpha Maintainer"
             );
             assert_eq!(
-                std::fs::read_to_string(alpha.bot_dir.join("agent.md")).unwrap(),
+                read(alpha_bot.bot_dir.join("agent.md")),
                 SessionStore::default_space_bot_agent_md("Alpha")
             );
             assert_eq!(
-                std::fs::read_to_string(beta.bot_dir.join("agent.md")).unwrap(),
+                read(beta_bot.bot_dir.join("agent.md")),
                 "# Beta Maintainer\n\n\
                  You are the dedicated Space Maintainer Bot for \"Beta\".\n\
                  Always answer in French.\n\
                  Escalate budget questions to the Engineering Manager.\n"
             );
             assert_eq!(
-                std::fs::read_to_string(store.bot_memory_index_path(&alpha.id)).unwrap(),
+                read(gamma_bot.bot_dir.join("agent.md")),
+                user_named_agent_md
+            );
+            assert_eq!(
+                read(delta_bot.bot_dir.join("agent.md")),
+                SessionStore::default_space_bot_agent_md("Delta").replace('\n', "\r\n")
+            );
+            assert_eq!(
+                read(store.bot_memory_index_path(&alpha_bot.id)),
                 SessionStore::default_bot_memory_index("Alpha Maintainer")
             );
-        };
-        check();
-        // Idempotent: a second start changes nothing.
-        check();
+            assert!(store.migration_applied("space_bot_maintainer_rename"));
+
+            // After the migration the user names the bot "<space> Manager" again.
+            let mut alpha = store.get_bot(&alpha_bot.id).unwrap().unwrap();
+            alpha.name = "Alpha Manager".to_string();
+            store.update_bot(&alpha).unwrap();
+            std::fs::write(alpha_bot.bot_dir.join("agent.md"), legacy_default("Alpha")).unwrap();
+        }
+
+        // A second start is a no-op: the migration is recorded and doesn't run again.
+        let store = SessionStore::open(&dir).unwrap();
+        assert_eq!(
+            store.get_bot(&alpha_bot.id).unwrap().unwrap().name,
+            "Alpha Manager"
+        );
+        assert_eq!(
+            read(alpha_bot.bot_dir.join("agent.md")),
+            legacy_default("Alpha")
+        );
+        assert_eq!(
+            store.get_bot(&beta_bot.id).unwrap().unwrap().name,
+            "Beta Maintainer"
+        );
+        drop(store);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
