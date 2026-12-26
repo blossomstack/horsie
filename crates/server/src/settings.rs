@@ -1,6 +1,7 @@
+use crate::ti_tools::TiStateChange;
 use ti_core::{
     AgentTarget, ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, ExternalAgentsConfig,
-    PermissionMode, ProviderRegistry, ThinkingLevel, TitleModelConfig,
+    ModelProvider, PermissionMode, ProviderRegistry, ThinkingLevel, TitleModelConfig,
 };
 use ti_providers::{
     AnthropicConfig, AnthropicProvider, DemoProvider, OpenAiCompatibleProvider, OpenAiConfig,
@@ -10,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::broadcast;
 
 pub const DEFAULT_ARCHIVE_RETENTION_DAYS: u32 = 30;
 
@@ -110,50 +112,160 @@ impl ServerSettings {
     }
 }
 
-/// Built-in providers handed to the `ti_*` admin tools, which edit their configs in place.
-pub struct BuiltinProviders {
-    pub vertex: Arc<VertexProvider>,
-    pub openai: Arc<OpenAiCompatibleProvider>,
-    pub anthropic: Arc<AnthropicProvider>,
+/// The one owner of a data dir's settings: every read comes from memory and every mutation
+/// persists, refreshes the live providers, and announces `SettingsUpdated`.
+pub struct SettingsService {
+    data_dir: PathBuf,
+    current: RwLock<ServerSettings>,
+    // Serializes read-modify-persist so concurrent writers never drop each other's change.
+    writer: Mutex<()>,
+    registry: Arc<ProviderRegistry>,
+    vertex: Arc<VertexProvider>,
+    openai: Arc<OpenAiCompatibleProvider>,
+    anthropic: Arc<AnthropicProvider>,
+    custom: Mutex<BTreeMap<String, Arc<OpenAiCompatibleProvider>>>,
+    changes: broadcast::Sender<TiStateChange>,
 }
 
-/// Registers configured model providers (plus the built-in `DemoProvider`) into `registry`.
-pub fn register_providers_from_settings(
-    registry: &ProviderRegistry,
-    settings: &ServerSettings,
-) -> BuiltinProviders {
-    registry.register(Arc::new(DemoProvider::new()));
-
-    let builtin = BuiltinProviders {
-        vertex: Arc::new(VertexProvider::new(settings.vertex.clone())),
-        openai: Arc::new(OpenAiCompatibleProvider::new(settings.openai.clone())),
-        anthropic: Arc::new(AnthropicProvider::new(settings.anthropic.clone())),
-    };
-
-    if settings
-        .anthropic
-        .api_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-    {
-        registry.register(builtin.anthropic.clone());
+impl SettingsService {
+    /// Loads `<data_dir>/settings.json` and registers the configured providers into `registry`.
+    pub fn load(
+        data_dir: PathBuf,
+        registry: Arc<ProviderRegistry>,
+        changes: broadcast::Sender<TiStateChange>,
+    ) -> Arc<Self> {
+        let settings = ServerSettings::load(&data_dir);
+        registry.register(Arc::new(DemoProvider::new()));
+        let service = Arc::new(Self {
+            data_dir,
+            vertex: Arc::new(VertexProvider::new(settings.vertex.clone())),
+            openai: Arc::new(OpenAiCompatibleProvider::new(settings.openai.clone())),
+            anthropic: Arc::new(AnthropicProvider::new(settings.anthropic.clone())),
+            current: RwLock::new(settings.clone()),
+            writer: Mutex::new(()),
+            registry,
+            custom: Mutex::new(BTreeMap::new()),
+            changes,
+        });
+        service.sync_providers(&settings);
+        service
     }
-    if settings
-        .openai
-        .api_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-        || !settings.openai.base_url.trim().is_empty()
-    {
-        registry.register(builtin.openai.clone());
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
-    for custom in &settings.custom_openai {
-        if !custom.id.trim().is_empty() && !custom.base_url.trim().is_empty() {
-            registry.register(Arc::new(OpenAiCompatibleProvider::new(custom.clone())));
+
+    pub fn get(&self) -> ServerSettings {
+        self.current.read().expect("settings lock poisoned").clone()
+    }
+
+    pub fn read<R>(&self, f: impl FnOnce(&ServerSettings) -> R) -> R {
+        f(&self.current.read().expect("settings lock poisoned"))
+    }
+
+    /// Applies `f`, persists, refreshes providers, and emits `SettingsUpdated`.
+    pub fn update(&self, f: impl FnOnce(&mut ServerSettings)) -> std::io::Result<ServerSettings> {
+        let _writer = self.writer.lock().expect("settings writer poisoned");
+        let mut next = self.get();
+        f(&mut next);
+        next.save(&self.data_dir)?;
+        *self.current.write().expect("settings lock poisoned") = next.clone();
+        self.sync_providers(&next);
+        let _ = self.changes.send(TiStateChange::SettingsUpdated);
+        Ok(next)
+    }
+
+    /// Re-reads `settings.json` after another writer changed it on disk.
+    pub fn reload(&self) {
+        let _writer = self.writer.lock().expect("settings writer poisoned");
+        let next = ServerSettings::load(&self.data_dir);
+        *self.current.write().expect("settings lock poisoned") = next.clone();
+        self.sync_providers(&next);
+        let _ = self.changes.send(TiStateChange::SettingsUpdated);
+    }
+
+    pub fn vertex(&self) -> Arc<VertexProvider> {
+        self.vertex.clone()
+    }
+
+    pub fn openai(&self) -> Arc<OpenAiCompatibleProvider> {
+        self.openai.clone()
+    }
+
+    pub fn anthropic(&self) -> Arc<AnthropicProvider> {
+        self.anthropic.clone()
+    }
+
+    /// The first configured model, preferring Vertex, then OpenAI, then Anthropic.
+    pub fn default_provider_model(&self) -> (String, String) {
+        self.read(|s| {
+            if let Some(m) = s.vertex.models.first() {
+                return ("vertex".to_string(), m.clone());
+            }
+            if let Some(m) = s.openai.models.first() {
+                return ("openai".to_string(), m.clone());
+            }
+            if let Some(m) = s.anthropic.models.first() {
+                return ("anthropic".to_string(), m.clone());
+            }
+            ("vertex".to_string(), "gemini-2.5-pro".to_string())
+        })
+    }
+
+    fn sync_providers(&self, s: &ServerSettings) {
+        self.vertex.update_config(s.vertex.clone());
+        self.openai.set_config(s.openai.clone());
+        self.anthropic.set_config(s.anthropic.clone());
+        self.toggle(self.anthropic.clone(), has_key(&s.anthropic.api_key));
+        self.toggle(
+            self.openai.clone(),
+            has_key(&s.openai.api_key) || !s.openai.base_url.trim().is_empty(),
+        );
+        self.toggle(self.vertex.clone(), !s.vertex.project_id.trim().is_empty());
+
+        let mut custom = self.custom.lock().expect("custom providers poisoned");
+        let wanted: BTreeMap<&str, &OpenAiConfig> = s
+            .custom_openai
+            .iter()
+            .filter(|c| is_usable_custom(c))
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+        custom.retain(|id, _| {
+            let keep = wanted.contains_key(id.as_str());
+            if !keep {
+                self.registry.unregister(id);
+            }
+            keep
+        });
+        for (id, cfg) in wanted {
+            match custom.get(id) {
+                // The provider's display name is fixed at construction, so a rename rebuilds it.
+                Some(p) if p.current_config().name == cfg.name => p.set_config(cfg.clone()),
+                _ => {
+                    let p = Arc::new(OpenAiCompatibleProvider::new(cfg.clone()));
+                    self.registry.register(p.clone());
+                    custom.insert(id.to_string(), p);
+                }
+            }
         }
     }
-    if !settings.vertex.project_id.trim().is_empty() {
-        registry.register(builtin.vertex.clone());
+
+    fn toggle(&self, provider: Arc<dyn ModelProvider>, enabled: bool) {
+        if enabled {
+            self.registry.register(provider);
+        } else {
+            self.registry.unregister(provider.id());
+        }
     }
-    builtin
+}
+
+fn has_key(key: &Option<String>) -> bool {
+    key.as_deref().is_some_and(|k| !k.trim().is_empty())
+}
+
+fn is_usable_custom(c: &OpenAiConfig) -> bool {
+    let id = c.id.trim();
+    !id.is_empty()
+        && !matches!(id, "openai" | "anthropic" | "vertex" | "demo")
+        && !c.base_url.trim().is_empty()
 }

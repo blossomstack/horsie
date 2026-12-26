@@ -1498,10 +1498,6 @@ mod tests {
         ExtensionHost, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
     use ti_extensions::BUILTIN_TI_SESSION_ID;
-    use ti_providers::{
-        AnthropicConfig, AnthropicProvider, OpenAiConfig, OpenAiCompatibleProvider, VertexConfig,
-        VertexProvider,
-    };
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
@@ -1527,20 +1523,12 @@ mod tests {
         let project_dir = temp_dir(&format!("{name}_proj"));
         let store = SessionStore::open(&data_dir).unwrap();
         let (tx, rx) = broadcast::channel(64);
-        let vertex = Arc::new(VertexProvider::new(VertexConfig {
-            models: vec!["gemini-2.5-pro".to_string()],
-            ..VertexConfig::default()
-        }));
-        let openai = Arc::new(OpenAiCompatibleProvider::new(OpenAiConfig::default()));
-        let anthropic = Arc::new(AnthropicProvider::new(AnthropicConfig::default()));
-        let admin = TiAdminContext::new(
-            store.clone(),
+        let settings = crate::settings::SettingsService::load(
             data_dir.clone(),
-            vertex,
-            openai,
-            anthropic,
-            tx,
+            ProviderRegistry::new(),
+            tx.clone(),
         );
+        let admin = TiAdminContext::new(store.clone(), settings, tx);
         let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
         host.register_extension(Arc::new(SpaceBotExtension::new(admin)))
             .unwrap();

@@ -4540,6 +4540,16 @@ impl TiApp {
         let mut settings = AppSettings::load(&self.data_dir);
         settings.last_space_id = Some(self.active_space_id.clone());
         let _ = settings.save(&self.data_dir);
+        self.reload_local_server_settings();
+    }
+
+    /// The embedded server owns settings.json in memory, so it must re-read the app's direct writes.
+    fn reload_local_server_settings(&self) {
+        if let Some(handle) = self.local_server_handle.lock().ok().and_then(|g| {
+            g.as_ref().map(|h| h.state.settings.clone())
+        }) {
+            handle.reload();
+        }
     }
 
     fn save_active_session_draft(&mut self, cx: &Context<Self>) {
@@ -7708,6 +7718,19 @@ impl TiApp {
             anthropic: an_cfg,
             server: self.server_config.clone(),
         };
+        match settings.save(&self.data_dir) {
+            Ok(()) => {
+                self.settings_feedback = Some(format!(
+                    "Saved to {}",
+                    AppSettings::file_path(&self.data_dir).display()
+                ));
+            }
+            Err(e) => {
+                self.settings_feedback = Some(format!("Failed to save settings: {e}"));
+            }
+        }
+        // Before the PATCH, so the server never persists its pre-edit copy over this write.
+        self.reload_local_server_settings();
         if let Some(client) = self.server_client.clone() {
             let req = UpdateSettingsRequest::new(
                 Some(self.theme_mode.clone()),
@@ -7726,17 +7749,6 @@ impl TiApp {
                     tracing::warn!(error = %err, "failed to sync settings to ti-server");
                 }
             });
-        }
-        match settings.save(&self.data_dir) {
-            Ok(()) => {
-                self.settings_feedback = Some(format!(
-                    "Saved to {}",
-                    AppSettings::file_path(&self.data_dir).display()
-                ));
-            }
-            Err(e) => {
-                self.settings_feedback = Some(format!("Failed to save settings: {e}"));
-            }
         }
         cx.notify();
     }
@@ -9343,6 +9355,7 @@ impl TiApp {
         let mut persisted = AppSettings::load(&self.data_dir);
         persisted.server = self.server_config.clone();
         let _ = persisted.save(&self.data_dir);
+        self.reload_local_server_settings();
 
         let next_client: Option<TiClient> = match target_mode {
             ServerMode::Local => {

@@ -25,9 +25,9 @@ use ti_extensions::{
     SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
     resolve_session_subagent_profile,
 };
-use ti_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
+use ti_providers::OpenAiCompatibleProvider;
 use ti_server::runtime::{ServerState, register_bot_tool_extensions};
-use ti_server::settings::ServerSettings;
+use ti_server::settings::SettingsService;
 use ti_server::ti_tools::{TiAdminContext, TiStateChange};
 use ti_server::{ServerConfig, ServerHandle, start_server_with_state};
 use settings::{AppSettings, ServerMode};
@@ -151,31 +151,20 @@ fn main() {
     let tools = ToolRegistry::new();
     let providers = ProviderRegistry::new();
 
-    let vertex_provider = Arc::new(VertexProvider::new(app_settings.vertex));
-    let openai_provider = Arc::new(OpenAiCompatibleProvider::new(app_settings.openai));
-    let anthropic_provider = Arc::new(AnthropicProvider::new(app_settings.anthropic));
+    let (state_changes_tx, _) = tokio::sync::broadcast::channel::<TiStateChange>(64);
+    let server_settings =
+        SettingsService::load(data_dir.clone(), providers.clone(), state_changes_tx.clone());
+    let vertex_provider = server_settings.vertex();
+    let openai_provider = server_settings.openai();
+    let anthropic_provider = server_settings.anthropic();
     let custom_openai_providers: Vec<Arc<OpenAiCompatibleProvider>> = app_settings
         .custom_openai
         .into_iter()
         .map(|cfg| Arc::new(OpenAiCompatibleProvider::new(cfg)))
         .collect();
 
-    providers.register(vertex_provider.clone());
-    providers.register(openai_provider.clone());
-    providers.register(anthropic_provider.clone());
-    for custom in &custom_openai_providers {
-        providers.register(custom.clone());
-    }
-
-    let (state_changes_tx, _) = tokio::sync::broadcast::channel::<TiStateChange>(64);
-    let admin_ctx = TiAdminContext::new(
-        store.clone(),
-        data_dir.clone(),
-        vertex_provider.clone(),
-        openai_provider.clone(),
-        anthropic_provider.clone(),
-        state_changes_tx.clone(),
-    );
+    let admin_ctx =
+        TiAdminContext::new(store.clone(), server_settings.clone(), state_changes_tx.clone());
 
     let extensions = ExtensionHost::new(tools, providers.clone());
     extensions
@@ -241,8 +230,9 @@ fn main() {
         let extensions = extensions.clone();
         let agent = agent.clone();
         let state_changes_tx = state_changes_tx.clone();
+        let server_settings = server_settings.clone();
         Arc::new(move || {
-            let server_settings = ServerSettings::load(&data_dir);
+            let server_settings = server_settings.clone();
             let ephemeral_token = format!("ti_local_{}", uuid::Uuid::new_v4().simple());
             let srv_cfg = ServerConfig::local_ephemeral(data_dir.clone(), Some(ephemeral_token));
             let data_dir = data_dir.clone();
