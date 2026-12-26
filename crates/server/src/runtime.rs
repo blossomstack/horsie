@@ -3,6 +3,7 @@ use crate::convert::{
     to_api_server_event, to_api_session, to_api_thinking_level,
 };
 use crate::bot_inbox_tool::BotInboxExtension;
+use crate::pricing::estimate_turn_cost_usd;
 use crate::settings::{ServerSettings, register_providers_from_settings};
 use crate::space_bot_tools::SpaceBotExtension;
 use crate::ti_tools::{TiAdminContext, TiAdminExtension, TiStateChange};
@@ -20,9 +21,10 @@ use ti_core::{
     evaluate_working_hours_transition, is_in_working_hours,
 };
 use ti_extensions::{
-    ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
+    ClaudeCodeRuntime, ClaudeCodeSignIn, ComputerControlExtension, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
     PluginHooksExtension, ProjectContextExtension, ROOT_SPACE_ID, ScheduleExtension, ScheduledTask,
-    SessionStore, SessionStoreExtension, SqliteMetricsStore, resolve_session_subagent_profile,
+    SessionStore, SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
+    resolve_session_subagent_profile,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -125,6 +127,23 @@ impl ServerState {
         let store = SessionStore::open(&data_dir)?;
         let metrics: Arc<dyn MetricsStore> = SqliteMetricsStore::open_in_data_dir(&data_dir)?;
         store.set_metrics_store(metrics.clone());
+        {
+            let backfill_store = store.clone();
+            let backfill_metrics = metrics.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = backfill_metrics_from_session_store(
+                    &backfill_store,
+                    backfill_metrics.as_ref(),
+                    estimate_turn_cost_usd,
+                ) {
+                    tracing::warn!(error = %err, "failed to backfill baseline metrics");
+                }
+                if let Err(err) = backfill_store.backfill_issue_session_links() {
+                    tracing::warn!(error = %err, "failed to backfill issue session links");
+                }
+            });
+        }
+        let _ = store.purge_expired_archived_sessions(settings.archive_retention_days);
 
         let tools = ToolRegistry::new();
         let providers = ProviderRegistry::new();
@@ -141,19 +160,19 @@ impl ServerState {
         );
 
         let extensions = ExtensionHost::new(tools, providers.clone());
-        extensions.register_extension(Arc::new(CoreToolsExtension))?;
         extensions.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))?;
         extensions.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))?;
+        extensions.register_extension(Arc::new(CoreToolsExtension))?;
         extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
         register_bot_tool_extensions(&extensions, admin_ctx, store.clone())?;
-        // After the bot tools so their security gates run before any plugin hook.
-        extensions.register_extension(Arc::new(PluginHooksExtension::new(store.clone())))?;
-        let cost_estimator = Arc::new(|_: &str, _: &str, _: u64, _: u64, _: u64, _: u64| None);
+        extensions.register_extension(Arc::new(ComputerControlExtension::new(store.clone())))?;
         extensions.register_extension(Arc::new(MetricsExtension::new(
             store.clone(),
             metrics.clone(),
-            cost_estimator,
+            Arc::new(estimate_turn_cost_usd),
         )))?;
+        // Last, so the built-in security gates always run before any plugin hook.
+        extensions.register_extension(Arc::new(PluginHooksExtension::new(store.clone())))?;
 
         let mcp_manager = McpManager::new(store.clone());
 
