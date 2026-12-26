@@ -8,7 +8,6 @@ use ti_providers::{
     VertexConfig, VertexProvider,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -28,10 +27,7 @@ fn default_max_subagents_per_session() -> usize {
     DEFAULT_MAX_SUBAGENTS_PER_SESSION
 }
 
-/// Headless-compatible mirror of `<data_dir>/settings.json`.
-///
-/// Unknown fields (such as desktop-only `global_hotkey`) are preserved in `extra`
-/// so saving from `ti-server` never clobbers `ti-app` settings.
+/// The server's `<data_dir>/settings.json`; desktop-only preferences live in the app's own file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerSettings {
     #[serde(default = "default_theme")]
@@ -62,8 +58,6 @@ pub struct ServerSettings {
     pub custom_openai: Vec<OpenAiConfig>,
     #[serde(default)]
     pub anthropic: AnthropicConfig,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 impl Default for ServerSettings {
@@ -83,7 +77,6 @@ impl Default for ServerSettings {
             openai: OpenAiConfig::default(),
             custom_openai: Vec::new(),
             anthropic: AnthropicConfig::default(),
-            extra: BTreeMap::new(),
         }
     }
 }
@@ -173,15 +166,6 @@ impl SettingsService {
         self.sync_providers(&next);
         let _ = self.changes.send(TiStateChange::SettingsUpdated);
         Ok(next)
-    }
-
-    /// Re-reads `settings.json` after another writer changed it on disk.
-    pub fn reload(&self) {
-        let _writer = self.writer.lock().expect("settings writer poisoned");
-        let next = ServerSettings::load(&self.data_dir);
-        *self.current.write().expect("settings lock poisoned") = next.clone();
-        self.sync_providers(&next);
-        let _ = self.changes.send(TiStateChange::SettingsUpdated);
     }
 
     pub fn vertex(&self) -> Arc<VertexProvider> {

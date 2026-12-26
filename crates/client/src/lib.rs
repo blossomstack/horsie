@@ -29,7 +29,9 @@ use ti_api::sessions::{
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
 };
 use ti_api::settings::{
-    ClaudeCodeAuthStatus, InstallPluginRequest, InstallPluginResponse, McpServerListResponse, McpServerSnapshot,
+    ClaudeCodeAuthStatus, CreateCustomProviderRequest, DiscoverModelsRequest,
+    DiscoverModelsResponse, ProviderAuthTestResponse, ProviderConfig, ProviderConfigListResponse,
+    ProviderModelRequest, UpdateProviderConfigRequest, InstallPluginRequest, InstallPluginResponse, McpServerListResponse, McpServerSnapshot,
     PluginInfo, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
     ProviderListResponse, RuntimeProbeInfo, SetPluginEnabledRequest, Settings,
     StartClaudeCodeSignInResponse, SubmitClaudeCodeSignInCodeRequest, UpdateSettingsRequest,
@@ -749,6 +751,73 @@ impl TiClient {
     pub async fn list_providers(&self) -> ClientResult<Vec<ProviderInfo>> {
         let resp: ProviderListResponse = self.get_json(&["providers"], &[]).await?;
         Ok(resp.providers)
+    }
+
+    /// Provider configs with API keys masked (only whether one is set).
+    pub async fn list_provider_configs(&self) -> ClientResult<Vec<ProviderConfig>> {
+        let resp: ProviderConfigListResponse = self.get_json(&["provider-configs"], &[]).await?;
+        Ok(resp.providers)
+    }
+
+    pub async fn get_provider_config(&self, provider_id: &str) -> ClientResult<ProviderConfig> {
+        self.get_json(&["provider-configs", provider_id], &[]).await
+    }
+
+    pub async fn update_provider_config(
+        &self,
+        provider_id: &str,
+        req: &UpdateProviderConfigRequest,
+    ) -> ClientResult<ProviderConfig> {
+        self.patch_json(&["provider-configs", provider_id], req).await
+    }
+
+    /// Adds another OpenAI-compatible endpoint.
+    pub async fn create_custom_provider(&self, name: Option<String>) -> ClientResult<ProviderConfig> {
+        self.post_json(&["provider-configs"], &CreateCustomProviderRequest::new(name))
+            .await
+    }
+
+    pub async fn delete_custom_provider(&self, provider_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["provider-configs", provider_id]).await
+    }
+
+    pub async fn add_provider_model(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> ClientResult<ProviderConfig> {
+        let req = ProviderModelRequest::new(model_id.to_string());
+        self.post_json(&["provider-configs", provider_id, "models"], &req)
+            .await
+    }
+
+    pub async fn remove_provider_model(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> ClientResult<ProviderConfig> {
+        let req = ProviderModelRequest::new(model_id.to_string());
+        self.post_json(&["provider-configs", provider_id, "models", "remove"], &req)
+            .await
+    }
+
+    /// Lists the endpoint's models; `None` fields use the saved config.
+    pub async fn discover_provider_models(
+        &self,
+        provider_id: &str,
+        base_url: Option<String>,
+        api_key: Option<String>,
+    ) -> ClientResult<Vec<String>> {
+        let req = DiscoverModelsRequest::new(base_url, api_key);
+        let resp: DiscoverModelsResponse = self
+            .post_json(&["provider-configs", provider_id, "discover-models"], &req)
+            .await?;
+        Ok(resp.models)
+    }
+
+    pub async fn test_provider_auth(&self, provider_id: &str) -> ClientResult<ProviderAuthTestResponse> {
+        self.post_empty(&["provider-configs", provider_id, "test-auth"])
+            .await
     }
 
     pub async fn probe_external_agents(&self) -> ClientResult<Vec<RuntimeProbeInfo>> {

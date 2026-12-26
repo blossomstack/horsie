@@ -52,7 +52,14 @@ use ti_api::issues::{
 use ti_api::sessions::{
     CreateSessionRequest, ForkSessionRequest, SendMessageRequest, UpdateSessionRequest,
 };
-use ti_api::settings::UpdateSettingsRequest;
+use ti_api::settings::{
+    ProviderConfig, ProviderInfo, ProviderKind, Settings as ApiSettings,
+    UpdateProviderConfigRequest, UpdateSettingsRequest,
+};
+use ti_server::convert::{
+    from_api_agent_target, from_api_classifier_config, from_api_external_agents_config,
+    from_api_permission_mode, from_api_thinking_level, from_api_title_model_config,
+};
 use ti_api::spaces::{
     CreateProjectRequest, CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
@@ -119,13 +126,108 @@ use ti_extensions::{
     MACOS_SCREEN_RECORDING_SETTINGS_URL, McpServerSnapshot, McpServerStatus, ScheduleKind,
     ScheduledTask, check_computer_control_permissions, open_macos_privacy_settings,
 };
-use ti_providers::{
-    AnthropicProvider, OpenAiCompatibleProvider, OpenAiConfig, VertexProvider, detect_adc_status,
-};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+/// Stands in for a saved API key, which the server never returns; the input is masked.
+const SAVED_API_KEY_PLACEHOLDER: &str = "saved key (hidden)";
+
+fn api_key_input_value(key_set: bool) -> String {
+    if key_set {
+        SAVED_API_KEY_PLACEHOLDER.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// What to send for an API key input: `None` keeps the saved key, `Some("")` clears it.
+fn api_key_edit(input: &str, key_set: bool) -> Option<String> {
+    let typed = input.trim();
+    if typed == SAVED_API_KEY_PLACEHOLDER {
+        return None;
+    }
+    if typed.is_empty() {
+        return key_set.then(String::new);
+    }
+    // Typing next to the placeholder still means a new key.
+    let key = typed.replace(SAVED_API_KEY_PLACEHOLDER, "");
+    let key = key.trim();
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+/// The key to test an endpoint with: `None` lets the server use the saved one.
+fn api_key_for_test(input: &str) -> Option<String> {
+    let typed = input.trim();
+    (typed != SAVED_API_KEY_PLACEHOLDER).then(|| typed.to_string())
+}
+
+fn provider_config_or_default(configs: &[ProviderConfig], id: &str) -> ProviderConfig {
+    configs.iter().find(|c| c.id == id).cloned().unwrap_or_else(|| {
+        let kind = match id {
+            "vertex" => ProviderKind::Vertex,
+            "openai" => ProviderKind::OpenAi,
+            "anthropic" => ProviderKind::Anthropic,
+            _ => ProviderKind::CustomOpenAi,
+        };
+        ProviderConfig::new(
+            id.to_string(),
+            id.to_string(),
+            kind,
+            String::new(),
+            false,
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+    })
+}
+
+/// Whether the user has set this provider up (shown in Settings, offered in model pickers).
+fn is_provider_configured(cfg: &ProviderConfig) -> bool {
+    let custom_url = |default: &str| {
+        let url = cfg.base_url.trim();
+        !url.is_empty() && url.trim_end_matches('/') != default
+    };
+    match cfg.kind {
+        ProviderKind::Vertex => cfg
+            .project_id
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty()),
+        ProviderKind::OpenAi => cfg.api_key_set || custom_url("https://api.openai.com/v1"),
+        ProviderKind::Anthropic => cfg.api_key_set || custom_url("https://api.anthropic.com"),
+        ProviderKind::CustomOpenAi => !cfg.base_url.trim().is_empty(),
+    }
+}
+
+/// Everything the app mirrors from the server's settings, fetched together.
+#[derive(Default)]
+struct ServerSettingsSnapshot {
+    settings: Option<ApiSettings>,
+    provider_configs: Option<Vec<ProviderConfig>>,
+    provider_catalog: Option<Vec<ProviderInfo>>,
+}
+
+impl ServerSettingsSnapshot {
+    fn fetch(runtime: &tokio::runtime::Runtime, client: &TiClient) -> Self {
+        runtime.block_on(async {
+            let (settings, configs, catalog) = tokio::join!(
+                client.get_settings(),
+                client.list_provider_configs(),
+                client.list_providers(),
+            );
+            Self {
+                settings: settings.ok(),
+                provider_configs: configs.ok(),
+                provider_catalog: catalog.ok(),
+            }
+        })
+    }
+}
 
 const VERTEX_CATALOG: &[&str] = &[
     "gemini-2.5-pro",
@@ -1300,7 +1402,7 @@ impl PendingDelete {
 
 struct CustomOpenAiEntry {
     id: String,
-    provider: Arc<OpenAiCompatibleProvider>,
+    config: ProviderConfig,
     name_input: Entity<InputState>,
     base_url_input: Entity<InputState>,
     api_key_input: Entity<InputState>,
@@ -1383,10 +1485,17 @@ pub struct TiApp {
     window_title: String,
     runtime: Arc<tokio::runtime::Runtime>,
     providers: Arc<ProviderRegistry>,
-    vertex_provider: Arc<VertexProvider>,
-    openai_provider: Arc<OpenAiCompatibleProvider>,
+    /// The server's provider configs (keys masked), refreshed on `SettingsUpdated`.
+    provider_configs: Vec<ProviderConfig>,
+    /// The server's live providers and models, for context-window lookups.
+    provider_catalog: Vec<ProviderInfo>,
+    /// The server's theme as last seen, so only a change made elsewhere re-themes the app.
+    server_theme: String,
+    /// API keys this app already sent, by provider id, so a re-save doesn't resend them.
+    sent_api_keys: HashMap<String, String>,
+    /// Asks the window loop to run `refresh_server_settings`.
+    settings_refresh_tx: futures_mpsc::UnboundedSender<TiStateChange>,
     custom_openai: Vec<CustomOpenAiEntry>,
-    anthropic_provider: Arc<AnthropicProvider>,
     extension_names: Vec<String>,
 
     // Navigation & Appearance
@@ -1707,19 +1816,9 @@ impl TiApp {
         window_title: String,
         runtime: Arc<tokio::runtime::Runtime>,
         providers: Arc<ProviderRegistry>,
-        vertex_provider: Arc<VertexProvider>,
-        openai_provider: Arc<OpenAiCompatibleProvider>,
-        custom_openai_providers: Vec<Arc<OpenAiCompatibleProvider>>,
-        anthropic_provider: Arc<AnthropicProvider>,
         extension_names: Vec<String>,
         state_changes_tx: tokio::sync::broadcast::Sender<TiStateChange>,
         initial_theme: String,
-        initial_thinking: ThinkingLevel,
-        initial_permission_mode: PermissionMode,
-        initial_classifier: ClassifierConfig,
-        initial_space_id: Option<String>,
-        initial_archive_retention_days: u32,
-        initial_max_subagents_per_session: usize,
         initial_global_hotkey: GlobalHotkeyPreset,
         initial_server_config: ServerConnectionConfig,
         initial_client: Option<TiClient>,
@@ -1736,6 +1835,56 @@ impl TiApp {
         let question_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Or type a custom answer and press Enter…")
         });
+
+        // Settings and provider configs are the server's; the app only mirrors them.
+        let server_snapshot = initial_client
+            .as_ref()
+            .map(|c| ServerSettingsSnapshot::fetch(&runtime, c))
+            .unwrap_or_default();
+        let initial_server_settings = server_snapshot.settings.clone();
+        let initial_thinking = initial_server_settings
+            .as_ref()
+            .map(|s| from_api_thinking_level(s.thinking_level.clone()))
+            .unwrap_or(ThinkingLevel::Medium);
+        let initial_permission_mode = initial_server_settings
+            .as_ref()
+            .map(|s| from_api_permission_mode(s.permission_mode.clone()))
+            .unwrap_or(PermissionMode::Ask);
+        let initial_classifier = initial_server_settings
+            .as_ref()
+            .map(|s| from_api_classifier_config(&s.classifier))
+            .unwrap_or_default();
+        let initial_space_id = initial_server_settings
+            .as_ref()
+            .and_then(|s| s.last_space_id.clone());
+        let initial_archive_retention_days = initial_server_settings
+            .as_ref()
+            .map(|s| s.archive_retention_days)
+            .unwrap_or(ti_server::settings::DEFAULT_ARCHIVE_RETENTION_DAYS);
+        let initial_max_subagents_per_session = initial_server_settings
+            .as_ref()
+            .map(|s| s.max_subagents_per_session as usize)
+            .unwrap_or(ti_core::DEFAULT_MAX_SUBAGENTS_PER_SESSION);
+        let initial_title_model = initial_server_settings
+            .as_ref()
+            .and_then(|s| s.title_model.as_ref())
+            .map(from_api_title_model_config)
+            .unwrap_or_default();
+        let initial_default_target = initial_server_settings
+            .as_ref()
+            .and_then(|s| s.default_target.as_ref())
+            .map(from_api_agent_target);
+        let initial_external_agents = initial_server_settings
+            .as_ref()
+            .and_then(|s| s.external_agents.as_ref())
+            .map(from_api_external_agents_config)
+            .unwrap_or_default();
+        let initial_server_theme = initial_server_settings
+            .as_ref()
+            .map(|s| s.theme.clone())
+            .unwrap_or_else(|| initial_theme.clone());
+        let provider_configs = server_snapshot.provider_configs.unwrap_or_default();
+        let provider_catalog = server_snapshot.provider_catalog.unwrap_or_default();
 
         // Hydrate initial workspace in 1 single composite HTTP round-trip via TiClient
         let requested_space_id = initial_space_id
@@ -1919,20 +2068,24 @@ impl TiApp {
                 .placeholder("Add a comment (Markdown supported)…")
         });
 
-        let custom_openai: Vec<CustomOpenAiEntry> = custom_openai_providers
-            .into_iter()
-            .map(|p| Self::build_custom_openai_entry(p, window, cx))
+        let custom_openai: Vec<CustomOpenAiEntry> = provider_configs
+            .iter()
+            .filter(|c| c.kind == ProviderKind::CustomOpenAi)
+            .map(|c| Self::build_custom_openai_entry(c.clone(), window, cx))
             .collect();
+        let vertex_cfg = provider_config_or_default(&provider_configs, "vertex");
+        let openai_cfg = provider_config_or_default(&provider_configs, "openai");
+        let anthropic_cfg = provider_config_or_default(&provider_configs, "anthropic");
 
         // Build provider catalog options (for Settings) vs curated Candidate Models (for Sessions)
-        let v_catalog = Self::build_vertex_options(&vertex_provider, &[]);
-        let oa_catalog = Self::build_openai_options(&openai_provider, &[]);
-        let an_catalog = Self::build_anthropic_options(&anthropic_provider);
+        let v_catalog = Self::build_vertex_options(&vertex_cfg, &[]);
+        let oa_catalog = Self::build_openai_options(&openai_cfg, &[]);
+        let an_catalog = Self::build_anthropic_options(&anthropic_cfg);
         let candidate_models = Self::build_candidate_model_options(
-            &vertex_provider,
-            &openai_provider,
+            &vertex_cfg,
+            &openai_cfg,
             &custom_openai,
-            &anthropic_provider,
+            &anthropic_cfg,
         );
 
         let active_model_ix = active_session.as_ref().and_then(|s| {
@@ -2033,11 +2186,6 @@ impl TiApp {
             )
             .searchable(true)
         });
-
-        let loaded_extra_settings = AppSettings::load(&data_dir);
-        let initial_title_model = loaded_extra_settings.title_model;
-        let initial_default_target = loaded_extra_settings.default_target;
-        let initial_external_agents = loaded_extra_settings.external_agents;
 
         let mut title_model_opts = vec![ModelOption {
             value: (String::new(), String::new()),
@@ -2236,53 +2384,46 @@ impl TiApp {
         });
 
         // Vertex settings inputs
-        let v_cfg = vertex_provider.current_config();
         let vertex_project_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("GCP Project ID (e.g. my-gcp-project)");
-            s.set_value(v_cfg.project_id, window, cx);
+            s.set_value(vertex_cfg.project_id.clone().unwrap_or_default(), window, cx);
             s
         });
         let vertex_location_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("Location (e.g. global, us-central1)");
-            s.set_value(v_cfg.location, window, cx);
+            s.set_value(vertex_cfg.location.clone().unwrap_or_default(), window, cx);
             s
         });
 
         // OpenAI settings inputs
-        let oa_cfg = openai_provider.current_config();
         let openai_base_url_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("Base URL (e.g. https://api.openai.com/v1)");
-            s.set_value(oa_cfg.base_url, window, cx);
+            s.set_value(openai_cfg.base_url.clone(), window, cx);
             s
         });
         let openai_api_key_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .masked(true)
                 .placeholder("API Key (optional for Ollama/oMLX)");
-            if let Some(k) = oa_cfg.api_key {
-                s.set_value(k, window, cx);
-            }
+            s.set_value(api_key_input_value(openai_cfg.api_key_set), window, cx);
             s
         });
 
         // Anthropic settings inputs
-        let an_cfg = anthropic_provider.current_config();
         let anthropic_base_url_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("Base URL (https://api.anthropic.com)");
-            s.set_value(an_cfg.base_url, window, cx);
+            s.set_value(anthropic_cfg.base_url.clone(), window, cx);
             s
         });
         let anthropic_api_key_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .masked(true)
                 .placeholder("Anthropic API Key");
-            if let Some(k) = an_cfg.api_key {
-                s.set_value(k, window, cx);
-            }
+            s.set_value(api_key_input_value(anthropic_cfg.api_key_set), window, cx);
             s
         });
 
@@ -2330,7 +2471,7 @@ impl TiApp {
             |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some((pid, mid))) = event {
                     if pid == "vertex" {
-                        this.vertex_provider.add_model(mid.clone());
+                        this.add_provider_model("vertex", mid);
                         this.persist_all_settings(cx);
                     }
                     this.switch_provider_and_model(pid, Some(mid.clone()), cx);
@@ -2367,7 +2508,7 @@ impl TiApp {
             |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some((pid, mid))) = event {
                     if pid == "vertex" {
-                        this.vertex_provider.add_model(mid.clone());
+                        this.add_provider_model("vertex", mid);
                         this.persist_all_settings(cx);
                     }
                     this.switch_provider_and_model(pid, Some(mid.clone()), cx);
@@ -2494,7 +2635,7 @@ impl TiApp {
             window,
             |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some((_, mid))) = event {
-                    this.vertex_provider.add_model(mid.clone());
+                    this.add_provider_model("vertex", mid);
                     this.persist_all_settings(cx);
                     this.sync_model_select(window, cx);
                 }
@@ -2506,7 +2647,7 @@ impl TiApp {
             window,
             |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some((_, mid))) = event {
-                    this.openai_provider.add_model(mid.clone());
+                    this.add_provider_model("openai", mid);
                     this.persist_all_settings(cx);
                     this.sync_model_select(window, cx);
                 }
@@ -2518,7 +2659,7 @@ impl TiApp {
             window,
             |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some((_, mid))) = event {
-                    this.anthropic_provider.add_model(mid.clone());
+                    this.add_provider_model("anthropic", mid);
                     this.persist_all_settings(cx);
                     this.sync_model_select(window, cx);
                 }
@@ -2642,10 +2783,10 @@ impl TiApp {
 
         // Initialize the built-in Ti Agent bot from WorkspaceResponse (or fallback placeholder when disconnected)
         let ti_candidate_models = Self::build_candidate_model_options(
-            &vertex_provider,
-            &openai_provider,
+            &vertex_cfg,
+            &openai_cfg,
             &custom_openai,
-            &anthropic_provider,
+            &anthropic_cfg,
         );
         let (ti_def_provider, ti_def_model) = ti_candidate_models
             .first()
@@ -2755,9 +2896,12 @@ impl TiApp {
         // Subscribe to live state-change notifications from Ti Agent admin tools
         let mut state_rx = state_changes_tx.subscribe();
         let (sc_tx, mut sc_rx) = futures_mpsc::unbounded::<TiStateChange>();
+        let settings_refresh_tx = sc_tx.clone();
         runtime.spawn(async move {
             loop {
                 match state_rx.recv().await {
+                    // Settings changes arrive over SSE from whichever server the app uses.
+                    Ok(TiStateChange::SettingsUpdated) => {}
                     Ok(change) => {
                         if sc_tx.unbounded_send(change).is_err() {
                             break;
@@ -3094,10 +3238,12 @@ impl TiApp {
             window_title,
             runtime,
             providers,
-            vertex_provider,
-            openai_provider,
+            provider_configs,
+            provider_catalog,
+            server_theme: initial_server_theme,
+            settings_refresh_tx,
+            sent_api_keys: HashMap::new(),
             custom_openai,
-            anthropic_provider,
             extension_names,
             active_view: initial_view,
             stats_time_range: ti_core::MetricsTimeRange::Last7d,
@@ -3337,10 +3483,10 @@ impl TiApp {
     }
 
     fn build_vertex_options(
-        vertex_provider: &VertexProvider,
+        vertex: &ProviderConfig,
         discovered: &[String],
     ) -> Vec<ModelOption> {
-        let mut names = vertex_provider.current_config().models;
+        let mut names = vertex.models.clone();
         for preset in VERTEX_CATALOG {
             let s = (*preset).to_string();
             if !names.contains(&s) {
@@ -3359,10 +3505,10 @@ impl TiApp {
     }
 
     fn build_openai_options(
-        openai_provider: &OpenAiCompatibleProvider,
+        openai: &ProviderConfig,
         discovered: &[String],
     ) -> Vec<ModelOption> {
-        let mut names = openai_provider.current_config().models;
+        let mut names = openai.models.clone();
         if discovered.is_empty() {
             for preset in OPENAI_CATALOG {
                 let s = (*preset).to_string();
@@ -3383,8 +3529,8 @@ impl TiApp {
             .collect()
     }
 
-    fn build_anthropic_options(anthropic_provider: &AnthropicProvider) -> Vec<ModelOption> {
-        let mut names = anthropic_provider.current_config().models;
+    fn build_anthropic_options(anthropic: &ProviderConfig) -> Vec<ModelOption> {
+        let mut names = anthropic.models.clone();
         for preset in ANTHROPIC_CATALOG {
             let s = (*preset).to_string();
             if !names.contains(&s) {
@@ -3398,11 +3544,10 @@ impl TiApp {
     }
 
     fn build_custom_openai_options(
-        provider: &OpenAiCompatibleProvider,
+        cfg: &ProviderConfig,
         discovered: &[String],
     ) -> Vec<ModelOption> {
-        let cfg = provider.current_config();
-        let mut names = cfg.models;
+        let mut names = cfg.models.clone();
         for m in discovered {
             if !names.contains(m) {
                 names.push(m.clone());
@@ -3415,11 +3560,10 @@ impl TiApp {
     }
 
     fn build_custom_openai_entry(
-        provider: Arc<OpenAiCompatibleProvider>,
+        cfg: ProviderConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> CustomOpenAiEntry {
-        let cfg = provider.current_config();
         let id = cfg.id.clone();
 
         let name_input = cx.new(|cx| {
@@ -3438,13 +3582,11 @@ impl TiApp {
             let mut st = InputState::new(window, cx)
                 .placeholder("API Key (optional for local servers)")
                 .masked(true);
-            if let Some(k) = &cfg.api_key {
-                st.set_value(k.clone(), window, cx);
-            }
+            st.set_value(api_key_input_value(cfg.api_key_set), window, cx);
             st
         });
 
-        let catalog = Self::build_custom_openai_options(&provider, &[]);
+        let catalog = Self::build_custom_openai_options(&cfg, &[]);
         let model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(catalog), None, window, cx).searchable(true)
         });
@@ -3455,9 +3597,7 @@ impl TiApp {
             window,
             move |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some((_, mid))) = event {
-                    if let Some(entry) = this.custom_openai.iter().find(|e| e.id == pid_for_sub) {
-                        entry.provider.add_model(mid.clone());
-                    }
+                    this.add_provider_model(&pid_for_sub, mid);
                     this.persist_all_settings(cx);
                     this.sync_model_select(window, cx);
                 }
@@ -3466,7 +3606,7 @@ impl TiApp {
 
         CustomOpenAiEntry {
             id,
-            provider,
+            config: cfg,
             name_input,
             base_url_input,
             api_key_input,
@@ -3478,79 +3618,120 @@ impl TiApp {
         }
     }
 
-    fn is_custom_openai_config_ready(cfg: &OpenAiConfig) -> bool {
+    fn provider_config(&self, id: &str) -> ProviderConfig {
+        provider_config_or_default(&self.provider_configs, id)
+    }
+
+    fn candidate_model_options(&self) -> Vec<ModelOption> {
+        Self::build_candidate_model_options(
+            &self.provider_config("vertex"),
+            &self.provider_config("openai"),
+            &self.custom_openai,
+            &self.provider_config("anthropic"),
+        )
+    }
+
+    /// Records a config the server returned, in the cache and on its custom entry.
+    fn store_provider_config(&mut self, cfg: ProviderConfig) {
+        if let Some(entry) = self.custom_openai.iter_mut().find(|e| e.id == cfg.id) {
+            entry.config = cfg.clone();
+        }
+        match self.provider_configs.iter_mut().find(|c| c.id == cfg.id) {
+            Some(slot) => *slot = cfg,
+            None => self.provider_configs.push(cfg),
+        }
+    }
+
+    /// Runs a provider-config call on the server and caches the result.
+    fn apply_provider_change<F, Fut>(&mut self, call: F) -> bool
+    where
+        F: FnOnce(TiClient) -> Fut,
+        Fut: std::future::Future<Output = ti_client::ClientResult<ProviderConfig>>,
+    {
+        let Some(client) = self.server_client.clone() else {
+            self.settings_feedback = Some("Not connected to a ti-server.".to_string());
+            return false;
+        };
+        match self.runtime.block_on(call(client)) {
+            Ok(cfg) => {
+                self.store_provider_config(cfg);
+                true
+            }
+            Err(err) => {
+                self.settings_feedback = Some(format!("Failed to update provider: {err}"));
+                false
+            }
+        }
+    }
+
+    fn replace_provider_models(&mut self, provider_id: &str, models: Vec<String>) {
+        let pid = provider_id.to_string();
+        let req = UpdateProviderConfigRequest::new(None, None, None, None, None, None, Some(models));
+        self.apply_provider_change(|c| async move { c.update_provider_config(&pid, &req).await });
+    }
+
+    fn add_provider_model(&mut self, provider_id: &str, model_id: &str) {
+        let (pid, mid) = (provider_id.to_string(), model_id.to_string());
+        self.apply_provider_change(|c| async move { c.add_provider_model(&pid, &mid).await });
+    }
+
+    fn is_custom_openai_config_ready(cfg: &ProviderConfig) -> bool {
         !cfg.base_url.trim().is_empty()
     }
 
     /// Returns ONLY the specific candidate models added by the user across providers.
     fn build_candidate_model_options(
-        vertex_provider: &VertexProvider,
-        openai_provider: &OpenAiCompatibleProvider,
+        v_cfg: &ProviderConfig,
+        oa_cfg: &ProviderConfig,
         custom_openai: &[CustomOpenAiEntry],
-        anthropic_provider: &AnthropicProvider,
+        an_cfg: &ProviderConfig,
     ) -> Vec<ModelOption> {
-        let v_cfg = vertex_provider.current_config();
-        let oa_cfg = openai_provider.current_config();
-        let an_cfg = anthropic_provider.current_config();
-
-        let v_ready = !v_cfg.project_id.trim().is_empty();
-        let oa_ready = oa_cfg
-            .api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty())
-            || (!oa_cfg.base_url.trim().is_empty()
-                && oa_cfg.base_url.trim().trim_end_matches('/') != "https://api.openai.com/v1");
-        let an_ready = an_cfg
-            .api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty())
-            || (!an_cfg.base_url.trim().is_empty()
-                && an_cfg.base_url.trim().trim_end_matches('/') != "https://api.anthropic.com");
-        let custom_cfgs: Vec<OpenAiConfig> = custom_openai
+        let v_ready = is_provider_configured(v_cfg);
+        let oa_ready = is_provider_configured(oa_cfg);
+        let an_ready = is_provider_configured(an_cfg);
+        let custom_cfgs: Vec<&ProviderConfig> = custom_openai.iter().map(|e| &e.config).collect();
+        let any_custom_ready = custom_cfgs
             .iter()
-            .map(|e| e.provider.current_config())
-            .collect();
-        let any_custom_ready = custom_cfgs.iter().any(Self::is_custom_openai_config_ready);
+            .any(|c| Self::is_custom_openai_config_ready(c));
         let any_ready = v_ready || oa_ready || an_ready || any_custom_ready;
 
         let mut all = Vec::new();
         if !any_ready || v_ready {
-            for m in v_cfg.models {
-                all.push(ModelOption::new("vertex", m));
+            for m in &v_cfg.models {
+                all.push(ModelOption::new("vertex", m.clone()));
             }
         }
         if !any_ready || oa_ready {
-            for m in oa_cfg.models {
-                all.push(ModelOption::new("openai", m));
+            for m in &oa_cfg.models {
+                all.push(ModelOption::new("openai", m.clone()));
             }
         }
         for cfg in custom_cfgs {
-            if !any_ready || Self::is_custom_openai_config_ready(&cfg) {
-                for m in cfg.models {
-                    all.push(ModelOption::new_with_label(cfg.id.clone(), &cfg.name, m));
+            if !any_ready || Self::is_custom_openai_config_ready(cfg) {
+                for m in &cfg.models {
+                    all.push(ModelOption::new_with_label(cfg.id.clone(), &cfg.name, m.clone()));
                 }
             }
         }
         if !any_ready || an_ready {
-            for m in an_cfg.models {
-                all.push(ModelOption::new("anthropic", m));
+            for m in &an_cfg.models {
+                all.push(ModelOption::new("anthropic", m.clone()));
             }
         }
         all
     }
 
     fn sync_model_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let v_catalog =
-            Self::build_vertex_options(&self.vertex_provider, &self.vertex_discovered_models);
-        let oa_catalog =
-            Self::build_openai_options(&self.openai_provider, &self.openai_discovered_models);
-        let an_catalog = Self::build_anthropic_options(&self.anthropic_provider);
-        let candidate_models = Self::build_candidate_model_options(
-            &self.vertex_provider,
-            &self.openai_provider,
-            &self.custom_openai,
-            &self.anthropic_provider,
+        let v_catalog = Self::build_vertex_options(
+            &self.provider_config("vertex"),
+            &self.vertex_discovered_models,
         );
+        let oa_catalog = Self::build_openai_options(
+            &self.provider_config("openai"),
+            &self.openai_discovered_models,
+        );
+        let an_catalog = Self::build_anthropic_options(&self.provider_config("anthropic"));
+        let candidate_models = self.candidate_model_options();
 
         let selected_ix = self.active_session.as_ref().and_then(|s| {
             candidate_models
@@ -3648,7 +3829,7 @@ impl TiApp {
         });
         for entry in &self.custom_openai {
             let custom_catalog =
-                Self::build_custom_openai_options(&entry.provider, &entry.discovered_models);
+                Self::build_custom_openai_options(&entry.config, &entry.discovered_models);
             entry.model_select.update(cx, |state, cx| {
                 state.set_items(SearchableVec::new(custom_catalog), window, cx);
             });
@@ -3911,12 +4092,7 @@ impl TiApp {
         let Some(space) = self.active_space().cloned() else {
             return;
         };
-        let candidates = Self::build_candidate_model_options(
-            &self.vertex_provider,
-            &self.openai_provider,
-            &self.custom_openai,
-            &self.anthropic_provider,
-        );
+        let candidates = self.candidate_model_options();
 
         let proj_ix = space.default_project_id.as_ref().and_then(|pid| {
             self.projects
@@ -4282,37 +4458,28 @@ impl TiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match provider_id {
-            "vertex" => self.vertex_provider.remove_model(model_id),
-            "openai" => self.openai_provider.remove_model(model_id),
-            "anthropic" => self.anthropic_provider.remove_model(model_id),
-            other => {
-                if let Some(entry) = self.custom_openai.iter().find(|e| e.id == other) {
-                    entry.provider.remove_model(model_id);
-                }
-            }
-        }
+        let (pid, mid) = (provider_id.to_string(), model_id.to_string());
+        self.apply_provider_change(|c| async move { c.remove_provider_model(&pid, &mid).await });
         self.persist_all_settings(cx);
         self.sync_model_select(window, cx);
     }
 
     fn add_custom_openai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut n = self.custom_openai.len() + 2;
-        let mut id = format!("openai-custom-{n}");
-        while self.custom_openai.iter().any(|e| e.id == id) {
-            n += 1;
-            id = format!("openai-custom-{n}");
-        }
-        let cfg = OpenAiConfig {
-            id: id.clone(),
-            name: format!("OpenAI Compatible {n}"),
-            base_url: String::new(),
-            api_key: None,
-            models: Vec::new(),
+        let Some(client) = self.server_client.clone() else {
+            self.settings_feedback = Some("Not connected to a ti-server.".to_string());
+            cx.notify();
+            return;
         };
-        let provider = Arc::new(OpenAiCompatibleProvider::new(cfg));
-        self.providers.register(provider.clone());
-        let entry = Self::build_custom_openai_entry(provider, window, cx);
+        let cfg = match self.runtime.block_on(client.create_custom_provider(None)) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.settings_feedback = Some(format!("Failed to add provider: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.store_provider_config(cfg.clone());
+        let entry = Self::build_custom_openai_entry(cfg, window, cx);
         self.custom_openai.push(entry);
         self.persist_all_settings(cx);
         self.sync_model_select(window, cx);
@@ -4325,7 +4492,17 @@ impl TiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.providers.unregister(provider_id);
+        let Some(client) = self.server_client.clone() else {
+            self.settings_feedback = Some("Not connected to a ti-server.".to_string());
+            cx.notify();
+            return;
+        };
+        if let Err(err) = self.runtime.block_on(client.delete_custom_provider(provider_id)) {
+            self.settings_feedback = Some(format!("Failed to remove provider: {err}"));
+            cx.notify();
+            return;
+        }
+        self.provider_configs.retain(|c| c.id != provider_id);
         self.custom_openai.retain(|e| e.id != provider_id);
         self.persist_all_settings(cx);
         self.sync_model_select(window, cx);
@@ -4336,16 +4513,17 @@ impl TiApp {
         if self.vertex_discovery_started {
             return;
         }
-        let cfg = self.vertex_provider.current_config();
-        if cfg.project_id.trim().is_empty() {
+        if !is_provider_configured(&self.provider_config("vertex")) {
             return;
         }
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
         self.vertex_discovery_started = true;
 
         let (tx, mut rx) = futures_mpsc::unbounded::<Vec<String>>();
-        let provider = self.vertex_provider.clone();
         self.runtime.spawn(async move {
-            if let Ok(models) = provider.fetch_available_models().await {
+            if let Ok(models) = client.discover_provider_models("vertex", None, None).await {
                 let _ = tx.unbounded_send(models);
             }
         });
@@ -4366,12 +4544,14 @@ impl TiApp {
         if self.openai_discovery_started || !self.is_openai_configured() {
             return;
         }
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
         self.openai_discovery_started = true;
 
         let (tx, mut rx) = futures_mpsc::unbounded::<Vec<String>>();
-        let provider = self.openai_provider.clone();
         self.runtime.spawn(async move {
-            if let Ok(models) = provider.fetch_available_models().await {
+            if let Ok(models) = client.discover_provider_models("openai", None, None).await {
                 if !models.is_empty() {
                     let _ = tx.unbounded_send(models);
                 }
@@ -4395,23 +4575,27 @@ impl TiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut to_fetch: Vec<(String, Arc<OpenAiCompatibleProvider>)> = Vec::new();
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let mut to_fetch: Vec<String> = Vec::new();
         for entry in &mut self.custom_openai {
             if entry.discovery_started {
                 continue;
             }
-            let cfg = entry.provider.current_config();
-            if !Self::is_custom_openai_config_ready(&cfg) {
+            if !Self::is_custom_openai_config_ready(&entry.config) {
                 continue;
             }
             entry.discovery_started = true;
-            to_fetch.push((entry.id.clone(), entry.provider.clone()));
+            to_fetch.push(entry.id.clone());
         }
 
-        for (pid, provider) in to_fetch {
+        for pid in to_fetch {
             let (tx, mut rx) = futures_mpsc::unbounded::<Vec<String>>();
+            let client = client.clone();
+            let fetch_id = pid.clone();
             self.runtime.spawn(async move {
-                if let Ok(models) = provider.fetch_available_models().await {
+                if let Ok(models) = client.discover_provider_models(&fetch_id, None, None).await {
                     if !models.is_empty() {
                         let _ = tx.unbounded_send(models);
                     }
@@ -4537,19 +4721,26 @@ impl TiApp {
     }
 
     fn persist_last_space(&self) {
-        let mut settings = AppSettings::load(&self.data_dir);
-        settings.last_space_id = Some(self.active_space_id.clone());
-        let _ = settings.save(&self.data_dir);
-        self.reload_local_server_settings();
-    }
-
-    /// The embedded server owns settings.json in memory, so it must re-read the app's direct writes.
-    fn reload_local_server_settings(&self) {
-        if let Some(handle) = self.local_server_handle.lock().ok().and_then(|g| {
-            g.as_ref().map(|h| h.state.settings.clone())
-        }) {
-            handle.reload();
-        }
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let req = UpdateSettingsRequest::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(self.active_space_id.clone()),
+            None,
+            None,
+        );
+        self.runtime.spawn(async move {
+            if let Err(err) = client.update_settings(&req).await {
+                tracing::warn!(error = %err, "failed to save the active space");
+            }
+        });
     }
 
     fn save_active_session_draft(&mut self, cx: &Context<Self>) {
@@ -6335,13 +6526,19 @@ impl TiApp {
     }
 
     fn lookup_model_context_window(&self, provider_id: &str, model_id: &str) -> Option<usize> {
-        self.providers.get(provider_id).ok().and_then(|p| {
-            let models = p.models();
-            models
-                .iter()
-                .find(|m| m.id == model_id)
-                .and_then(|m| m.context_window)
-        })
+        self.catalog_context_window(provider_id, model_id, false)
+    }
+
+    /// Context window from the server's provider catalog; `or_first` falls back to the
+    /// provider's first model for a model it doesn't list.
+    fn catalog_context_window(&self, provider_id: &str, model_id: &str, or_first: bool) -> Option<usize> {
+        let models = &self.provider_catalog.iter().find(|p| p.id == provider_id)?.models;
+        models
+            .iter()
+            .find(|m| m.id == model_id)
+            .or_else(|| if or_first { models.first() } else { None })
+            .map(|m| m.context_window as usize)
+            .filter(|w| *w > 0)
     }
 
     fn toggle_bot_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7609,57 +7806,7 @@ impl TiApp {
     }
 
     fn persist_all_settings(&mut self, cx: &mut Context<Self>) {
-        let mut v_cfg = self.vertex_provider.current_config();
-        v_cfg.project_id = self.vertex_project_input.read(cx).value().trim().to_string();
-        let loc = self.vertex_location_input.read(cx).value().trim().to_string();
-        v_cfg.location = if loc.is_empty() {
-            "global".to_string()
-        } else {
-            loc
-        };
-        self.vertex_provider.update_config(v_cfg.clone());
-
-        let mut oa_cfg = self.openai_provider.current_config();
-        let oa_url = self.openai_base_url_input.read(cx).value().trim().to_string();
-        if !oa_url.is_empty() {
-            oa_cfg.base_url = oa_url;
-        }
-        let oa_key = self.openai_api_key_input.read(cx).value().trim().to_string();
-        oa_cfg.api_key = if oa_key.is_empty() { None } else { Some(oa_key) };
-        self.openai_provider.set_config(oa_cfg.clone());
-
-        let mut custom_openai_cfgs = Vec::with_capacity(self.custom_openai.len());
-        for entry in &self.custom_openai {
-            let mut cfg = entry.provider.current_config();
-            let name = entry.name_input.read(cx).value().trim().to_string();
-            if !name.is_empty() {
-                cfg.name = name;
-            }
-            cfg.base_url = entry.base_url_input.read(cx).value().trim().to_string();
-            let key = entry.api_key_input.read(cx).value().trim().to_string();
-            cfg.api_key = if key.is_empty() { None } else { Some(key) };
-            entry.provider.set_config(cfg.clone());
-            custom_openai_cfgs.push(cfg);
-        }
-
-        let mut an_cfg = self.anthropic_provider.current_config();
-        let an_url = self
-            .anthropic_base_url_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if !an_url.is_empty() {
-            an_cfg.base_url = an_url;
-        }
-        let an_key = self
-            .anthropic_api_key_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        an_cfg.api_key = if an_key.is_empty() { None } else { Some(an_key) };
-        self.anthropic_provider.set_config(an_cfg.clone());
+        let providers_saved = self.push_provider_edits(cx);
 
         let retention_raw = self
             .archive_retention_days_input
@@ -7702,36 +7849,23 @@ impl TiApp {
 
         let settings = AppSettings {
             theme: self.theme_mode.clone(),
-            thinking_level: self.thinking_level,
-            permission_mode: self.permission_mode,
-            classifier: self.classifier.clone(),
-            title_model: self.title_model.clone(),
-            default_target: self.default_target.clone(),
-            external_agents: self.external_agents.clone(),
-            last_space_id: Some(self.active_space_id.clone()),
-            archive_retention_days: self.archive_retention_days,
-            max_subagents_per_session: self.max_subagents_per_session,
             global_hotkey: self.global_hotkey,
-            vertex: v_cfg,
-            openai: oa_cfg,
-            custom_openai: custom_openai_cfgs,
-            anthropic: an_cfg,
             server: self.server_config.clone(),
         };
         match settings.save(&self.data_dir) {
-            Ok(()) => {
+            Ok(()) if providers_saved => {
                 self.settings_feedback = Some(format!(
                     "Saved to {}",
                     AppSettings::file_path(&self.data_dir).display()
                 ));
             }
+            Ok(()) => {}
             Err(e) => {
                 self.settings_feedback = Some(format!("Failed to save settings: {e}"));
             }
         }
-        // Before the PATCH, so the server never persists its pre-edit copy over this write.
-        self.reload_local_server_settings();
         if let Some(client) = self.server_client.clone() {
+            self.server_theme = self.theme_mode.clone();
             let req = UpdateSettingsRequest::new(
                 Some(self.theme_mode.clone()),
                 Some(to_api_thinking_level(self.thinking_level)),
@@ -7753,22 +7887,102 @@ impl TiApp {
         cx.notify();
     }
 
+    /// Sends edited provider inputs to the server, skipping untouched providers.
+    /// Returns false if the server rejected a change.
+    fn push_provider_edits(&mut self, cx: &mut Context<Self>) -> bool {
+        let read = |input: &Entity<InputState>, cx: &Context<Self>| {
+            input.read(cx).value().trim().to_string()
+        };
+        let mut edits: Vec<(String, UpdateProviderConfigRequest)> = Vec::new();
+        let edit = |name: Option<String>,
+                    base_url: Option<String>,
+                    api_key: Option<String>,
+                    project_id: Option<String>,
+                    location: Option<String>| {
+            UpdateProviderConfigRequest::new(name, base_url, api_key, project_id, location, None, None)
+        };
+
+        let v = self.provider_config("vertex");
+        let project = read(&self.vertex_project_input, cx);
+        let loc = Some(read(&self.vertex_location_input, cx))
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| "global".to_string());
+        if v.project_id.as_deref() != Some(project.as_str())
+            || v.location.as_deref() != Some(loc.as_str())
+        {
+            edits.push(("vertex".into(), edit(None, None, None, Some(project), Some(loc))));
+        }
+
+        for (id, url_input, key_input) in [
+            ("openai", self.openai_base_url_input.clone(), self.openai_api_key_input.clone()),
+            (
+                "anthropic",
+                self.anthropic_base_url_input.clone(),
+                self.anthropic_api_key_input.clone(),
+            ),
+        ] {
+            let cfg = self.provider_config(id);
+            let url = read(&url_input, cx);
+            let base_url = (!url.is_empty() && url != cfg.base_url).then_some(url);
+            let api_key = self.api_key_change(id, &read(&key_input, cx), cfg.api_key_set);
+            if base_url.is_some() || api_key.is_some() {
+                edits.push((id.to_string(), edit(None, base_url, api_key, None, None)));
+            }
+        }
+
+        let customs: Vec<(String, ProviderConfig, String, String, String)> = self
+            .custom_openai
+            .iter()
+            .map(|e| {
+                (
+                    e.id.clone(),
+                    e.config.clone(),
+                    read(&e.name_input, cx),
+                    read(&e.base_url_input, cx),
+                    read(&e.api_key_input, cx),
+                )
+            })
+            .collect();
+        for (id, cfg, name, url, key) in customs {
+            let name = (!name.is_empty() && name != cfg.name).then_some(name);
+            let base_url = (url != cfg.base_url).then_some(url);
+            let api_key = self.api_key_change(&id, &key, cfg.api_key_set);
+            if name.is_some() || base_url.is_some() || api_key.is_some() {
+                edits.push((id, edit(name, base_url, api_key, None, None)));
+            }
+        }
+
+        let mut ok = true;
+        for (id, req) in edits {
+            ok &= self.apply_provider_change(|c| async move {
+                c.update_provider_config(&id, &req).await
+            });
+        }
+        ok
+    }
+
+    /// The key change to send for `input`, unless this exact key was already sent.
+    fn api_key_change(&mut self, provider_id: &str, input: &str, key_set: bool) -> Option<String> {
+        let key = api_key_edit(input, key_set)?;
+        if !key.is_empty() && self.sent_api_keys.get(provider_id) == Some(&key) {
+            return None;
+        }
+        self.sent_api_keys.insert(provider_id.to_string(), key.clone());
+        Some(key)
+    }
+
     fn test_vertex_adc(&mut self, cx: &mut Context<Self>) {
         self.vertex_adc_test_status = Some(("Testing ADC token acquisition…".to_string(), false));
         cx.notify();
 
+        let Some(client) = self.server_client.clone() else {
+            self.vertex_adc_test_status = Some(("Not connected to a ti-server.".to_string(), true));
+            return;
+        };
         let (tx, mut rx) = futures_mpsc::unbounded::<(String, bool)>();
-        let provider = self.vertex_provider.clone();
         self.runtime.spawn(async move {
-            let result = match provider.resolve_adc_token().await {
-                Ok((token, quota)) => {
-                    let preview: String = token.chars().take(12).collect();
-                    let qp = quota.unwrap_or_else(|| "(none)".to_string());
-                    (
-                        format!("ADC OK — acquired token ({preview}…), quota project: {qp}"),
-                        false,
-                    )
-                }
+            let result = match client.test_provider_auth("vertex").await {
+                Ok(res) => (res.message, !res.ok),
                 Err(err) => (format!("ADC Error: {err}"), true),
             };
             let _ = tx.unbounded_send(result);
@@ -7787,12 +8001,7 @@ impl TiApp {
 
     fn test_and_fetch_openai_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let base_url = self.openai_base_url_input.read(cx).value().trim().to_string();
-        let api_key_raw = self.openai_api_key_input.read(cx).value().trim().to_string();
-        let api_key = if api_key_raw.is_empty() {
-            None
-        } else {
-            Some(api_key_raw)
-        };
+        let api_key = api_key_for_test(&self.openai_api_key_input.read(cx).value());
 
         if base_url.is_empty() {
             self.openai_test_status = Some(("Please enter a Base URL first.".to_string(), true));
@@ -7806,11 +8015,14 @@ impl TiApp {
         ));
         cx.notify();
 
+        let Some(client) = self.server_client.clone() else {
+            self.openai_test_status = Some(("Not connected to a ti-server.".to_string(), true));
+            return;
+        };
         let (tx, mut rx) = futures_mpsc::unbounded::<std::result::Result<Vec<String>, String>>();
-        let provider = self.openai_provider.clone();
         self.runtime.spawn(async move {
-            let res = provider
-                .fetch_models_from(&base_url, api_key.as_deref())
+            let res = client
+                .discover_provider_models("openai", Some(base_url), api_key)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.unbounded_send(res);
@@ -7829,7 +8041,7 @@ impl TiApp {
                             // hardcoded defaults that don't exist on this remote endpoint,
                             // seed them from the fetched remote models.
                             if !models.is_empty() {
-                                let current = app.openai_provider.current_config().models;
+                                let current = app.provider_config("openai").models;
                                 let default_models =
                                     ti_providers::OpenAiConfig::default().models;
                                 let is_stale_default = current.is_empty()
@@ -7838,7 +8050,7 @@ impl TiApp {
                                 if is_stale_default {
                                     let seeded: Vec<String> =
                                         models.iter().take(3).cloned().collect();
-                                    app.openai_provider.replace_models(seeded);
+                                    app.replace_provider_models("openai", seeded);
                                 }
                             }
 
@@ -7877,12 +8089,7 @@ impl TiApp {
             return;
         };
         let base_url = entry.base_url_input.read(cx).value().trim().to_string();
-        let api_key_raw = entry.api_key_input.read(cx).value().trim().to_string();
-        let api_key = if api_key_raw.is_empty() {
-            None
-        } else {
-            Some(api_key_raw)
-        };
+        let api_key = api_key_for_test(&entry.api_key_input.read(cx).value());
 
         if base_url.is_empty() {
             entry.test_status = Some(("Please enter a Base URL first.".to_string(), true));
@@ -7894,13 +8101,17 @@ impl TiApp {
             format!("Testing {}/models…", base_url.trim_end_matches('/')),
             false,
         ));
-        let provider = entry.provider.clone();
         cx.notify();
+        let Some(client) = self.server_client.clone() else {
+            entry.test_status = Some(("Not connected to a ti-server.".to_string(), true));
+            return;
+        };
 
         let (tx, mut rx) = futures_mpsc::unbounded::<std::result::Result<Vec<String>, String>>();
+        let fetch_id = provider_id.clone();
         self.runtime.spawn(async move {
-            let res = provider
-                .fetch_models_from(&base_url, api_key.as_deref())
+            let res = client
+                .discover_provider_models(&fetch_id, Some(base_url), api_key)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.unbounded_send(res);
@@ -7909,6 +8120,7 @@ impl TiApp {
         cx.spawn_in(window, async move |this, cx| {
             if let Some(res) = rx.next().await {
                 let _ = this.update_in(cx, |app, window, cx| {
+                    let mut seed: Option<Vec<String>> = None;
                     if let Some(entry) = app.custom_openai.iter_mut().find(|e| e.id == provider_id)
                     {
                         match res {
@@ -7916,12 +8128,8 @@ impl TiApp {
                                 let count = models.len();
                                 entry.discovered_models = models.clone();
                                 entry.discovery_started = true;
-                                if !models.is_empty()
-                                    && entry.provider.current_config().models.is_empty()
-                                {
-                                    let seeded: Vec<String> =
-                                        models.iter().take(3).cloned().collect();
-                                    entry.provider.replace_models(seeded);
+                                if !models.is_empty() && entry.config.models.is_empty() {
+                                    seed = Some(models.iter().take(3).cloned().collect());
                                 }
                                 entry.test_status = Some((
                                     if count == 0 {
@@ -7934,7 +8142,6 @@ impl TiApp {
                                     },
                                     false,
                                 ));
-                                app.sync_model_select(window, cx);
                             }
                             Err(err) => {
                                 entry.test_status =
@@ -7942,6 +8149,10 @@ impl TiApp {
                             }
                         }
                     }
+                    if let Some(seed) = seed {
+                        app.replace_provider_models(&provider_id, seed);
+                    }
+                    app.sync_model_select(window, cx);
                     cx.notify();
                 });
             }
@@ -9316,7 +9527,11 @@ impl TiApp {
                             self.refresh_active_bot_inbox();
                         }
                     }
-                    ServerEvent::SettingsUpdated(_) => {}
+                    ServerEvent::SettingsUpdated(_) => {
+                        let _ = self
+                            .settings_refresh_tx
+                            .unbounded_send(TiStateChange::SettingsUpdated);
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -9351,11 +9566,10 @@ impl TiApp {
             remote_token: remote_token.clone(),
         };
 
-        // Persist updated server config into settings.json immediately
+        // Persist updated server config immediately
         let mut persisted = AppSettings::load(&self.data_dir);
         persisted.server = self.server_config.clone();
         let _ = persisted.save(&self.data_dir);
-        self.reload_local_server_settings();
 
         let next_client: Option<TiClient> = match target_mode {
             ServerMode::Local => {
@@ -9433,6 +9647,10 @@ impl TiApp {
                 }
             })
             .detach();
+            // A different server has different settings and providers.
+            let _ = self
+                .settings_refresh_tx
+                .unbounded_send(TiStateChange::SettingsUpdated);
         } else {
             self.server_connection_state = ConnectionState::Disconnected {
                 reason: "Not configured".to_string(),
@@ -10155,34 +10373,15 @@ impl TiApp {
     }
 
     fn is_vertex_configured(&self) -> bool {
-        !self
-            .vertex_provider
-            .current_config()
-            .project_id
-            .trim()
-            .is_empty()
+        is_provider_configured(&self.provider_config("vertex"))
     }
 
     fn is_openai_configured(&self) -> bool {
-        let cfg = self.openai_provider.current_config();
-        let has_key = cfg
-            .api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty());
-        let custom_url = !cfg.base_url.trim().is_empty()
-            && cfg.base_url.trim().trim_end_matches('/') != "https://api.openai.com/v1";
-        has_key || custom_url
+        is_provider_configured(&self.provider_config("openai"))
     }
 
     fn is_anthropic_configured(&self) -> bool {
-        let cfg = self.anthropic_provider.current_config();
-        let has_key = cfg
-            .api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty());
-        let custom_url = !cfg.base_url.trim().is_empty()
-            && cfg.base_url.trim().trim_end_matches('/') != "https://api.anthropic.com";
-        has_key || custom_url
+        is_provider_configured(&self.provider_config("anthropic"))
     }
 
     fn select_settings_tab(
@@ -11340,7 +11539,10 @@ impl TiApp {
         configured: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let adc_status = detect_adc_status();
+        let adc_status = self
+            .provider_config("vertex")
+            .adc_status
+            .unwrap_or_else(|| "ADC status unavailable (not connected)".to_string());
         let theme = cx.theme().clone();
 
         GroupBox::new().outline().child(
@@ -11475,7 +11677,7 @@ impl TiApp {
                         )
                         .child(self.render_candidate_model_chips(
                             "vertex",
-                            self.vertex_provider.current_config().models,
+                            self.provider_config("vertex").models,
                             cx,
                         )),
                 ),
@@ -11638,7 +11840,7 @@ impl TiApp {
                         )
                         .child(self.render_candidate_model_chips(
                             "openai",
-                            self.openai_provider.current_config().models,
+                            self.provider_config("openai").models,
                             cx,
                         )),
                 ),
@@ -11651,7 +11853,7 @@ impl TiApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let cfg = entry.provider.current_config();
+        let cfg = entry.config.clone();
         let configured = Self::is_custom_openai_config_ready(&cfg);
         let pid_test = entry.id.clone();
         let pid_delete = entry.id.clone();
@@ -12020,7 +12222,7 @@ impl TiApp {
                         )
                         .child(self.render_candidate_model_chips(
                             "anthropic",
-                            self.anthropic_provider.current_config().models,
+                            self.provider_config("anthropic").models,
                             cx,
                         )),
                 ),
@@ -19436,14 +19638,7 @@ impl TiApp {
             .unwrap_or(false);
 
         let session_usage = self.active_session.as_ref().map(|s| {
-            let context_window = self.providers.get(&s.provider_id).ok().and_then(|p| {
-                let models = p.models();
-                models
-                    .iter()
-                    .find(|m| m.id == s.model_id)
-                    .or_else(|| models.first())
-                    .and_then(|m| m.context_window)
-            });
+            let context_window = self.catalog_context_window(&s.provider_id, &s.model_id, true);
             (
                 s.provider_id.clone(),
                 s.model_id.clone(),
@@ -21106,15 +21301,16 @@ impl TiApp {
     // Built-in Floating Ti Agent Root Bot (hidden root space)
     // ========================================================================
 
-    fn handle_ti_state_change(
-        &mut self,
-        change: TiStateChange,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match change {
-            TiStateChange::SettingsUpdated => {
-                let s = AppSettings::load(&self.data_dir);
+    /// Re-reads the server's settings and provider configs; inputs only change where the
+    /// server's value did, so an edit in progress is not overwritten.
+    fn refresh_server_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let snapshot = ServerSettingsSnapshot::fetch(&self.runtime, &client);
+        if let Some(s) = snapshot.settings {
+            if s.theme != self.server_theme {
+                self.server_theme = s.theme.clone();
                 if s.theme != self.theme_mode {
                     self.theme_mode = s.theme.clone();
                     let mode = if s.theme == "light" {
@@ -21127,44 +21323,143 @@ impl TiApp {
                     self.theme_select.update(cx, |st, cx| {
                         st.set_selected_index(Some(IndexPath::new(theme_ix)), window, cx);
                     });
+                    let mut local = AppSettings::load(&self.data_dir);
+                    local.theme = s.theme.clone();
+                    let _ = local.save(&self.data_dir);
                 }
-                if s.thinking_level != self.thinking_level {
-                    self.thinking_level = s.thinking_level;
-                    self.sync_thinking_selects(window, cx);
-                }
+            }
+            let thinking = from_api_thinking_level(s.thinking_level.clone());
+            if thinking != self.thinking_level {
+                self.thinking_level = thinking;
+                self.sync_thinking_selects(window, cx);
+            }
+            if s.archive_retention_days != self.archive_retention_days {
                 self.archive_retention_days = s.archive_retention_days;
-                self.max_subagents_per_session = s.max_subagents_per_session;
                 self.archive_retention_days_input.update(cx, |inp, cx| {
                     inp.set_value(s.archive_retention_days.to_string(), window, cx);
                 });
+            }
+            let max_subagents = s.max_subagents_per_session as usize;
+            if max_subagents != self.max_subagents_per_session {
+                self.max_subagents_per_session = max_subagents;
                 self.max_subagents_per_session_input.update(cx, |inp, cx| {
-                    inp.set_value(s.max_subagents_per_session.to_string(), window, cx);
+                    inp.set_value(max_subagents.to_string(), window, cx);
                 });
+            }
+        }
+        if let Some(configs) = snapshot.provider_configs {
+            self.apply_provider_configs(configs, window, cx);
+        }
+        if let Some(catalog) = snapshot.provider_catalog {
+            self.provider_catalog = catalog;
+        }
+        self.sync_model_select(window, cx);
+        cx.notify();
+    }
 
-                let vcfg = self.vertex_provider.current_config();
-                self.vertex_project_input.update(cx, |inp, cx| {
-                    inp.set_value(vcfg.project_id.clone(), window, cx);
-                });
-                self.vertex_location_input.update(cx, |inp, cx| {
-                    inp.set_value(vcfg.location.clone(), window, cx);
-                });
-                let oacfg = self.openai_provider.current_config();
-                self.openai_base_url_input.update(cx, |inp, cx| {
-                    inp.set_value(oacfg.base_url.clone(), window, cx);
-                });
-                self.openai_api_key_input.update(cx, |inp, cx| {
-                    inp.set_value(oacfg.api_key.clone().unwrap_or_default(), window, cx);
-                });
-                let ancfg = self.anthropic_provider.current_config();
-                self.anthropic_base_url_input.update(cx, |inp, cx| {
-                    inp.set_value(ancfg.base_url.clone(), window, cx);
-                });
-                self.anthropic_api_key_input.update(cx, |inp, cx| {
-                    inp.set_value(ancfg.api_key.clone().unwrap_or_default(), window, cx);
-                });
+    /// Shows a key change made elsewhere (set or cleared) in the masked input.
+    fn reset_api_key_input(
+        &mut self,
+        provider_id: &str,
+        input: &Entity<InputState>,
+        key_set: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sent_api_keys.remove(provider_id);
+        input.update(cx, |inp, cx| {
+            inp.set_value(api_key_input_value(key_set), window, cx)
+        });
+    }
 
-                self.sync_model_select(window, cx);
-                cx.notify();
+    fn apply_provider_configs(
+        &mut self,
+        configs: Vec<ProviderConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let set = |input: &Entity<InputState>, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>| {
+            if old != new {
+                let new = new.to_string();
+                input.update(cx, |inp, cx| inp.set_value(new, window, cx));
+            }
+        };
+        let old_v = self.provider_config("vertex");
+        let new_v = provider_config_or_default(&configs, "vertex");
+        set(
+            &self.vertex_project_input.clone(),
+            old_v.project_id.as_deref().unwrap_or_default(),
+            new_v.project_id.as_deref().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.vertex_location_input.clone(),
+            old_v.location.as_deref().unwrap_or_default(),
+            new_v.location.as_deref().unwrap_or_default(),
+            window,
+            cx,
+        );
+        for (id, url_input, key_input) in [
+            ("openai", self.openai_base_url_input.clone(), self.openai_api_key_input.clone()),
+            (
+                "anthropic",
+                self.anthropic_base_url_input.clone(),
+                self.anthropic_api_key_input.clone(),
+            ),
+        ] {
+            let old = self.provider_config(id);
+            let new = provider_config_or_default(&configs, id);
+            set(&url_input, &old.base_url, &new.base_url, window, cx);
+            if old.api_key_set != new.api_key_set {
+                self.reset_api_key_input(id, &key_input, new.api_key_set, window, cx);
+            }
+        }
+
+        let customs: Vec<ProviderConfig> = configs
+            .iter()
+            .filter(|c| c.kind == ProviderKind::CustomOpenAi)
+            .cloned()
+            .collect();
+        self.custom_openai
+            .retain(|e| customs.iter().any(|c| c.id == e.id));
+        for cfg in customs {
+            match self.custom_openai.iter().position(|e| e.id == cfg.id) {
+                Some(ix) => {
+                    let (old, name_input, url_input, key_input) = {
+                        let e = &self.custom_openai[ix];
+                        (
+                            e.config.clone(),
+                            e.name_input.clone(),
+                            e.base_url_input.clone(),
+                            e.api_key_input.clone(),
+                        )
+                    };
+                    set(&name_input, &old.name, &cfg.name, window, cx);
+                    set(&url_input, &old.base_url, &cfg.base_url, window, cx);
+                    if old.api_key_set != cfg.api_key_set {
+                        self.reset_api_key_input(&cfg.id, &key_input, cfg.api_key_set, window, cx);
+                    }
+                    self.custom_openai[ix].config = cfg;
+                }
+                None => {
+                    let entry = Self::build_custom_openai_entry(cfg, window, cx);
+                    self.custom_openai.push(entry);
+                }
+            }
+        }
+        self.provider_configs = configs;
+    }
+
+    fn handle_ti_state_change(
+        &mut self,
+        change: TiStateChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match change {
+            TiStateChange::SettingsUpdated => {
+                self.refresh_server_settings(window, cx);
             }
             TiStateChange::SpacesUpdated => {
                 self.sync_space_select(window, cx);
@@ -22570,12 +22865,7 @@ impl TiApp {
 
     fn resolve_space_default_model(&self, space_id: &str) -> (String, String) {
         let space = self.spaces.iter().find(|s| s.id == space_id);
-        let candidates = Self::build_candidate_model_options(
-            &self.vertex_provider,
-            &self.openai_provider,
-            &self.custom_openai,
-            &self.anthropic_provider,
-        );
+        let candidates = self.candidate_model_options();
         space
             .and_then(|sp| match (&sp.default_provider_id, &sp.default_model_id) {
                 (Some(p), Some(m))
@@ -25203,5 +25493,43 @@ fn main() {
             "   ",
         );
         assert!(empty_msg.contains("(subagent finished without text output)"));
+    }
+}
+
+#[cfg(test)]
+mod provider_settings_tests {
+    use super::*;
+
+    #[test]
+    fn api_key_input_keeps_sets_and_clears_the_saved_key() {
+        let shown = api_key_input_value(true);
+        assert_eq!(api_key_edit(&shown, true), None);
+        assert_eq!(api_key_edit("", true).as_deref(), Some(""));
+        assert_eq!(api_key_edit("", false), None);
+        assert_eq!(api_key_edit(" sk-new ", true).as_deref(), Some("sk-new"));
+        assert_eq!(
+            api_key_edit(&format!("{shown}sk-new"), true).as_deref(),
+            Some("sk-new")
+        );
+        assert_eq!(api_key_for_test(&shown), None);
+        assert_eq!(api_key_for_test("").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn configured_follows_masked_key_and_custom_urls() {
+        let mut anthropic = provider_config_or_default(&[], "anthropic");
+        anthropic.base_url = "https://api.anthropic.com".to_string();
+        assert!(!is_provider_configured(&anthropic));
+        anthropic.api_key_set = true;
+        assert!(is_provider_configured(&anthropic));
+
+        let mut openai = provider_config_or_default(&[], "openai");
+        openai.base_url = "http://localhost:11434/v1".to_string();
+        assert!(is_provider_configured(&openai));
+
+        let mut vertex = provider_config_or_default(&[], "vertex");
+        assert!(!is_provider_configured(&vertex));
+        vertex.project_id = Some("proj".to_string());
+        assert!(is_provider_configured(&vertex));
     }
 }

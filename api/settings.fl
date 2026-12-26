@@ -130,6 +130,83 @@ struct ProviderListResponse {
     providers: Vec<ProviderInfo>,
 }
 
+enum ProviderKind {
+    Vertex,
+    OpenAi,
+    Anthropic,
+    CustomOpenAi,
+}
+
+/// A model provider's editable configuration. API keys are write-only: only whether one is set is returned.
+struct ProviderConfig {
+    id: String,
+    name: String,
+    kind: ProviderKind,
+    base_url: String,
+    api_key_set: bool,
+    models: Vec<String>,
+    /// Registered and usable for turns.
+    active: bool,
+    #[skip_if_none]
+    project_id: Option<String>,
+    #[skip_if_none]
+    location: Option<String>,
+    #[skip_if_none]
+    include_thoughts: Option<bool>,
+    #[skip_if_none]
+    adc_status: Option<String>,
+}
+
+struct ProviderConfigListResponse {
+    providers: Vec<ProviderConfig>,
+}
+
+/// Unset fields are kept. `api_key`: a value sets the key, an empty string clears it.
+struct UpdateProviderConfigRequest {
+    #[skip_if_none]
+    name: Option<String>,
+    #[skip_if_none]
+    base_url: Option<String>,
+    #[skip_if_none]
+    api_key: Option<String>,
+    #[skip_if_none]
+    project_id: Option<String>,
+    #[skip_if_none]
+    location: Option<String>,
+    #[skip_if_none]
+    include_thoughts: Option<bool>,
+    #[skip_if_none]
+    models: Option<Vec<String>>,
+}
+
+struct ProviderModelRequest {
+    model_id: String,
+}
+
+/// Adds another OpenAI-compatible endpoint; the server picks its id.
+struct CreateCustomProviderRequest {
+    #[skip_if_none]
+    name: Option<String>,
+}
+
+/// Lists the models an endpoint offers. Unset fields fall back to the saved config;
+/// an empty `api_key` means none.
+struct DiscoverModelsRequest {
+    #[skip_if_none]
+    base_url: Option<String>,
+    #[skip_if_none]
+    api_key: Option<String>,
+}
+
+struct DiscoverModelsResponse {
+    models: Vec<String>,
+}
+
+struct ProviderAuthTestResponse {
+    ok: bool,
+    message: String,
+}
+
 struct PluginInfo {
     id: String,
     is_direct: bool,

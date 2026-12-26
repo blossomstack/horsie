@@ -2,6 +2,7 @@ pub mod bots;
 pub mod events;
 pub mod health;
 pub mod issues;
+pub mod providers;
 pub mod sessions;
 pub mod settings;
 pub mod spaces;
@@ -166,6 +167,32 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             get(settings::get_settings).patch(settings::update_settings),
         )
         .route("/providers", get(settings::list_providers))
+        .route(
+            "/provider-configs",
+            get(providers::list_provider_configs).post(providers::create_custom_provider),
+        )
+        .route(
+            "/provider-configs/{provider_id}",
+            get(providers::get_provider_config)
+                .patch(providers::update_provider_config)
+                .delete(providers::delete_custom_provider),
+        )
+        .route(
+            "/provider-configs/{provider_id}/models",
+            post(providers::add_provider_model),
+        )
+        .route(
+            "/provider-configs/{provider_id}/models/remove",
+            post(providers::remove_provider_model),
+        )
+        .route(
+            "/provider-configs/{provider_id}/discover-models",
+            post(providers::discover_provider_models),
+        )
+        .route(
+            "/provider-configs/{provider_id}/test-auth",
+            post(providers::test_provider_auth),
+        )
         .route(
             "/external-agents/probe",
             get(settings::probe_external_agents).post(settings::probe_external_agents),
