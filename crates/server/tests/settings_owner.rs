@@ -116,6 +116,7 @@ async fn tool_change_is_visible_over_http_and_survives_a_later_patch() {
         None,
         None,
         None,
+        None,
     );
     let patched: Settings = reqwest::Client::new()
         .patch(format!("{}/api/v1/settings", handle.base_url()))

@@ -441,6 +441,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             None,
             None,
             None,
+            None,
             Some(created_space.id.clone()),
             Some(14),
             Some(6),
@@ -1216,6 +1217,29 @@ async fn new_session_without_space_default_uses_the_global_default_target() {
         common::AgentTarget::Pi(t) => assert_eq!(t.model.as_deref(), Some("glm")),
         other => panic!("expected the global Pi default, got {other:?}"),
     }
+
+    // Clearing the global default leaves nothing to fall back on.
+    let cleared: settings::Settings = client
+        .patch(format!("{}/api/v1/settings", handle.base_url()))
+        .bearer_auth(&token)
+        .json(&settings::UpdateSettingsRequest::new(
+            None, None, None, None, None, None, Some(true), None, None, None, None,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared.default_target.is_none());
+    let resp = client
+        .post(format!("{}/api/v1/sessions", handle.base_url()))
+        .bearer_auth(&token)
+        .json(&sessions::CreateSessionRequest::new(space_id.clone(), None, None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     handle.shutdown().await.expect("shutdown");
 }
