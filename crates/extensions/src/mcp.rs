@@ -1673,21 +1673,17 @@ for raw in sys.stdin:
         let sess_a = store
             .create_session_in_space(
                 &space_a.id,
-                None,
                 Some("Sess A".to_string()),
                 "openai",
                 "gpt-4o",
-                data_dir.clone(),
             )
             .unwrap();
         let sess_b = store
             .create_session_in_space(
                 &space_b.id,
-                None,
                 Some("Sess B".to_string()),
                 "openai",
                 "gpt-4o",
-                data_dir.clone(),
             )
             .unwrap();
         let bot_a = store
@@ -1699,7 +1695,6 @@ for raw in sys.stdin:
                 "openai",
                 "gpt-4o",
                 ti_core::ThinkingLevel::Off,
-                data_dir.clone(),
             )
             .unwrap();
 

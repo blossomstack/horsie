@@ -3,7 +3,7 @@
 
 `setup-token` mimics the real one: silent without a terminal, Ink-style redraws that skip cells
 already holding the right character, and a pasted Enter is dropped. Anything else acts as a
-Claude Code turn that records its CLAUDE_CODE_OAUTH_TOKEN.
+Claude Code turn that records its CLAUDE_CODE_OAUTH_TOKEN, cwd, and arguments.
 """
 import json
 import os
@@ -100,7 +100,14 @@ def setup_token():
 
 def turn():
     with open(CFG["turn_env_file"], "w") as f:
-        json.dump({"oauth_token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")}, f)
+        json.dump(
+            {
+                "oauth_token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"),
+                "cwd": os.getcwd(),
+                "argv": sys.argv[1:],
+            },
+            f,
+        )
     sys.stdin.readline()
     print(json.dumps({"type": "system", "subtype": "init", "session_id": "fake-cc-1"}), flush=True)
     print(

@@ -14,7 +14,6 @@ use ti_api::sessions::{
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
 };
 use serde::Deserialize;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize, Default)]
@@ -108,20 +107,11 @@ pub async fn create_session(
         ti_core::AgentTarget::native(provider_id, model_id)
     };
 
-    let working_dir = req
-        .working_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
     let title = req.title.unwrap_or_else(|| "New Session".to_string());
 
-    let sess = state.store.create_session_with_target(
-        &space_id,
-        req.project_id,
-        Some(title),
-        target,
-        working_dir,
-    )?;
+    let sess = state
+        .store
+        .create_session_with_target(&space_id, Some(title), target)?;
 
     state.emit_session_updated(&sess);
     Ok((StatusCode::CREATED, Json(to_api_session(&sess, false))))
@@ -164,24 +154,6 @@ pub async fn update_session(
             .lock()
             .expect("session_thinking_levels mutex poisoned")
             .insert(session_id.clone(), from_api_thinking_level(level));
-    }
-
-    if req.clear_project_id.unwrap_or(false) {
-        let wd = req
-            .working_dir
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| existing.working_dir.clone());
-        state.store.update_session_project(&session_id, None, &wd)?;
-    } else if let Some(ref project_id) = req.project_id {
-        let wd = req
-            .working_dir
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| existing.working_dir.clone());
-        state
-            .store
-            .update_session_project(&session_id, Some(project_id.as_str()), &wd)?;
     }
 
     let updated = state

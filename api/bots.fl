@@ -20,7 +20,6 @@ struct Bot {
     model_id: String,
     target: AgentTarget,
     thinking_level: ThinkingLevel,
-    working_dir: String,
     bot_dir: String,
     auto_compact_threshold: u64,
     paused: bool,
@@ -63,8 +62,6 @@ struct CreateBotRequest {
     #[skip_if_none]
     thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]
-    working_dir: Option<String>,
-    #[skip_if_none]
     agent_md: Option<String>,
 }
 
@@ -81,8 +78,6 @@ struct UpdateBotRequest {
     target: Option<AgentTarget>,
     #[skip_if_none]
     thinking_level: Option<ThinkingLevel>,
-    #[skip_if_none]
-    working_dir: Option<String>,
     #[skip_if_none]
     auto_compact_threshold: Option<u64>,
     #[skip_if_none]

@@ -19,7 +19,6 @@ use ti_core::{InboxSeverity, ThinkingLevel, new_id};
 use ti_extensions::scheduler::{CronExpr, MIN_INTERVAL_SECS};
 use ti_extensions::{ScheduleKind, ScheduledTask as DomainScheduledTask};
 use serde::Deserialize;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize, Default)]
@@ -81,10 +80,6 @@ pub async fn create_bot(
         .thinking_level
         .map(from_api_thinking_level)
         .unwrap_or(ThinkingLevel::Medium);
-    let working_dir = req
-        .working_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let icon = req.icon.unwrap_or_else(|| "🤖".to_string());
     let agent_md = req.agent_md.unwrap_or_default();
 
@@ -95,7 +90,6 @@ pub async fn create_bot(
         &agent_md,
         target,
         thinking,
-        working_dir,
     )?;
 
     state.emit_bot_updated(&bot);
@@ -139,9 +133,6 @@ pub async fn update_bot(
     }
     if let Some(thinking) = req.thinking_level {
         bot.thinking_level = from_api_thinking_level(thinking);
-    }
-    if let Some(working_dir) = req.working_dir {
-        bot.working_dir = PathBuf::from(working_dir);
     }
     if let Some(threshold) = req.auto_compact_threshold {
         bot.auto_compact_threshold = threshold as usize;

@@ -895,23 +895,14 @@ pub struct SpaceMeta {
     pub default_model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_thinking_level: Option<ThinkingLevel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_project_id: Option<String>,
     /// Optional per-space grant for the `computer_control` tool (off by default).
     #[serde(default)]
     pub computer_control_enabled: bool,
     /// Optional case-insensitive app name substrings restricting `computer_control` (empty = all apps).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computer_control_allowed_apps: Vec<String>,
-}
-
-/// Local folder project persisted in SQLite (decoupled from sessions).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectMeta {
-    pub id: String,
-    pub name: String,
-    pub path: PathBuf,
-    pub created_at: DateTime<Utc>,
+    /// `<data_dir>/workspaces/<id>`: the cwd of every session and bot in the space. Derived, never stored.
+    pub workspace_dir: PathBuf,
 }
 
 /// Session index row persisted in SQLite.
@@ -919,8 +910,6 @@ pub struct ProjectMeta {
 pub struct SessionMeta {
     pub id: SessionId,
     pub space_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -934,7 +923,6 @@ pub struct SessionMeta {
     pub target: AgentTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_session_id: Option<String>,
-    pub working_dir: PathBuf,
     pub jsonl_path: PathBuf,
     pub message_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -950,7 +938,6 @@ pub enum SessionEntry {
         title: String,
         provider_id: String,
         model_id: String,
-        working_dir: PathBuf,
         created_at: DateTime<Utc>,
     },
     Message {
@@ -1210,7 +1197,6 @@ pub struct BotMeta {
     #[serde(default)]
     pub target: AgentTarget,
     pub thinking_level: ThinkingLevel,
-    pub working_dir: PathBuf,
     pub bot_dir: PathBuf,
     pub auto_compact_threshold: usize,
     pub paused: bool,

@@ -6,7 +6,7 @@ use ti.sessions.Session;
 use ti.settings.ProviderInfo;
 use ti.settings.Settings;
 
-/// Workspace space metadata.
+/// Space metadata.
 struct Space {
     id: String,
     name: String,
@@ -17,10 +17,10 @@ struct Space {
     default_model_id: Option<String>,
     #[skip_if_none]
     default_thinking_level: Option<ThinkingLevel>,
-    #[skip_if_none]
-    default_project_id: Option<String>,
     computer_control_enabled: bool,
     computer_control_allowed_apps: Vec<String>,
+    /// Read-only: the folder every session and bot in this space runs in.
+    workspace_dir: String,
 }
 
 struct SpaceListResponse {
@@ -41,13 +41,9 @@ struct UpdateSpaceRequest {
     #[skip_if_none]
     default_thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]
-    default_project_id: Option<String>,
-    #[skip_if_none]
     clear_default_model: Option<bool>,
     #[skip_if_none]
     clear_default_thinking: Option<bool>,
-    #[skip_if_none]
-    clear_default_project: Option<bool>,
 }
 
 struct SpacePermissions {
@@ -61,24 +57,6 @@ struct UpdateSpacePermissionsRequest {
     computer_control_enabled: Option<bool>,
     #[skip_if_none]
     computer_control_allowed_apps: Option<Vec<String>>,
-}
-
-/// Local folder project registered in Ti Agent.
-struct Project {
-    id: String,
-    name: String,
-    path: String,
-    created_at: String,
-}
-
-struct ProjectListResponse {
-    projects: Vec<Project>,
-}
-
-struct CreateProjectRequest {
-    #[skip_if_none]
-    name: Option<String>,
-    path: String,
 }
 
 struct ModelUsageBreakdown {
@@ -139,11 +117,10 @@ struct SpaceIssueNumbers {
     issue_numbers: Vec<i64>,
 }
 
-/// Composite single-round-trip workspace snapshot (`GET /api/v1/spaces/{id}/workspace`).
-struct WorkspaceResponse {
+/// Composite single-round-trip snapshot for showing a space (`GET /api/v1/spaces/{id}/view`).
+struct SpaceViewResponse {
     spaces: Vec<Space>,
     active_space_id: String,
-    projects: Vec<Project>,
     sessions: Vec<Session>,
     bots: Vec<BotSummary>,
     open_issue_count: u64,

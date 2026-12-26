@@ -10,7 +10,7 @@ use crate::quick_switcher::{
 use crate::server_bridge::{
     self, ClientEvent, from_api_approval_request, from_api_bot, from_api_bot_inbox_settings,
     from_api_inbox_message, from_api_issue, from_api_issue_comment, from_api_issue_link,
-    from_api_mcp_snapshot, from_api_message, from_api_plugin_info, from_api_project,
+    from_api_mcp_snapshot, from_api_message, from_api_plugin_info,
     from_api_question_request, from_api_runtime_probe_info, from_api_schedule, from_api_session,
     from_api_space, from_api_stats, to_api_agent_target, to_api_approval_decision,
     to_api_content_block, to_api_external_agents_config,
@@ -61,7 +61,7 @@ use ti_server::convert::{
     from_api_permission_mode, from_api_thinking_level, from_api_title_model_config,
 };
 use ti_api::spaces::{
-    CreateProjectRequest, CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
+    CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
 use ti_client::{ConnectionState, TiClient};
 use ti_server::ServerHandle;
@@ -116,7 +116,7 @@ use ti_core::{
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentsConfig, FileAttachment,
     ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef,
     IssueSessionLink, IssueStatus, TiLink, Message, PermissionMode, PolicyDecisionSource,
-    PolicyVerdict, ProjectMeta, QuestionOption, QuestionRequest,
+    PolicyVerdict, QuestionOption, QuestionRequest,
     Role, RuntimeCapabilities, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
     ThinkingLevel, TitleModelConfig, ToolCall,
     is_image_path, is_in_working_hours,
@@ -797,37 +797,6 @@ impl SelectItem for SpaceOption {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProjectOption {
-    id: String,
-    label: SharedString,
-}
-
-impl ProjectOption {
-    fn from_meta(meta: &ProjectMeta) -> Self {
-        Self {
-            id: meta.id.clone(),
-            label: SharedString::from(format!("{}  ({})", meta.name, meta.path.display())),
-        }
-    }
-}
-
-impl SelectItem for ProjectOption {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.id
-    }
-
-    fn matches(&self, query: &str) -> bool {
-        matches_filter(self.label.as_ref(), query)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Chat,
@@ -845,21 +814,19 @@ enum SettingsTab {
     ExternalAgents,
     ClassifierAndUtility,
     Spaces,
-    Projects,
     Bots,
     Stats,
 }
 
 impl SettingsTab {
     #[cfg(test)]
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 8] = [
         Self::General,
         Self::ServerConnection,
         Self::NativeAgent,
         Self::ExternalAgents,
         Self::ClassifierAndUtility,
         Self::Spaces,
-        Self::Projects,
         Self::Bots,
         Self::Stats,
     ];
@@ -872,9 +839,8 @@ impl SettingsTab {
             Self::ExternalAgents => 3,
             Self::ClassifierAndUtility => 4,
             Self::Spaces => 5,
-            Self::Projects => 6,
-            Self::Bots => 7,
-            Self::Stats => 8,
+            Self::Bots => 6,
+            Self::Stats => 7,
         }
     }
 
@@ -887,8 +853,7 @@ impl SettingsTab {
             3 => Self::ExternalAgents,
             4 => Self::ClassifierAndUtility,
             5 => Self::Spaces,
-            6 => Self::Projects,
-            7 => Self::Bots,
+            6 => Self::Bots,
             _ => Self::Stats,
         }
     }
@@ -901,7 +866,6 @@ impl SettingsTab {
             Self::ExternalAgents => "External Agents",
             Self::ClassifierAndUtility => "Classifier & Utility",
             Self::Spaces => "Spaces",
-            Self::Projects => "Projects",
             Self::Bots => "Bots",
             Self::Stats => "Stats",
         }
@@ -914,8 +878,7 @@ impl SettingsTab {
             Self::NativeAgent => "Direct LLM API providers for Native Agent",
             Self::ExternalAgents => "Local CLI runtimes (Claude Code, Pi Agent)",
             Self::ClassifierAndUtility => "Models for Auto-mode safety and title generation",
-            Self::Spaces => "Space defaults, memory, Computer Control, and plugins",
-            Self::Projects => "Local project folders for spaces and sessions",
+            Self::Spaces => "Space defaults, workspace, memory, Computer Control, and plugins",
             Self::Bots => "Configure bots across all spaces",
             Self::Stats => "Token usage, cost, and session metrics",
         }
@@ -1331,10 +1294,6 @@ enum PendingDelete {
         space_id: String,
         space_name: String,
     },
-    Project {
-        project_id: String,
-        project_name: String,
-    },
     Session {
         session_id: String,
         session_title: String,
@@ -1352,7 +1311,6 @@ impl PendingDelete {
             Self::Model { .. } => "Remove Model",
             Self::CustomProvider { .. } => "Remove Provider",
             Self::Space { .. } => "Delete Space",
-            Self::Project { .. } => "Remove Project",
             Self::Session { .. } => "Delete Session",
             Self::Issue { .. } => "Delete Issue",
         }
@@ -1378,10 +1336,7 @@ impl PendingDelete {
                 "Remove provider \"{provider_name}\"? Its endpoint configuration and API key will be deleted from settings."
             ),
             Self::Space { space_name, .. } => format!(
-                "Delete space \"{space_name}\"? All sessions, bots, and issues in this space will be permanently deleted. This action cannot be undone."
-            ),
-            Self::Project { project_name, .. } => format!(
-                "Remove project \"{project_name}\" from Ti Agent? Your local folder and files on disk will not be deleted."
+                "Delete space \"{space_name}\"? All sessions, bots, and issues in this space will be permanently deleted. This action cannot be undone. Its workspace folder stays on disk."
             ),
             Self::Session { session_title, .. } => format!(
                 "Delete session \"{session_title}\"? It will be archived and automatically purged after the retention period."
@@ -1398,7 +1353,7 @@ impl PendingDelete {
 
     fn confirm_label(&self) -> &'static str {
         match self {
-            Self::Model { .. } | Self::Project { .. } | Self::CustomProvider { .. } => "Remove",
+            Self::Model { .. } | Self::CustomProvider { .. } => "Remove",
             Self::Space { .. } | Self::Session { .. } | Self::Issue { .. } => "Delete",
         }
     }
@@ -1523,11 +1478,10 @@ pub struct TiApp {
     archive_retention_days: u32,
     max_subagents_per_session: usize,
 
-    // Spaces, Projects & Session state
+    // Spaces & Session state
     spaces: Vec<SpaceMeta>,
     active_space_id: String,
     space_select: Entity<SelectState<Vec<SpaceOption>>>,
-    projects: Vec<ProjectMeta>,
     sessions: Vec<SessionMeta>,
     active_session: Option<SessionMeta>,
     messages: Vec<Message>,
@@ -1611,16 +1565,13 @@ pub struct TiApp {
     issue_comment_input: Entity<TextareaState>,
 
     // Active session inline settings selectors (shown in empty chat view so users can adjust defaults)
-    session_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
     session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     session_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
 
     // New Bot draft selectors (defaulted from active space)
-    new_session_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
     new_session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
 
-    // Per-space default selectors (in Settings -> Spaces & Projects)
-    space_default_project_select: Entity<SelectState<SearchableVec<ProjectOption>>>,
+    // Per-space default selectors (in Settings -> Spaces)
     space_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     space_default_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
     space_computer_control_apps_input: Entity<InputState>,
@@ -1900,16 +1851,15 @@ impl TiApp {
                 spaces.into_iter().next().map(|s| s.id)
             })
             .unwrap_or_default();
-        let workspace = initial_client.as_ref().and_then(|c| {
+        let space_view = initial_client.as_ref().and_then(|c| {
             runtime
-                .block_on(c.get_workspace(&requested_space_id, false))
+                .block_on(c.get_space_view(&requested_space_id, false))
                 .ok()
         });
 
         let (
             spaces,
             active_space_id,
-            projects,
             sessions,
             bots,
             bot_unread_inbox_counts,
@@ -1917,10 +1867,9 @@ impl TiApp {
             root_bot_opt,
             space_memory_dir,
             space_plugins_dir,
-        ) = if let Some(ws) = workspace {
+        ) = if let Some(ws) = space_view {
             let spaces: Vec<SpaceMeta> = ws.spaces.into_iter().map(from_api_space).collect();
             let active_space_id = ws.active_space_id;
-            let projects: Vec<ProjectMeta> = ws.projects.into_iter().map(from_api_project).collect();
             let sessions: Vec<SessionMeta> = ws.sessions.into_iter().map(from_api_session).collect();
             let mut bot_unread_inbox_counts = HashMap::new();
             let mut bots = Vec::with_capacity(ws.bots.len());
@@ -1939,7 +1888,6 @@ impl TiApp {
             (
                 spaces,
                 active_space_id,
-                projects,
                 sessions,
                 bots,
                 bot_unread_inbox_counts,
@@ -1952,7 +1900,6 @@ impl TiApp {
             (
                 Vec::new(),
                 requested_space_id.clone(),
-                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 HashMap::new(),
@@ -2119,22 +2066,11 @@ impl TiApp {
             .searchable(true)
         });
 
-        let project_opts: Vec<ProjectOption> =
-            projects.iter().map(ProjectOption::from_meta).collect();
         let thinking_opts: Vec<ThinkingOption> = ThinkingLevel::all()
             .into_iter()
             .map(ThinkingOption::new)
             .collect();
 
-        let session_project_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(project_opts.clone()),
-                None,
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
         let session_model_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(candidate_models.clone()),
@@ -2145,19 +2081,6 @@ impl TiApp {
             .searchable(true)
         });
 
-        let new_session_project_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(project_opts.clone()),
-                if project_opts.is_empty() {
-                    None
-                } else {
-                    Some(IndexPath::new(0))
-                },
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
         let new_session_model_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(candidate_models.clone()),
@@ -2168,9 +2091,6 @@ impl TiApp {
             .searchable(true)
         });
 
-        let space_default_project_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(project_opts), None, window, cx).searchable(true)
-        });
         let mut classifier_model_opts = vec![ModelOption {
             value: (String::new(), String::new()),
             label: SharedString::from("None (disabled)"),
@@ -2502,16 +2422,6 @@ impl TiApp {
             },
         );
 
-        let sub_session_project = cx.subscribe_in(
-            &session_project_select,
-            window,
-            |this, _, event: &SelectEvent<SearchableVec<ProjectOption>>, _window, cx| {
-                if let SelectEvent::Confirm(Some(project_id)) = event {
-                    this.update_active_session_project(project_id.clone(), cx);
-                }
-            },
-        );
-
         let sub_session_model = cx.subscribe_in(
             &session_model_select,
             window,
@@ -2676,16 +2586,6 @@ impl TiApp {
             },
         );
 
-        let sub_sp_def_proj = cx.subscribe_in(
-            &space_default_project_select,
-            window,
-            |this, _, event: &SelectEvent<SearchableVec<ProjectOption>>, _window, cx| {
-                if matches!(event, SelectEvent::Confirm(_)) {
-                    this.save_active_space_defaults(cx);
-                }
-            },
-        );
-
         let sub_sp_def_model = cx.subscribe_in(
             &space_default_model_select,
             window,
@@ -2822,7 +2722,6 @@ impl TiApp {
             model_id: ti_def_model.clone(),
             target: AgentTarget::native(ti_def_provider, ti_def_model),
             thinking_level: initial_thinking,
-            working_dir: data_dir.clone(),
             auto_compact_threshold: 100,
             paused: false,
             working_hours: BotWorkingHours::default(),
@@ -2891,7 +2790,6 @@ impl TiApp {
                             Some(provider_id.clone()),
                             Some(model_id.clone()),
                             Some(to_api_agent_target(&this.ti_bot.target)),
-                            None,
                             None,
                             None,
                             None,
@@ -3285,7 +3183,6 @@ impl TiApp {
             spaces,
             active_space_id,
             space_select,
-            projects,
             sessions,
             active_session,
             messages,
@@ -3355,12 +3252,9 @@ impl TiApp {
             issue_edit_title_input,
             issue_edit_desc_input,
             issue_comment_input,
-            session_project_select,
             session_model_select,
             session_thinking_select,
-            new_session_project_select,
             new_session_model_select,
-            space_default_project_select,
             space_default_model_select,
             space_default_thinking_select,
             space_computer_control_apps_input,
@@ -3455,7 +3349,6 @@ impl TiApp {
                 sub_max_subagents,
                 sub_model,
                 sub_thinking,
-                sub_session_project,
                 sub_session_model,
                 sub_session_thinking,
                 sub_permission_mode,
@@ -3470,7 +3363,6 @@ impl TiApp {
                 sub_space,
                 sub_new_space,
                 sub_rename_space,
-                sub_sp_def_proj,
                 sub_sp_def_model,
                 sub_sp_def_thinking,
                 sub_ns_model,
@@ -3490,7 +3382,6 @@ impl TiApp {
         };
 
         app.sync_space_defaults_ui(window, cx);
-        app.sync_session_project_select(window, cx);
         app.sync_external_model_selects(window, cx);
         app.maybe_start_vertex_discovery(window, cx);
         app.maybe_start_openai_discovery(window, cx);
@@ -4031,40 +3922,6 @@ impl TiApp {
         }
     }
 
-    fn sync_project_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_projects();
-        let opts: Vec<ProjectOption> = self.projects.iter().map(ProjectOption::from_meta).collect();
-        self.session_project_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(opts.clone()), window, cx);
-        });
-        self.new_session_project_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(opts.clone()), window, cx);
-        });
-        self.space_default_project_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(opts), window, cx);
-        });
-        self.sync_space_defaults_ui(window, cx);
-        self.sync_session_project_select(window, cx);
-    }
-
-    fn sync_session_project_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected_ix = self.active_session.as_ref().and_then(|session| {
-            session
-                .project_id
-                .as_ref()
-                .and_then(|pid| self.projects.iter().position(|p| &p.id == pid))
-                .or_else(|| {
-                    self.projects
-                        .iter()
-                        .position(|p| p.path == session.working_dir)
-                })
-                .map(IndexPath::new)
-        });
-        self.session_project_select.update(cx, |state, cx| {
-            state.set_selected_index(selected_ix, window, cx);
-        });
-    }
-
     fn sync_thinking_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let thinking_ix = ThinkingLevel::all()
             .iter()
@@ -4078,33 +3935,24 @@ impl TiApp {
         });
     }
 
-    fn update_active_session_project(&mut self, project_id: String, cx: &mut Context<Self>) {
-        let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned() else {
-            return;
-        };
-        if let Some(session) = &mut self.active_session {
-            session.project_id = Some(project.id.clone());
-            session.working_dir = project.path.clone();
-            if let Some(ref client) = self.server_client {
-                let req = UpdateSessionRequest::new(
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(project.id.clone()),
-                    Some(project.path.to_string_lossy().into_owned()),
-                    None,
-                );
-                let _ = self.runtime.block_on(client.update_session(&session.id, &req));
-            }
-            self.refresh_sessions();
-        }
-        cx.notify();
-    }
-
     fn active_space(&self) -> Option<&SpaceMeta> {
         self.spaces.iter().find(|s| s.id == self.active_space_id)
+    }
+
+    fn open_active_space_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.active_space().map(|s| s.workspace_dir.clone()) else {
+            return;
+        };
+        // A remote server's workspace is not on this machine.
+        if dir.is_dir() {
+            open_folder_in_os(&dir);
+        } else {
+            self.settings_feedback = Some(format!(
+                "Workspace folder is not on this machine: {}",
+                dir.display()
+            ));
+            cx.notify();
+        }
     }
 
     fn sync_space_defaults_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4112,16 +3960,6 @@ impl TiApp {
             return;
         };
         let candidates = self.candidate_model_options();
-
-        let proj_ix = space.default_project_id.as_ref().and_then(|pid| {
-            self.projects
-                .iter()
-                .position(|p| &p.id == pid)
-                .map(IndexPath::new)
-        });
-        self.space_default_project_select.update(cx, |state, cx| {
-            state.set_selected_index(proj_ix, window, cx);
-        });
 
         let model_ix = match (&space.default_provider_id, &space.default_model_id) {
             (Some(p), Some(m)) => candidates
@@ -4153,11 +3991,6 @@ impl TiApp {
     }
 
     fn save_active_space_defaults(&mut self, cx: &mut Context<Self>) {
-        let default_project_id = self
-            .space_default_project_select
-            .read(cx)
-            .selected_value()
-            .cloned();
         let (default_provider_id, default_model_id) = match self
             .space_default_model_select
             .read(cx)
@@ -4176,16 +4009,13 @@ impl TiApp {
         if let Some(ref client) = self.server_client {
             let clear_model = default_provider_id.is_none() && default_model_id.is_none();
             let clear_thinking = default_thinking_level.is_none();
-            let clear_project = default_project_id.is_none();
             let req = UpdateSpaceRequest::new(
                 None,
                 default_provider_id,
                 default_model_id,
                 default_thinking_level.map(to_api_thinking_level),
-                default_project_id,
                 Some(clear_model),
                 Some(clear_thinking),
-                Some(clear_project),
             );
             if let Ok(updated) = self
                 .runtime
@@ -4464,9 +4294,6 @@ impl TiApp {
                 self.delete_custom_openai_provider(&provider_id, window, cx)
             }
             PendingDelete::Space { space_id, .. } => self.delete_space(space_id, window, cx),
-            PendingDelete::Project { project_id, .. } => {
-                self.delete_project(&project_id, window, cx)
-            }
             PendingDelete::Session { session_id, .. } => self.delete_session(session_id, window, cx),
             PendingDelete::Issue { issue_id, .. } => self.delete_issue(issue_id, cx),
         }
@@ -4646,10 +4473,9 @@ impl TiApp {
         }
     }
 
-    fn apply_workspace_snapshot(&mut self, ws: ti_api::spaces::WorkspaceResponse) {
+    fn apply_space_view(&mut self, ws: ti_api::spaces::SpaceViewResponse) {
         self.spaces = ws.spaces.into_iter().map(from_api_space).collect();
         self.active_space_id = ws.active_space_id;
-        self.projects = ws.projects.into_iter().map(from_api_project).collect();
         self.sessions = ws.sessions.into_iter().map(from_api_session).collect();
         self.bots.clear();
         for summary in ws.bots {
@@ -4714,14 +4540,6 @@ impl TiApp {
                 }
             } else {
                 self.active_session = self.sessions.first().cloned();
-            }
-        }
-    }
-
-    fn refresh_projects(&mut self) {
-        if let Some(ref client) = self.server_client {
-            if let Ok(list) = self.runtime.block_on(client.list_projects()) {
-                self.projects = list.into_iter().map(from_api_project).collect();
             }
         }
     }
@@ -4825,10 +4643,6 @@ impl TiApp {
             }
         }
         let (provider_id, model_id) = self.resolve_space_default_model(space_id);
-        let default_cwd = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .to_string_lossy()
-            .into_owned();
         let req = CreateBotRequest::new(
             space_id.to_string(),
             "Space Manager".to_string(),
@@ -4837,7 +4651,6 @@ impl TiApp {
             Some(model_id),
             None,
             Some(to_api_thinking_level(self.thinking_level)),
-            Some(default_cwd),
             None,
         );
         self.runtime
@@ -4862,9 +4675,9 @@ impl TiApp {
         if let Some(client) = self.server_client.clone() {
             if let Ok(ws) = self
                 .runtime
-                .block_on(client.get_workspace(&self.active_space_id, false))
+                .block_on(client.get_space_view(&self.active_space_id, false))
             {
-                self.apply_workspace_snapshot(ws);
+                self.apply_space_view(ws);
             }
             if let Ok(board) = self
                 .runtime
@@ -4963,7 +4776,6 @@ impl TiApp {
         self.sync_model_select(window, cx);
         self.sync_space_select(window, cx);
         self.sync_space_defaults_ui(window, cx);
-        self.sync_session_project_select(window, cx);
         self.scroll_chat_to_bottom();
         cx.notify();
     }
@@ -5044,7 +4856,7 @@ impl TiApp {
         let Some(ref client) = self.server_client else {
             return;
         };
-        let req = UpdateSpaceRequest::new(Some(name), None, None, None, None, None, None, None);
+        let req = UpdateSpaceRequest::new(Some(name), None, None, None, None, None);
         match self.runtime.block_on(client.update_space(&space_id, &req)) {
             Ok(space) => {
                 self.renaming_space_id = None;
@@ -5080,66 +4892,6 @@ impl TiApp {
         }
         self.sync_space_select(window, cx);
         self.sync_space_defaults_ui(window, cx);
-        cx.notify();
-    }
-
-    fn pick_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Select a local project folder".into()),
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(dir) = paths.into_iter().next() {
-                    let _ = this.update_in(cx, |app, window, cx| {
-                        let req = CreateProjectRequest::new(
-                            None,
-                            dir.to_string_lossy().into_owned(),
-                        );
-                        let created = app.server_client.as_ref().and_then(|c| {
-                            app.runtime
-                                .block_on(c.create_project(&req))
-                                .ok()
-                                .map(from_api_project)
-                        });
-                        if let Some(proj) = created {
-                            app.sync_project_selects(window, cx);
-                            if let Some(ix) = app.projects.iter().position(|p| p.id == proj.id) {
-                                app.new_session_project_select.update(cx, |s, cx| {
-                                    s.set_selected_index(Some(IndexPath::new(ix)), window, cx);
-                                });
-                                if app.active_view == ActiveView::Chat
-                                    && app.active_session.is_some()
-                                {
-                                    app.session_project_select.update(cx, |s, cx| {
-                                        s.set_selected_index(Some(IndexPath::new(ix)), window, cx);
-                                    });
-                                    app.update_active_session_project(proj.id.clone(), cx);
-                                }
-                            }
-                            app.settings_feedback = Some(format!(
-                                "Added project \"{}\" ({})",
-                                proj.name,
-                                proj.path.display()
-                            ));
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn delete_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ref client) = self.server_client {
-            let _ = self.runtime.block_on(client.delete_project(project_id));
-        }
-        self.refresh_spaces();
-        self.sync_project_selects(window, cx);
         cx.notify();
     }
 
@@ -5208,7 +4960,6 @@ impl TiApp {
                 self.load_active_session_draft(window, cx);
             }
             self.sync_model_select(window, cx);
-            self.sync_session_project_select(window, cx);
             self.pending_scroll_to_message_id = None;
             self.highlighted_message_id = None;
             self.scroll_chat_to_bottom();
@@ -6455,7 +6206,6 @@ impl TiApp {
             None,
             None,
             None,
-            None,
             Some(to_api_working_hours(&schedule)),
             None,
         );
@@ -6580,7 +6330,6 @@ impl TiApp {
         let req = UpdateBotRequest::new(
             (!new_name.is_empty()).then_some(new_name),
             Some(self.bot_edit_icon.clone()),
-            None,
             None,
             None,
             None,
@@ -7542,9 +7291,6 @@ impl TiApp {
                     Some(resolved_model),
                     Some(to_api_agent_target(&target)),
                     None,
-                    None,
-                    None,
-                    None,
                 );
                 let _ = self.runtime.block_on(client.update_session(&session.id, &req));
             }
@@ -7576,9 +7322,6 @@ impl TiApp {
                     Some(p),
                     Some(m),
                     Some(to_api_agent_target(&target)),
-                    None,
-                    None,
-                    None,
                     None,
                 );
                 let _ = self.runtime.block_on(client.update_session(&session.id, &req));
@@ -7635,7 +7378,6 @@ impl TiApp {
             None,
             None,
             None,
-            None,
         );
         if let Some(updated) = self.update_bot_via_client(&bot.id, req) {
             self.bot_settings_feedback = Some(format!(
@@ -7659,7 +7401,6 @@ impl TiApp {
             None,
             None,
             Some(to_api_thinking_level(level)),
-            None,
             None,
             None,
             None,
@@ -10056,12 +9797,13 @@ impl TiApp {
                             .items_center()
                             .gap_1()
                             .child(
-                                Button::new("new-project-btn")
+                                Button::new("open-workspace-btn")
                                     .ghost()
                                     .small()
                                     .icon(IconName::FolderOpen)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_new_project(window, cx);
+                                    .tooltip("Open the space's workspace folder")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.open_active_space_workspace(cx);
                                     })),
                             )
                             .child(
@@ -10398,7 +10140,6 @@ impl TiApp {
                                     this.maybe_start_vertex_discovery(window, cx);
                                     this.maybe_start_openai_discovery(window, cx);
                                     this.maybe_start_custom_openai_discovery(window, cx);
-                                    this.refresh_projects();
                                     this.sync_space_select(window, cx);
                                     if this.settings_tab == SettingsTab::Stats {
                                         this.refresh_stats_summary();
@@ -10440,9 +10181,6 @@ impl TiApp {
             SettingsTab::Spaces => {
                 self.computer_control_permissions = check_computer_control_permissions();
                 self.refresh_active_space_plugins(false, cx);
-            }
-            SettingsTab::Projects => {
-                self.refresh_projects();
             }
             SettingsTab::Bots => {
                 self.ensure_settings_bot_selected(window, cx);
@@ -10593,11 +10331,6 @@ impl TiApp {
                             None,
                         ),
                         make_item(
-                            SettingsTab::Projects,
-                            nav_icon(IconName::FolderOpen, active_tab == SettingsTab::Projects),
-                            None,
-                        ),
-                        make_item(
                             SettingsTab::Bots,
                             nav_icon(IconName::Bot, active_tab == SettingsTab::Bots),
                             None,
@@ -10689,7 +10422,6 @@ impl TiApp {
                 SettingsTab::ClassifierAndUtility => self
                     .render_classifier_and_utility_settings(cx)
                     .into_any_element(),
-                SettingsTab::Projects => self.render_projects_settings(cx).into_any_element(),
                 SettingsTab::Spaces | SettingsTab::Bots | SettingsTab::Stats => unreachable!(),
             };
             page_children.push(body);
@@ -12609,6 +12341,10 @@ impl TiApp {
         let active_space_memory_dir_open = active_space_memory_dir.clone();
         let active_space_id_for_mem = self.active_space_id.clone();
         let _active_space_name_for_mem = active_space_name.clone();
+        let active_space_workspace_display = self
+            .active_space()
+            .map(|s| s.workspace_dir.display().to_string())
+            .unwrap_or_default();
 
         div()
             .w_full()
@@ -12616,7 +12352,7 @@ impl TiApp {
             .flex_col()
             .gap_4()
             .child(
-                // Active Space Defaults (default project, default model, default thinking level)
+                // Active Space Defaults (workspace folder, default model, default thinking level)
                 div()
                     .p_4()
                     .rounded_lg()
@@ -12642,17 +12378,35 @@ impl TiApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
                                     .min_w_0()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Default Project"),
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Workspace Folder"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(active_space_workspace_display),
+                                    ),
                             )
                             .child(
-                                div().w(px(300.0)).flex_shrink_0().child(
-                                    Select::new(&self.space_default_project_select)
-                                        .small()
-                                        .menu_width(px(300.0)),
+                                div().flex_shrink_0().child(
+                                    Button::new("open-space-workspace-dir")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::FolderOpen)
+                                        .label("Open Folder")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_active_space_workspace(cx);
+                                        })),
                                 ),
                             ),
                     )
@@ -13176,125 +12930,6 @@ impl TiApp {
                     false,
                     cx,
                 ),
-            )
-    }
-
-    fn render_projects_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                // Projects management (decoupled from sessions)
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Projects (Local Folders)"),
-                            )
-                            .child(
-                                div().flex_shrink_0().child(
-                                    Button::new("settings-add-project-btn")
-                                        .primary()
-                                        .xsmall()
-                                        .icon(IconName::FolderOpen)
-                                        .label("Add Project")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.pick_new_project(window, cx);
-                                        })),
-                                ),
-                            ),
-                    )
-                    .when(self.projects.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("No projects registered. Add a local folder to get started."),
-                        )
-                    })
-                    .children(self.projects.iter().map(|proj| {
-                        let proj_id = proj.id.clone();
-                        let name = proj.name.clone();
-                        let proj_name_del = proj.name.clone();
-                        let path_str = proj.path.display().to_string();
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded_sm()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child(Icon::new(IconName::Folder).xsmall())
-                                            .child(div().flex_1().min_w_0().truncate().child(name)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(path_str),
-                                    ),
-                            )
-                            .child(
-                                div().flex_shrink_0().child(
-                                    Button::new(SharedString::from(format!("del-proj-{}", proj.id)))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Delete)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.request_delete(
-                                                PendingDelete::Project {
-                                                    project_id: proj_id.clone(),
-                                                    project_name: proj_name_del.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                            )
-                    })),
             )
     }
 
@@ -14457,7 +14092,7 @@ impl TiApp {
                                             .text_color(status_color)
                                             .truncate()
                                             .child(format!(
-                                                "{status_text} · Space manager (read-only project)"
+                                                "{status_text} · Space manager (read-only workspace)"
                                             )),
                                     ),
                             ),
@@ -19796,11 +19431,10 @@ impl TiApp {
             .as_ref()
             .map(|s| s.title.clone())
             .unwrap_or_else(|| "No Active Session".to_string());
-        let header_meta = self
-            .active_session
-            .as_ref()
-            .map(|s| s.working_dir.display().to_string())
-            .unwrap_or_else(|| "Select a project with + to create a session in this space".to_string());
+        let header_meta = match (&self.active_session, self.active_space()) {
+            (Some(_), Some(space)) => space.workspace_dir.display().to_string(),
+            _ => "Click + to create a session in this space".to_string(),
+        };
 
         let active_target = self
             .active_session
@@ -20019,7 +19653,7 @@ impl TiApp {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Add a local project folder (folder icon) and click + to create a new session in this space."),
+                                            .child("Click + to create a new session. Sessions run in this space's workspace folder."),
                                     ),
                             )
                         })
@@ -20028,6 +19662,10 @@ impl TiApp {
                                 .active_space()
                                 .map(|s| s.name.clone())
                                 .unwrap_or_else(|| "Default".to_string());
+                            let workspace_display = self
+                                .active_space()
+                                .map(|s| s.workspace_dir.display().to_string())
+                                .unwrap_or_default();
                             el.px(timeline_side_padding).py_6().child(
                                 div()
                                     .p_5()
@@ -20068,7 +19706,7 @@ impl TiApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground.opacity(0.8))
-                                                    .child("Project Folder"),
+                                                    .child("Workspace Folder"),
                                             )
                                             .child(
                                                 div()
@@ -20076,24 +19714,22 @@ impl TiApp {
                                                     .items_center()
                                                     .gap_2()
                                                     .child(
-                                                        div().flex_1().child(
-                                                            Select::new(
-                                                                &self.session_project_select,
-                                                            )
-                                                            .small()
-                                                            .menu_width(px(360.0)),
-                                                        ),
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(workspace_display),
                                                     )
                                                     .child(
-                                                        Button::new("session-add-project-btn")
+                                                        Button::new("session-open-workspace-btn")
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::FolderOpen)
                                                             .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.pick_new_project(
-                                                                        window, cx,
-                                                                    );
+                                                                |this, _, _window, cx| {
+                                                                    this.open_active_space_workspace(cx);
                                                                 },
                                                             )),
                                                     ),
@@ -21038,11 +20674,23 @@ impl TiApp {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .overflow_hidden()
-                                    .child(format!(
-                                        "Subagent (read-only) · {} · {}",
-                                        sub_meta.model_id,
-                                        sub_meta.working_dir.display()
-                                    )),
+                                    .child(
+                                        match self
+                                            .spaces
+                                            .iter()
+                                            .find(|s| s.id == sub_meta.space_id)
+                                        {
+                                            Some(space) => format!(
+                                                "Subagent (read-only) · {} · {}",
+                                                sub_meta.model_id,
+                                                space.workspace_dir.display()
+                                            ),
+                                            None => format!(
+                                                "Subagent (read-only) · {}",
+                                                sub_meta.model_id
+                                            ),
+                                        },
+                                    ),
                             ),
                     )
                     .child(
@@ -21658,10 +21306,6 @@ impl TiApp {
                 self.sync_space_select(window, cx);
                 self.switch_space(space_id, window, cx);
             }
-            TiStateChange::ProjectsUpdated => {
-                self.sync_project_selects(window, cx);
-                cx.notify();
-            }
             TiStateChange::BotsUpdated => {
                 self.refresh_bots();
                 let all_bots = self.all_bots_ordered();
@@ -21959,7 +21603,7 @@ impl TiApp {
         };
 
         let quick_prompts: &[(&str, &str)] = &[
-            ("List spaces & models", "List all my spaces, projects, and configured models."),
+            ("List spaces & models", "List all my spaces and configured models."),
             ("Create a new space", "Help me create a new space with sensible defaults."),
             ("Create a bot", "Help me create a new bot in my current space."),
             ("Inspect settings", "Show my current Ti Agent settings and provider configuration."),
@@ -22139,7 +21783,7 @@ impl TiApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("I can manage your spaces, model providers, models, projects, bots, sessions, and app settings directly."),
+                                                    .child("I can manage your spaces, model providers, models, bots, sessions, and app settings directly."),
                                             )
                                             .child(
                                                 div()
@@ -22661,12 +22305,6 @@ impl TiApp {
             .and_then(|c| self.runtime.block_on(c.list_spaces()).ok())
             .map(|list| list.into_iter().map(from_api_space).collect::<Vec<_>>())
             .unwrap_or_else(|| self.spaces.clone());
-        let projects_by_id: HashMap<String, String> = self
-            .projects
-            .iter()
-            .map(|p| (p.id.clone(), p.name.clone()))
-            .collect();
-
         let active_session_id = self.active_session.as_ref().map(|s| s.id.as_str());
         let active_bot_id = self.active_bot.as_ref().map(|b| b.id.as_str());
 
@@ -22723,15 +22361,7 @@ impl TiApp {
             recency += 1;
 
             for sess in space_sessions {
-                let project_label = sess
-                    .project_id
-                    .as_ref()
-                    .and_then(|pid| projects_by_id.get(pid))
-                    .cloned();
-                let subtitle = match project_label {
-                    Some(proj) => format!("{} · {}", space.name, proj),
-                    None => space.name.clone(),
-                };
+                let subtitle = space.name.clone();
                 let run_state = self.session_runs.get(&sess.id);
                 let is_running = run_state.is_some_and(|r| r.is_running);
                 let is_waiting = run_state.is_some_and(|r| {
@@ -22957,19 +22587,6 @@ impl TiApp {
         ));
         recency += 1;
         items.push(QuickSwitchItem::new(
-            "settings:projects",
-            QuickSwitchKind::Settings,
-            "Settings — Projects",
-            "Local project folders for spaces and sessions",
-            false,
-            self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Projects,
-            recency,
-            QuickSwitchTarget::Settings {
-                tab: QuickSettingsTab::Projects,
-            },
-        ));
-        recency += 1;
-        items.push(QuickSwitchItem::new(
             "settings:bots",
             QuickSwitchKind::Settings,
             "Settings — Bots",
@@ -23074,27 +22691,12 @@ impl TiApp {
         if self.active_space_id != space_id {
             self.switch_space(space_id.clone(), window, cx);
         }
-        self.refresh_projects();
 
         let space = self
             .spaces
             .iter()
             .find(|s| s.id == space_id)
             .cloned();
-
-        let project = space
-            .as_ref()
-            .and_then(|sp| sp.default_project_id.as_ref())
-            .and_then(|pid| self.projects.iter().find(|p| &p.id == pid).cloned())
-            .or_else(|| self.projects.first().cloned());
-
-        let (project_id, working_dir) = match project {
-            Some(p) => (Some(p.id), p.path),
-            None => (
-                None,
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            ),
-        };
 
         let (provider_id, model_id) = self.resolve_space_default_model(&space_id);
 
@@ -23138,12 +22740,10 @@ impl TiApp {
         let created_meta = if let Some(ref client) = self.server_client {
             let req = CreateSessionRequest::new(
                 space_id.clone(),
-                project_id.clone(),
                 None,
                 Some(eff_provider_id.clone()),
                 Some(eff_model_id.clone()),
                 Some(to_api_agent_target(&initial_target)),
-                Some(working_dir.to_string_lossy().into_owned()),
             );
             self.runtime
                 .block_on(client.create_session(&req))
@@ -23167,7 +22767,6 @@ impl TiApp {
             self.refresh_sessions();
             self.load_active_session_draft(window, cx);
             self.sync_model_select(window, cx);
-            self.sync_project_selects(window, cx);
             self.scroll_chat_to_bottom();
 
             if !prompt.trim().is_empty() || !images.is_empty() {
@@ -23359,7 +22958,6 @@ impl TiApp {
                     QuickSettingsTab::ExternalAgents => SettingsTab::ExternalAgents,
                     QuickSettingsTab::ClassifierAndUtility => SettingsTab::ClassifierAndUtility,
                     QuickSettingsTab::Spaces => SettingsTab::Spaces,
-                    QuickSettingsTab::Projects => SettingsTab::Projects,
                     QuickSettingsTab::Bots => SettingsTab::Bots,
                 };
                 self.select_settings_tab(target_tab, window, cx);
@@ -25155,7 +24753,6 @@ fn main() {
             (SettingsTab::ExternalAgents, "External Agents"),
             (SettingsTab::ClassifierAndUtility, "Classifier & Utility"),
             (SettingsTab::Spaces, "Spaces"),
-            (SettingsTab::Projects, "Projects"),
             (SettingsTab::Bots, "Bots"),
             (SettingsTab::Stats, "Stats"),
         ];

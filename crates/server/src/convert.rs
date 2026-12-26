@@ -5,7 +5,7 @@ use ti_core::{
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig,
     FileAttachment, ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta,
     IssueSessionLink, IssueStatus, Message, MetricsSummary, ModelInfo, ModelUsageBreakdown,
-    PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta, QuestionAnswer,
+    PermissionMode, PolicyDecisionSource, PolicyVerdict, QuestionAnswer,
     QuestionOption, QuestionRequest, Role, SessionMeta, SourceUsageBreakdown, SpaceMeta,
     SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig, ToolCall, ToolResult, Usage,
 };
@@ -103,18 +103,9 @@ pub fn to_api_space(v: &SpaceMeta) -> spaces::Space {
         v.default_provider_id.clone(),
         v.default_model_id.clone(),
         v.default_thinking_level.map(to_api_thinking_level),
-        v.default_project_id.clone(),
         v.computer_control_enabled,
         v.computer_control_allowed_apps.clone(),
-    )
-}
-
-pub fn to_api_project(v: &ProjectMeta) -> spaces::Project {
-    spaces::Project::new(
-        v.id.clone(),
-        v.name.clone(),
-        v.path.to_string_lossy().into_owned(),
-        v.created_at.to_rfc3339(),
+        v.workspace_dir.to_string_lossy().into_owned(),
     )
 }
 
@@ -213,7 +204,6 @@ pub fn to_api_session(v: &SessionMeta, is_running: bool) -> sessions::Session {
     sessions::Session::new(
         v.id.clone(),
         v.space_id.clone(),
-        v.project_id.clone(),
         v.parent_session_id.clone(),
         v.parent_tool_call_id.clone(),
         v.title.clone(),
@@ -223,7 +213,6 @@ pub fn to_api_session(v: &SessionMeta, is_running: bool) -> sessions::Session {
         v.model_id.clone(),
         to_api_agent_target(&v.target),
         v.external_session_id.clone(),
-        v.working_dir.to_string_lossy().into_owned(),
         v.message_count as u64,
         v.archived_at.map(|dt| dt.to_rfc3339()),
         is_running,
@@ -673,7 +662,6 @@ pub fn to_api_bot(v: &BotMeta) -> bots::Bot {
         v.model_id.clone(),
         to_api_agent_target(&v.target),
         to_api_thinking_level(v.thinking_level),
-        v.working_dir.to_string_lossy().into_owned(),
         v.bot_dir.to_string_lossy().into_owned(),
         v.auto_compact_threshold as u64,
         v.paused,

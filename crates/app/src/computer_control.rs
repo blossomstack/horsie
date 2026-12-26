@@ -4003,11 +4003,9 @@ mod tests {
         let session = store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("Test session".to_string()),
                 "demo",
                 "demo-model",
-                dir.clone(),
             )
             .unwrap();
 
@@ -4111,11 +4109,9 @@ mod tests {
         let regular_session = store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("Coding Session".to_string()),
                 "demo",
                 "demo-model",
-                dir.clone(),
             )
             .unwrap();
         let space_bot = store
@@ -4124,7 +4120,6 @@ mod tests {
                 "demo",
                 "demo-model",
                 ti_core::ThinkingLevel::Medium,
-                dir.clone(),
             )
             .unwrap();
 
@@ -4256,7 +4251,7 @@ mod tests {
             .set_space_computer_control_allowed_apps(&space.id, vec!["Safari".to_string()])
             .unwrap();
         let session = store
-            .create_session_in_space(&space.id, None, None, "demo", "demo-model", dir.clone())
+            .create_session_in_space(&space.id, None, "demo", "demo-model")
             .unwrap();
 
         assert_eq!(allowed_apps_for_session(&store, &session.id), vec!["Safari"]);

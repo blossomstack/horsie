@@ -23,7 +23,7 @@ use ti_core::{
 };
 use ti_extensions::{
     ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
-    PluginHooksExtension, ProjectContextExtension, ROOT_SPACE_ID, ScheduleExtension, ScheduledTask,
+    PluginHooksExtension, SessionContextExtension, ROOT_SPACE_ID, ScheduleExtension, ScheduledTask,
     SessionStore, SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
     resolve_session_subagent_profile,
 };
@@ -103,7 +103,7 @@ pub fn register_engine_extensions(
     embedder_extensions: Vec<Arc<dyn Extension>>,
 ) -> ti_core::Result<()> {
     extensions.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))?;
-    extensions.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))?;
+    extensions.register_extension(Arc::new(SessionContextExtension::new(store.clone())))?;
     extensions.register_extension(Arc::new(CoreToolsExtension))?;
     extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
     extensions.register_extension(Arc::new(TiAdminExtension::new(admin_ctx.clone())))?;
@@ -805,11 +805,27 @@ impl ServerState {
                 .copied()
                 .unwrap_or(default_thinking);
 
+            // Every session and bot in a space runs in the space's workspace folder.
+            let working_dir = match self.store.ensure_workspace_dir(&sess.space_id) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let api_ev = to_api_server_event(
+                        &AgentEvent::Error {
+                            session_id: session_id.clone(),
+                            message: format!("failed to prepare the space workspace: {err}"),
+                        },
+                        Some(space_id.clone()),
+                    );
+                    let _ = self.event_tx.send(api_ev);
+                    break;
+                }
+            };
+
             let run_cfg = AgentRunConfig {
                 session_id: session_id.clone(),
                 provider_id: sess.provider_id.clone(),
                 model_id: sess.model_id.clone(),
-                working_dir: sess.working_dir.clone(),
+                working_dir,
                 system_prompt: None,
                 max_tokens: None,
                 temperature: None,

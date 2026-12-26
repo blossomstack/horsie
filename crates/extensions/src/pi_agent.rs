@@ -1511,12 +1511,10 @@ mod tests {
         let meta = store
             .create_session_with_target(
                 &store.list_spaces().unwrap()[0].id,
-                None,
                 Some("Pi Test".to_string()),
                 AgentTarget::Pi {
                     model: model.clone(),
                 },
-                data_dir.to_path_buf(),
             )
             .expect("create session");
 

@@ -20,7 +20,7 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
     let api_v1 = Router::new()
         // 1. Health & Server Info
         .route("/health", get(health::get_health))
-        // 2. Spaces, Projects & Stats
+        // 2. Spaces & Stats
         .route("/spaces", get(spaces::list_spaces).post(spaces::create_space))
         .route(
             "/spaces/{space_id}",
@@ -28,10 +28,7 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
                 .patch(spaces::update_space)
                 .delete(spaces::delete_space),
         )
-        .route(
-            "/spaces/{space_id}/workspace",
-            get(spaces::get_space_workspace),
-        )
+        .route("/spaces/{space_id}/view", get(spaces::get_space_view))
         .route("/spaces/{space_id}/memory", get(spaces::get_space_memory))
         .route(
             "/spaces/{space_id}/permissions",
@@ -39,11 +36,6 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         )
         .route("/spaces/{space_id}/stats", get(spaces::get_space_stats))
         .route("/stats", get(spaces::get_global_stats))
-        .route(
-            "/projects",
-            get(spaces::list_projects).post(spaces::create_project),
-        )
-        .route("/projects/{project_id}", delete(spaces::delete_project))
         // 3. Sessions & Messages
         .route(
             "/sessions",

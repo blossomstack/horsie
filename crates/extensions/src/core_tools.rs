@@ -996,10 +996,6 @@ impl Tool for SubagentTool {
                         "type": "string",
                         "description": "Optional custom instructions or role for the subagent."
                     },
-                    "working_dir": {
-                        "type": "string",
-                        "description": "Optional working directory (relative to session working directory or absolute)."
-                    },
                     "provider_id": {
                         "type": "string",
                         "description": "Optional provider ID override (defaults to the parent session's provider)."
@@ -1148,11 +1144,6 @@ impl Tool for SubagentTool {
                     .get("model_id")
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string);
-                let working_dir = call
-                    .arguments
-                    .get("working_dir")
-                    .and_then(|v| v.as_str())
-                    .map(|p| resolve_path(&ctx.working_dir, p));
                 let max_steps = call
                     .arguments
                     .get("max_steps")
@@ -1176,7 +1167,6 @@ impl Tool for SubagentTool {
                     system_prompt,
                     provider_id,
                     model_id,
-                    working_dir,
                     max_steps,
                     allowed_tools,
                 };

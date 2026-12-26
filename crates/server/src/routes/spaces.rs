@@ -1,6 +1,6 @@
 use crate::convert::{
-    from_api_thinking_level, to_api_model_info, to_api_project, to_api_session, to_api_settings,
-    to_api_space, to_api_stats,
+    from_api_thinking_level, to_api_model_info, to_api_session, to_api_settings, to_api_space,
+    to_api_stats,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
@@ -10,17 +10,15 @@ use axum::http::StatusCode;
 use ti_api::common::{MemoryFilesResponse, OkResponse};
 use ti_api::settings::ProviderInfo;
 use ti_api::spaces::{
-    CreateProjectRequest, CreateSpaceRequest, Project, ProjectListResponse, Space,
-    SpaceIssueNumbers, SpaceListResponse, SpacePermissions, StatsSummary,
-    UpdateSpacePermissionsRequest, UpdateSpaceRequest, WorkspaceResponse,
+    CreateSpaceRequest, Space, SpaceIssueNumbers, SpaceListResponse, SpacePermissions,
+    SpaceViewResponse, StatsSummary, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
 use ti_core::{IssueStatus, MetricsQuery, MetricsTimeRange};
 use serde::Deserialize;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize, Default)]
-pub struct WorkspaceQueryParams {
+pub struct SpaceViewQueryParams {
     #[serde(default)]
     pub include_archived: bool,
 }
@@ -94,10 +92,8 @@ pub async fn update_space(
     if req.default_provider_id.is_some()
         || req.default_model_id.is_some()
         || req.default_thinking_level.is_some()
-        || req.default_project_id.is_some()
         || req.clear_default_model.unwrap_or(false)
         || req.clear_default_thinking.unwrap_or(false)
-        || req.clear_default_project.unwrap_or(false)
     {
         let provider = if req.clear_default_model.unwrap_or(false) {
             None
@@ -116,18 +112,9 @@ pub async fn update_space(
                 .map(from_api_thinking_level)
                 .or(current.default_thinking_level)
         };
-        let project = if req.clear_default_project.unwrap_or(false) {
-            None
-        } else {
-            req.default_project_id.or(current.default_project_id)
-        };
-        state.store.update_space_defaults(
-            &space_id,
-            provider,
-            model,
-            thinking,
-            project,
-        )?;
+        state
+            .store
+            .update_space_defaults(&space_id, provider, model, thinking)?;
         current = state
             .store
             .get_space(&space_id)?
@@ -210,43 +197,12 @@ pub async fn get_space_stats(
     Ok(Json(to_api_stats(&summary)))
 }
 
-pub async fn list_projects(
-    State(state): State<Arc<ServerState>>,
-) -> ApiResult<Json<ProjectListResponse>> {
-    let projects = state.store.list_projects()?;
-    Ok(Json(ProjectListResponse::new(
-        projects.iter().map(to_api_project).collect(),
-    )))
-}
-
-pub async fn create_project(
-    State(state): State<Arc<ServerState>>,
-    Json(req): Json<CreateProjectRequest>,
-) -> ApiResult<(StatusCode, Json<Project>)> {
-    let trimmed = req.path.trim();
-    if trimmed.is_empty() {
-        return Err(ServerError::bad_request("project path cannot be empty"));
-    }
-    let project = state.store.create_project(req.name, PathBuf::from(trimmed))?;
-    state.emit_spaces_updated(None);
-    Ok((StatusCode::CREATED, Json(to_api_project(&project))))
-}
-
-pub async fn delete_project(
-    State(state): State<Arc<ServerState>>,
-    Path(project_id): Path<String>,
-) -> ApiResult<Json<OkResponse>> {
-    state.store.delete_project(&project_id)?;
-    state.emit_spaces_updated(None);
-    Ok(Json(OkResponse::new(true)))
-}
-
-/// Composite single-round-trip workspace snapshot (`GET /api/v1/spaces/{space_id}/workspace`).
-pub async fn get_space_workspace(
+/// Composite single-round-trip snapshot for showing a space (`GET /api/v1/spaces/{space_id}/view`).
+pub async fn get_space_view(
     State(state): State<Arc<ServerState>>,
     Path(space_id): Path<String>,
-    Query(params): Query<WorkspaceQueryParams>,
-) -> ApiResult<Json<WorkspaceResponse>> {
+    Query(params): Query<SpaceViewQueryParams>,
+) -> ApiResult<Json<SpaceViewResponse>> {
     let spaces = state.store.list_spaces()?;
     let active_space_id = if spaces.iter().any(|s| s.id == space_id) {
         space_id
@@ -257,8 +213,6 @@ pub async fn get_space_workspace(
             "space not found: {space_id}"
         )));
     };
-
-    let projects = state.store.list_projects()?;
 
     let mut sessions = state.store.list_sessions_in_space(&active_space_id)?;
     if params.include_archived {
@@ -276,13 +230,11 @@ pub async fn get_space_workspace(
 
     let (default_provider, default_model) = state.resolve_default_provider_and_model();
     let default_thinking = state.settings.read(|s| s.thinking_level);
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let _ = state.store.ensure_space_bot(
         &active_space_id,
         default_provider.clone(),
         default_model.clone(),
         default_thinking,
-        working_dir.clone(),
     );
 
     let bots = state.store.list_bots_in_space(&active_space_id)?;
@@ -326,7 +278,7 @@ pub async fn get_space_workspace(
 
     let root_bot = state
         .store
-        .ensure_builtin_ti_bot(default_provider, default_model, default_thinking, working_dir)
+        .ensure_builtin_ti_bot(default_provider, default_model, default_thinking)
         .ok()
         .map(|b| state.build_bot_summary(&b));
 
@@ -341,10 +293,9 @@ pub async fn get_space_workspace(
         .to_string_lossy()
         .into_owned();
 
-    Ok(Json(WorkspaceResponse::new(
+    Ok(Json(SpaceViewResponse::new(
         spaces.iter().map(to_api_space).collect(),
         active_space_id,
-        projects.iter().map(to_api_project).collect(),
         api_sessions,
         api_bots,
         open_issue_count,

@@ -887,11 +887,9 @@ mod tests {
         let sess = session_store
             .create_session_in_space(
                 &space.id,
-                None,
                 Some("Historical Session".into()),
                 "anthropic",
                 "claude-sonnet-4",
-                dir.clone(),
             )
             .unwrap();
         let mut assistant_msg = Message::new(

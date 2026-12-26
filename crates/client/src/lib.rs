@@ -37,9 +37,8 @@ use ti_api::settings::{
     StartClaudeCodeSignInResponse, SubmitClaudeCodeSignInCodeRequest, UpdateSettingsRequest,
 };
 use ti_api::spaces::{
-    CreateProjectRequest, CreateSpaceRequest, Project, ProjectListResponse, Space,
-    SpaceListResponse, SpacePermissions, StatsSummary, UpdateSpacePermissionsRequest,
-    UpdateSpaceRequest, WorkspaceResponse,
+    CreateSpaceRequest, Space, SpaceListResponse, SpacePermissions, SpaceViewResponse,
+    StatsSummary, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
 use reqwest::{Client, Method, RequestBuilder, Url};
 use serde::Serialize;
@@ -198,7 +197,7 @@ impl TiClient {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Spaces, Projects & Stats
+    // 2. Spaces & Stats
     // -------------------------------------------------------------------------
 
     pub async fn list_spaces(&self) -> ClientResult<Vec<Space>> {
@@ -210,17 +209,16 @@ impl TiClient {
         self.get_json(&["spaces", space_id], &[]).await
     }
 
-    pub async fn get_workspace(
+    pub async fn get_space_view(
         &self,
         space_id: &str,
         include_archived: bool,
-    ) -> ClientResult<WorkspaceResponse> {
+    ) -> ClientResult<SpaceViewResponse> {
         let mut query = Vec::new();
         if include_archived {
             query.push(("include_archived", "true"));
         }
-        self.get_json(&["spaces", space_id, "workspace"], &query)
-            .await
+        self.get_json(&["spaces", space_id, "view"], &query).await
     }
 
     pub async fn get_space_memory(&self, space_id: &str) -> ClientResult<MemoryFilesResponse> {
@@ -282,19 +280,6 @@ impl TiClient {
             query.push(("range", r));
         }
         self.get_json(&["spaces", space_id, "stats"], &query).await
-    }
-
-    pub async fn list_projects(&self) -> ClientResult<Vec<Project>> {
-        let resp: ProjectListResponse = self.get_json(&["projects"], &[]).await?;
-        Ok(resp.projects)
-    }
-
-    pub async fn create_project(&self, req: &CreateProjectRequest) -> ClientResult<Project> {
-        self.post_json(&["projects"], req).await
-    }
-
-    pub async fn delete_project(&self, project_id: &str) -> ClientResult<OkResponse> {
-        self.delete_json(&["projects", project_id]).await
     }
 
     // -------------------------------------------------------------------------

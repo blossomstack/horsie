@@ -147,6 +147,7 @@ struct ProviderConfig {
     models: Vec<String>,
     /// Registered and usable for turns.
     active: bool,
+    /// Google Cloud project for Vertex AI (unrelated to spaces).
     #[skip_if_none]
     project_id: Option<String>,
     #[skip_if_none]
@@ -169,6 +170,7 @@ struct UpdateProviderConfigRequest {
     base_url: Option<String>,
     #[skip_if_none]
     api_key: Option<String>,
+    /// Google Cloud project for Vertex AI (unrelated to spaces).
     #[skip_if_none]
     project_id: Option<String>,
     #[skip_if_none]
