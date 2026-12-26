@@ -191,14 +191,17 @@ impl ServerState {
             settings,
             true,
         );
-        state.spawn_ti_state_bridge(state_changes_rx);
+        state.spawn_ti_state_bridge(state_changes_rx, true);
         Ok(state)
     }
 
-    /// Forwards `ti_*` / space-bot tool state changes to SSE clients.
+    /// Forwards `ti_*` / space-bot tool state changes to SSE clients. With `drive_sessions`,
+    /// the server itself runs delegated prompts and cancels archived sessions; the desktop
+    /// app's embedded server leaves those to the app, which handles them in the UI.
     pub fn spawn_ti_state_bridge(
         self: &Arc<Self>,
         mut state_rx: broadcast::Receiver<TiStateChange>,
+        drive_sessions: bool,
     ) {
         let bridge_state = self.clone();
         let bridge_shutdown = self.shutdown.clone();
@@ -232,6 +235,18 @@ impl ServerState {
                                     .map(|b| b.space_id)
                                     .unwrap_or_default();
                                 bridge_state.emit_bot_inbox_updated(space_id, bot_id);
+                            }
+                            Ok(TiStateChange::SendSessionMessage { session_id, prompt, .. })
+                                if drive_sessions =>
+                            {
+                                if let Err(err) =
+                                    bridge_state.send_or_queue_message(&session_id, prompt, None, false)
+                                {
+                                    tracing::warn!(session_id = %session_id, error = %err, "failed to send delegated session message");
+                                }
+                            }
+                            Ok(TiStateChange::CancelSession { session_id }) if drive_sessions => {
+                                bridge_state.interrupt_session(&session_id);
                             }
                             Ok(_) => {}
                             Err(broadcast::error::RecvError::Lagged(_)) => {}

@@ -265,7 +265,7 @@ fn main() {
                     server_settings,
                     true,
                 );
-                server_state.spawn_ti_state_bridge(state_rx);
+                server_state.spawn_ti_state_bridge(state_rx, false);
                 start_server_with_state(srv_cfg, server_state).await
             })
         })
