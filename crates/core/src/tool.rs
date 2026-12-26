@@ -1,8 +1,9 @@
 use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
+use crate::policy::RuleOutcome;
 use crate::question::QuestionBroker;
 use crate::subagent::SubagentExecutor;
-use crate::types::{SessionId, ToolCall, ToolResult};
+use crate::types::{PermissionMode, SessionId, ToolCall, ToolResult};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,6 +46,10 @@ pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
     fn risk(&self) -> ToolRisk {
         ToolRisk::Mutating
+    }
+    /// A tool-specific Tier-1 rule for this call; `None` falls back to the generic rules.
+    fn permission_rule(&self, _mode: PermissionMode, _call: &ToolCall) -> Option<RuleOutcome> {
+        None
     }
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult>;
 }

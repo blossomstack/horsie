@@ -2,7 +2,6 @@ pub mod background_jobs;
 pub mod claude_code;
 pub mod claude_code_auth;
 pub mod cli_probe;
-pub mod computer_control;
 pub mod core_tools;
 pub mod mcp;
 pub mod mcp_bridge;
@@ -27,18 +26,6 @@ pub use cli_probe::{
     discover_claude_models_from_settings, discover_local_claude_models, parse_claude_version,
     parse_pi_list_models, parse_pi_version, resolve_cli_binary, resolve_cli_binary_with,
     run_cli_capture,
-};
-pub use computer_control::{
-    ComputerControlAction, ComputerControlExtension, ComputerControlPermissions,
-    ComputerControlTool, DisplayInfo, EnableComputerControlOutcome, ImageOutputFormat,
-    KeyModifiers, MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL,
-    MAX_RETAINED_SCREENSHOTS, ParsedKeyCombo, PermissionPromptRequest, PostActionScreenshot,
-    TextSegment, WindowBounds, WindowInfo, check_computer_control_permissions,
-    enable_space_computer_control, enable_space_computer_control_with_checker, is_app_allowed,
-    macos_virtual_keycode, match_window, open_macos_privacy_settings, parse_action,
-    parse_image_dimensions, parse_jpeg_dimensions, parse_key_combo, parse_png_dimensions,
-    prune_old_computer_control_screenshots, request_computer_control_permissions,
-    resolve_coordinates, split_text_for_typing,
 };
 pub use core_tools::CoreToolsExtension;
 pub use mcp::{

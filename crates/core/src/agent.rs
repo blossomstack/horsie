@@ -3,10 +3,7 @@ use crate::classifier::evaluate_with_classifier;
 use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
 use crate::extension::{ExtensionHost, HookAction};
-use crate::policy::{
-    COMPUTER_CONTROL_TOOL_NAME, RuleOutcome, SpacePolicyContext,
-    evaluate_deterministic_with_context,
-};
+use crate::policy::{RuleOutcome, SpacePolicyContext, evaluate_deterministic_with_context};
 use crate::provider::{ModelRequest, ModelStreamEvent};
 use crate::question::QuestionBroker;
 use crate::subagent::{
@@ -14,7 +11,7 @@ use crate::subagent::{
     SubagentExecutor, SubagentOutcome, SubagentProfile, SubagentProfileResolver, SubagentRecord,
     SubagentRequest, SubagentSpawned, SubagentStatus, SubagentTracker,
 };
-use crate::tool::{SessionToolProvider, Tool, ToolContext, ToolRisk};
+use crate::tool::{SessionToolProvider, Tool, ToolContext};
 use crate::types::{
     ApprovalDecision, ApprovalRequest, ClassifierConfig, ContentBlock, Message, PermissionMode,
     PolicyDecisionSource, PolicyVerdict, Role, SessionId, SessionMeta, StopReason, ThinkingLevel,
@@ -635,7 +632,7 @@ impl Agent {
                                     config,
                                     history,
                                     &call,
-                                    tool.risk(),
+                                    tool.as_ref(),
                                     is_subagent,
                                     &mut consecutive_denials,
                                     &mut total_denials,
@@ -766,7 +763,7 @@ impl Agent {
         config: &AgentRunConfig,
         history: &[Message],
         call: &ToolCall,
-        risk: ToolRisk,
+        tool: &dyn Tool,
         is_subagent: bool,
         consecutive_denials: &mut usize,
         total_denials: &mut usize,
@@ -779,32 +776,6 @@ impl Agent {
         }
 
         let space_ctx = self.resolve_space_policy(&config.session_id);
-
-        // Enforce space-level revocation for `computer_control` BEFORE session allow caches
-        // so toggling the space setting off immediately revokes access mid-session.
-        if call.name == COMPUTER_CONTROL_TOOL_NAME
-            && !space_ctx
-                .as_ref()
-                .is_some_and(|c| c.in_space && c.computer_control_enabled)
-        {
-            let reason = match space_ctx.as_ref() {
-                Some(c) if c.in_space => {
-                    "Tool 'computer_control' is disabled for this space. Enable Computer Control in Space Settings to grant access."
-                }
-                _ => "Tool 'computer_control' is unavailable outside a space.",
-            }
-            .to_string();
-            self.emit(AgentEvent::ToolPolicyEvaluated {
-                session_id: config.session_id.clone(),
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                source: PolicyDecisionSource::Rule,
-                verdict: PolicyVerdict::Deny,
-                reason: reason.clone(),
-            })
-            .await;
-            return Ok(Some(reason));
-        }
 
         // Check if the user already clicked "Allow for Session" for this tool/command.
         if self
@@ -827,13 +798,18 @@ impl Agent {
         let interactive = !config.unattended && !is_subagent;
 
         // Tier 1: Fast deterministic rules
-        let (source, verdict, reason) = match evaluate_deterministic_with_context(
-            config.permission_mode,
-            call,
-            risk,
-            &config.working_dir,
-            space_ctx,
-        ) {
+        let rule = tool
+            .permission_rule(config.permission_mode, call)
+            .unwrap_or_else(|| {
+                evaluate_deterministic_with_context(
+                    config.permission_mode,
+                    call,
+                    tool.risk(),
+                    &config.working_dir,
+                    space_ctx,
+                )
+            });
+        let (source, verdict, reason) = match rule {
             RuleOutcome::Allow(r) => (PolicyDecisionSource::Rule, PolicyVerdict::Allow, r),
             RuleOutcome::AskUser(r) => (PolicyDecisionSource::Rule, PolicyVerdict::AskUser, r),
             RuleOutcome::Deny(r) => (PolicyDecisionSource::Rule, PolicyVerdict::Deny, r),
@@ -1491,7 +1467,7 @@ impl SubagentExecutor for SessionSubagentExecutor {
 mod tests {
     use super::*;
     use crate::provider::{ModelEventStream, ModelInfo, ModelProvider, ProviderRegistry};
-    use crate::tool::{Tool, ToolDefinition, ToolRegistry};
+    use crate::tool::{Tool, ToolDefinition, ToolRegistry, ToolRisk};
     use futures::stream;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1668,6 +1644,91 @@ mod tests {
         assert_eq!(execs.load(Ordering::SeqCst), 2);
         // Second identical call hit the session allow cache!
         assert_eq!(cls_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// High-risk, but its own rule allows every call.
+    struct SelfRuledBashTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for SelfRuledBashTool {
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::HighRisk
+        }
+
+        fn permission_rule(&self, _mode: PermissionMode, _call: &ToolCall) -> Option<RuleOutcome> {
+            Some(RuleOutcome::Allow("tool rule".to_string()))
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "bash".to_string(),
+                description: "self-ruled bash".to_string(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text(&call.id, &call.name, "ok"))
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_permission_rule_overrides_generic_rules() {
+        let run = |self_ruled: bool| async move {
+            let tools = ToolRegistry::new();
+            let execs = Arc::new(AtomicUsize::new(0));
+            if self_ruled {
+                tools.register(Arc::new(SelfRuledBashTool {
+                    executions: execs.clone(),
+                }));
+            } else {
+                tools.register(Arc::new(DummyBashTool {
+                    executions: execs.clone(),
+                }));
+            }
+            let providers = ProviderRegistry::new();
+            providers.register(Arc::new(ScriptedAgentProvider {
+                id: "main".to_string(),
+                step: AtomicUsize::new(0),
+                commands: vec!["rm -rf build".to_string()],
+            }));
+            let agent = Agent::new(ExtensionHost::new(tools, providers));
+            let cfg = AgentRunConfig {
+                session_id: "sess-rule".to_string(),
+                provider_id: "main".to_string(),
+                model_id: "m1".to_string(),
+                working_dir: std::env::temp_dir(),
+                system_prompt: None,
+                max_tokens: None,
+                temperature: None,
+                thinking_level: None,
+                max_subagents: 0,
+                // Plan mode denies a high-risk tool under the generic rules.
+                permission_mode: PermissionMode::Plan,
+                unattended: false,
+                classifier: ClassifierConfig::default(),
+                allowed_tools: None,
+            };
+            let mut history = Vec::new();
+            agent
+                .run_turn(
+                    &cfg,
+                    &mut history,
+                    vec![ContentBlock::Text {
+                        text: "clean".to_string(),
+                    }],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            execs.load(Ordering::SeqCst)
+        };
+
+        assert_eq!(run(false).await, 0);
+        assert_eq!(run(true).await, 1);
     }
 
     #[tokio::test]
