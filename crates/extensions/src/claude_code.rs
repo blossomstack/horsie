@@ -445,8 +445,8 @@ impl AgentRuntime for ClaudeCodeRuntime {
         }
         if let Some(ref bridge) = mcp_bridge {
             cmd.arg("--mcp-config").arg(bridge.config_path());
-            if bridge.tool_names().iter().any(|n| n == "ask_user") {
-                cmd.arg("--allowedTools").arg("mcp__ti__ask_user");
+            if let Some(allowed) = bridge_allowed_tools(bridge.tool_names()) {
+                cmd.arg("--allowedTools").arg(allowed);
             }
         }
 
@@ -1200,6 +1200,21 @@ impl ClaudeCodeRuntime {
     }
 }
 
+/// ti already chose which of its tools this session gets, so Claude Code must not
+/// second-guess them: unattended `dontAsk` otherwise denies every unlisted tool.
+fn bridge_allowed_tools(tool_names: &[String]) -> Option<String> {
+    if tool_names.is_empty() {
+        return None;
+    }
+    Some(
+        tool_names
+            .iter()
+            .map(|n| format!("mcp__ti__{n}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
 pub fn map_permission_mode(mode: PermissionMode, unattended: bool) -> &'static str {
     match mode {
         PermissionMode::Plan => "plan",
@@ -1472,6 +1487,19 @@ mod tests {
     use crate::session_store::{DEFAULT_SPACE_ID, SessionStoreExtension};
     use ti_core::{ClassifierConfig, ProviderRegistry, ToolRegistry};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn every_bridged_ti_tool_is_allowed() {
+        let names: Vec<String> = ["ask_user", "space_issues", "space_sessions", "bot_inbox"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            bridge_allowed_tools(&names).as_deref(),
+            Some("mcp__ti__ask_user,mcp__ti__space_issues,mcp__ti__space_sessions,mcp__ti__bot_inbox")
+        );
+        assert_eq!(bridge_allowed_tools(&[]), None);
+    }
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
