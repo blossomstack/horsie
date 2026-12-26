@@ -146,10 +146,7 @@ impl ClaudeCodeRuntime {
                 woken_grace,
             },
         ));
-        parked.insert(
-            session_id.to_string(),
-            ParkedCli { stop, task, woken },
-        );
+        parked.insert(session_id.to_string(), ParkedCli { stop, task, woken });
     }
 
     /// Takes the session's kept-alive CLI only if it woke up; a CLI still waiting on its
@@ -195,7 +192,11 @@ impl ClaudeCodeRuntime {
             .clone();
         match handler {
             Some(h) => h(session_id, event),
-            None => tracing::warn!(session_id, ?event, "no handler for a parked claude CLI event"),
+            None => tracing::warn!(
+                session_id,
+                ?event,
+                "no handler for a parked claude CLI event"
+            ),
         }
     }
 
@@ -2575,7 +2576,12 @@ while True:
         let mut history = Vec::new();
         let res = tokio::time::timeout(
             Duration::from_secs(2),
-            runtime.run_turn_with_messages(&cfg, &mut history, Vec::new(), CancellationToken::new()),
+            runtime.run_turn_with_messages(
+                &cfg,
+                &mut history,
+                Vec::new(),
+                CancellationToken::new(),
+            ),
         )
         .await
         .expect("returns at once");
@@ -2722,7 +2728,9 @@ log("exit.log", "clean")
         assert_eq!(turn_ends, 1);
         assert_eq!(
             notices,
-            ["Claude Code stayed idle for 0s without confirming 1 message Ti sent; ending the turn."]
+            [
+                "Claude Code stayed idle for 0s without confirming 1 message Ti sent; ending the turn."
+            ]
         );
         assert_eq!(message_texts(&store, &session_id).last().unwrap(), "hi");
         assert_eq!(read_log(&dir, "exit.log"), "clean\n");

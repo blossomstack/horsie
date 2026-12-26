@@ -832,7 +832,9 @@ impl ServerState {
                 background_tasks,
             } => SessionTurnOutcome::Failed(format!(
                 "Claude Code exited ({}) while {background_tasks} background task(s) were running.",
-                code.map_or("terminated by signal".to_string(), |c| format!("exit code {c}"))
+                code.map_or("terminated by signal".to_string(), |c| format!(
+                    "exit code {c}"
+                ))
             )),
         };
         let report = self.record_session_turn_outcome(session_id, outcome);

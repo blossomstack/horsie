@@ -440,7 +440,10 @@ async fn stale_wake_up_request_runs_no_turn_and_reports_nothing() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!api.is_running(&session_id).await, "the empty run ends at once");
+    assert!(
+        !api.is_running(&session_id).await,
+        "the empty run ends at once"
+    );
     assert_eq!(api.texts(&session_id).await, texts);
     assert_eq!(finished_reports(&api, &bot_id, &session_id).len(), 1);
     assert!(process_alive(&pid), "the CLI stays parked");
