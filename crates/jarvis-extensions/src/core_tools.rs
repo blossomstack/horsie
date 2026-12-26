@@ -9,7 +9,10 @@ use jarvis_core::{
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Registers core coding agent tools: `read`, `write`, `edit`, `bash`, `bash_output`,
@@ -367,8 +370,98 @@ impl Tool for EditTool {
     }
 }
 
+/// Default timeout for foreground `bash` commands (5 minutes).
+pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 300;
+/// Maximum allowed timeout for foreground `bash` commands (1 hour).
+pub const MAX_BASH_TIMEOUT_SECS: u64 = 3600;
+
 struct BashTool {
     jobs: Arc<BackgroundJobManager>,
+}
+
+fn parse_bash_timeout_secs(args: &serde_json::Value) -> std::result::Result<u64, String> {
+    let Some(val) = args.get("timeout_secs") else {
+        return Ok(DEFAULT_BASH_TIMEOUT_SECS);
+    };
+    if val.is_null() {
+        return Ok(DEFAULT_BASH_TIMEOUT_SECS);
+    }
+    if let Some(n) = val.as_i64() {
+        if n <= 0 {
+            return Err("Invalid argument: timeout_secs must be a positive integer".to_string());
+        }
+        return Ok((n as u64).min(MAX_BASH_TIMEOUT_SECS));
+    }
+    if let Some(n) = val.as_u64() {
+        if n == 0 {
+            return Err("Invalid argument: timeout_secs must be a positive integer".to_string());
+        }
+        return Ok(n.min(MAX_BASH_TIMEOUT_SECS));
+    }
+    Err("Invalid argument: timeout_secs must be a positive integer".to_string())
+}
+
+async fn kill_process_group_force(pid: Option<u32>, child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let pgid_arg = format!("-{pid}");
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+fn spawn_output_reader<R>(mut reader: R, buf: Arc<Mutex<Vec<u8>>>) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut guard) = buf.lock() {
+                guard.extend_from_slice(&chunk[..n]);
+            }
+        }
+    })
+}
+
+async fn drain_reader(task: Option<tokio::task::JoinHandle<()>>, timeout: Duration) {
+    if let Some(mut handle) = task {
+        if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+            handle.abort();
+        }
+    }
+}
+
+fn format_bash_output(stdout: &[u8], stderr: &[u8], exit_code: Option<i32>) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut combined = String::new();
+    if !stdout.is_empty() {
+        combined.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str("[stderr]\n");
+        combined.push_str(&stderr);
+    }
+    if combined.trim().is_empty() {
+        if let Some(code) = exit_code {
+            combined = format!("(exit code: {code})");
+        }
+    }
+    combined
 }
 
 #[async_trait]
@@ -380,11 +473,15 @@ impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash".to_string(),
-            description: "Execute a shell command in the session working directory. Set `background: true` for long-running commands (servers, watchers, builds) and inspect them with `bash_output` or stop them with `bash_stop`.".to_string(),
+            description: "Execute a shell command in the session working directory. Foreground commands default to a 300s timeout (configurable via `timeout_secs`, max 3600s). Set `background: true` for long-running commands (servers, watchers, builds) and inspect them with `bash_output` or stop them with `bash_stop`.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to run" },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "Optional timeout in seconds for foreground commands (default: 300, max: 3600). Ignored when background is true."
+                    },
                     "background": {
                         "type": "boolean",
                         "description": "Run the command in the background and immediately return a job_id (default: false)"
@@ -437,52 +534,127 @@ impl Tool for BashTool {
             }
         }
 
+        let timeout_secs = match parse_bash_timeout_secs(&call.arguments) {
+            Ok(secs) => secs,
+            Err(msg) => return Ok(ToolResult::error(&call.id, "bash", msg)),
+        };
+
+        if ctx.cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-lc")
             .arg(cmd_str)
             .current_dir(&ctx.working_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let output = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => {
-                return Err(AgentError::Interrupted);
-            }
-            res = cmd.output() => match res {
-                Ok(o) => o,
-                Err(e) => {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        "bash",
-                        format!("Failed to spawn command: {e}"),
-                    ));
-                }
+        #[cfg(unix)]
+        {
+            // Place the command in its own process group so timeout/cancel kills grandchildren too.
+            cmd.process_group(0);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(ToolResult::error(
+                    &call.id,
+                    "bash",
+                    format!("Failed to spawn command: {e}"),
+                ));
             }
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut combined = String::new();
-        if !stdout.is_empty() {
-            combined.push_str(&stdout);
+        let pid = child.id();
+        let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stdout_task = child
+            .stdout
+            .take()
+            .map(|r| spawn_output_reader(r, stdout_buf.clone()));
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|r| spawn_output_reader(r, stderr_buf.clone()));
+
+        enum BashOutcome {
+            Finished(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
         }
-        if !stderr.is_empty() {
-            if !combined.is_empty() {
-                combined.push('\n');
+
+        let outcome = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => BashOutcome::Cancelled,
+            res = child.wait() => BashOutcome::Finished(res),
+            _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => BashOutcome::TimedOut,
+        };
+
+        match outcome {
+            BashOutcome::Cancelled => {
+                kill_process_group_force(pid, &mut child).await;
+                if let Some(h) = stdout_task {
+                    h.abort();
+                }
+                if let Some(h) = stderr_task {
+                    h.abort();
+                }
+                Err(AgentError::Interrupted)
             }
-            combined.push_str("[stderr]\n");
-            combined.push_str(&stderr);
-        }
-        if combined.trim().is_empty() {
-            combined = format!("(exit code: {})", output.status.code().unwrap_or(-1));
-        }
+            BashOutcome::TimedOut => {
+                kill_process_group_force(pid, &mut child).await;
+                drain_reader(stdout_task, Duration::from_millis(200)).await;
+                drain_reader(stderr_task, Duration::from_millis(200)).await;
 
-        combined = truncate_output(combined);
+                let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                let partial = format_bash_output(&stdout, &stderr, None);
+                let mut msg = format!(
+                    "Command timed out after {timeout_secs}s and its process group was killed. Increase `timeout_secs` (max {MAX_BASH_TIMEOUT_SECS}s) or use `background: true` for long-running commands."
+                );
+                if !partial.trim().is_empty() {
+                    msg.push_str("\n\n--- partial output ---\n");
+                    msg.push_str(&partial);
+                }
+                Ok(ToolResult::error(&call.id, "bash", truncate_output(msg)))
+            }
+            BashOutcome::Finished(res) => {
+                let status = match res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Some(h) = stdout_task {
+                            h.abort();
+                        }
+                        if let Some(h) = stderr_task {
+                            h.abort();
+                        }
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            "bash",
+                            format!("Failed to wait on command: {e}"),
+                        ));
+                    }
+                };
+                drain_reader(stdout_task, Duration::from_millis(500)).await;
+                drain_reader(stderr_task, Duration::from_millis(500)).await;
 
-        if output.status.success() {
-            Ok(ToolResult::text(&call.id, "bash", combined))
-        } else {
-            Ok(ToolResult::error(&call.id, "bash", combined))
+                let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                let combined = truncate_output(format_bash_output(
+                    &stdout,
+                    &stderr,
+                    Some(status.code().unwrap_or(-1)),
+                ));
+
+                if status.success() {
+                    Ok(ToolResult::text(&call.id, "bash", combined))
+                } else {
+                    Ok(ToolResult::error(&call.id, "bash", combined))
+                }
+            }
         }
     }
 }
@@ -1351,6 +1523,191 @@ mod tests {
 
         // File untouched
         assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "hello\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bash_call(args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: format!("call_{}", new_id()),
+            name: "bash".to_string(),
+            arguments: args,
+            provider_meta: Default::default(),
+        }
+    }
+
+    fn bash_tool() -> BashTool {
+        BashTool {
+            jobs: BackgroundJobManager::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn is_pid_alive(pid: &str) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn parse_bash_timeout_validates_and_clamps() {
+        assert_eq!(
+            parse_bash_timeout_secs(&json!({})).unwrap(),
+            DEFAULT_BASH_TIMEOUT_SECS
+        );
+        assert_eq!(
+            parse_bash_timeout_secs(&json!({ "timeout_secs": null })).unwrap(),
+            DEFAULT_BASH_TIMEOUT_SECS
+        );
+        assert_eq!(parse_bash_timeout_secs(&json!({ "timeout_secs": 10 })).unwrap(), 10);
+        assert_eq!(
+            parse_bash_timeout_secs(&json!({ "timeout_secs": 999999 })).unwrap(),
+            MAX_BASH_TIMEOUT_SECS
+        );
+        assert!(parse_bash_timeout_secs(&json!({ "timeout_secs": 0 })).is_err());
+        assert!(parse_bash_timeout_secs(&json!({ "timeout_secs": -5 })).is_err());
+        assert!(parse_bash_timeout_secs(&json!({ "timeout_secs": 1.5 })).is_err());
+        assert!(parse_bash_timeout_secs(&json!({ "timeout_secs": "10" })).is_err());
+        assert!(parse_bash_timeout_secs(&json!({ "timeout_secs": true })).is_err());
+    }
+
+    #[tokio::test]
+    async fn bash_fast_command_succeeds_with_default_timeout() {
+        let dir = make_temp_dir("bash_fast");
+        let ctx = test_ctx(&dir);
+        let tool = bash_tool();
+
+        let res = tool
+            .execute(&bash_call(json!({ "command": "echo hello_world" })), &ctx)
+            .await
+            .unwrap();
+        assert!(!res.is_error, "unexpected error: {}", res.text_summary());
+        assert!(res.text_summary().contains("hello_world"));
+
+        let bad = tool
+            .execute(
+                &bash_call(json!({ "command": "echo nope", "timeout_secs": 0 })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad.is_error);
+        assert!(bad.text_summary().contains("timeout_secs"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_returns_partial_output_and_kills_grandchild() {
+        let dir = make_temp_dir("bash_timeout");
+        let pid_file = dir.join("child.pid");
+        let ctx = test_ctx(&dir);
+        let tool = bash_tool();
+
+        let start = std::time::Instant::now();
+        let res = tool
+            .execute(
+                &bash_call(json!({
+                    "command": "echo partial; sleep 30 & echo $! > child.pid; wait",
+                    "timeout_secs": 1
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected prompt timeout, took {elapsed:?}"
+        );
+        assert!(res.is_error, "expected timeout error");
+        let text = res.text_summary();
+        assert!(text.contains("timed out"), "missing 'timed out': {text}");
+        assert!(text.contains("partial"), "missing 'partial': {text}");
+
+        #[cfg(unix)]
+        {
+            let child_pid = tokio::fs::read_to_string(&pid_file)
+                .await
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            assert!(!child_pid.is_empty(), "grandchild pid should be recorded");
+            // Give the kernel a brief moment to reap the killed grandchild.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !is_pid_alive(&child_pid),
+                "grandchild process {child_pid} should be dead after timeout"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bash_cancel_interrupts_and_kills_process_group() {
+        let dir = make_temp_dir("bash_cancel");
+        let pid_file = dir.join("child.pid");
+        let ctx = test_ctx(&dir);
+        let cancel = ctx.cancel.clone();
+        let tool = bash_tool();
+
+        let pid_file_wait = pid_file.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..50 {
+                if pid_file_wait.exists() {
+                    if let Ok(s) = tokio::fs::read_to_string(&pid_file_wait).await {
+                        if !s.trim().is_empty() {
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            cancel.cancel();
+        });
+
+        let start = std::time::Instant::now();
+        let err = tool
+            .execute(
+                &bash_call(json!({
+                    "command": "sleep 30 & echo $! > child.pid; wait",
+                    "timeout_secs": 30
+                })),
+                &ctx,
+            )
+            .await;
+        let elapsed = start.elapsed();
+        let _ = cancel_task.await;
+
+        assert!(
+            matches!(err, Err(AgentError::Interrupted)),
+            "expected Interrupted, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected prompt cancel, took {elapsed:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let child_pid = tokio::fs::read_to_string(&pid_file)
+                .await
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            assert!(!child_pid.is_empty(), "grandchild pid should be recorded");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !is_pid_alive(&child_pid),
+                "grandchild process {child_pid} should be dead after cancel"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
