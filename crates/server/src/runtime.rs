@@ -2,7 +2,10 @@ use crate::convert::{
     to_api_approval_request, to_api_bot, to_api_issue, to_api_message, to_api_question_request,
     to_api_server_event, to_api_session, to_api_thinking_level,
 };
+use crate::bot_inbox_tool::BotInboxExtension;
 use crate::settings::{ServerSettings, register_providers_from_settings};
+use crate::space_bot_tools::SpaceBotExtension;
+use crate::ti_tools::{TiAdminContext, TiAdminExtension, TiStateChange};
 use chrono::{DateTime, Local, Utc};
 use ti_api::bots::BotSummary;
 use ti_api::events::{
@@ -33,7 +36,7 @@ const BOT_IDLE_AUTOCOMPACT_SECS: i64 = 10 * 60;
 
 /// Formats one or more inbox messages into the canonical wake-up prompt recognized by
 /// `ti-app/src/timeline.rs` (`parse_event_notification`), matching
-/// `ti-app/src/bot_inbox_tool.rs::format_coalesced_wakeup`.
+/// `crate::bot_inbox_tool::format_coalesced_wakeup`.
 fn format_coalesced_wakeup(messages: &[&ti_core::InboxMessage], is_digest: bool) -> String {
     let header = if is_digest {
         format!(
@@ -82,6 +85,19 @@ fn format_coalesced_wakeup(messages: &[&ti_core::InboxMessage], is_digest: bool)
     lines.join("\n\n")
 }
 
+/// Registers the `ti_*` admin, space-bot and bot-inbox tools; shared by `ti-server` and the
+/// desktop app so both expose the same set in the same order.
+pub fn register_bot_tool_extensions(
+    extensions: &ExtensionHost,
+    admin_ctx: Arc<TiAdminContext>,
+    store: Arc<SessionStore>,
+) -> ti_core::Result<()> {
+    extensions.register_extension(Arc::new(TiAdminExtension::new(admin_ctx.clone())))?;
+    extensions.register_extension(Arc::new(SpaceBotExtension::new(admin_ctx)))?;
+    extensions.register_extension(Arc::new(BotInboxExtension::new(store)))?;
+    Ok(())
+}
+
 /// Shared headless Ti Agent server runtime state.
 pub struct ServerState {
     pub data_dir: PathBuf,
@@ -112,13 +128,25 @@ impl ServerState {
 
         let tools = ToolRegistry::new();
         let providers = ProviderRegistry::new();
-        register_providers_from_settings(&providers, &settings);
+        let builtin = register_providers_from_settings(&providers, &settings);
+
+        let (state_changes_tx, state_changes_rx) = broadcast::channel::<TiStateChange>(64);
+        let admin_ctx = TiAdminContext::new(
+            store.clone(),
+            data_dir.clone(),
+            builtin.vertex,
+            builtin.openai,
+            builtin.anthropic,
+            state_changes_tx,
+        );
 
         let extensions = ExtensionHost::new(tools, providers.clone());
         extensions.register_extension(Arc::new(CoreToolsExtension))?;
         extensions.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))?;
         extensions.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))?;
         extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
+        register_bot_tool_extensions(&extensions, admin_ctx, store.clone())?;
+        // After the bot tools so their security gates run before any plugin hook.
         extensions.register_extension(Arc::new(PluginHooksExtension::new(store.clone())))?;
         let cost_estimator = Arc::new(|_: &str, _: &str, _: u64, _: u64, _: u64, _: u64| None);
         extensions.register_extension(Arc::new(MetricsExtension::new(
@@ -152,7 +180,7 @@ impl ServerState {
         }
         agent.set_session_tool_provider(mcp_manager.clone());
 
-        Ok(Self::from_shared_components(
+        let state = Self::from_shared_components(
             data_dir,
             store,
             metrics,
@@ -162,7 +190,57 @@ impl ServerState {
             agent,
             settings,
             true,
-        ))
+        );
+        state.spawn_ti_state_bridge(state_changes_rx);
+        Ok(state)
+    }
+
+    /// Forwards `ti_*` / space-bot tool state changes to SSE clients.
+    pub fn spawn_ti_state_bridge(
+        self: &Arc<Self>,
+        mut state_rx: broadcast::Receiver<TiStateChange>,
+    ) {
+        let bridge_state = self.clone();
+        let bridge_shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = bridge_shutdown.cancelled() => break,
+                    ev = state_rx.recv() => {
+                        match ev {
+                            Ok(TiStateChange::SettingsUpdated) => {
+                                bridge_state.emit_settings_updated();
+                            }
+                            Ok(TiStateChange::SpacesUpdated) => {
+                                bridge_state.emit_spaces_updated(None);
+                            }
+                            Ok(TiStateChange::BotsUpdated) => {
+                                bridge_state.emit_bots_updated(None, None);
+                            }
+                            Ok(TiStateChange::SessionsUpdated) => {
+                                bridge_state.emit_sessions_updated(None, None);
+                            }
+                            Ok(TiStateChange::IssuesUpdated) => {
+                                bridge_state.emit_issues_updated(None, None);
+                            }
+                            Ok(TiStateChange::BotInboxUpdated { bot_id }) => {
+                                let space_id = bridge_state
+                                    .store
+                                    .get_bot(&bot_id)
+                                    .ok()
+                                    .flatten()
+                                    .map(|b| b.space_id)
+                                    .unwrap_or_default();
+                                bridge_state.emit_bot_inbox_updated(space_id, bot_id);
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// Builds a [`ServerState`] backed by caller-owned shared runtime components

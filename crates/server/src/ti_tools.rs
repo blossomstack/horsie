@@ -1,4 +1,4 @@
-use crate::settings::AppSettings;
+use crate::settings::ServerSettings;
 use async_trait::async_trait;
 use ti_core::{
     Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, ThinkingLevel, Tool,
@@ -71,21 +71,21 @@ impl TiAdminContext {
         let _ = self.changes_tx.send(change);
     }
 
-    fn load_settings(&self) -> AppSettings {
+    fn load_settings(&self) -> ServerSettings {
         let _guard = self.settings_lock.lock().expect("settings lock poisoned");
-        let mut s = AppSettings::load(&self.data_dir);
+        let mut s = ServerSettings::load(&self.data_dir);
         s.vertex = self.vertex_provider.current_config();
         s.openai = self.openai_provider.current_config();
         s.anthropic = self.anthropic_provider.current_config();
         s
     }
 
-    fn save_settings_with<F>(&self, f: F) -> std::io::Result<AppSettings>
+    fn save_settings_with<F>(&self, f: F) -> std::io::Result<ServerSettings>
     where
-        F: FnOnce(&mut AppSettings),
+        F: FnOnce(&mut ServerSettings),
     {
         let _guard = self.settings_lock.lock().expect("settings lock poisoned");
-        let mut s = AppSettings::load(&self.data_dir);
+        let mut s = ServerSettings::load(&self.data_dir);
         s.vertex = self.vertex_provider.current_config();
         s.openai = self.openai_provider.current_config();
         s.anthropic = self.anthropic_provider.current_config();
@@ -2524,7 +2524,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!res.is_error);
-        let reloaded = AppSettings::load(&dir);
+        let reloaded = ServerSettings::load(&dir);
         assert_eq!(reloaded.theme, "light");
         assert_eq!(reloaded.thinking_level, ThinkingLevel::High);
 
