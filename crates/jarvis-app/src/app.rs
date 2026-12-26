@@ -109,7 +109,7 @@ use jarvis_core::{
 use jarvis_extensions::{
     ClaudeCodeRuntime, ComputerControlPermissions, DiscoveredPlugin, EnableComputerControlOutcome,
     MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL, McpManager,
-    McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask, SessionStore,
+    McpServerSnapshot, McpServerStatus, PiAgentRuntime, ScheduleKind, ScheduledTask, SessionStore,
     check_computer_control_permissions, discover_plugins, enable_space_computer_control,
     install_plugin_from_source, mcp_bot_scope_id, mcp_space_scope_id,
     open_macos_privacy_settings, set_plugin_enabled,
@@ -1099,6 +1099,7 @@ pub struct JarvisApp {
     agent: Arc<Agent>,
     runtimes: Arc<RuntimeRegistry>,
     claude_code_config: Arc<std::sync::RwLock<jarvis_core::ExternalAgentConfig>>,
+    pi_config: Arc<std::sync::RwLock<jarvis_core::ExternalAgentConfig>>,
     store: Arc<SessionStore>,
     metrics: Arc<dyn jarvis_core::MetricsStore>,
     data_dir: PathBuf,
@@ -1759,6 +1760,9 @@ impl JarvisApp {
         let claude_code_config = Arc::new(std::sync::RwLock::new(
             initial_external_agents.claude_code.clone(),
         ));
+        let pi_config = Arc::new(std::sync::RwLock::new(
+            initial_external_agents.pi.clone(),
+        ));
         let runtimes = RuntimeRegistry::new();
         {
             let _guard = runtime.enter();
@@ -1783,6 +1787,27 @@ impl JarvisApp {
                     .unwrap_or_default()
             }));
             runtimes.register(cc_runtime);
+
+            let pi_cfg = pi_config.clone();
+            let pi_runtime = PiAgentRuntime::new(
+                store.clone(),
+                agent.extensions.clone(),
+                agent.question_broker.clone(),
+                agent.approval_broker.clone(),
+                Arc::new(move || {
+                    pi_cfg
+                        .read()
+                        .expect("pi_config lock poisoned")
+                        .clone()
+                }),
+            );
+            let pi_drain_store = store.clone();
+            pi_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
+                pi_drain_store
+                    .drain_pending_messages(session_id)
+                    .unwrap_or_default()
+            }));
+            runtimes.register(pi_runtime);
         }
 
         let classifier_configured = initial_classifier.is_configured();
@@ -2609,6 +2634,7 @@ impl JarvisApp {
             agent,
             runtimes,
             claude_code_config,
+            pi_config,
             store,
             metrics,
             data_dir,
@@ -6627,6 +6653,9 @@ impl JarvisApp {
         };
         self.external_agents.pi.models =
             Self::parse_comma_models(&self.pi_models_input.read(cx).value());
+        if let Ok(mut guard) = self.pi_config.write() {
+            *guard = self.external_agents.pi.clone();
+        }
 
         let settings = AppSettings {
             theme: self.theme_mode.clone(),

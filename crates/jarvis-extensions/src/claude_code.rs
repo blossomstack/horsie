@@ -422,7 +422,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
         // Drain stderr concurrently so the child never blocks on stderr pipe buffer.
         let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = stderr_lines.clone();
-        let stderr_task = tokio::spawn(async move {
+        let mut stderr_task = tokio::spawn(async move {
             if let Some(err_stream) = stderr {
                 let mut reader = BufReader::new(err_stream).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
@@ -896,7 +896,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             let _ = child.kill().await;
             let _ = child.wait().await;
             drop(mcp_bridge);
-            let _ = stderr_task.await;
+            stderr_task.abort();
             for hook in self.extensions.hooks() {
                 let _ = hook.on_interrupted(&session_id).await;
             }
@@ -925,7 +925,12 @@ impl AgentRuntime for ClaudeCodeRuntime {
         if let Some(bridge) = mcp_bridge {
             bridge.shutdown().await;
         }
-        let _ = stderr_task.await;
+        if tokio::time::timeout(Duration::from_millis(250), &mut stderr_task)
+            .await
+            .is_err()
+        {
+            stderr_task.abort();
+        }
 
         if !got_result {
             let exit_ok = exit_status.is_some_and(|s| s.success());

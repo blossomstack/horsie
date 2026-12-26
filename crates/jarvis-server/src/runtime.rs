@@ -8,9 +8,9 @@ use jarvis_core::{
     WorkingHoursTransition, evaluate_working_hours_transition, is_in_working_hours,
 };
 use jarvis_extensions::{
-    ClaudeCodeRuntime, CoreToolsExtension, McpManager, MetricsExtension, PluginHooksExtension,
-    ProjectContextExtension, ScheduleExtension, ScheduledTask, SessionStore, SessionStoreExtension,
-    SqliteMetricsStore, resolve_session_subagent_profile,
+    ClaudeCodeRuntime, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
+    PluginHooksExtension, ProjectContextExtension, ScheduleExtension, ScheduledTask, SessionStore,
+    SessionStoreExtension, SqliteMetricsStore, resolve_session_subagent_profile,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -147,6 +147,30 @@ impl ServerState {
                     .unwrap_or_default()
             }));
             runtimes.register(cc_runtime);
+        }
+        {
+            let pi_settings = settings.clone();
+            let pi_runtime = PiAgentRuntime::new(
+                store.clone(),
+                extensions.clone(),
+                agent.question_broker.clone(),
+                agent.approval_broker.clone(),
+                Arc::new(move || {
+                    pi_settings
+                        .read()
+                        .expect("settings lock poisoned")
+                        .external_agents
+                        .pi
+                        .clone()
+                }),
+            );
+            let drain_store = store.clone();
+            pi_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
+                drain_store
+                    .drain_pending_messages(session_id)
+                    .unwrap_or_default()
+            }));
+            runtimes.register(pi_runtime);
         }
 
         let state = Arc::new(Self {

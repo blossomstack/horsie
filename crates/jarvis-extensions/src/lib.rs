@@ -5,6 +5,7 @@ pub mod core_tools;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod metrics_store;
+pub mod pi_agent;
 pub mod plugins;
 pub mod project_context;
 pub mod scheduler;
@@ -41,6 +42,7 @@ pub use metrics_store::{
     BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
     backfill_metrics_from_session_store,
 };
+pub use pi_agent::PiAgentRuntime;
 pub use plugins::{
     CUSTOM_PLUGIN_ID, DEFAULT_HOOK_TIMEOUT_SECS, DIRECT_PLUGIN_ID, DiscoveredHook,
     DiscoveredPlugin, DiscoveredSubagent, HookCommandDef, HookEventKind, HookExecutionOutcome,
