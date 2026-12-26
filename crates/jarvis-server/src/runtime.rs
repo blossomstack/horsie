@@ -554,11 +554,12 @@ impl ServerState {
         thinking_override: Option<ThinkingLevel>,
         unattended: bool,
     ) -> anyhow::Result<(String, bool)> {
-        self.send_or_queue_content_message(
+        self.send_or_queue_content_message_with_id(
             session_id,
             vec![ContentBlock::Text { text }],
             thinking_override,
             unattended,
+            None,
         )
     }
 
@@ -569,6 +570,25 @@ impl ServerState {
         content: Vec<ContentBlock>,
         thinking_override: Option<ThinkingLevel>,
         unattended: bool,
+    ) -> anyhow::Result<(String, bool)> {
+        self.send_or_queue_content_message_with_id(
+            session_id,
+            content,
+            thinking_override,
+            unattended,
+            None,
+        )
+    }
+
+    /// Sends or enqueues a multimodal user message, preserving a client-supplied `message_id` when
+    /// provided (falling back to a newly generated UUID when omitted or blank).
+    pub fn send_or_queue_content_message_with_id(
+        self: &Arc<Self>,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        thinking_override: Option<ThinkingLevel>,
+        unattended: bool,
+        message_id: Option<String>,
     ) -> anyhow::Result<(String, bool)> {
         let sess = self
             .store
@@ -588,7 +608,13 @@ impl ServerState {
             }
         }
 
-        let user_msg = Message::new(Role::User, content);
+        let mut user_msg = Message::new(Role::User, content);
+        if let Some(custom_id) = message_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+        {
+            user_msg.id = custom_id;
+        }
         let message_id = user_msg.id.clone();
 
         if let Some(level) = thinking_override {

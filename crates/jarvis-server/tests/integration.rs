@@ -553,7 +553,8 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
         .expect("connect SSE");
     assert_eq!(sse_resp.status(), StatusCode::OK);
 
-    // Send a user message to trigger a live turn
+    // Send a user message with a deterministic client message_id to trigger a live turn
+    let client_msg_id = "client-optimistic-msg-001".to_string();
     let send_resp: sessions::SendMessageResponse = client
         .post(format!("{base}/api/v1/sessions/{}/messages", sess.id))
         .bearer_auth(&token)
@@ -561,6 +562,7 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
             "Hello Jarvis server!".to_string(),
             None,
             None,
+            Some(client_msg_id.clone()),
         ))
         .send()
         .await
@@ -569,6 +571,10 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
         .await
         .unwrap();
     assert!(!send_resp.queued);
+    assert_eq!(
+        send_resp.message_id, client_msg_id,
+        "server should preserve client-supplied message_id"
+    );
 
     // Read SSE chunks until TurnEnd arrives
     let mut byte_stream = sse_resp.bytes_stream();
@@ -628,6 +634,29 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
         "expected at least user + assistant messages, got {}",
         msg_list.messages.len()
     );
+    assert!(
+        msg_list.messages.iter().any(|m| m.id == client_msg_id),
+        "persisted messages should preserve client-supplied message_id"
+    );
+
+    // Sending without message_id falls back to a server-generated UUID.
+    let send_resp2: sessions::SendMessageResponse = client
+        .post(format!("{base}/api/v1/sessions/{}/messages", sess.id))
+        .bearer_auth(&token)
+        .json(&sessions::SendMessageRequest::new(
+            "Second turn without client id".to_string(),
+            None,
+            None,
+            None,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!send_resp2.message_id.is_empty());
+    assert_ne!(send_resp2.message_id, client_msg_id);
 
     handle.shutdown().await.expect("shutdown");
 }

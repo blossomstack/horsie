@@ -143,6 +143,31 @@ mod tests {
         let ext_none_json =
             serde_json::to_value(&ext_none).expect("serialize ExternalAgentConfig without defaults");
         assert!(ext_none_json.get("defaultThinkingLevel").is_none());
+
+        // SendMessageRequest with optional message_id round-trip & skip_if_none
+        let send_with_id = sessions::SendMessageRequest::new(
+            "hello".to_string(),
+            None,
+            None,
+            Some("msg-client-123".to_string()),
+        );
+        let send_json =
+            serde_json::to_value(&send_with_id).expect("serialize SendMessageRequest with id");
+        assert_eq!(send_json["text"], "hello");
+        assert_eq!(send_json["messageId"], "msg-client-123");
+        let decoded_send: sessions::SendMessageRequest =
+            serde_json::from_value(send_json).expect("deserialize SendMessageRequest with id");
+        assert_eq!(decoded_send, send_with_id);
+
+        let send_without_id =
+            sessions::SendMessageRequest::new("hello".to_string(), None, None, None);
+        let send_no_id_json = serde_json::to_value(&send_without_id)
+            .expect("serialize SendMessageRequest without id");
+        assert!(send_no_id_json.get("messageId").is_none());
+        let decoded_legacy: sessions::SendMessageRequest =
+            serde_json::from_value(serde_json::json!({ "text": "hello" }))
+                .expect("deserialize legacy SendMessageRequest without messageId");
+        assert_eq!(decoded_legacy, send_without_id);
     }
 
     #[test]

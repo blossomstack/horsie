@@ -289,14 +289,30 @@ pub async fn send_message(
         )));
     }
     let thinking = req.thinking_level.map(from_api_thinking_level);
+    let client_message_id = req
+        .message_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
     let (message_id, queued) = if let Some(blocks) = req.content.filter(|c| !c.is_empty()) {
         let domain_blocks = blocks.into_iter().map(from_api_content_block).collect();
         state
-            .send_or_queue_content_message(&session_id, domain_blocks, thinking, false)
+            .send_or_queue_content_message_with_id(
+                &session_id,
+                domain_blocks,
+                thinking,
+                false,
+                client_message_id,
+            )
             .map_err(|e| ServerError::internal(e.to_string()))?
     } else {
         state
-            .send_or_queue_message(&session_id, req.text, thinking, false)
+            .send_or_queue_content_message_with_id(
+                &session_id,
+                vec![jarvis_core::ContentBlock::Text { text: req.text }],
+                thinking,
+                false,
+                client_message_id,
+            )
             .map_err(|e| ServerError::internal(e.to_string()))?
     };
 

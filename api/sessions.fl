@@ -183,6 +183,8 @@ struct SendMessageRequest {
     thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]
     content: Option<Vec<ContentBlock>>,
+    #[skip_if_none]
+    message_id: Option<String>,
 }
 
 struct SendMessageResponse {

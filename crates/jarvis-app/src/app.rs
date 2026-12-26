@@ -971,6 +971,9 @@ struct SessionRunState {
     pending_approval: Option<ApprovalRequest>,
     selected_question_options: HashSet<String>,
     pending_messages: Vec<Message>,
+    /// IDs of user messages optimistically inserted locally that have not yet been confirmed
+    /// via `AgentEvent::MessageAdded` over SSE (used to safely reconcile HTTP responses).
+    optimistic_message_ids: HashSet<String>,
     /// Number of cancelled turns whose stale `Interrupted`/`TurnEnd` events should be ignored
     /// (e.g. when the user sends a new message to dismiss a pending `ask_user` prompt).
     suppressed_interrupts: usize,
@@ -987,7 +990,141 @@ impl SessionRunState {
             && self.pending_question.is_none()
             && self.pending_approval.is_none()
             && self.pending_messages.is_empty()
+            && self.optimistic_message_ids.is_empty()
             && self.suppressed_interrupts == 0
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OptimisticSendOutcome {
+    Accepted {
+        msg: Message,
+        optimistic_queued: bool,
+        actual_queued: bool,
+    },
+    Failed {
+        msg_id: String,
+        optimistic_queued: bool,
+        was_running_before_send: bool,
+        error: String,
+    },
+}
+
+/// Applies optimistic local UI state for user messages synchronously before the HTTP POST
+/// completes. Returns `(was_running_before_send, planned_messages_with_optimistic_queued)`.
+fn apply_optimistic_user_messages(
+    run: &mut SessionRunState,
+    active_messages: Option<&mut Vec<Message>>,
+    jarvis_messages: Option<&mut Vec<Message>>,
+    user_messages: Vec<Message>,
+) -> (bool, Vec<(Message, bool)>) {
+    let was_running = run.is_running;
+    let mut active_messages = active_messages;
+    let mut jarvis_messages = jarvis_messages;
+    let mut planned = Vec::with_capacity(user_messages.len());
+
+    for (idx, msg) in user_messages.into_iter().enumerate() {
+        let optimistic_queued = was_running || idx > 0;
+        run.optimistic_message_ids.insert(msg.id.clone());
+
+        if !optimistic_queued {
+            run.notices.clear();
+            run.live_thinking.clear();
+            run.live_text.clear();
+            run.live_running_tool = None;
+            run.pending_question = None;
+            run.pending_approval = None;
+            run.selected_question_options.clear();
+            run.is_running = true;
+
+            if let Some(ref mut msgs) = active_messages
+                && !msgs.iter().any(|m| m.id == msg.id)
+            {
+                msgs.push(msg.clone());
+            }
+            if let Some(ref mut jmsgs) = jarvis_messages
+                && !jmsgs.iter().any(|m| m.id == msg.id)
+            {
+                jmsgs.push(msg.clone());
+            }
+        } else if !run.pending_messages.iter().any(|m| m.id == msg.id) {
+            run.pending_messages.push(msg.clone());
+        }
+
+        planned.push((msg, optimistic_queued));
+    }
+
+    (was_running, planned)
+}
+
+/// Reconciles local optimistic state when an HTTP `POST /api/v1/sessions/{id}/messages` finishes.
+fn reconcile_optimistic_send_outcome(
+    run: &mut SessionRunState,
+    active_messages: Option<&mut Vec<Message>>,
+    jarvis_messages: Option<&mut Vec<Message>>,
+    outcome: OptimisticSendOutcome,
+) {
+    match outcome {
+        OptimisticSendOutcome::Accepted {
+            msg,
+            optimistic_queued,
+            actual_queued,
+        } => {
+            // If SSE `AgentEvent::MessageAdded` already arrived for this message, it has already
+            // been reconciled into the timeline and removed from `pending_messages`.
+            if !run.optimistic_message_ids.contains(&msg.id) {
+                return;
+            }
+            if optimistic_queued == actual_queued {
+                return;
+            }
+            if !optimistic_queued && actual_queued {
+                // Client guessed idle, but server queued it behind a concurrent turn.
+                if let Some(msgs) = active_messages {
+                    msgs.retain(|m| m.id != msg.id);
+                }
+                if let Some(jmsgs) = jarvis_messages {
+                    jmsgs.retain(|m| m.id != msg.id);
+                }
+                if !run.pending_messages.iter().any(|m| m.id == msg.id) {
+                    run.pending_messages.push(msg);
+                }
+            } else {
+                // Client guessed running, but server started a fresh turn immediately.
+                run.pending_messages.retain(|m| m.id != msg.id);
+                run.is_running = true;
+                if let Some(msgs) = active_messages
+                    && !msgs.iter().any(|m| m.id == msg.id)
+                {
+                    msgs.push(msg.clone());
+                }
+                if let Some(jmsgs) = jarvis_messages
+                    && !jmsgs.iter().any(|m| m.id == msg.id)
+                {
+                    jmsgs.push(msg);
+                }
+            }
+        }
+        OptimisticSendOutcome::Failed {
+            msg_id,
+            optimistic_queued,
+            was_running_before_send,
+            error,
+        } => {
+            run.optimistic_message_ids.remove(&msg_id);
+            run.pending_messages.retain(|m| m.id != msg_id);
+            if let Some(msgs) = active_messages {
+                msgs.retain(|m| m.id != msg_id);
+            }
+            if let Some(jmsgs) = jarvis_messages {
+                jmsgs.retain(|m| m.id != msg_id);
+            }
+            if !optimistic_queued && !was_running_before_send {
+                run.is_running = false;
+            }
+            run.notices
+                .push((format!("Failed to send message: {error}"), true));
+        }
     }
 }
 
@@ -8175,20 +8312,29 @@ impl JarvisApp {
             return;
         };
 
-        let run = self.session_runs.entry(session.id.clone()).or_default();
-        run.notices.clear();
-        run.live_thinking.clear();
-        run.live_text.clear();
-        run.live_running_tool = None;
-        run.pending_question = None;
-        run.pending_approval = None;
-        run.selected_question_options.clear();
-        run.is_running = true;
+        let is_active = self
+            .active_session
+            .as_ref()
+            .map(|s| s.id == session.id)
+            .unwrap_or(false);
+        let is_jarvis = self.jarvis_bot.session_id == session.id;
+
+        let (was_running, planned_messages) = {
+            let run = self.session_runs.entry(session.id.clone()).or_default();
+            apply_optimistic_user_messages(
+                run,
+                is_active.then_some(&mut self.messages),
+                is_jarvis.then_some(&mut self.jarvis_messages),
+                user_messages,
+            )
+        };
 
         let sid = session.id.clone();
         let api_thinking = thinking_level.map(to_api_thinking_level);
+        let (tx, mut rx) = futures_mpsc::unbounded::<OptimisticSendOutcome>();
+        let sid_req = sid.clone();
         self.runtime.spawn(async move {
-            for msg in user_messages {
+            for (msg, optimistic_queued) in planned_messages {
                 let text = msg
                     .content
                     .iter()
@@ -8199,20 +8345,70 @@ impl JarvisApp {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let api_blocks: Vec<_> = msg.content.iter().map(to_api_content_block).collect();
-                let req = SendMessageRequest::new(text, api_thinking.clone(), Some(api_blocks));
-                if let Err(err) = client.send_message(&sid, &req).await {
-                    tracing::error!(session_id = %sid, error = %err, "jarvis-client send_message failed");
+                let req = SendMessageRequest::new(
+                    text,
+                    api_thinking.clone(),
+                    Some(api_blocks),
+                    Some(msg.id.clone()),
+                );
+                match client.send_message(&sid_req, &req).await {
+                    Ok(resp) => {
+                        let _ = tx.unbounded_send(OptimisticSendOutcome::Accepted {
+                            msg,
+                            optimistic_queued,
+                            actual_queued: resp.queued,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            session_id = %sid_req,
+                            message_id = %msg.id,
+                            error = %err,
+                            "jarvis-client send_message failed"
+                        );
+                        let _ = tx.unbounded_send(OptimisticSendOutcome::Failed {
+                            msg_id: msg.id,
+                            optimistic_queued,
+                            was_running_before_send: was_running,
+                            error: err.to_string(),
+                        });
+                    }
                 }
             }
         });
 
-        if self
-            .active_session
-            .as_ref()
-            .map(|s| s.id == session.id)
-            .unwrap_or(false)
-        {
-            self.scroll_chat_to_bottom();
+        cx.spawn(async move |this, cx| {
+            while let Some(outcome) = rx.next().await {
+                let sid_cb = sid.clone();
+                let _ = this.update(cx, |app, cx| {
+                    let is_active_now = app
+                        .active_session
+                        .as_ref()
+                        .map(|s| s.id == sid_cb)
+                        .unwrap_or(false);
+                    let is_jarvis_now = app.jarvis_bot.session_id == sid_cb;
+                    let run = app.session_runs.entry(sid_cb).or_default();
+                    reconcile_optimistic_send_outcome(
+                        run,
+                        is_active_now.then_some(&mut app.messages),
+                        is_jarvis_now.then_some(&mut app.jarvis_messages),
+                        outcome,
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        if is_active {
+            if was_running {
+                self.scroll_chat_to_bottom_if_sticky();
+            } else {
+                self.scroll_chat_to_bottom();
+            }
+        }
+        if is_jarvis {
+            self.jarvis_scroll_handle.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -9294,6 +9490,7 @@ impl JarvisApp {
                     run.live_text.clear();
                     if message.role == Role::User {
                         run.pending_messages.retain(|m| m.id != message.id);
+                        run.optimistic_message_ids.remove(&message.id);
                     }
                 }
                 if active_id.as_deref() == Some(session_id.as_str()) {
@@ -9482,10 +9679,16 @@ impl JarvisApp {
                     run.is_running = false;
                     run.cancel_token = None;
                     run.live_running_tool = None;
+                    if run.pending_messages.is_empty() {
+                        run.optimistic_message_ids.clear();
+                    }
                 } else if let Some(run) = self.session_runs.get_mut(&session_id) {
                     run.is_running = false;
                     run.cancel_token = None;
                     run.live_running_tool = None;
+                    if run.pending_messages.is_empty() {
+                        run.optimistic_message_ids.clear();
+                    }
                 }
                 if self
                     .active_bot
@@ -24028,6 +24231,153 @@ fn main() {
         let extracted = extract_session_finish_snippet_from_messages(&messages);
         assert_eq!(extracted, long_summary);
         assert!(!extracted.ends_with("..."));
+    }
+
+    #[test]
+    fn optimistic_idle_send_deduplicates_on_message_added_and_rolls_back_on_error() {
+        use super::{
+            OptimisticSendOutcome, SessionRunState, apply_optimistic_user_messages,
+            reconcile_optimistic_send_outcome,
+        };
+        let mut run = SessionRunState::default();
+        let mut messages = Vec::new();
+        let msg = Message::user_text("Hello immediately!");
+        let msg_id = msg.id.clone();
+
+        let (was_running, planned) =
+            apply_optimistic_user_messages(&mut run, Some(&mut messages), None, vec![msg.clone()]);
+        assert!(!was_running);
+        assert!(run.is_running);
+        assert_eq!(planned.len(), 1);
+        assert!(!planned[0].1, "idle send should not be queued");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, msg_id);
+        assert!(run.pending_messages.is_empty());
+
+        // Simulate SSE MessageAdded arriving with the exact same client message_id.
+        run.pending_messages.retain(|m| m.id != msg_id);
+        run.optimistic_message_ids.remove(&msg_id);
+        if !messages.iter().any(|m| m.id == msg_id) {
+            messages.push(msg.clone());
+        }
+        assert_eq!(messages.len(), 1, "zero duplicate bubbles on MessageAdded");
+
+        // Now test HTTP error rollback on a second idle send.
+        run.is_running = false;
+        let msg2 = Message::user_text("Will fail");
+        let msg2_id = msg2.id.clone();
+        let (was_running2, planned2) = apply_optimistic_user_messages(
+            &mut run,
+            Some(&mut messages),
+            None,
+            vec![msg2.clone()],
+        );
+        assert!(!was_running2);
+        assert!(run.is_running);
+        assert_eq!(messages.len(), 2);
+
+        reconcile_optimistic_send_outcome(
+            &mut run,
+            Some(&mut messages),
+            None,
+            OptimisticSendOutcome::Failed {
+                msg_id: msg2_id.clone(),
+                optimistic_queued: planned2[0].1,
+                was_running_before_send: was_running2,
+                error: "network offline".to_string(),
+            },
+        );
+        assert!(!run.is_running, "rollback should clear optimistic is_running");
+        assert_eq!(messages.len(), 1, "failed optimistic message rolled back");
+        assert!(!messages.iter().any(|m| m.id == msg2_id));
+        assert!(
+            run.notices
+                .iter()
+                .any(|(text, is_err)| *is_err && text.contains("network offline"))
+        );
+    }
+
+    #[test]
+    fn optimistic_running_send_queues_immediately_and_reconciles_queued_mismatches() {
+        use super::{
+            OptimisticSendOutcome, SessionRunState, apply_optimistic_user_messages,
+            reconcile_optimistic_send_outcome,
+        };
+        let mut run = SessionRunState {
+            is_running: true,
+            live_text: "Streaming answer...".to_string(),
+            ..SessionRunState::default()
+        };
+        let mut messages = vec![Message::user_text("First turn")];
+        let queued_msg = Message::user_text("Follow-up while running");
+        let queued_id = queued_msg.id.clone();
+
+        let (was_running, planned) = apply_optimistic_user_messages(
+            &mut run,
+            Some(&mut messages),
+            None,
+            vec![queued_msg.clone()],
+        );
+        assert!(was_running);
+        assert!(planned[0].1, "running send should be optimistically queued");
+        assert_eq!(
+            run.live_text, "Streaming answer...",
+            "queuing must not wipe active turn live_text"
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(run.pending_messages.len(), 1);
+        assert_eq!(run.pending_messages[0].id, queued_id);
+
+        // Case 1: Server actually started it immediately (actual_queued == false).
+        reconcile_optimistic_send_outcome(
+            &mut run,
+            Some(&mut messages),
+            None,
+            OptimisticSendOutcome::Accepted {
+                msg: queued_msg.clone(),
+                optimistic_queued: true,
+                actual_queued: false,
+            },
+        );
+        assert!(run.pending_messages.is_empty());
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].id, queued_id);
+
+        // Case 2: Client guessed idle, but server queued it (actual_queued == true).
+        run.is_running = false;
+        let race_msg = Message::user_text("Concurrent turn");
+        let race_id = race_msg.id.clone();
+        let (_, planned_race) = apply_optimistic_user_messages(
+            &mut run,
+            Some(&mut messages),
+            None,
+            vec![race_msg.clone()],
+        );
+        assert!(!planned_race[0].1);
+        assert_eq!(messages.len(), 3);
+
+        reconcile_optimistic_send_outcome(
+            &mut run,
+            Some(&mut messages),
+            None,
+            OptimisticSendOutcome::Accepted {
+                msg: race_msg.clone(),
+                optimistic_queued: false,
+                actual_queued: true,
+            },
+        );
+        assert_eq!(messages.len(), 2, "moved out of messages into pending_messages");
+        assert_eq!(run.pending_messages.len(), 1);
+        assert_eq!(run.pending_messages[0].id, race_id);
+
+        // Case 3: SSE MessageAdded absorbs queued message cleanly with zero duplicates.
+        run.pending_messages.retain(|m| m.id != race_id);
+        run.optimistic_message_ids.remove(&race_id);
+        if !messages.iter().any(|m| m.id == race_id) {
+            messages.push(race_msg);
+        }
+        assert!(run.pending_messages.is_empty());
+        assert_eq!(messages.iter().filter(|m| m.id == race_id).count(), 1);
     }
 
     #[test]

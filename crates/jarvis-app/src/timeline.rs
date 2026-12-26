@@ -803,11 +803,14 @@ pub fn tool_call_brief(name: &str, arguments_json: &str) -> String {
             };
             return compact_preview(&text, 72);
         }
-        let key = match name {
-            "bash_stop" => Some("job_id"),
-            "read" | "write" | "edit" => Some("path"),
-            "ask_user" => Some("prompt"),
-            _ => None,
+        let key = if is_ask_user_tool_name(name) {
+            Some("prompt")
+        } else {
+            match name {
+                "bash_stop" => Some("job_id"),
+                "read" | "write" | "edit" => Some("path"),
+                _ => None,
+            }
         };
         if let Some(k) = key {
             if let Some(s) = val.get(k).and_then(|v| v.as_str()) {
@@ -907,6 +910,10 @@ fn parse_ask_user_args(
         .unwrap_or(true);
 
     (prompt, options, allow_multiple, allow_freeform)
+}
+
+pub(crate) fn is_ask_user_tool_name(name: &str) -> bool {
+    name == "ask_user" || name == "mcp__jarvis__ask_user" || name.ends_with("__ask_user")
 }
 
 fn format_ask_user_result(raw: &str, options: &[QuestionOption]) -> AskUserStatus {
@@ -1089,7 +1096,7 @@ pub fn build_timeline(
                                 thought_idx += 1;
                             }
                         }
-                        ContentBlock::ToolCall(tc) if tc.name == "ask_user" => {
+                        ContentBlock::ToolCall(tc) if is_ask_user_tool_name(&tc.name) => {
                             // Never group `ask_user` inside ActivityGroup: flush any preceding
                             // entries/text first, then emit a standalone AskUser timeline item.
                             flush_activity_entries(
@@ -1436,6 +1443,102 @@ mod tests {
             }
             other => panic!("expected declined AskUser, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_bridged_ask_user_renders_standalone_answered_declined_and_error() {
+        use jarvis_core::ToolResult;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let ask_answered = ToolCall {
+            id: "call_mcp_1".to_string(),
+            name: "mcp__jarvis__ask_user".to_string(),
+            arguments: json!({
+                "prompt": "Choose target branch?",
+                "options": [
+                    { "id": "main", "label": "Main branch" },
+                    { "id": "dev", "label": "Develop branch" }
+                ]
+            }),
+            provider_meta: BTreeMap::new(),
+        };
+        let ask_declined = ToolCall {
+            id: "call_mcp_2".to_string(),
+            name: "mcp__jarvis__ask_user".to_string(),
+            arguments: json!({ "prompt": "Proceed with deploy?" }),
+            provider_meta: BTreeMap::new(),
+        };
+        let ask_timeout = ToolCall {
+            id: "call_mcp_3".to_string(),
+            name: "mcp__custom__ask_user".to_string(),
+            arguments: json!({ "prompt": "Need input?" }),
+            provider_meta: BTreeMap::new(),
+        };
+
+        let history = vec![
+            Message::assistant(vec![
+                ContentBlock::ToolCall(ask_answered),
+                ContentBlock::ToolCall(ask_declined),
+                ContentBlock::ToolCall(ask_timeout),
+            ]),
+            Message::tool_result(ToolResult::text(
+                "call_mcp_1",
+                "mcp__jarvis__ask_user",
+                "User answered: main",
+            )),
+            Message::tool_result(ToolResult::text(
+                "call_mcp_2",
+                "mcp__jarvis__ask_user",
+                "User declined to answer.",
+            )),
+            Message::tool_result(ToolResult::error(
+                "call_mcp_3",
+                "mcp__custom__ask_user",
+                "Question timed out waiting for user response",
+            )),
+        ];
+
+        let items = build_timeline(&history, "", "", None, None, &[], &[]);
+        assert_eq!(items.len(), 3, "all three bridged ask_user calls must be standalone cards");
+        for item in &items {
+            assert!(
+                !matches!(item, TimelineItem::ActivityGroup { .. }),
+                "bridged ask_user must never be grouped into ActivityGroup: {item:?}"
+            );
+        }
+
+        match &items[0] {
+            TimelineItem::AskUser { prompt, status, .. } => {
+                assert_eq!(prompt, "Choose target branch?");
+                assert_eq!(*status, AskUserStatus::Answered("Main branch".to_string()));
+            }
+            other => panic!("expected answered AskUser at 0, got {other:?}"),
+        }
+        match &items[1] {
+            TimelineItem::AskUser { prompt, status, .. } => {
+                assert_eq!(prompt, "Proceed with deploy?");
+                assert_eq!(*status, AskUserStatus::Declined);
+            }
+            other => panic!("expected declined AskUser at 1, got {other:?}"),
+        }
+        match &items[2] {
+            TimelineItem::AskUser { prompt, status, .. } => {
+                assert_eq!(prompt, "Need input?");
+                assert_eq!(
+                    *status,
+                    AskUserStatus::Answered(
+                        "Question timed out waiting for user response".to_string()
+                    )
+                );
+            }
+            other => panic!("expected error/timeout AskUser at 2, got {other:?}"),
+        }
+
+        assert_eq!(
+            tool_call_brief("mcp__jarvis__ask_user", r#"{"prompt":"Hello?"}"#),
+            "Hello?"
+        );
     }
 
     #[test]
