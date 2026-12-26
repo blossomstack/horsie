@@ -20,18 +20,16 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use ti_client::TiClient;
 use ti_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
 use ti_extensions::{
-    ComputerControlExtension, CoreToolsExtension, McpManager, MetricsExtension,
-    PluginHooksExtension, ProjectContextExtension, ScheduleExtension, SessionStore,
-    SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
-    resolve_session_subagent_profile,
+    ComputerControlExtension, McpManager, SessionStore, SqliteMetricsStore,
+    backfill_metrics_from_session_store, resolve_session_subagent_profile,
 };
-use ti_server::runtime::{ServerState, register_bot_tool_extensions};
+use ti_server::runtime::{ServerState, register_engine_extensions};
 use ti_server::settings::SettingsService;
 use ti_server::ti_tools::{TiAdminContext, TiStateChange};
 use ti_server::{ServerConfig, ServerHandle, start_server_with_state};
 use settings::{AppSettings, ServerMode};
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const BRAIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg>"#;
 const TI_ICON_SVG: &[u8] = include_bytes!("../assets/ti-icon.svg");
@@ -140,7 +138,6 @@ fn main() {
     let initial_global_hotkey = app_settings.global_hotkey;
     let initial_server_config = app_settings.server.clone();
 
-    let tools = ToolRegistry::new();
     let providers = ProviderRegistry::new();
 
     let (state_changes_tx, _) = tokio::sync::broadcast::channel::<TiStateChange>(64);
@@ -149,59 +146,9 @@ fn main() {
     let _ = store
         .purge_expired_archived_sessions(server_settings.read(|s| s.archive_retention_days));
 
-    let admin_ctx =
-        TiAdminContext::new(store.clone(), server_settings.clone(), state_changes_tx.clone());
-
-    let extensions = ExtensionHost::new(tools, providers.clone());
-    extensions
-        .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
-        .expect("failed to register SessionStoreExtension");
-    extensions
-        .register_extension(Arc::new(ProjectContextExtension::new(store.clone())))
-        .expect("failed to register ProjectContextExtension");
-    extensions
-        .register_extension(Arc::new(CoreToolsExtension))
-        .expect("failed to register CoreToolsExtension");
-    extensions
-        .register_extension(Arc::new(ScheduleExtension::new(store.clone())))
-        .expect("failed to register ScheduleExtension");
-    register_bot_tool_extensions(&extensions, admin_ctx, store.clone())
-        .expect("failed to register bot tool extensions");
-    extensions
-        .register_extension(Arc::new(ComputerControlExtension::new(store.clone())))
-        .expect("failed to register ComputerControlExtension");
-    extensions
-        .register_extension(Arc::new(MetricsExtension::new(
-            store.clone(),
-            metrics.clone(),
-            Arc::new(usage::estimate_turn_cost_usd),
-        )))
-        .expect("failed to register MetricsExtension");
-    // Register PluginHooksExtension AFTER SpaceBotExtension / ComputerControlExtension
-    // so built-in security gates always run first and can never be weakened by plugin hooks.
-    extensions
-        .register_extension(Arc::new(PluginHooksExtension::new(store.clone())))
-        .expect("failed to register PluginHooksExtension");
-
-    let agent = Agent::new(extensions.clone());
-    let policy_store = store.clone();
-    agent.set_space_policy_resolver(Arc::new(move |session_id| {
-        Some(policy_store.space_policy_for_session(session_id))
-    }));
-    let subagent_store = store.clone();
-    agent.set_subagent_profile_resolver(Arc::new(move |session_id, agent_name| {
-        resolve_session_subagent_profile(&subagent_store, session_id, agent_name)
-    }));
-    let pending_store = store.clone();
-    agent.set_pending_messages_drainer(Arc::new(move |session_id| {
-        pending_store
-            .drain_pending_messages(session_id)
-            .unwrap_or_default()
-    }));
-    let mcp_manager = McpManager::new(store.clone());
-    agent.set_session_tool_provider(mcp_manager.clone());
-
-    let extension_names = extensions.extension_names();
+    // Built on the first Local-mode start only, so Remote mode never runs computer control.
+    let local_engine: Arc<OnceLock<LocalEngine>> = Arc::new(OnceLock::new());
+    let extension_names: Arc<OnceLock<Vec<String>>> = Arc::new(OnceLock::new());
 
     // Closure owned by main.rs to start an embedded loopback ti-server on demand
     // (on boot in Local Mode, or if the user switches back from Remote Mode to Local Mode).
@@ -211,23 +158,32 @@ fn main() {
         let data_dir = data_dir.clone();
         let store = store.clone();
         let metrics = metrics.clone();
-        let mcp_manager = mcp_manager.clone();
         let providers = providers.clone();
-        let extensions = extensions.clone();
-        let agent = agent.clone();
+        let local_engine = local_engine.clone();
+        let extension_names = extension_names.clone();
         let state_changes_tx = state_changes_tx.clone();
         let server_settings = server_settings.clone();
         Arc::new(move || {
+            let engine = local_engine.get_or_init(|| {
+                build_local_engine(
+                    store.clone(),
+                    metrics.clone(),
+                    providers.clone(),
+                    server_settings.clone(),
+                    state_changes_tx.clone(),
+                )
+            });
+            let _ = extension_names.set(engine.extensions.extension_names());
             let server_settings = server_settings.clone();
             let ephemeral_token = format!("ti_local_{}", uuid::Uuid::new_v4().simple());
             let srv_cfg = ServerConfig::local_ephemeral(data_dir.clone(), Some(ephemeral_token));
             let data_dir = data_dir.clone();
             let store = store.clone();
             let metrics = metrics.clone();
-            let mcp_manager = mcp_manager.clone();
+            let mcp_manager = engine.mcp_manager.clone();
             let providers = providers.clone();
-            let extensions = extensions.clone();
-            let agent = agent.clone();
+            let extensions = engine.extensions.clone();
+            let agent = engine.agent.clone();
             let state_rx = state_changes_tx.subscribe();
             rt.block_on(async move {
                 let server_state = ServerState::from_shared_components(
@@ -284,7 +240,7 @@ fn main() {
         }
     };
 
-    let mcp_manager_exit = mcp_manager.clone();
+    let engine_exit = local_engine.clone();
     let local_server_exit = local_server_handle.clone();
     let runtime_exit = runtime.clone();
 
@@ -294,11 +250,11 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            let quit_mcp = mcp_manager.clone();
+            let quit_engine = local_engine.clone();
             let quit_srv = local_server_handle.clone();
             let quit_rt = runtime.clone();
             cx.on_app_quit(move |_cx| {
-                let mcp = quit_mcp.clone();
+                let mcp = quit_engine.get().map(|e| e.mcp_manager.clone());
                 let srv = quit_srv.clone();
                 let rt = quit_rt.clone();
                 async move {
@@ -308,7 +264,9 @@ fn main() {
                             if let Some(h) = handle {
                                 let _ = h.shutdown().await;
                             }
-                            mcp.stop_all().await;
+                            if let Some(mcp) = mcp {
+                                mcp.stop_all().await;
+                            }
                         })
                         .await;
                 }
@@ -393,5 +351,58 @@ fn main() {
     if let Some(handle) = local_server_exit.lock().ok().and_then(|mut g| g.take()) {
         let _ = runtime_exit.block_on(handle.shutdown());
     }
-    runtime_exit.block_on(mcp_manager_exit.stop_all());
+    if let Some(engine) = engine_exit.get() {
+        runtime_exit.block_on(engine.mcp_manager.stop_all());
+    }
+}
+
+/// The in-process engine behind Local mode's embedded server.
+struct LocalEngine {
+    extensions: Arc<ExtensionHost>,
+    agent: Arc<Agent>,
+    mcp_manager: Arc<McpManager>,
+}
+
+fn build_local_engine(
+    store: Arc<SessionStore>,
+    metrics: Arc<dyn MetricsStore>,
+    providers: Arc<ProviderRegistry>,
+    server_settings: Arc<SettingsService>,
+    state_changes_tx: tokio::sync::broadcast::Sender<TiStateChange>,
+) -> LocalEngine {
+    let admin_ctx = TiAdminContext::new(store.clone(), server_settings, state_changes_tx);
+    let extensions = ExtensionHost::new(ToolRegistry::new(), providers);
+    // macOS Screen Recording / Accessibility belong to this process, so only the desktop
+    // app's own engine can offer computer control.
+    register_engine_extensions(
+        &extensions,
+        store.clone(),
+        metrics,
+        admin_ctx,
+        vec![Arc::new(ComputerControlExtension::new(store.clone()))],
+    )
+    .expect("failed to register engine extensions");
+
+    let agent = Agent::new(extensions.clone());
+    let policy_store = store.clone();
+    agent.set_space_policy_resolver(Arc::new(move |session_id| {
+        Some(policy_store.space_policy_for_session(session_id))
+    }));
+    let subagent_store = store.clone();
+    agent.set_subagent_profile_resolver(Arc::new(move |session_id, agent_name| {
+        resolve_session_subagent_profile(&subagent_store, session_id, agent_name)
+    }));
+    let pending_store = store.clone();
+    agent.set_pending_messages_drainer(Arc::new(move |session_id| {
+        pending_store
+            .drain_pending_messages(session_id)
+            .unwrap_or_default()
+    }));
+    let mcp_manager = McpManager::new(store);
+    agent.set_session_tool_provider(mcp_manager.clone());
+    LocalEngine {
+        extensions,
+        agent,
+        mcp_manager,
+    }
 }
