@@ -272,8 +272,6 @@ async fn sign_in_stores_token_and_claude_code_turns_use_it() {
             Some(&sessions::CreateSessionRequest::new(
                 spaces.spaces[0].id.clone(),
                 Some("CC sign-in".to_string()),
-                None,
-                None,
                 Some(common::AgentTarget::ClaudeCode(
                     common::ClaudeCodeAgentTarget::new(None),
                 )),

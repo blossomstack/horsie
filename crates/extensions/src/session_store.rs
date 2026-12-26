@@ -115,8 +115,7 @@ impl SessionStore {
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                default_provider_id TEXT,
-                default_model_id TEXT,
+                default_target_json TEXT,
                 default_thinking_level TEXT,
                 hidden INTEGER NOT NULL DEFAULT 0,
                 computer_control_enabled INTEGER NOT NULL DEFAULT 0,
@@ -255,8 +254,6 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(format!("failed to init sqlite schema: {e}")))?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
-        let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_provider_id TEXT", []);
-        let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_model_id TEXT", []);
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_thinking_level TEXT", []);
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute(
@@ -626,7 +623,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, default_provider_id, default_model_id, default_thinking_level, computer_control_enabled, computer_control_allowed_apps
+                "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps
                  FROM spaces
                  WHERE hidden = 0
                  ORDER BY created_at ASC",
@@ -635,7 +632,8 @@ impl SessionStore {
         let rows = stmt
             .query_map([], |row| {
                 let created_str: String = row.get(2)?;
-                let thinking_str: Option<String> = row.get(5)?;
+                let target_json: Option<String> = row.get(3)?;
+                let thinking_str: Option<String> = row.get(4)?;
                 let default_thinking_level = thinking_str.and_then(|s| match s.as_str() {
                     "off" => Some(ThinkingLevel::Off),
                     "low" => Some(ThinkingLevel::Low),
@@ -643,8 +641,8 @@ impl SessionStore {
                     "high" => Some(ThinkingLevel::High),
                     _ => None,
                 });
-                let cc_enabled: i64 = row.get(6)?;
-                let allowed_apps_json: String = row.get(7)?;
+                let cc_enabled: i64 = row.get(5)?;
+                let allowed_apps_json: String = row.get(6)?;
                 let computer_control_allowed_apps: Vec<String> =
                     serde_json::from_str(&allowed_apps_json).unwrap_or_default();
                 let id: String = row.get(0)?;
@@ -655,8 +653,9 @@ impl SessionStore {
                     created_at: DateTime::parse_from_rfc3339(&created_str)
                         .map(|d| d.with_timezone(&Utc))
                         .unwrap_or_else(|_| Utc::now()),
-                    default_provider_id: row.get(3)?,
-                    default_model_id: row.get(4)?,
+                    default_target: target_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str(j).ok()),
                     default_thinking_level,
                     computer_control_enabled: cc_enabled != 0,
                     computer_control_allowed_apps,
@@ -692,8 +691,7 @@ impl SessionStore {
             id,
             name,
             created_at: now,
-            default_provider_id: None,
-            default_model_id: None,
+            default_target: None,
             default_thinking_level: None,
             computer_control_enabled: false,
             computer_control_allowed_apps: Vec::new(),
@@ -729,10 +727,13 @@ impl SessionStore {
     pub fn update_space_defaults(
         &self,
         space_id: &str,
-        default_provider_id: Option<String>,
-        default_model_id: Option<String>,
+        default_target: Option<&AgentTarget>,
         default_thinking_level: Option<ThinkingLevel>,
     ) -> Result<()> {
+        let target_json = default_target
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| AgentError::Storage(format!("failed to serialize space target: {e}")))?;
         let thinking_str = default_thinking_level.map(|t| match t {
             ThinkingLevel::Off => "off",
             ThinkingLevel::Low => "low",
@@ -742,9 +743,9 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
             "UPDATE spaces
-             SET default_provider_id = ?1, default_model_id = ?2, default_thinking_level = ?3
-             WHERE id = ?4",
-            params![default_provider_id, default_model_id, thinking_str, space_id],
+             SET default_target_json = ?1, default_thinking_level = ?2
+             WHERE id = ?3",
+            params![target_json, thinking_str, space_id],
         )
         .map_err(|e| AgentError::Storage(format!("failed to update space defaults: {e}")))?;
         Ok(())
@@ -853,14 +854,15 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, default_provider_id, default_model_id, default_thinking_level, computer_control_enabled, computer_control_allowed_apps
+                "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps
                  FROM spaces WHERE id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut rows = stmt
             .query_map(params![space_id], |row| {
                 let created_str: String = row.get(2)?;
-                let thinking_str: Option<String> = row.get(5)?;
+                let target_json: Option<String> = row.get(3)?;
+                let thinking_str: Option<String> = row.get(4)?;
                 let default_thinking_level = thinking_str.and_then(|s| match s.as_str() {
                     "off" => Some(ThinkingLevel::Off),
                     "low" => Some(ThinkingLevel::Low),
@@ -868,8 +870,8 @@ impl SessionStore {
                     "high" => Some(ThinkingLevel::High),
                     _ => None,
                 });
-                let cc_enabled: i64 = row.get(6)?;
-                let allowed_apps_json: String = row.get(7)?;
+                let cc_enabled: i64 = row.get(5)?;
+                let allowed_apps_json: String = row.get(6)?;
                 let computer_control_allowed_apps: Vec<String> =
                     serde_json::from_str(&allowed_apps_json).unwrap_or_default();
                 let id: String = row.get(0)?;
@@ -880,8 +882,9 @@ impl SessionStore {
                     created_at: DateTime::parse_from_rfc3339(&created_str)
                         .map(|d| d.with_timezone(&Utc))
                         .unwrap_or_else(|_| Utc::now()),
-                    default_provider_id: row.get(3)?,
-                    default_model_id: row.get(4)?,
+                    default_target: target_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str(j).ok()),
                     default_thinking_level,
                     computer_control_enabled: cc_enabled != 0,
                     computer_control_allowed_apps,
@@ -2860,14 +2863,11 @@ impl SessionStore {
             format!("{space_name} Manager")
         };
         let icon = "🧭".to_string();
-        let provider_id = space
-            .default_provider_id
+        let target = space
+            .default_target
             .clone()
-            .unwrap_or_else(|| default_provider_id.into());
-        let model_id = space
-            .default_model_id
-            .clone()
-            .unwrap_or_else(|| default_model_id.into());
+            .unwrap_or_else(|| AgentTarget::native(default_provider_id, default_model_id));
+        let (provider_id, model_id) = target.legacy_provider_model();
         let thinking_level = space
             .default_thinking_level
             .unwrap_or(default_thinking_level);
@@ -2897,7 +2897,6 @@ impl SessionStore {
         }
 
         let auto_compact_threshold = 1000usize;
-        let target = AgentTarget::native(provider_id.clone(), model_id.clone());
         let target_json = serde_json::to_string(&target)
             .map_err(|e| AgentError::Storage(format!("failed to serialize space bot target: {e}")))?;
 
@@ -5015,8 +5014,7 @@ mod tests {
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    default_provider_id TEXT,
-                    default_model_id TEXT,
+                    default_target_json TEXT,
                     default_thinking_level TEXT,
                     hidden INTEGER NOT NULL DEFAULT 0
                 );",

@@ -164,8 +164,10 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .bearer_auth(&token)
         .json(&spaces::UpdateSpaceRequest::new(
             Some("Alpha Renamed".to_string()),
-            Some("demo".to_string()),
-            Some("demo-1".to_string()),
+            Some(common::AgentTarget::Native(common::NativeAgentTarget::new(
+                "demo".to_string(),
+                "demo-1".to_string(),
+            ))),
             Some(common::ThinkingLevel::High),
             None,
             None,
@@ -177,7 +179,10 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .await
         .unwrap();
     assert_eq!(updated_space.name, "Alpha Renamed");
-    assert_eq!(updated_space.default_provider_id.as_deref(), Some("demo"));
+    assert!(matches!(
+        updated_space.default_target,
+        Some(common::AgentTarget::Native(ref t)) if t.provider_id == "demo"
+    ));
 
     let perms: spaces::SpacePermissions = client
         .put(format!(
@@ -205,9 +210,10 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .json(&sessions::CreateSessionRequest::new(
             created_space.id.clone(),
             Some("Initial Session".to_string()),
-            Some("demo".to_string()),
-            Some("demo-1".to_string()),
-            None,
+            Some(common::AgentTarget::Native(common::NativeAgentTarget::new(
+                "demo".to_string(),
+                "demo-1".to_string(),
+            ))),
         ))
         .send()
         .await
@@ -515,9 +521,10 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
         .json(&sessions::CreateSessionRequest::new(
             spaces.spaces[0].id.clone(),
             Some("SSE Live Turn".to_string()),
-            Some("demo".to_string()),
-            Some("demo-1".to_string()),
-            None,
+            Some(common::AgentTarget::Native(common::NativeAgentTarget::new(
+                "demo".to_string(),
+                "demo-1".to_string(),
+            ))),
         ))
         .send()
         .await
@@ -778,8 +785,6 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
         .json(&sessions::CreateSessionRequest::new(
             space.id.clone(),
             Some("Composite Session".to_string()),
-            None,
-            None,
             None,
         ))
         .send()
@@ -1085,6 +1090,147 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
             .iter()
             .any(|(sid, _)| sid == ti_extensions::ROOT_SPACE_ID),
         "root space bot must not receive app_started"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+/// Starts a server whose `settings.json` holds `settings`, and creates one space in it.
+async fn server_with_space(
+    dir: &TempDir,
+    settings: serde_json::Value,
+) -> (ti_server::ServerHandle, Client, String, String) {
+    std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+    let token = "space-default-target-token".to_string();
+    let handle = start_server(ServerConfig::local_ephemeral(dir.path(), Some(token.clone())))
+        .await
+        .expect("start server");
+    let client = Client::new();
+    let space: spaces::Space = client
+        .post(format!("{}/api/v1/spaces", handle.base_url()))
+        .bearer_auth(&token)
+        .json(&spaces::CreateSpaceRequest::new("Targets".to_string()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (handle, client, token, space.id)
+}
+
+async fn create_untargeted_session(
+    handle: &ti_server::ServerHandle,
+    client: &Client,
+    token: &str,
+    space_id: &str,
+) -> sessions::Session {
+    let resp = client
+        .post(format!("{}/api/v1/sessions", handle.base_url()))
+        .bearer_auth(token)
+        .json(&sessions::CreateSessionRequest::new(space_id.to_string(), None, None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    resp.json().await.unwrap()
+}
+
+fn external_agents_enabled() -> serde_json::Value {
+    serde_json::json!({
+        "claude_code": { "enabled": true },
+        "pi": { "enabled": true },
+    })
+}
+
+#[tokio::test]
+async fn new_session_uses_the_space_default_target() {
+    let dir = TempDir::new("ti-srv-space-target");
+    let (handle, client, token, space_id) = server_with_space(
+        &dir,
+        serde_json::json!({
+            "default_target": { "type": "pi" },
+            "external_agents": external_agents_enabled(),
+        }),
+    )
+    .await;
+
+    let updated: spaces::Space = client
+        .patch(format!("{}/api/v1/spaces/{space_id}", handle.base_url()))
+        .bearer_auth(&token)
+        .json(&spaces::UpdateSpaceRequest::new(
+            None,
+            Some(common::AgentTarget::ClaudeCode(
+                common::ClaudeCodeAgentTarget::new(Some("opus".to_string())),
+            )),
+            None,
+            None,
+            None,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(updated.default_target, Some(common::AgentTarget::ClaudeCode(_))));
+
+    let sess = create_untargeted_session(&handle, &client, &token, &space_id).await;
+    match sess.target {
+        common::AgentTarget::ClaudeCode(t) => assert_eq!(t.model.as_deref(), Some("opus")),
+        other => panic!("expected the space's Claude Code default, got {other:?}"),
+    }
+
+    // Clearing the space default falls back to the global default.
+    let cleared: spaces::Space = client
+        .patch(format!("{}/api/v1/spaces/{space_id}", handle.base_url()))
+        .bearer_auth(&token)
+        .json(&spaces::UpdateSpaceRequest::new(None, None, None, Some(true), None))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared.default_target.is_none());
+    let sess = create_untargeted_session(&handle, &client, &token, &space_id).await;
+    assert!(matches!(sess.target, common::AgentTarget::Pi(_)), "{:?}", sess.target);
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn new_session_without_space_default_uses_the_global_default_target() {
+    let dir = TempDir::new("ti-srv-global-target");
+    let (handle, client, token, space_id) = server_with_space(
+        &dir,
+        serde_json::json!({
+            "default_target": { "type": "pi", "model": "glm" },
+            "external_agents": external_agents_enabled(),
+        }),
+    )
+    .await;
+
+    let sess = create_untargeted_session(&handle, &client, &token, &space_id).await;
+    match sess.target {
+        common::AgentTarget::Pi(t) => assert_eq!(t.model.as_deref(), Some("glm")),
+        other => panic!("expected the global Pi default, got {other:?}"),
+    }
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn new_session_without_any_default_target_is_native() {
+    let dir = TempDir::new("ti-srv-native-target");
+    let (handle, client, token, space_id) =
+        server_with_space(&dir, serde_json::json!({})).await;
+
+    let sess = create_untargeted_session(&handle, &client, &token, &space_id).await;
+    assert!(
+        matches!(sess.target, common::AgentTarget::Native(_)),
+        "expected a native fallback, got {:?}",
+        sess.target
     );
 
     handle.shutdown().await.expect("shutdown");

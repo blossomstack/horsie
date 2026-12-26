@@ -1,7 +1,7 @@
 use crate::ti_tools::TiStateChange;
 use ti_core::{
     AgentTarget, ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, ExternalAgentsConfig,
-    ModelProvider, PermissionMode, ProviderRegistry, ThinkingLevel, TitleModelConfig,
+    ModelProvider, PermissionMode, ProviderRegistry, SpaceMeta, ThinkingLevel, TitleModelConfig,
 };
 use ti_providers::{
     AnthropicConfig, AnthropicProvider, DemoProvider, OpenAiCompatibleProvider, OpenAiConfig,
@@ -180,20 +180,43 @@ impl SettingsService {
         self.anthropic.clone()
     }
 
-    /// The first configured model, preferring Vertex, then OpenAI, then Anthropic.
-    pub fn default_provider_model(&self) -> (String, String) {
+    /// Target for a new session or bot that names none: the space's default, then the global
+    /// default, then the first native model. A default on a disabled external runtime is skipped.
+    pub fn default_target(&self, space: Option<&SpaceMeta>) -> AgentTarget {
+        let usable = |t: &AgentTarget, ext: &ExternalAgentsConfig| match t {
+            AgentTarget::Native { .. } => true,
+            AgentTarget::ClaudeCode { .. } => ext.claude_code.enabled,
+            AgentTarget::Pi { .. } => ext.pi.enabled,
+        };
         self.read(|s| {
-            if let Some(m) = s.vertex.models.first() {
-                return ("vertex".to_string(), m.clone());
-            }
-            if let Some(m) = s.openai.models.first() {
-                return ("openai".to_string(), m.clone());
-            }
-            if let Some(m) = s.anthropic.models.first() {
-                return ("anthropic".to_string(), m.clone());
-            }
-            ("vertex".to_string(), "gemini-2.5-pro".to_string())
+            space
+                .and_then(|sp| sp.default_target.clone())
+                .into_iter()
+                .chain(s.default_target.clone())
+                .find(|t| usable(t, &s.external_agents))
         })
+        .unwrap_or_else(|| {
+            let (provider_id, model_id) = self.default_provider_model();
+            AgentTarget::native(provider_id, model_id)
+        })
+    }
+
+    /// The first model of the first registered non-demo provider (demo when nothing else is).
+    pub fn default_provider_model(&self) -> (String, String) {
+        let providers = self.registry.list();
+        if let Some(first) = providers
+            .iter()
+            .find(|p| p.id() != "demo")
+            .or_else(|| providers.first())
+        {
+            let model_id = first
+                .models()
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| "demo-1".to_string());
+            return (first.id().to_string(), model_id);
+        }
+        ("demo".to_string(), "demo-1".to_string())
     }
 
     fn sync_providers(&self, s: &ServerSettings) {

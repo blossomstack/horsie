@@ -890,9 +890,7 @@ pub struct SpaceMeta {
     pub name: String,
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_provider_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model_id: Option<String>,
+    pub default_target: Option<AgentTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_thinking_level: Option<ThinkingLevel>,
     /// Optional per-space grant for the `computer_control` tool (off by default).

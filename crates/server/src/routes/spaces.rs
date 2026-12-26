@@ -1,5 +1,5 @@
 use crate::convert::{
-    from_api_thinking_level, to_api_model_info, to_api_session, to_api_settings, to_api_space,
+    from_api_agent_target, from_api_thinking_level, to_api_model_info, to_api_session, to_api_settings, to_api_space,
     to_api_stats,
 };
 use crate::error::{ApiResult, ServerError};
@@ -89,23 +89,22 @@ pub async fn update_space(
         current = state.store.rename_space(&space_id, trimmed)?;
     }
 
-    if req.default_provider_id.is_some()
-        || req.default_model_id.is_some()
+    let clear_target = req.clear_default_target.unwrap_or(false);
+    let clear_thinking = req.clear_default_thinking.unwrap_or(false);
+    if req.default_target.is_some()
         || req.default_thinking_level.is_some()
-        || req.clear_default_model.unwrap_or(false)
-        || req.clear_default_thinking.unwrap_or(false)
+        || clear_target
+        || clear_thinking
     {
-        let provider = if req.clear_default_model.unwrap_or(false) {
+        let target = if clear_target {
             None
         } else {
-            req.default_provider_id.or(current.default_provider_id)
+            req.default_target
+                .as_ref()
+                .map(from_api_agent_target)
+                .or(current.default_target)
         };
-        let model = if req.clear_default_model.unwrap_or(false) {
-            None
-        } else {
-            req.default_model_id.or(current.default_model_id)
-        };
-        let thinking = if req.clear_default_thinking.unwrap_or(false) {
+        let thinking = if clear_thinking {
             None
         } else {
             req.default_thinking_level
@@ -114,7 +113,7 @@ pub async fn update_space(
         };
         state
             .store
-            .update_space_defaults(&space_id, provider, model, thinking)?;
+            .update_space_defaults(&space_id, target.as_ref(), thinking)?;
         current = state
             .store
             .get_space(&space_id)?
@@ -228,7 +227,7 @@ pub async fn get_space_view(
         .map(|s| to_api_session(s, state.is_session_running(&s.id)))
         .collect();
 
-    let (default_provider, default_model) = state.resolve_default_provider_and_model();
+    let (default_provider, default_model) = state.settings.default_provider_model();
     let default_thinking = state.settings.read(|s| s.thinking_level);
     let _ = state.store.ensure_space_bot(
         &active_space_id,

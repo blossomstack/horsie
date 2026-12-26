@@ -88,23 +88,13 @@ pub async fn create_session(
     Json(req): Json<CreateSessionRequest>,
 ) -> ApiResult<(StatusCode, Json<Session>)> {
     let space_id = req.space_id;
-    if state.store.get_space(&space_id)?.is_none() {
-        return Err(ServerError::not_found(format!("space not found: {space_id}")));
-    }
-    let target = if let Some(ref api_target) = req.target {
-        from_api_agent_target(api_target)
-    } else {
-        let (default_provider, default_model) = state.resolve_default_provider_and_model();
-        let space_defaults = state.store.get_space(&space_id).ok().flatten();
-        let provider_id = req
-            .provider_id
-            .or_else(|| space_defaults.as_ref().and_then(|s| s.default_provider_id.clone()))
-            .unwrap_or(default_provider);
-        let model_id = req
-            .model_id
-            .or_else(|| space_defaults.as_ref().and_then(|s| s.default_model_id.clone()))
-            .unwrap_or(default_model);
-        ti_core::AgentTarget::native(provider_id, model_id)
+    let space = state
+        .store
+        .get_space(&space_id)?
+        .ok_or_else(|| ServerError::not_found(format!("space not found: {space_id}")))?;
+    let target = match req.target {
+        Some(ref api_target) => from_api_agent_target(api_target),
+        None => state.settings.default_target(Some(&space)),
     };
 
     let title = req.title.unwrap_or_else(|| "New Session".to_string());
