@@ -202,8 +202,7 @@ async fn native_session_runs_in_the_space_workspace() {
             json!({
                 "spaceId": space_id,
                 "title": "Native",
-                "providerId": "demo",
-                "modelId": "demo-1",
+                "target": { "type": "Native", "value": { "providerId": "demo", "modelId": "demo-1" } },
             }),
         )
         .await;

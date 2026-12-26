@@ -86,7 +86,6 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
                 None,
                 None,
                 None,
-                None,
             ),
         )
         .await
@@ -125,8 +124,6 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .create_session(&CreateSessionRequest::new(
             space.id.clone(),
             Some("Client Session".into()),
-            None,
-            None,
             None,
         ))
         .await
@@ -619,8 +616,6 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
         .create_session(&CreateSessionRequest::new(
             space.id.clone(),
             Some("Client View Session".into()),
-            None,
-            None,
             None,
         ))
         .await

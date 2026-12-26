@@ -118,7 +118,10 @@ async fn server_titles_new_sessions_and_issues_with_the_title_model() {
         &handle,
         reqwest::Method::POST,
         "/sessions",
-        json!({ "spaceId": space.id, "providerId": "demo", "modelId": "ti-demo-v1" }),
+        json!({
+            "spaceId": space.id,
+            "target": { "type": "Native", "value": { "providerId": "demo", "modelId": "ti-demo-v1" } },
+        }),
     )
     .await;
     let session_id = session["id"].as_str().expect("session id").to_string();

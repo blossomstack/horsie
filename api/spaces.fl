@@ -1,6 +1,7 @@
 package ti.spaces;
 
 use ti.bots.BotSummary;
+use ti.common.AgentTarget;
 use ti.common.ThinkingLevel;
 use ti.sessions.Session;
 use ti.settings.ProviderInfo;
@@ -11,10 +12,9 @@ struct Space {
     id: String,
     name: String,
     created_at: String,
+    /// Runtime and model for new sessions created in this space without an explicit target.
     #[skip_if_none]
-    default_provider_id: Option<String>,
-    #[skip_if_none]
-    default_model_id: Option<String>,
+    default_target: Option<AgentTarget>,
     #[skip_if_none]
     default_thinking_level: Option<ThinkingLevel>,
     computer_control_enabled: bool,
@@ -35,13 +35,11 @@ struct UpdateSpaceRequest {
     #[skip_if_none]
     name: Option<String>,
     #[skip_if_none]
-    default_provider_id: Option<String>,
-    #[skip_if_none]
-    default_model_id: Option<String>,
+    default_target: Option<AgentTarget>,
     #[skip_if_none]
     default_thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]
-    clear_default_model: Option<bool>,
+    clear_default_target: Option<bool>,
     #[skip_if_none]
     clear_default_thinking: Option<bool>,
 }

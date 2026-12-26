@@ -493,42 +493,9 @@ impl Tool for SpaceSessionsTool {
             }
             "create" => {
                 let space_meta = self.admin.store.get_space(&space_id).ok().flatten();
-                let target = if let Some(raw_target) = call.arguments.get("target") {
-                    match serde_json::from_value::<ti_core::AgentTarget>(raw_target.clone()) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            return Ok(ToolResult::error(
-                                &call.id,
-                                &call.name,
-                                format!("Invalid 'target' parameter: {e}"),
-                            ));
-                        }
-                    }
-                } else {
-                    let (def_prov, def_model) = self.admin.default_provider_model();
-                    let provider_id = call
-                        .arguments
-                        .get("provider_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .or_else(|| {
-                            space_meta
-                                .as_ref()
-                                .and_then(|s| s.default_provider_id.clone())
-                        })
-                        .unwrap_or(def_prov);
-                    let model_id = call
-                        .arguments
-                        .get("model_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
-                        .unwrap_or(def_model);
-                    ti_core::AgentTarget::native(provider_id, model_id)
+                let target = match self.admin.target_from_args(&call.arguments, space_meta.as_ref()) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
                 };
                 let title = call
                     .arguments

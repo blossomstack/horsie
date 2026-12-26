@@ -1,7 +1,7 @@
 use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
 use ti_core::{
-    Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, ThinkingLevel, Tool,
+    AgentTarget, Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, SpaceMeta, ThinkingLevel, Tool,
     ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use ti_extensions::{
@@ -70,8 +70,34 @@ impl TiAdminContext {
         self.settings.update(f)
     }
 
-    pub(crate) fn default_provider_model(&self) -> (String, String) {
-        self.settings.default_provider_model()
+    /// A tool call's agent target: `target`, else `provider_id`/`model_id` as a native pick, else
+    /// [`SettingsService::default_target`] for `space`.
+    pub(crate) fn target_from_args(
+        &self,
+        args: &Value,
+        space: Option<&SpaceMeta>,
+    ) -> std::result::Result<AgentTarget, String> {
+        if let Some(raw) = args.get("target") {
+            return serde_json::from_value::<AgentTarget>(raw.clone())
+                .map_err(|e| format!("Invalid 'target' parameter: {e}"));
+        }
+        let arg = |key: &str| {
+            args.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        match (arg("provider_id"), arg("model_id")) {
+            (None, None) => Ok(self.settings.default_target(space)),
+            (provider_id, model_id) => {
+                let (def_p, def_m) = self.settings.default_provider_model();
+                Ok(AgentTarget::native(
+                    provider_id.unwrap_or(def_p),
+                    model_id.unwrap_or(def_m),
+                ))
+            }
+        }
     }
 
     fn resolve_target_space_id(&self, requested: Option<&str>) -> std::result::Result<String, String> {
@@ -403,13 +429,9 @@ impl Tool for TiSpacesTool {
                         "type": "string",
                         "description": "Name for the space (required for create and rename)."
                     },
-                    "default_provider_id": {
-                        "type": "string",
-                        "description": "Default provider ID for the space (pass empty string to clear)."
-                    },
-                    "default_model_id": {
-                        "type": "string",
-                        "description": "Default model ID for the space (pass empty string to clear)."
+                    "default_target": {
+                        "type": ["object", "null"],
+                        "description": "Default agent target for new sessions in the space (null clears it): {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
                     },
                     "default_thinking_level": {
                         "type": "string",
@@ -452,8 +474,7 @@ impl Tool for TiSpacesTool {
                             "id": s.id,
                             "name": s.name,
                             "active": is_active,
-                            "default_provider_id": s.default_provider_id,
-                            "default_model_id": s.default_model_id,
+                            "default_target": s.default_target,
                             "default_thinking_level": s.default_thinking_level.map(thinking_level_str),
                             "workspace_dir": s.workspace_dir.to_string_lossy(),
                             "computer_control_enabled": s.computer_control_enabled,
@@ -488,7 +509,7 @@ impl Tool for TiSpacesTool {
                 match self.admin.store.create_space(name) {
                     Ok(space) => {
                         let settings = self.admin.load_settings();
-                        let (def_prov, def_model) = self.admin.default_provider_model();
+                        let (def_prov, def_model) = self.admin.settings.default_provider_model();
                         let space_bot = self
                             .admin
                             .store
@@ -595,19 +616,20 @@ impl Tool for TiSpacesTool {
                     }
                 };
 
-                let parse_opt_str = |key: &str, current: Option<String>| -> Option<String> {
-                    match call.arguments.get(key) {
-                        None => current,
-                        Some(Value::Null) => None,
-                        Some(Value::String(s)) if s.trim().is_empty() => None,
-                        Some(Value::String(s)) => Some(s.trim().to_string()),
-                        _ => current,
-                    }
+                let default_target = match call.arguments.get("default_target") {
+                    None => existing.default_target,
+                    Some(Value::Null) => None,
+                    Some(raw) => match serde_json::from_value::<AgentTarget>(raw.clone()) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Invalid default_target: {e}"),
+                            ));
+                        }
+                    },
                 };
-
-                let default_provider_id =
-                    parse_opt_str("default_provider_id", existing.default_provider_id);
-                let default_model_id = parse_opt_str("default_model_id", existing.default_model_id);
                 let default_thinking_level = match call.arguments.get("default_thinking_level") {
                     None => existing.default_thinking_level,
                     Some(Value::Null) => None,
@@ -627,8 +649,7 @@ impl Tool for TiSpacesTool {
 
                 if let Err(e) = self.admin.store.update_space_defaults(
                     &space_id,
-                    default_provider_id.clone(),
-                    default_model_id.clone(),
+                    default_target.as_ref(),
                     default_thinking_level,
                 ) {
                     return Ok(ToolResult::error(
@@ -644,8 +665,7 @@ impl Tool for TiSpacesTool {
                     serde_json::to_string_pretty(&json!({
                         "ok": true,
                         "space_id": space_id,
-                        "default_provider_id": default_provider_id,
-                        "default_model_id": default_model_id,
+                        "default_target": default_target,
                         "default_thinking_level": default_thinking_level.map(thinking_level_str),
                     }))
                     .unwrap_or_default(),
@@ -1218,41 +1238,9 @@ impl Tool for TiBotsTool {
                 };
                 let space_meta = self.admin.store.get_space(&space_id).ok().flatten();
                 let settings = self.admin.load_settings();
-                let target = if let Some(raw_target) = call.arguments.get("target") {
-                    match serde_json::from_value::<ti_core::AgentTarget>(raw_target.clone()) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            return Ok(ToolResult::error(
-                                &call.id,
-                                &call.name,
-                                format!("Invalid 'target' parameter: {e}"),
-                            ));
-                        }
-                    }
-                } else {
-                    let (fallback_p, fallback_m) = self.admin.default_provider_model();
-                    let provider_id = call
-                        .arguments
-                        .get("provider_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            space_meta
-                                .as_ref()
-                                .and_then(|s| s.default_provider_id.clone())
-                        })
-                        .unwrap_or(fallback_p);
-
-                    let model_id = call
-                        .arguments
-                        .get("model_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
-                        .unwrap_or(fallback_m);
-                    ti_core::AgentTarget::native(provider_id, model_id)
+                let target = match self.admin.target_from_args(&call.arguments, space_meta.as_ref()) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
                 };
 
                 let thinking_level = call
@@ -1663,41 +1651,9 @@ impl Tool for TiSessionsTool {
                     Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
                 };
                 let space_meta = self.admin.store.get_space(&space_id).ok().flatten();
-                let target = if let Some(raw_target) = call.arguments.get("target") {
-                    match serde_json::from_value::<ti_core::AgentTarget>(raw_target.clone()) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            return Ok(ToolResult::error(
-                                &call.id,
-                                &call.name,
-                                format!("Invalid 'target' parameter: {e}"),
-                            ));
-                        }
-                    }
-                } else {
-                    let (fallback_p, fallback_m) = self.admin.default_provider_model();
-                    let provider_id = call
-                        .arguments
-                        .get("provider_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            space_meta
-                                .as_ref()
-                                .and_then(|s| s.default_provider_id.clone())
-                        })
-                        .unwrap_or(fallback_p);
-
-                    let model_id = call
-                        .arguments
-                        .get("model_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| space_meta.as_ref().and_then(|s| s.default_model_id.clone()))
-                        .unwrap_or(fallback_m);
-                    ti_core::AgentTarget::native(provider_id, model_id)
+                let target = match self.admin.target_from_args(&call.arguments, space_meta.as_ref()) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
                 };
 
                 let open_in_ui = call

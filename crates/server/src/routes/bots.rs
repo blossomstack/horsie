@@ -70,11 +70,14 @@ pub async fn create_bot(
 ) -> ApiResult<(StatusCode, Json<Bot>)> {
     let target = if let Some(ref api_target) = req.target {
         from_api_agent_target(api_target)
-    } else {
-        let (default_provider, default_model) = state.resolve_default_provider_and_model();
+    } else if req.provider_id.is_some() || req.model_id.is_some() {
+        let (default_provider, default_model) = state.settings.default_provider_model();
         let provider_id = req.provider_id.unwrap_or(default_provider);
         let model_id = req.model_id.unwrap_or(default_model);
         ti_core::AgentTarget::native(provider_id, model_id)
+    } else {
+        let space = state.store.get_space(&req.space_id)?;
+        state.settings.default_target(space.as_ref())
     };
     let thinking = req
         .thinking_level

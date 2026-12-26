@@ -36,10 +36,7 @@ struct CreateSessionRequest {
     space_id: String,
     #[skip_if_none]
     title: Option<String>,
-    #[skip_if_none]
-    provider_id: Option<String>,
-    #[skip_if_none]
-    model_id: Option<String>,
+    /// Omitted: the space's default target, then the global default, then the first native model.
     #[skip_if_none]
     target: Option<AgentTarget>,
 }

@@ -598,6 +598,29 @@ impl ModelOption {
     }
 }
 
+/// A [`ModelOption`] value for `target`: `(provider_id, model_id)` or `(runtime_id, model or "")`.
+fn target_option_value(target: &AgentTarget) -> (String, String) {
+    match target {
+        AgentTarget::Native {
+            provider_id,
+            model_id,
+        } => (provider_id.clone(), model_id.clone()),
+        AgentTarget::ClaudeCode { model } | AgentTarget::Pi { model } => (
+            target.runtime_id().to_string(),
+            model.clone().unwrap_or_default(),
+        ),
+    }
+}
+
+fn target_from_option_value((id, model): &(String, String)) -> AgentTarget {
+    let model_opt = (!model.trim().is_empty()).then(|| model.clone());
+    match id.as_str() {
+        ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(model_opt),
+        ti_core::RUNTIME_PI => AgentTarget::pi(model_opt),
+        _ => AgentTarget::native(id.clone(), model.clone()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OptionalThinkingOption {
     level: Option<ThinkingLevel>,
@@ -3541,6 +3564,30 @@ impl TiApp {
         )
     }
 
+    /// Default-target choices: native candidates, then each enabled external runtime's models.
+    /// `current` keeps a saved pick on a since-disabled runtime visible.
+    fn target_options(&self, current: Option<&AgentTarget>) -> Vec<ModelOption> {
+        let mut opts = self.candidate_model_options();
+        for (rt, name, cfg) in [
+            (ti_core::RUNTIME_CLAUDE_CODE, "Claude Code", &self.external_agents.claude_code),
+            (ti_core::RUNTIME_PI, "Pi", &self.external_agents.pi),
+        ] {
+            let current_model = current
+                .filter(|t| t.runtime_id() == rt)
+                .map(|t| target_option_value(t).1);
+            if !cfg.enabled && current_model.is_none() {
+                continue;
+            }
+            opts.push(ModelOption::external(rt, "", format!("Default  ({name})")));
+            let active = current_model.as_deref().filter(|m| !m.is_empty());
+            for m in self.available_external_models(rt, active) {
+                let label = format!("{m}  ({name})");
+                opts.push(ModelOption::external(rt, m, label));
+            }
+        }
+        opts
+    }
+
     /// Records a config the server returned, in the cache and on its custom entry.
     fn store_provider_config(&mut self, cfg: ProviderConfig) {
         if let Some(entry) = self.custom_openai.iter_mut().find(|e| e.id == cfg.id) {
@@ -3677,9 +3724,6 @@ impl TiApp {
                 state.set_selected_index(Some(ix), window, cx);
             }
         });
-        self.space_default_model_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
-        });
         let mut classifier_model_opts = vec![ModelOption {
             value: (String::new(), String::new()),
             label: SharedString::from("None (disabled)"),
@@ -3752,6 +3796,7 @@ impl TiApp {
     }
 
     fn sync_external_model_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_space_default_target_select(window, cx);
         let build_candidate_add_opts = |runtime_id: &str,
                                         discovered: Vec<String>,
                                         curated: &[String]|
@@ -3955,22 +4000,27 @@ impl TiApp {
         }
     }
 
+    fn sync_space_default_target_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.active_space().and_then(|s| s.default_target.clone());
+        let options = self.target_options(current.as_ref());
+        let selected_ix = current.as_ref().and_then(|t| {
+            let value = target_option_value(t);
+            options
+                .iter()
+                .position(|o| o.value == value)
+                .map(IndexPath::new)
+        });
+        self.space_default_model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(options), window, cx);
+            state.set_selected_index(selected_ix, window, cx);
+        });
+    }
+
     fn sync_space_defaults_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(space) = self.active_space().cloned() else {
             return;
         };
-        let candidates = self.candidate_model_options();
-
-        let model_ix = match (&space.default_provider_id, &space.default_model_id) {
-            (Some(p), Some(m)) => candidates
-                .iter()
-                .position(|o| &o.value.0 == p && &o.value.1 == m)
-                .map(IndexPath::new),
-            _ => None,
-        };
-        self.space_default_model_select.update(cx, |state, cx| {
-            state.set_selected_index(model_ix, window, cx);
-        });
+        self.sync_space_default_target_select(window, cx);
 
         let thinking_ix = space.default_thinking_level.and_then(|lvl| {
             ThinkingLevel::all()
@@ -3991,15 +4041,11 @@ impl TiApp {
     }
 
     fn save_active_space_defaults(&mut self, cx: &mut Context<Self>) {
-        let (default_provider_id, default_model_id) = match self
+        let default_target = self
             .space_default_model_select
             .read(cx)
             .selected_value()
-            .cloned()
-        {
-            Some((p, m)) => (Some(p), Some(m)),
-            None => (None, None),
-        };
+            .map(target_from_option_value);
         let default_thinking_level = self
             .space_default_thinking_select
             .read(cx)
@@ -4007,14 +4053,13 @@ impl TiApp {
             .copied();
 
         if let Some(ref client) = self.server_client {
-            let clear_model = default_provider_id.is_none() && default_model_id.is_none();
+            let clear_target = default_target.is_none();
             let clear_thinking = default_thinking_level.is_none();
             let req = UpdateSpaceRequest::new(
                 None,
-                default_provider_id,
-                default_model_id,
+                default_target.as_ref().map(to_api_agent_target),
                 default_thinking_level.map(to_api_thinking_level),
-                Some(clear_model),
+                Some(clear_target),
                 Some(clear_thinking),
             );
             if let Ok(updated) = self
@@ -4856,7 +4901,7 @@ impl TiApp {
         let Some(ref client) = self.server_client else {
             return;
         };
-        let req = UpdateSpaceRequest::new(Some(name), None, None, None, None, None);
+        let req = UpdateSpaceRequest::new(Some(name), None, None, None, None);
         match self.runtime.block_on(client.update_space(&space_id, &req)) {
             Ok(space) => {
                 self.renaming_space_id = None;
@@ -22666,11 +22711,13 @@ impl TiApp {
         let space = self.spaces.iter().find(|s| s.id == space_id);
         let candidates = self.candidate_model_options();
         space
-            .and_then(|sp| match (&sp.default_provider_id, &sp.default_model_id) {
-                (Some(p), Some(m))
-                    if candidates
-                        .iter()
-                        .any(|c| &c.value.0 == p && &c.value.1 == m) =>
+            .and_then(|sp| match &sp.default_target {
+                Some(AgentTarget::Native {
+                    provider_id: p,
+                    model_id: m,
+                }) if candidates
+                    .iter()
+                    .any(|c| &c.value.0 == p && &c.value.1 == m) =>
                 {
                     Some((p.clone(), m.clone()))
                 }
@@ -22698,53 +22745,9 @@ impl TiApp {
             .find(|s| s.id == space_id)
             .cloned();
 
-        let (provider_id, model_id) = self.resolve_space_default_model(&space_id);
-
-        let initial_target = match self.default_target.as_ref() {
-            Some(AgentTarget::ClaudeCode { model }) if self.external_agents.claude_code.enabled => {
-                AgentTarget::claude_code(
-                    model
-                        .clone()
-                        .or_else(|| self.external_agents.claude_code.default_model.clone()),
-                )
-            }
-            Some(AgentTarget::Pi { model }) if self.external_agents.pi.enabled => {
-                AgentTarget::pi(
-                    model
-                        .clone()
-                        .or_else(|| self.external_agents.pi.default_model.clone()),
-                )
-            }
-            _ => AgentTarget::native(provider_id.clone(), model_id.clone()),
-        };
-
-        let initial_thinking = match &initial_target {
-            AgentTarget::ClaudeCode { .. } => self
-                .external_agents
-                .claude_code
-                .default_thinking_level
-                .or_else(|| space.as_ref().and_then(|sp| sp.default_thinking_level)),
-            AgentTarget::Pi { .. } => self
-                .external_agents
-                .pi
-                .default_thinking_level
-                .or_else(|| space.as_ref().and_then(|sp| sp.default_thinking_level)),
-            AgentTarget::Native { .. } => space.as_ref().and_then(|sp| sp.default_thinking_level),
-        };
-        if let Some(level) = initial_thinking {
-            self.thinking_level = level;
-            self.sync_thinking_selects(window, cx);
-        }
-
-        let (eff_provider_id, eff_model_id) = initial_target.legacy_provider_model();
+        // The server picks the target: space default, then global default, then native.
         let created_meta = if let Some(ref client) = self.server_client {
-            let req = CreateSessionRequest::new(
-                space_id.clone(),
-                None,
-                Some(eff_provider_id.clone()),
-                Some(eff_model_id.clone()),
-                Some(to_api_agent_target(&initial_target)),
-            );
+            let req = CreateSessionRequest::new(space_id.clone(), None, None);
             self.runtime
                 .block_on(client.create_session(&req))
                 .ok()
@@ -22752,6 +22755,22 @@ impl TiApp {
         } else {
             None
         };
+        let space_thinking = space.as_ref().and_then(|sp| sp.default_thinking_level);
+        let initial_thinking = match created_meta.as_ref().map(|m| &m.target) {
+            Some(AgentTarget::ClaudeCode { .. }) => self
+                .external_agents
+                .claude_code
+                .default_thinking_level
+                .or(space_thinking),
+            Some(AgentTarget::Pi { .. }) => {
+                self.external_agents.pi.default_thinking_level.or(space_thinking)
+            }
+            _ => space_thinking,
+        };
+        if let Some(level) = initial_thinking {
+            self.thinking_level = level;
+            self.sync_thinking_selects(window, cx);
+        }
         if let Some(meta) = created_meta {
             self.save_active_session_draft(cx);
             self.active_bot = None;

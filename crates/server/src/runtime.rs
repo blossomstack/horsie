@@ -635,23 +635,6 @@ impl ServerState {
         }
     }
 
-    pub fn resolve_default_provider_and_model(&self) -> (String, String) {
-        let providers = self.providers.list();
-        if let Some(first) = providers
-            .iter()
-            .find(|p| p.id() != "demo")
-            .or_else(|| providers.first())
-        {
-            let model_id = first
-                .models()
-                .first()
-                .map(|m| m.id.clone())
-                .unwrap_or_else(|| "demo-1".to_string());
-            return (first.id().to_string(), model_id);
-        }
-        ("demo".to_string(), "demo-1".to_string())
-    }
-
     pub fn lookup_model_context_window(&self, provider_id: &str, model_id: &str) -> Option<usize> {
         let provider = self.providers.get(provider_id).ok()?;
         provider
