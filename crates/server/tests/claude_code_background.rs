@@ -15,7 +15,8 @@ const TOKEN: &str = "cc-background-test-token";
 
 /// Speaks the session-state protocol of Claude Code 2.1.325+. After the first turn one
 /// background task runs; each stdin message gets a reply; after `RELEASE` shows up in the
-/// scratch dir the task finishes and the CLI starts a notification turn on its own.
+/// scratch dir the task finishes and the CLI starts a notification turn on its own. `EXIT`
+/// makes it exit with the code inside instead.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, select, sys, time
 
@@ -55,6 +56,8 @@ tasks(1)
 say("STARTED")
 state("idle")
 while not os.path.exists(os.path.join(HERE, "RELEASE")):
+    if os.path.exists(os.path.join(HERE, "EXIT")):
+        sys.exit(int(open(os.path.join(HERE, "EXIT")).read()))
     if select.select([sys.stdin], [], [], 0.1)[0]:
         text = read_user()
         state("running")
@@ -142,6 +145,10 @@ impl Api {
     }
 
     async fn use_fake_claude(&self, bin_dir: &Path) {
+        self.use_fake_claude_with_timeout(bin_dir, None).await;
+    }
+
+    async fn use_fake_claude_with_timeout(&self, bin_dir: &Path, timeout_secs: Option<u64>) {
         let bin = bin_dir.join("claude");
         std::fs::write(&bin, FAKE_CLI).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -150,6 +157,7 @@ impl Api {
         let mut agents = current.external_agents.expect("external agents config");
         agents.claude_code.enabled = true;
         agents.claude_code.binary_path = bin.to_string_lossy().into_owned();
+        agents.claude_code.background_task_timeout_secs = timeout_secs;
         self.send(
             reqwest::Method::PATCH,
             "settings",
@@ -226,13 +234,18 @@ impl Api {
 
 /// Bodies of the manager's `session_finished` inbox events about `session_id`.
 fn finished_reports(api: &Api, bot_id: &str, session_id: &str) -> Vec<String> {
+    reports(api, bot_id, session_id, "session_finished")
+}
+
+/// Bodies of the manager's `event_type` inbox events about `session_id`.
+fn reports(api: &Api, bot_id: &str, session_id: &str, event_type: &str) -> Vec<String> {
     api.handle
         .state
         .store
         .list_bot_inbox_messages(bot_id, false, 100)
         .unwrap()
         .into_iter()
-        .filter(|m| m.event_type == "session_finished")
+        .filter(|m| m.event_type == event_type)
         .filter(|m| {
             serde_json::from_str::<Value>(&m.metadata_json).unwrap()["session_id"] == session_id
         })
@@ -369,4 +382,152 @@ async fn server_shutdown_kills_kept_alive_cli() {
 
     api.handle.shutdown().await.expect("shutdown");
     assert!(!process_alive(&pid), "shutdown kills the kept-alive CLI");
+}
+
+/// A space with a manager bot and a Claude Code session whose CLI is parked on a background task.
+async fn parked_session(api: &Api, bin_dir: &Path) -> (String, String, String) {
+    let space = api.post("spaces", json!({ "name": "Work" })).await;
+    let space_id = space["id"].as_str().unwrap().to_string();
+    let bot = api
+        .handle
+        .state
+        .store
+        .ensure_space_bot(&space_id, ThinkingLevel::Medium)
+        .expect("manager bot");
+    let session_id = api.new_claude_code_session_in(&space_id).await;
+    api.say(&session_id, "start").await;
+    api.wait_idle_with_last(&session_id, NOTE).await;
+    let pid = pids(bin_dir).pop().expect("CLI started");
+    assert!(process_alive(&pid));
+    (session_id, bot.id, pid)
+}
+
+async fn wait_dead(pid: &str) {
+    for _ in 0..100 {
+        if !process_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{pid} still alive");
+}
+
+async fn wait_reports(api: &Api, bot_id: &str, session_id: &str, event_type: &str) -> Vec<String> {
+    for _ in 0..100 {
+        let found = reports(api, bot_id, session_id, event_type);
+        if !found.is_empty() {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no {event_type} report");
+}
+
+#[tokio::test]
+async fn stale_wake_up_request_runs_no_turn_and_reports_nothing() {
+    let data = TempDir::new("ti-cc-bg-stale-data");
+    let bin = TempDir::new("ti-cc-bg-stale-bin");
+    let api = Api::start(&data.0).await;
+    api.use_fake_claude(&bin.0).await;
+    let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
+    let texts = api.texts(&session_id).await;
+
+    // A wake-up request for a CLI that is still waiting on its task.
+    api.handle.state.resume_external_turn(&session_id);
+    for _ in 0..50 {
+        if !api.is_running(&session_id).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!api.is_running(&session_id).await, "the empty run ends at once");
+    assert_eq!(api.texts(&session_id).await, texts);
+    assert_eq!(finished_reports(&api, &bot_id, &session_id).len(), 1);
+    assert!(process_alive(&pid), "the CLI stays parked");
+
+    // Its task still finishes into a real turn.
+    std::fs::write(bin.0.join("RELEASE"), "").unwrap();
+    api.wait_idle_with_last(&session_id, "done").await;
+    assert_eq!(finished_reports(&api, &bot_id, &session_id).len(), 2);
+
+    api.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn changing_the_target_drops_the_kept_alive_cli() {
+    let data = TempDir::new("ti-cc-bg-target-data");
+    let bin = TempDir::new("ti-cc-bg-target-bin");
+    let api = Api::start(&data.0).await;
+    api.use_fake_claude(&bin.0).await;
+    let (session_id, _bot_id, pid) = parked_session(&api, &bin.0).await;
+
+    let model = serde_json::to_value(common::AgentTarget::ClaudeCode(
+        common::ClaudeCodeAgentTarget::new(Some("opus".to_string())),
+    ))
+    .unwrap();
+    api.send(
+        reqwest::Method::PATCH,
+        &format!("sessions/{session_id}"),
+        json!({ "target": model }),
+    )
+    .await;
+    wait_dead(&pid).await;
+
+    api.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn wake_up_after_the_target_changed_runs_no_other_runtime() {
+    let data = TempDir::new("ti-cc-bg-native-data");
+    let bin = TempDir::new("ti-cc-bg-native-bin");
+    let api = Api::start(&data.0).await;
+    api.use_fake_claude(&bin.0).await;
+    let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
+    let texts = api.texts(&session_id).await;
+
+    // Changed without the session route (e.g. by a tool), so the CLI is still parked.
+    api.handle
+        .state
+        .store
+        .set_session_target(&session_id, &ti_core::AgentTarget::native("demo", "demo-1"))
+        .unwrap();
+    std::fs::write(bin.0.join("RELEASE"), "").unwrap();
+    wait_dead(&pid).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!api.is_running(&session_id).await);
+    assert_eq!(api.texts(&session_id).await, texts, "no Native turn ran");
+    assert_eq!(finished_reports(&api, &bot_id, &session_id).len(), 1);
+
+    api.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn kept_alive_cli_stopping_on_its_own_is_reported_to_the_manager() {
+    // Idle cap reached.
+    {
+        let data = TempDir::new("ti-cc-bg-cap-data");
+        let bin = TempDir::new("ti-cc-bg-cap-bin");
+        let api = Api::start(&data.0).await;
+        api.use_fake_claude_with_timeout(&bin.0, Some(1)).await;
+        let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
+        let failed = wait_reports(&api, &bot_id, &session_id, "session_failed").await;
+        assert!(failed[0].contains("stopped after idling"), "{failed:?}");
+        wait_dead(&pid).await;
+        api.handle.shutdown().await.expect("shutdown");
+    }
+    // Exits with an error, or cleanly.
+    for (code, event_type) in [("2", "session_failed"), ("0", "session_interrupted")] {
+        let data = TempDir::new("ti-cc-bg-exit-data");
+        let bin = TempDir::new("ti-cc-bg-exit-bin");
+        let api = Api::start(&data.0).await;
+        api.use_fake_claude(&bin.0).await;
+        let (session_id, bot_id, _pid) = parked_session(&api, &bin.0).await;
+        std::fs::write(bin.0.join("EXIT"), code).unwrap();
+        let found = wait_reports(&api, &bot_id, &session_id, event_type).await;
+        assert_eq!(found.len(), 1, "exit {code}: {found:?}");
+        if code == "2" {
+            assert!(found[0].contains("exit code 2"), "{found:?}");
+        }
+        api.handle.shutdown().await.expect("shutdown");
+    }
 }

@@ -15,14 +15,14 @@ use ti_api::events::{
 };
 use ti_api::sessions::{ActiveSubagentInfo, SessionUsageSummary, SessionViewResponse};
 use ti_core::{
-    Agent, AgentEvent, AgentRunConfig, BotMeta, ContentBlock, Extension,
+    Agent, AgentEvent, AgentRunConfig, AgentTarget, BotMeta, ContentBlock, Extension,
     ExtensionHost, InboxSeverity,
     IssueMeta, Message, MetricsStore, NativeAgentRuntime, ProviderRegistry, Role, RuntimeRegistry,
     SessionMeta, StopReason, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
     evaluate_working_hours_transition, is_in_working_hours,
 };
 use ti_extensions::{
-    ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
+    ClaudeCodeRuntime, ClaudeCodeSignIn, ParkedCliEvent, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
     PluginHooksExtension, SessionContextExtension, ROOT_SPACE_ID, ScheduleExtension, ScheduledTask,
     SessionStore, SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
     resolve_session_subagent_profile,
@@ -144,6 +144,8 @@ pub struct ServerState {
     /// interrupted turn is not reported to the manager. See [`Self::cancel_without_report`].
     pub unreported_cancels: Arc<Mutex<HashSet<String>>>,
     pub claude_code_sign_in: ClaudeCodeSignIn,
+    /// The Claude Code runtime, for its kept-alive CLIs (also registered in `runtimes`).
+    pub claude_code: Arc<ClaudeCodeRuntime>,
     pub shutdown: CancellationToken,
 }
 
@@ -377,13 +379,14 @@ impl ServerState {
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
             unreported_cancels: Arc::new(Mutex::new(HashSet::new())),
             claude_code_sign_in,
+            claude_code: cc_runtime.clone(),
             shutdown,
         });
 
         let weak_state = Arc::downgrade(&state);
-        cc_runtime.set_wakeup_handler(Arc::new(move |session_id| {
+        cc_runtime.set_parked_cli_handler(Arc::new(move |session_id, event| {
             if let Some(state) = weak_state.upgrade() {
-                state.resume_external_turn(session_id);
+                state.on_parked_cli_event(session_id, event);
             }
         }));
 
@@ -809,12 +812,46 @@ impl ServerState {
             .map_err(|e| format!("failed to apply the default target: {e}"))
     }
 
+    /// A Claude Code CLI kept alive for background tasks woke up, timed out, or exited.
+    fn on_parked_cli_event(self: &Arc<Self>, session_id: &str, event: ParkedCliEvent) {
+        let outcome = match event {
+            ParkedCliEvent::Woke => {
+                self.resume_external_turn(session_id);
+                return;
+            }
+            ParkedCliEvent::TimedOut {
+                idle,
+                background_tasks,
+            } => SessionTurnOutcome::Failed(format!(
+                "Claude Code was stopped after idling {} min with {background_tasks} background task(s) still running.",
+                idle.as_secs() / 60
+            )),
+            ParkedCliEvent::Exited { code: Some(0), .. } => SessionTurnOutcome::Interrupted,
+            ParkedCliEvent::Exited {
+                code,
+                background_tasks,
+            } => SessionTurnOutcome::Failed(format!(
+                "Claude Code exited ({}) while {background_tasks} background task(s) were running.",
+                code.map_or("terminated by signal".to_string(), |c| format!("exit code {c}"))
+            )),
+        };
+        let report = self.record_session_turn_outcome(session_id, outcome);
+        self.deliver_bot_inbox_event(report);
+    }
+
     /// Starts a turn with no new message for a session whose kept-alive Claude Code CLI started
     /// work on its own (a background task finished), so its output is persisted and reported.
     pub fn resume_external_turn(self: &Arc<Self>, session_id: &str) {
         let Ok(Some(sess)) = self.store.get_session(session_id) else {
             return;
         };
+        // The session moved to another runtime: drop the CLI rather than run that runtime.
+        if !matches!(sess.target, AgentTarget::ClaudeCode { .. }) {
+            let cc = self.claude_code.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move { cc.discard_parked(&sid).await });
+            return;
+        }
         let cancel = {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             if runs.contains_key(session_id) {
@@ -837,6 +874,30 @@ impl ServerState {
                 .run_session_loop(sid, sess.space_id, Vec::new(), unattended, cancel)
                 .await;
         });
+    }
+
+    /// The next queued message, else an empty wake-up turn if one was requested; `None` ends the
+    /// run (and sets `finished`, as the run is then already removed from `active_runs`).
+    fn next_session_messages(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+        finished: &mut bool,
+    ) -> Option<Vec<Message>> {
+        if let Some(m) = self
+            .store
+            .pop_next_pending_message(session_id)
+            .ok()
+            .flatten()
+        {
+            return Some(vec![m]);
+        }
+        if self.resume_or_finish_run(session_id, cancel) {
+            Some(Vec::new())
+        } else {
+            *finished = true;
+            None
+        }
     }
 
     /// True when the session's CLI asked for another turn; otherwise ends the run. Done under the
@@ -961,6 +1022,11 @@ impl ServerState {
                 allowed_tools: None,
             };
 
+            // This turn takes the CLI if it already woke, so an earlier wake-up request is spent.
+            self.resume_requests
+                .lock()
+                .expect("resume_requests mutex poisoned")
+                .remove(&session_id);
             let outcome = match self.runtimes.get_for_target(&sess.target) {
                 Ok(runtime) => {
                     match runtime
@@ -971,7 +1037,14 @@ impl ServerState {
                             &StopReason::Error,
                             self.last_turn_error(&session_id),
                         ),
-                        Ok(stop_reason) => SessionTurnOutcome::from_stop_reason(&stop_reason, None),
+                        Ok(stop_reason) => {
+                            SessionTurnOutcome::from_stop_reason(&stop_reason, None)
+                        }
+                        // Nothing ran (an empty wake-up turn whose CLI hadn't woken).
+                        Err(ti_core::AgentError::NoTurn) => {
+                            next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
+                            continue;
+                        }
                         Err(ti_core::AgentError::Interrupted) => SessionTurnOutcome::Interrupted,
                         Err(_) if cancel.is_cancelled() => SessionTurnOutcome::Interrupted,
                         Err(err) => {
@@ -1003,20 +1076,7 @@ impl ServerState {
             };
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
-            // Drain next queued pending message if any arrived while running.
-            next_messages = self
-                .store
-                .pop_next_pending_message(&session_id)
-                .ok()
-                .flatten()
-                .map(|m| vec![m]);
-            if next_messages.is_none() {
-                if self.resume_or_finish_run(&session_id, &cancel) {
-                    next_messages = Some(Vec::new());
-                } else {
-                    finished = true;
-                }
-            }
+            next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
         }
 
         if !finished {

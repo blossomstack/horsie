@@ -151,6 +151,14 @@ pub async fn update_session(
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
 
+    // A Claude Code CLI kept alive for background tasks runs the old target / model; drop it.
+    if updated.target != existing.target
+        || updated.provider_id != existing.provider_id
+        || updated.model_id != existing.model_id
+    {
+        state.claude_code.discard_parked(&session_id).await;
+    }
+
     state.emit_session_updated(&updated);
     Ok(Json(to_api_session(
         &updated,
