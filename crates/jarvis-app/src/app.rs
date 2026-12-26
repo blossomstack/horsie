@@ -6674,10 +6674,18 @@ impl JarvisApp {
             return;
         }
 
-        let bot_meta = self.store.get_bot_by_session_id(&session.id).ok().flatten();
+        let mut bot_meta = self.store.get_bot_by_session_id(&session.id).ok().flatten();
         if let Some(ref bot) = bot_meta {
             if !should_allow_bot_turn(bot.paused, unattended) {
                 return;
+            }
+            if let Some(resumed) = maybe_auto_resume_bot_for_turn(&self.store, bot, unattended) {
+                self.known_paused_bots.remove(&resumed.id);
+                self.refresh_bots();
+                self.refresh_active_bot_schedules();
+                self.refresh_active_bot_inbox();
+                cx.notify();
+                bot_meta = Some(resumed);
             }
         }
 
@@ -20149,6 +20157,31 @@ fn should_allow_bot_turn(is_paused: bool, unattended: bool) -> bool {
     !is_paused || !unattended
 }
 
+/// Returns whether a paused bot should automatically resume when starting a turn.
+///
+/// Direct user messages (`unattended == false`) to a paused bot automatically unpause the bot
+/// without enqueueing a redundant `bot_resumed` wake-up event. Unattended turns and non-paused
+/// bots return `false`.
+fn should_auto_resume_bot_on_turn(is_paused: bool, unattended: bool) -> bool {
+    is_paused && !unattended
+}
+
+/// Auto-resumes a paused bot in `store` for a direct user turn without enqueueing a `bot_resumed`
+/// inbox event. Returns `Some(resumed_bot)` when a transition occurred, or `None` otherwise.
+fn maybe_auto_resume_bot_for_turn(
+    store: &SessionStore,
+    bot: &BotMeta,
+    unattended: bool,
+) -> Option<BotMeta> {
+    if !should_auto_resume_bot_on_turn(bot.paused, unattended) {
+        return None;
+    }
+    store
+        .set_bot_paused(&bot.id, false, chrono::Utc::now())
+        .ok()
+        .flatten()
+}
+
 /// Returns whether background/post-turn auto-compaction should run for a bot.
 /// Auto-compaction is suspended while a bot is paused.
 fn should_allow_bot_autocompact(is_paused: bool) -> bool {
@@ -21382,19 +21415,82 @@ fn main() {
 
     #[test]
     fn paused_bot_allows_direct_user_turns_but_blocks_unattended_and_autocompact() {
-        use super::{should_allow_bot_autocompact, should_allow_bot_turn};
+        use super::{
+            should_allow_bot_autocompact, should_allow_bot_turn, should_auto_resume_bot_on_turn,
+        };
 
         // Active (unpaused) bot allows both direct user turns and unattended wake-ups
         assert!(should_allow_bot_turn(false, false));
         assert!(should_allow_bot_turn(false, true));
         assert!(should_allow_bot_autocompact(false));
+        assert!(!should_auto_resume_bot_on_turn(false, false));
+        assert!(!should_auto_resume_bot_on_turn(false, true));
 
-        // Paused bot allows direct user turns (unattended == false)
+        // Paused bot allows direct user turns (unattended == false) and auto-resumes
         assert!(should_allow_bot_turn(true, false));
+        assert!(should_auto_resume_bot_on_turn(true, false));
 
         // Paused bot blocks automated/background wake-ups (unattended == true) and auto-compaction
         assert!(!should_allow_bot_turn(true, true));
         assert!(!should_allow_bot_autocompact(true));
+        assert!(!should_auto_resume_bot_on_turn(true, true));
+    }
+
+    #[test]
+    fn direct_user_turn_auto_resumes_paused_bot_without_bot_resumed_event() {
+        use super::{
+            maybe_auto_resume_bot_for_turn, should_allow_bot_turn, should_auto_resume_bot_on_turn,
+            SessionStore,
+        };
+
+        let now = Utc::now();
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis_auto_resume_bot_test_{}_{}",
+            std::process::id(),
+            now.timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir.join("test.db")).unwrap();
+
+        let space = store.create_space("AutoResumeTest").unwrap();
+        let bot = store
+            .ensure_space_bot(
+                &space.id,
+                "demo",
+                "demo-model",
+                jarvis_core::ThinkingLevel::Off,
+                dir.clone(),
+            )
+            .unwrap();
+
+        // Non-paused bot does not auto-resume
+        assert!(!should_auto_resume_bot_on_turn(bot.paused, false));
+        assert!(maybe_auto_resume_bot_for_turn(&store, &bot, false).is_none());
+
+        // Pause the bot
+        let paused_bot = store.set_bot_paused(&bot.id, true, now).unwrap().unwrap();
+        assert!(paused_bot.paused);
+
+        // Unattended turn stays blocked and does NOT auto-resume
+        assert!(!should_allow_bot_turn(paused_bot.paused, true));
+        assert!(!should_auto_resume_bot_on_turn(paused_bot.paused, true));
+        assert!(maybe_auto_resume_bot_for_turn(&store, &paused_bot, true).is_none());
+        assert!(store.get_bot(&bot.id).unwrap().unwrap().paused);
+
+        // Direct user turn auto-resumes in SQLite without enqueueing `bot_resumed`
+        assert!(should_auto_resume_bot_on_turn(paused_bot.paused, false));
+        let resumed = maybe_auto_resume_bot_for_turn(&store, &paused_bot, false)
+            .expect("direct user turn should auto-resume paused bot");
+        assert!(!resumed.paused);
+        assert!(!store.get_bot(&bot.id).unwrap().unwrap().paused);
+
+        let inbox = store.list_bot_inbox_messages(&bot.id, true, 20).unwrap();
+        assert!(
+            inbox.iter().all(|m| m.event_type != "bot_resumed"),
+            "auto-resume must not enqueue a redundant bot_resumed inbox event"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
