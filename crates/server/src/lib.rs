@@ -69,7 +69,7 @@ impl ServerHandle {
 
 /// Initializes runtime state, binds the TCP listener, and starts serving HTTP/SSE requests.
 pub async fn start_server(config: ServerConfig) -> anyhow::Result<ServerHandle> {
-    let state = ServerState::initialize(config.data_dir.clone())?;
+    let state = ServerState::initialize(config.data_dir.clone(), |_| Vec::new())?;
     start_server_with_state(config, state).await
 }
 

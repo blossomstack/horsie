@@ -1495,7 +1495,8 @@ pub struct TiApp {
     /// Asks the window loop to run `refresh_server_settings`.
     settings_refresh_tx: futures_mpsc::UnboundedSender<TiStateChange>,
     custom_openai: Vec<CustomOpenAiEntry>,
-    extension_names: Vec<String>,
+    /// Filled once Local mode builds the in-process engine.
+    extension_names: Arc<std::sync::OnceLock<Vec<String>>>,
 
     // Navigation & Appearance
     active_view: ActiveView,
@@ -1814,7 +1815,7 @@ impl TiApp {
         data_dir: PathBuf,
         window_title: String,
         runtime: Arc<tokio::runtime::Runtime>,
-        extension_names: Vec<String>,
+        extension_names: Arc<std::sync::OnceLock<Vec<String>>>,
         state_changes_tx: tokio::sync::broadcast::Sender<TiStateChange>,
         initial_theme: String,
         initial_global_hotkey: GlobalHotkeyPreset,
@@ -12524,7 +12525,10 @@ impl TiApp {
         let cc_prompt_open = self.computer_control_permission_prompt_open;
         let cc_missing_while_enabled =
             active_space_computer_control_enabled && !cc_perms.all_granted();
-        let show_cc_permission_banner = cc_prompt_open || cc_missing_while_enabled;
+        // Computer control runs in this process, so it exists only in Local mode.
+        let show_cc_section = self.server_config.mode == ServerMode::Local;
+        let show_cc_permission_banner =
+            show_cc_section && (cc_prompt_open || cc_missing_while_enabled);
         let cc_granted_color = gpui::Hsla::from(rgb(0x3fb950));
         let cc_missing_color = gpui::Hsla::from(rgb(0xf85149));
         let cc_warn_color = gpui::Hsla::from(rgb(0xd29922));
@@ -12673,7 +12677,7 @@ impl TiApp {
                                 ),
                             ),
                     )
-                    .child(
+                    .when(show_cc_section, |el| el.child(
                         div()
                             .w_full()
                             .pt_2()
@@ -12730,9 +12734,9 @@ impl TiApp {
                                     }
                                 }),
                             ),
-                    )
+                    ))
                     .when(
-                        active_space_computer_control_enabled || cc_prompt_open,
+                        show_cc_section && (active_space_computer_control_enabled || cc_prompt_open),
                         |el| {
                             el.child(
                                 // Live macOS permission status strip
@@ -13351,7 +13355,7 @@ impl TiApp {
     }
 
     fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let extensions = self.extension_names.clone();
+        let extensions = self.extension_names.get().cloned().unwrap_or_default();
         let db_path = self.data_dir.join("ti.db");
         let jsonl_dir = self.data_dir.join("sessions");
         let settings_path = AppSettings::file_path(&self.data_dir);
@@ -21101,10 +21105,11 @@ impl TiApp {
             .map(|s| format!("{} — {}", self.window_title, s.title))
             .unwrap_or_else(|| self.window_title.clone());
 
-        let cc_enabled = self
-            .active_space()
-            .map(|s| s.computer_control_enabled)
-            .unwrap_or(false);
+        let cc_enabled = self.server_config.mode == ServerMode::Local
+            && self
+                .active_space()
+                .map(|s| s.computer_control_enabled)
+                .unwrap_or(false);
         let cc_actively_running = cc_enabled
             && self.session_runs.values().any(|r| {
                 r.live_running_tool

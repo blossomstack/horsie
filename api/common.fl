@@ -19,6 +19,8 @@ struct ServerCapabilities {
     bots: bool,
     mcp: bool,
     plugins: bool,
+    /// macOS computer control; only the desktop app's Local-mode server offers it.
+    computer_control: bool,
 }
 
 /// Health and server runtime metadata returned by `GET /api/v1/health`.

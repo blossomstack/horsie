@@ -47,12 +47,13 @@ mod tests {
             "0.1.0".to_string(),
             42,
             "/tmp/ti".to_string(),
-            common::ServerCapabilities::new(true, true, true, true, true, true),
+            common::ServerCapabilities::new(true, true, true, true, true, true, false),
         );
         let json = serde_json::to_value(&health).expect("serialize health");
         assert_eq!(json["uptimeSecs"], 42);
         assert_eq!(json["dataDir"], "/tmp/ti");
         assert_eq!(json["capabilities"]["interactiveBrokers"], true);
+        assert_eq!(json["capabilities"]["computerControl"], false);
 
         let decoded: common::HealthResponse =
             serde_json::from_value(json).expect("deserialize health");

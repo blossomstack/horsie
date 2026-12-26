@@ -15,13 +15,14 @@ use ti_api::events::{
 };
 use ti_api::sessions::{ActiveSubagentInfo, SessionUsageSummary, SessionViewResponse};
 use ti_core::{
-    Agent, AgentEvent, AgentRunConfig, BotMeta, ContentBlock, ExtensionHost, InboxSeverity,
+    Agent, AgentEvent, AgentRunConfig, BotMeta, COMPUTER_CONTROL_TOOL_NAME, ContentBlock, Extension,
+    ExtensionHost, InboxSeverity,
     IssueMeta, Message, MetricsStore, NativeAgentRuntime, ProviderRegistry, Role, RuntimeRegistry,
     SessionMeta, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
     evaluate_working_hours_transition, is_in_working_hours,
 };
 use ti_extensions::{
-    ClaudeCodeRuntime, ClaudeCodeSignIn, ComputerControlExtension, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
+    ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
     PluginHooksExtension, ProjectContextExtension, ROOT_SPACE_ID, ScheduleExtension, ScheduledTask,
     SessionStore, SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
     resolve_session_subagent_profile,
@@ -87,16 +88,34 @@ fn format_coalesced_wakeup(messages: &[&ti_core::InboxMessage], is_digest: bool)
     lines.join("\n\n")
 }
 
-/// Registers the `ti_*` admin, space-bot and bot-inbox tools; shared by `ti-server` and the
-/// desktop app so both expose the same set in the same order.
-pub fn register_bot_tool_extensions(
+/// Registers the engine's extensions in their one canonical order; shared by `ti-server` and
+/// the desktop app. `embedder_extensions` (e.g. the desktop's computer control, whose macOS
+/// permissions belong to the desktop process) land before Metrics / PluginHooks so the
+/// built-in gates still run before any plugin hook.
+pub fn register_engine_extensions(
     extensions: &ExtensionHost,
-    admin_ctx: Arc<TiAdminContext>,
     store: Arc<SessionStore>,
+    metrics: Arc<dyn MetricsStore>,
+    admin_ctx: Arc<TiAdminContext>,
+    embedder_extensions: Vec<Arc<dyn Extension>>,
 ) -> ti_core::Result<()> {
+    extensions.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))?;
+    extensions.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))?;
+    extensions.register_extension(Arc::new(CoreToolsExtension))?;
+    extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
     extensions.register_extension(Arc::new(TiAdminExtension::new(admin_ctx.clone())))?;
     extensions.register_extension(Arc::new(SpaceBotExtension::new(admin_ctx)))?;
-    extensions.register_extension(Arc::new(BotInboxExtension::new(store)))?;
+    extensions.register_extension(Arc::new(BotInboxExtension::new(store.clone())))?;
+    for ext in embedder_extensions {
+        extensions.register_extension(ext)?;
+    }
+    extensions.register_extension(Arc::new(MetricsExtension::new(
+        store.clone(),
+        metrics,
+        Arc::new(estimate_turn_cost_usd),
+    )))?;
+    // Last, so the built-in security gates always run before any plugin hook.
+    extensions.register_extension(Arc::new(PluginHooksExtension::new(store)))?;
     Ok(())
 }
 
@@ -120,7 +139,12 @@ pub struct ServerState {
 }
 
 impl ServerState {
-    pub fn initialize(data_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
+    /// `embedder_extensions` builds extra extensions from the shared store; the headless
+    /// `ti-server` passes none.
+    pub fn initialize(
+        data_dir: PathBuf,
+        embedder_extensions: impl FnOnce(&Arc<SessionStore>) -> Vec<Arc<dyn Extension>>,
+    ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
         let providers = ProviderRegistry::new();
         let (state_changes_tx, state_changes_rx) = broadcast::channel::<TiStateChange>(64);
@@ -153,19 +177,13 @@ impl ServerState {
         let admin_ctx = TiAdminContext::new(store.clone(), settings.clone(), state_changes_tx);
 
         let extensions = ExtensionHost::new(tools, providers.clone());
-        extensions.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))?;
-        extensions.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))?;
-        extensions.register_extension(Arc::new(CoreToolsExtension))?;
-        extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
-        register_bot_tool_extensions(&extensions, admin_ctx, store.clone())?;
-        extensions.register_extension(Arc::new(ComputerControlExtension::new(store.clone())))?;
-        extensions.register_extension(Arc::new(MetricsExtension::new(
+        register_engine_extensions(
+            &extensions,
             store.clone(),
             metrics.clone(),
-            Arc::new(estimate_turn_cost_usd),
-        )))?;
-        // Last, so the built-in security gates always run before any plugin hook.
-        extensions.register_extension(Arc::new(PluginHooksExtension::new(store.clone())))?;
+            admin_ctx,
+            embedder_extensions(&store),
+        )?;
 
         let mcp_manager = McpManager::new(store.clone());
 
@@ -205,6 +223,11 @@ impl ServerState {
         );
         state.spawn_ti_state_bridge(state_changes_rx, true);
         Ok(state)
+    }
+
+    /// True only when an embedder registered the computer-control tool.
+    pub fn computer_control_available(&self) -> bool {
+        self.extensions.tools.get(COMPUTER_CONTROL_TOOL_NAME).is_ok()
     }
 
     /// Forwards `ti_*` / space-bot tool state changes to SSE clients. With `drive_sessions`,
