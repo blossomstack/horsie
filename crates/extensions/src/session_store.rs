@@ -748,7 +748,6 @@ impl SessionStore {
         let Ok(Some(session)) = self.get_session(session_id) else {
             return SpacePolicyContext {
                 in_space: false,
-                computer_control_enabled: false,
                 own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
                 data_dir,
             };
@@ -756,45 +755,26 @@ impl SessionStore {
         if session.space_id == ROOT_SPACE_ID {
             return SpacePolicyContext {
                 in_space: false,
-                computer_control_enabled: false,
                 own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
                 data_dir,
             };
         }
-        // Space Manager Bots (and any other bot sessions) must never receive Computer Control
-        // access even when enabled for their space.
-        let is_bot_session = bot.is_some();
         let own_custom_plugins_dir = match bot {
             Some(ref b) => Some(self.bot_custom_plugins_dir(&b.id)),
             None => Some(self.space_custom_plugins_dir(&session.space_id)),
         };
         match self.get_space(&session.space_id) {
-            Ok(Some(space)) => SpacePolicyContext {
+            Ok(Some(_)) => SpacePolicyContext {
                 in_space: true,
-                computer_control_enabled: space.computer_control_enabled && !is_bot_session,
                 own_custom_plugins_dir,
                 data_dir,
             },
             _ => SpacePolicyContext {
                 in_space: false,
-                computer_control_enabled: false,
                 own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
                 data_dir,
             },
         }
-    }
-
-    pub fn is_computer_control_enabled_for_session(&self, session_id: &str) -> bool {
-        if self
-            .get_bot_by_session_id(session_id)
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return false;
-        }
-        let ctx = self.space_policy_for_session(session_id);
-        ctx.in_space && ctx.computer_control_enabled
     }
 
     pub fn set_space_computer_control_allowed_apps(
@@ -831,20 +811,6 @@ impl SessionStore {
         }
         self.get_space(space_id)?
             .ok_or_else(|| AgentError::Storage(format!("Space '{space_id}' not found")))
-    }
-
-    pub fn computer_control_allowed_apps_for_session(&self, session_id: &str) -> Vec<String> {
-        let Ok(Some(session)) = self.get_session(session_id) else {
-            return Vec::new();
-        };
-        if session.space_id == ROOT_SPACE_ID {
-            return Vec::new();
-        }
-        self.get_space(&session.space_id)
-            .ok()
-            .flatten()
-            .map(|s| s.computer_control_allowed_apps)
-            .unwrap_or_default()
     }
 
     pub fn get_space(&self, space_id: &str) -> Result<Option<SpaceMeta>> {
@@ -5326,24 +5292,18 @@ mod tests {
             reopened.space_policy_for_session(&session.id),
             SpacePolicyContext {
                 in_space: true,
-                computer_control_enabled: true,
                 own_custom_plugins_dir: Some(reopened.space_custom_plugins_dir(&new_space.id)),
                 data_dir: Some(dir.clone()),
             }
         );
-        assert!(reopened.is_computer_control_enabled_for_session(&session.id));
-        // Space Manager Bot sessions must NEVER have Computer Control enabled, even when the
-        // space has computer_control_enabled = true.
         assert_eq!(
             reopened.space_policy_for_session(&bot.session_id),
             SpacePolicyContext {
                 in_space: true,
-                computer_control_enabled: false,
                 own_custom_plugins_dir: Some(reopened.bot_custom_plugins_dir(&bot.id)),
                 data_dir: Some(dir.clone()),
             }
         );
-        assert!(!reopened.is_computer_control_enabled_for_session(&bot.session_id));
         let expected_root_custom = reopened
             .get_bot_by_session_id(BUILTIN_TI_SESSION_ID)
             .ok()
@@ -5353,28 +5313,23 @@ mod tests {
             reopened.space_policy_for_session(BUILTIN_TI_SESSION_ID),
             SpacePolicyContext {
                 in_space: false,
-                computer_control_enabled: false,
                 own_custom_plugins_dir: expected_root_custom,
                 data_dir: Some(dir.clone()),
             }
         );
-        assert!(!reopened.is_computer_control_enabled_for_session(BUILTIN_TI_SESSION_ID));
         assert_eq!(
             reopened.space_policy_for_session("nonexistent-session"),
             SpacePolicyContext {
                 in_space: false,
-                computer_control_enabled: false,
                 own_custom_plugins_dir: None,
                 data_dir: Some(dir.clone()),
             }
         );
 
-        // Toggle back off -> immediately reflected.
-        reopened
+        let off = reopened
             .set_space_computer_control(&new_space.id, false)
             .unwrap();
-        assert!(!reopened.is_computer_control_enabled_for_session(&session.id));
-        assert!(!reopened.is_computer_control_enabled_for_session(&bot.session_id));
+        assert!(!off.computer_control_enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

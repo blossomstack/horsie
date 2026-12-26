@@ -40,9 +40,8 @@ pub use paths::{
     resolve_window_title_with, set_data_dir, shutdown_request_path, write_pid_file,
 };
 pub use policy::{
-    COMPUTER_CONTROL_TOOL_NAME, MCP_TOOL_PREFIX, RuleOutcome, SpacePolicyContext,
-    evaluate_deterministic, evaluate_deterministic_with_context,
-    is_computer_control_read_only_action, is_mcp_tool_name,
+    MCP_TOOL_PREFIX, RuleOutcome, SpacePolicyContext, evaluate_deterministic,
+    evaluate_deterministic_with_context, is_mcp_tool_name,
 };
 pub use provider::{
     ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent,

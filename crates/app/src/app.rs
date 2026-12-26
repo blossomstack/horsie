@@ -121,11 +121,14 @@ use ti_core::{
     ThinkingLevel, TitleModelConfig, ToolCall,
     is_image_path, is_in_working_hours,
 };
+use crate::computer_control::{
+    ComputerControlPermissions, MACOS_ACCESSIBILITY_SETTINGS_URL,
+    MACOS_SCREEN_RECORDING_SETTINGS_URL, PermissionPromptRequest,
+    check_computer_control_permissions, open_macos_privacy_settings,
+    request_computer_control_permissions,
+};
 use ti_extensions::{
-    ComputerControlPermissions, DiscoveredPlugin, MACOS_ACCESSIBILITY_SETTINGS_URL,
-    MACOS_SCREEN_RECORDING_SETTINGS_URL, McpServerSnapshot, McpServerStatus, ScheduleKind,
-    ScheduledTask, check_computer_control_permissions, open_macos_privacy_settings,
-    PermissionPromptRequest, request_computer_control_permissions,
+    DiscoveredPlugin, McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

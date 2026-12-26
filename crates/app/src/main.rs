@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod computer_control;
 mod issue_autocomplete;
 mod quick_switcher;
 mod server_bridge;
@@ -19,8 +20,9 @@ use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use ti_client::TiClient;
 use ti_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
+use computer_control::ComputerControlExtension;
 use ti_extensions::{
-    ComputerControlExtension, McpManager, SessionStore, SqliteMetricsStore,
+    McpManager, SessionStore, SqliteMetricsStore,
     backfill_metrics_from_session_store, resolve_session_subagent_profile,
 };
 use ti_server::runtime::{ServerState, register_engine_extensions};

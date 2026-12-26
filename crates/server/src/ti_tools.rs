@@ -469,14 +469,10 @@ impl Tool for TiSpacesTool {
                         })
                     })
                     .collect();
-                let perms = ti_extensions::check_computer_control_permissions();
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
-                    serde_json::to_string_pretty(&json!({
-                        "spaces": items,
-                        "computer_control_permissions": perms,
-                    }))
+                    serde_json::to_string_pretty(&json!({ "spaces": items }))
                     .unwrap_or_default(),
                 ))
             }

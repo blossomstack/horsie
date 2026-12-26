@@ -36,7 +36,7 @@ pub struct PreparedBridgeContext {
 /// Runs all registered `ExtensionHost` `before_model_request` hooks for `session_id` to obtain:
 /// 1. The strictly space/bot-scoped system prompt (memory index, custom plugins, bot rules, etc.).
 /// 2. The strictly space/bot-scoped Ti Agent workspace/bot tools (`space_issues`, `space_sessions`,
-///    `bot_inbox`, `schedule`, `computer_control`, `ti_*`, etc.) excluding core coding tools
+///    `bot_inbox`, `schedule`, `ti_*`, embedder tools, etc.) excluding core coding tools
 ///    that external CLIs already provide natively.
 pub async fn prepare_bridge_context(
     extensions: &ExtensionHost,

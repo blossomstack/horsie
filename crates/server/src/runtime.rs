@@ -15,7 +15,7 @@ use ti_api::events::{
 };
 use ti_api::sessions::{ActiveSubagentInfo, SessionUsageSummary, SessionViewResponse};
 use ti_core::{
-    Agent, AgentEvent, AgentRunConfig, BotMeta, COMPUTER_CONTROL_TOOL_NAME, ContentBlock, Extension,
+    Agent, AgentEvent, AgentRunConfig, BotMeta, ContentBlock, Extension,
     ExtensionHost, InboxSeverity,
     IssueMeta, Message, MetricsStore, NativeAgentRuntime, ProviderRegistry, Role, RuntimeRegistry,
     SessionMeta, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
@@ -87,6 +87,9 @@ fn format_coalesced_wakeup(messages: &[&ti_core::InboxMessage], is_digest: bool)
     );
     lines.join("\n\n")
 }
+
+/// The embedder tool whose registration `capabilities.computerControl` reports.
+pub const COMPUTER_CONTROL_TOOL_NAME: &str = "computer_control";
 
 /// Registers the engine's extensions in their one canonical order; shared by `ti-server` and
 /// the desktop app. `embedder_extensions` (e.g. the desktop's computer control, whose macOS

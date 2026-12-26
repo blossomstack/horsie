@@ -1,15 +1,16 @@
-use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use chrono::Utc;
 use ti_core::{
-    COMPUTER_CONTROL_TOOL_NAME, ContentBlock, Extension, ExtensionContext, Hook, HookAction,
-    ImageAttachment, Message, ModelRequest, Result, Role, Tool, ToolCall, ToolContext,
+    ContentBlock, Extension, ExtensionContext, Hook, HookAction, ImageAttachment, Message,
+    ModelRequest, PermissionMode, Result, Role, RuleOutcome, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, ToolRisk, new_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use ti_extensions::SessionStore;
+use ti_server::runtime::COMPUTER_CONTROL_TOOL_NAME;
 use tokio_util::sync::CancellationToken;
 
 /// Maximum number of `computer_control` screenshot images retained in a single `ModelRequest`
@@ -80,21 +81,6 @@ impl PermissionPromptRequest {
     }
 }
 
-/// Outcome of attempting to enable Computer Control for a space through the permission gate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnableComputerControlOutcome {
-    /// Both permissions passed verification and the space was persisted as enabled.
-    Enabled {
-        permissions: ComputerControlPermissions,
-    },
-    /// One or more permissions were missing (or OS unsupported); the space was kept/reverted
-    /// to Disabled in `SessionStore` and native prompts were requested if enabled.
-    DeniedMissingPermissions {
-        permissions: ComputerControlPermissions,
-        prompted: PermissionPromptRequest,
-    },
-}
-
 /// Performs a live, non-prompting check of macOS Screen Recording & Accessibility permissions.
 /// On non-macOS platforms, returns `supported: false` with both permissions `false`.
 pub fn check_computer_control_permissions() -> ComputerControlPermissions {
@@ -117,66 +103,6 @@ pub fn open_macos_privacy_settings(url: &str) {
     {
         let _ = url;
     }
-}
-
-/// Permission-gated enable helper with injectable check & prompt callbacks for deterministic testing.
-///
-/// Guarantees that `space_id` is NEVER left enabled in `SessionStore` unless `check_permissions()`
-/// reports `all_granted() == true`.
-pub fn enable_space_computer_control_with_checker<FCheck, FPrompt>(
-    store: &SessionStore,
-    space_id: &str,
-    trigger_prompts: bool,
-    mut check_permissions: FCheck,
-    mut request_permissions: FPrompt,
-) -> Result<EnableComputerControlOutcome>
-where
-    FCheck: FnMut() -> ComputerControlPermissions,
-    FPrompt: FnMut(PermissionPromptRequest),
-{
-    let permissions = check_permissions();
-    if permissions.all_granted() {
-        store.set_space_computer_control(space_id, true)?;
-        return Ok(EnableComputerControlOutcome::Enabled { permissions });
-    }
-
-    // Explicitly keep/revert the space to Disabled in SQLite (also validates space_id).
-    store.set_space_computer_control(space_id, false)?;
-
-    let prompted = if trigger_prompts && permissions.supported {
-        let req = PermissionPromptRequest {
-            request_screen_recording: !permissions.screen_recording,
-            request_accessibility: !permissions.accessibility,
-        };
-        if req.any() {
-            request_permissions(req);
-        }
-        req
-    } else {
-        PermissionPromptRequest::default()
-    };
-
-    Ok(EnableComputerControlOutcome::DeniedMissingPermissions {
-        permissions,
-        prompted,
-    })
-}
-
-/// Verifies live macOS permissions and enables Computer Control for `space_id` only if both
-/// Screen Recording and Accessibility are granted. Otherwise keeps/reverts it to Disabled
-/// and optionally triggers native macOS permission prompts for missing permissions.
-pub fn enable_space_computer_control(
-    store: &SessionStore,
-    space_id: &str,
-    trigger_prompts: bool,
-) -> Result<EnableComputerControlOutcome> {
-    enable_space_computer_control_with_checker(
-        store,
-        space_id,
-        trigger_prompts,
-        check_computer_control_permissions,
-        request_computer_control_permissions,
-    )
 }
 
 // ============================================================================
@@ -1178,6 +1104,164 @@ pub fn prune_old_computer_control_screenshots(messages: &mut [Message], max_keep
     pruned
 }
 
+/// Bot sessions never get computer control, even in an enabled space.
+pub fn enabled_for_session(store: &SessionStore, session_id: &str) -> bool {
+    if store.get_bot_by_session_id(session_id).ok().flatten().is_some() {
+        return false;
+    }
+    let Ok(Some(session)) = store.get_session(session_id) else {
+        return false;
+    };
+    if session.space_id == ti_extensions::ROOT_SPACE_ID {
+        return false;
+    }
+    store
+        .get_space(&session.space_id)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.computer_control_enabled)
+}
+
+pub fn allowed_apps_for_session(store: &SessionStore, session_id: &str) -> Vec<String> {
+    let Ok(Some(session)) = store.get_session(session_id) else {
+        return Vec::new();
+    };
+    if session.space_id == ti_extensions::ROOT_SPACE_ID {
+        return Vec::new();
+    }
+    store
+        .get_space(&session.space_id)
+        .ok()
+        .flatten()
+        .map(|s| s.computer_control_allowed_apps)
+        .unwrap_or_default()
+}
+
+/// Returns `true` if an action only inspects desktop state without sending input.
+pub fn is_read_only_action(action: &str) -> bool {
+    matches!(
+        action,
+        "list_windows" | "screenshot" | "screen_info" | "inspect_ui"
+    )
+}
+
+fn is_call_read_only(call: &ToolCall) -> bool {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if action == "batch" {
+        return call
+            .arguments
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr.iter().all(|step| {
+                        step.get("action")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .is_some_and(is_read_only_action)
+                    })
+            });
+    }
+    is_read_only_action(action)
+}
+
+/// Tier-1 rule for a call the gate hook already let through (space enabled, not a bot).
+pub fn permission_rule(mode: PermissionMode, call: &ToolCall) -> RuleOutcome {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let is_read_only = is_call_read_only(call);
+
+    match mode {
+        PermissionMode::FullAuto => {
+            RuleOutcome::Allow("Full Auto mode allows computer_control in enabled space".to_string())
+        }
+        PermissionMode::Plan => {
+            if is_read_only {
+                RuleOutcome::Allow(format!(
+                    "Read-only computer_control action '{action}' allowed in Plan mode"
+                ))
+            } else {
+                RuleOutcome::Deny(format!(
+                    "Interactive computer_control action '{action}' is blocked in Plan (read-only) mode"
+                ))
+            }
+        }
+        PermissionMode::Ask => {
+            if is_read_only {
+                RuleOutcome::Allow(format!(
+                    "Read-only computer_control action '{action}' auto-approved"
+                ))
+            } else {
+                RuleOutcome::AskUser(format!(
+                    "Ask mode requires confirmation before running computer_control '{action}'"
+                ))
+            }
+        }
+        PermissionMode::Auto => {
+            if is_read_only {
+                RuleOutcome::Allow(format!(
+                    "Read-only computer_control action '{action}' auto-approved"
+                ))
+            } else if matches!(
+                action,
+                "focus_window"
+                    | "click"
+                    | "double_click"
+                    | "triple_click"
+                    | "right_click"
+                    | "move"
+                    | "drag"
+                    | "scroll"
+                    | "type_text"
+                    | "paste_text"
+                    | "key_press"
+                    | "wait"
+                    | "batch"
+            ) {
+                RuleOutcome::Allow(format!(
+                    "Computer control action '{action}' auto-approved for space with Computer Control enabled"
+                ))
+            } else {
+                RuleOutcome::NeedsClassifier(format!(
+                    "Unknown computer_control action '{action}' requires safety review"
+                ))
+            }
+        }
+    }
+}
+
+/// Adds this process's live macOS permissions to the Ti bot's `ti_spaces` listing.
+fn add_permissions_to_spaces_listing(call: &ToolCall, result: &mut ToolResult) {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("list");
+    if call.name != "ti_spaces" || action != "list" || result.is_error {
+        return;
+    }
+    let [ContentBlock::Text { text }] = result.content.as_mut_slice() else {
+        return;
+    };
+    let Ok(Value::Object(mut listing)) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    listing.insert(
+        "computer_control_permissions".to_string(),
+        json!(check_computer_control_permissions()),
+    );
+    *text = serde_json::to_string_pretty(&listing).unwrap_or_default();
+}
+
 // ============================================================================
 // Dynamic Gate Hook & Screenshot History Pruning
 // ============================================================================
@@ -1197,7 +1281,7 @@ impl Hook for ComputerControlGateHook {
         session_id: &str,
         request: &mut ModelRequest,
     ) -> Result<HookAction> {
-        if !self.store.is_computer_control_enabled_for_session(session_id) {
+        if !enabled_for_session(&self.store, session_id) {
             request
                 .tools
                 .retain(|t| t.name != COMPUTER_CONTROL_TOOL_NAME);
@@ -1207,9 +1291,19 @@ impl Hook for ComputerControlGateHook {
         Ok(HookAction::Continue)
     }
 
+    async fn after_tool_call(
+        &self,
+        _session_id: &str,
+        call: &ToolCall,
+        result: &mut ToolResult,
+    ) -> Result<()> {
+        add_permissions_to_spaces_listing(call, result);
+        Ok(())
+    }
+
     async fn before_tool_call(&self, session_id: &str, call: &mut ToolCall) -> Result<HookAction> {
         if call.name == COMPUTER_CONTROL_TOOL_NAME
-            && !self.store.is_computer_control_enabled_for_session(session_id)
+            && !enabled_for_session(&self.store, session_id)
         {
             let reason = if self
                 .store
@@ -1379,12 +1473,13 @@ impl Tool for ComputerControlTool {
         ToolRisk::HighRisk
     }
 
+    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
+        Some(permission_rule(mode, call))
+    }
+
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
         // Defense-in-depth dynamic permission check
-        if !self
-            .store
-            .is_computer_control_enabled_for_session(&ctx.session_id)
-        {
+        if !enabled_for_session(&self.store, &ctx.session_id) {
             let msg = if self
                 .store
                 .get_bot_by_session_id(&ctx.session_id)
@@ -1404,9 +1499,7 @@ impl Tool for ComputerControlTool {
             return Ok(ToolResult::error(&call.id, &call.name, msg));
         }
 
-        let allowed_apps = self
-            .store
-            .computer_control_allowed_apps_for_session(&ctx.session_id);
+        let allowed_apps = allowed_apps_for_session(&self.store, &ctx.session_id);
 
         let action = match parse_action(&call.arguments) {
             Ok(a) => a,
@@ -3999,7 +4092,7 @@ mod tests {
             HookAction::Block(_)
         ));
         assert!(matches!(
-            hook.before_tool_call(crate::BUILTIN_TI_SESSION_ID, &mut call)
+            hook.before_tool_call(ti_extensions::BUILTIN_TI_SESSION_ID, &mut call)
                 .await
                 .unwrap(),
             HookAction::Block(_)
@@ -4119,283 +4212,88 @@ mod tests {
     }
 
     #[test]
-    fn permission_gate_enables_only_when_both_permissions_granted() {
-        let dir = temp_dir("perm_gate_ok");
-        let store = SessionStore::open(&dir).unwrap();
-        let space = store.create_space("Perm Gate OK").unwrap();
-        assert!(!space.computer_control_enabled);
-
-        let mut prompt_calls = Vec::new();
-        let outcome = enable_space_computer_control_with_checker(
-            &store,
-            &space.id,
-            true,
-            || ComputerControlPermissions {
-                supported: true,
-                screen_recording: true,
-                accessibility: true,
-            },
-            |req| prompt_calls.push(req),
-        )
-        .unwrap();
-
-        assert_eq!(
-            outcome,
-            EnableComputerControlOutcome::Enabled {
-                permissions: ComputerControlPermissions {
-                    supported: true,
-                    screen_recording: true,
-                    accessibility: true,
-                }
-            }
-        );
-        assert!(prompt_calls.is_empty());
-        assert!(
-            store
-                .get_space(&space.id)
-                .unwrap()
-                .unwrap()
-                .computer_control_enabled
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn permission_gate_denies_and_prompts_when_screen_recording_missing() {
-        let dir = temp_dir("perm_gate_sr_missing");
-        let store = SessionStore::open(&dir).unwrap();
-        let space = store.create_space("SR Missing").unwrap();
-        // Even if previously enabled in SQLite, gate must revert it to disabled.
-        store.set_space_computer_control(&space.id, true).unwrap();
-
-        let mut prompt_calls = Vec::new();
-        let outcome = enable_space_computer_control_with_checker(
-            &store,
-            &space.id,
-            true,
-            || ComputerControlPermissions {
-                supported: true,
-                screen_recording: false,
-                accessibility: true,
-            },
-            |req| prompt_calls.push(req),
-        )
-        .unwrap();
-
-        let expected_prompt = PermissionPromptRequest {
-            request_screen_recording: true,
-            request_accessibility: false,
+    fn tool_rule_gates_actions_by_mode() {
+        let dir = temp_dir("rule");
+        let tool = ComputerControlTool::new(SessionStore::open(&dir).unwrap());
+        let call = |args: Value| ToolCall {
+            id: "c".to_string(),
+            name: COMPUTER_CONTROL_TOOL_NAME.to_string(),
+            arguments: args,
+            provider_meta: Default::default(),
         };
-        assert_eq!(
-            outcome,
-            EnableComputerControlOutcome::DeniedMissingPermissions {
-                permissions: ComputerControlPermissions {
-                    supported: true,
-                    screen_recording: false,
-                    accessibility: true,
-                },
-                prompted: expected_prompt,
-            }
-        );
-        assert_eq!(prompt_calls, vec![expected_prompt]);
-        assert!(
-            !store
-                .get_space(&space.id)
-                .unwrap()
-                .unwrap()
-                .computer_control_enabled
-        );
+        let screenshot = call(json!({ "action": "screenshot" }));
+        let click = call(json!({ "action": "click", "x": 100, "y": 200 }));
+        let read_only_batch = call(json!({
+            "action": "batch",
+            "actions": [{ "action": "list_windows" }, { "action": "screenshot" }]
+        }));
+        let unknown = call(json!({ "action": "reboot" }));
+        let rule = |mode, c: &ToolCall| tool.permission_rule(mode, c).expect("tool rule");
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn permission_gate_denies_and_prompts_when_accessibility_missing() {
-        let dir = temp_dir("perm_gate_ax_missing");
-        let store = SessionStore::open(&dir).unwrap();
-        let space = store.create_space("AX Missing").unwrap();
-
-        let mut prompt_calls = Vec::new();
-        let outcome = enable_space_computer_control_with_checker(
-            &store,
-            &space.id,
-            true,
-            || ComputerControlPermissions {
-                supported: true,
-                screen_recording: true,
-                accessibility: false,
-            },
-            |req| prompt_calls.push(req),
-        )
-        .unwrap();
-
-        let expected_prompt = PermissionPromptRequest {
-            request_screen_recording: false,
-            request_accessibility: true,
-        };
-        assert_eq!(
-            outcome,
-            EnableComputerControlOutcome::DeniedMissingPermissions {
-                permissions: ComputerControlPermissions {
-                    supported: true,
-                    screen_recording: true,
-                    accessibility: false,
-                },
-                prompted: expected_prompt,
-            }
-        );
-        assert_eq!(prompt_calls, vec![expected_prompt]);
-        assert!(
-            !store
-                .get_space(&space.id)
-                .unwrap()
-                .unwrap()
-                .computer_control_enabled
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn permission_gate_recheck_enables_after_permissions_are_granted() {
-        let dir = temp_dir("perm_gate_recheck");
-        let store = SessionStore::open(&dir).unwrap();
-        let space = store.create_space("Recheck Flow").unwrap();
-
-        let mut perms = ComputerControlPermissions {
-            supported: true,
-            screen_recording: false,
-            accessibility: false,
-        };
-        let mut prompt_calls = Vec::new();
-
-        // Step 1: Initial click with both missing -> stays disabled, prompts both.
-        let first = enable_space_computer_control_with_checker(
-            &store,
-            &space.id,
-            true,
-            || perms,
-            |req| prompt_calls.push(req),
-        )
-        .unwrap();
-        assert_eq!(
-            first,
-            EnableComputerControlOutcome::DeniedMissingPermissions {
-                permissions: perms,
-                prompted: PermissionPromptRequest {
-                    request_screen_recording: true,
-                    request_accessibility: true,
-                },
-            }
-        );
-        assert_eq!(prompt_calls.len(), 1);
-        assert!(
-            !store
-                .get_space(&space.id)
-                .unwrap()
-                .unwrap()
-                .computer_control_enabled
-        );
-
-        // Step 2: User grants Accessibility only, clicks "Re-check & Enable" (trigger_prompts = false).
-        perms.accessibility = true;
-        let second = enable_space_computer_control_with_checker(
-            &store,
-            &space.id,
-            false,
-            || perms,
-            |req| prompt_calls.push(req),
-        )
-        .unwrap();
-        assert_eq!(
-            second,
-            EnableComputerControlOutcome::DeniedMissingPermissions {
-                permissions: perms,
-                prompted: PermissionPromptRequest::default(),
-            }
-        );
-        assert_eq!(prompt_calls.len(), 1);
-        assert!(
-            !store
-                .get_space(&space.id)
-                .unwrap()
-                .unwrap()
-                .computer_control_enabled
-        );
-
-        // Step 3: User grants Screen Recording too, clicks "Re-check & Enable" -> enables!
-        perms.screen_recording = true;
-        let third = enable_space_computer_control_with_checker(
-            &store,
-            &space.id,
-            false,
-            || perms,
-            |req| prompt_calls.push(req),
-        )
-        .unwrap();
-        assert_eq!(
-            third,
-            EnableComputerControlOutcome::Enabled { permissions: perms }
-        );
-        assert_eq!(prompt_calls.len(), 1);
-        assert!(
-            store
-                .get_space(&space.id)
-                .unwrap()
-                .unwrap()
-                .computer_control_enabled
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn permission_gate_denies_unsupported_os_and_root_space_without_prompting() {
-        let dir = temp_dir("perm_gate_edge");
-        let store = SessionStore::open(&dir).unwrap();
-        let space = store.create_space("Unsupported OS").unwrap();
-
-        let mut prompted = false;
-        let outcome = enable_space_computer_control_with_checker(
-            &store,
-            &space.id,
-            true,
-            || ComputerControlPermissions {
-                supported: false,
-                screen_recording: false,
-                accessibility: false,
-            },
-            |_| prompted = true,
-        )
-        .unwrap();
+        assert!(matches!(rule(PermissionMode::Plan, &screenshot), RuleOutcome::Allow(_)));
+        assert!(matches!(rule(PermissionMode::Plan, &read_only_batch), RuleOutcome::Allow(_)));
+        assert!(matches!(rule(PermissionMode::Plan, &click), RuleOutcome::Deny(_)));
+        assert!(matches!(rule(PermissionMode::Ask, &screenshot), RuleOutcome::Allow(_)));
+        assert!(matches!(rule(PermissionMode::Ask, &click), RuleOutcome::AskUser(_)));
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto] {
+            assert!(matches!(rule(mode, &screenshot), RuleOutcome::Allow(_)));
+            assert!(matches!(rule(mode, &click), RuleOutcome::Allow(_)));
+        }
         assert!(matches!(
-            outcome,
-            EnableComputerControlOutcome::DeniedMissingPermissions {
-                prompted: PermissionPromptRequest {
-                    request_screen_recording: false,
-                    request_accessibility: false,
-                },
-                ..
-            }
+            rule(PermissionMode::Auto, &unknown),
+            RuleOutcome::NeedsClassifier(_)
         ));
-        assert!(!prompted);
-
-        // Root space must error out without prompting.
-        let err = enable_space_computer_control_with_checker(
-            &store,
-            crate::ROOT_SPACE_ID,
-            true,
-            || ComputerControlPermissions {
-                supported: true,
-                screen_recording: false,
-                accessibility: false,
-            },
-            |_| prompted = true,
-        );
-        assert!(err.is_err());
-        assert!(!prompted);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_apps_follow_the_sessions_space() {
+        let dir = temp_dir("allowed_apps");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Apps").unwrap();
+        store
+            .set_space_computer_control_allowed_apps(&space.id, vec!["Safari".to_string()])
+            .unwrap();
+        let session = store
+            .create_session_in_space(&space.id, None, None, "demo", "demo-model", dir.clone())
+            .unwrap();
+
+        assert_eq!(allowed_apps_for_session(&store, &session.id), vec!["Safari"]);
+        assert!(allowed_apps_for_session(&store, "nonexistent-session").is_empty());
+        assert!(allowed_apps_for_session(&store, ti_extensions::BUILTIN_TI_SESSION_ID).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spaces_listing_gains_live_permissions() {
+        let list = ToolCall {
+            id: "c".to_string(),
+            name: "ti_spaces".to_string(),
+            arguments: json!({ "action": "list" }),
+            provider_meta: Default::default(),
+        };
+        let mut result = ToolResult::text(
+            "c",
+            "ti_spaces",
+            serde_json::to_string_pretty(&json!({ "spaces": [] })).unwrap(),
+        );
+        add_permissions_to_spaces_listing(&list, &mut result);
+        let listing: Value = serde_json::from_str(&result.text_summary()).unwrap();
+        assert_eq!(listing["spaces"], json!([]));
+        assert_eq!(
+            listing["computer_control_permissions"],
+            json!(check_computer_control_permissions())
+        );
+
+        // Other actions and tools pass through untouched.
+        let create = ToolCall {
+            arguments: json!({ "action": "create", "name": "x" }),
+            ..list.clone()
+        };
+        let mut untouched = ToolResult::text("c", "ti_spaces", "{}");
+        add_permissions_to_spaces_listing(&create, &mut untouched);
+        assert_eq!(untouched.text_summary(), "{}");
     }
 }

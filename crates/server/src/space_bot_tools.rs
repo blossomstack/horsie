@@ -2,7 +2,7 @@ use crate::ti_tools::{TiAdminContext, TiStateChange};
 use async_trait::async_trait;
 use ti_core::policy::{is_read_only_bash_command, resolve_path};
 use ti_core::{
-    BotMeta, COMPUTER_CONTROL_TOOL_NAME, Extension, ExtensionContext, Hook, HookAction,
+    BotMeta, Extension, ExtensionContext, Hook, HookAction,
     IssueComment, IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, SessionMeta, Tool,
     ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
@@ -146,13 +146,10 @@ impl Hook for SpaceBotGateHook {
         request: &mut ModelRequest,
     ) -> Result<HookAction> {
         if resolve_space_bot(&self.store, session_id).is_some() {
-            // Space bots delegate via `space_sessions` rather than spawning subagents,
-            // managing background bash jobs, or using Computer Control.
+            // Space bots delegate via `space_sessions` rather than spawning subagents
+            // or managing background bash jobs.
             request.tools.retain(|t| {
-                t.name != SUBAGENT_TOOL_NAME
-                    && t.name != COMPUTER_CONTROL_TOOL_NAME
-                    && t.name != "bash_output"
-                    && t.name != "bash_stop"
+                t.name != SUBAGENT_TOOL_NAME && t.name != "bash_output" && t.name != "bash_stop"
             });
         } else if resolve_space_caller(&self.store, session_id).is_some() {
             // Regular coding sessions in a non-root space get `space_issues`,
@@ -192,12 +189,6 @@ impl Hook for SpaceBotGateHook {
             SUBAGENT_TOOL_NAME => {
                 return Ok(HookAction::Block(
                     "Space Manager Bot cannot spawn subagents. Delegate tasks to coding sessions using `space_sessions`."
-                        .to_string(),
-                ));
-            }
-            COMPUTER_CONTROL_TOOL_NAME => {
-                return Ok(HookAction::Block(
-                    "Space Manager Bots cannot use Computer Control. Delegate desktop/UI tasks to a coding session via `space_sessions`."
                         .to_string(),
                 ));
             }

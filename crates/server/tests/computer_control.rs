@@ -2,9 +2,11 @@ use reqwest::Client;
 use std::path::PathBuf;
 use std::sync::Arc;
 use ti_api::common::HealthResponse;
-use ti_core::{COMPUTER_CONTROL_TOOL_NAME, Extension, ModelRequest};
-use ti_extensions::ComputerControlExtension;
-use ti_server::runtime::ServerState;
+use ti_core::{
+    Extension, ExtensionContext, ModelRequest, Result, Tool, ToolCall, ToolContext,
+    ToolDefinition, ToolResult,
+};
+use ti_server::runtime::{COMPUTER_CONTROL_TOOL_NAME, ServerState};
 use ti_server::{ServerConfig, ServerHandle, start_server, start_server_with_state};
 
 struct TempDir(PathBuf);
@@ -20,6 +22,39 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Stands in for the desktop app's extension: only the tool name matters to the server.
+struct FakeComputerControl;
+
+#[async_trait::async_trait]
+impl Tool for FakeComputerControl {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: COMPUTER_CONTROL_TOOL_NAME.to_string(),
+            description: "fake".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+        Ok(ToolResult::text(&call.id, &call.name, "ok"))
+    }
+}
+
+impl Extension for FakeComputerControl {
+    fn id(&self) -> &str {
+        "test.fake_computer_control"
+    }
+
+    fn name(&self) -> &str {
+        "Fake Computer Control"
+    }
+
+    fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
+        ctx.register_tool(Arc::new(FakeComputerControl));
+        Ok(())
     }
 }
 
@@ -92,8 +127,8 @@ async fn headless_server_offers_no_computer_control() {
 async fn embedder_computer_control_registers_before_metrics_and_plugin_hooks() {
     let data = TempDir::new("ti-srv-cc-embedded");
     let project = TempDir::new("ti-srv-cc-embedded-proj");
-    let state = ServerState::initialize(data.0.clone(), |store| {
-        vec![Arc::new(ComputerControlExtension::new(store.clone())) as Arc<dyn Extension>]
+    let state = ServerState::initialize(data.0.clone(), |_store| {
+        vec![Arc::new(FakeComputerControl) as Arc<dyn Extension>]
     })
     .expect("initialize");
     let handle = start_server_with_state(
@@ -114,7 +149,7 @@ async fn embedder_computer_control_registers_before_metrics_and_plugin_hooks() {
     assert_eq!(
         tail,
         [
-            "Optional Per-Space Computer Control",
+            "Fake Computer Control",
             "Metrics Telemetry (Token Usage, Cost & Productivity)",
             "Plugin Lifecycle Hooks (hooks/hooks.json)",
         ],
