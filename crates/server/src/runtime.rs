@@ -17,7 +17,7 @@ use ti_core::{
     evaluate_working_hours_transition, is_in_working_hours,
 };
 use ti_extensions::{
-    ClaudeCodeRuntime, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
+    ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
     PluginHooksExtension, ProjectContextExtension, ROOT_SPACE_ID, ScheduleExtension, ScheduledTask,
     SessionStore, SessionStoreExtension, SqliteMetricsStore, resolve_session_subagent_profile,
 };
@@ -97,6 +97,7 @@ pub struct ServerState {
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub session_thinking_levels: Arc<Mutex<HashMap<String, ThinkingLevel>>>,
+    pub claude_code_sign_in: ClaudeCodeSignIn,
     pub shutdown: CancellationToken,
 }
 
@@ -233,6 +234,7 @@ impl ServerState {
             runtimes.register(pi_runtime);
         }
 
+        let claude_code_sign_in = ClaudeCodeSignIn::new(data_dir.clone());
         let state = Arc::new(Self {
             data_dir,
             started_at: Instant::now(),
@@ -247,6 +249,7 @@ impl ServerState {
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
+            claude_code_sign_in,
             shutdown,
         });
 

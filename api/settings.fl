@@ -53,6 +53,25 @@ struct ProbeExternalAgentsResponse {
     runtimes: Vec<RuntimeProbeInfo>,
 }
 
+/// Whether Claude Code turns run with a token from a remote sign-in; the token itself is never sent.
+struct ClaudeCodeAuthStatus {
+    token_configured: bool,
+    #[skip_if_none]
+    saved_at: Option<String>,
+    #[skip_if_none]
+    active_sign_in_id: Option<String>,
+}
+
+struct StartClaudeCodeSignInResponse {
+    sign_in_id: String,
+    url: String,
+    expires_at: String,
+}
+
+struct SubmitClaudeCodeSignInCodeRequest {
+    code: String,
+}
+
 struct Settings {
     theme: String,
     thinking_level: ThinkingLevel,

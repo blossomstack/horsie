@@ -171,6 +171,22 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             get(settings::probe_external_agents).post(settings::probe_external_agents),
         )
         .route(
+            "/external-agents/claude-code/auth",
+            get(settings::get_claude_code_auth).delete(settings::sign_out_claude_code),
+        )
+        .route(
+            "/external-agents/claude-code/sign-in",
+            post(settings::start_claude_code_sign_in),
+        )
+        .route(
+            "/external-agents/claude-code/sign-in/{sign_in_id}",
+            delete(settings::cancel_claude_code_sign_in),
+        )
+        .route(
+            "/external-agents/claude-code/sign-in/{sign_in_id}/code",
+            post(settings::submit_claude_code_sign_in_code),
+        )
+        .route(
             "/spaces/{space_id}/plugins",
             get(settings::list_space_plugins),
         )

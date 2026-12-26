@@ -409,6 +409,10 @@ impl AgentRuntime for ClaudeCodeRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Read per spawn so a fresh sign-in applies without a restart.
+        if let Some(token) = crate::claude_code_auth::load_token(self.store.data_dir()) {
+            cmd.env(crate::claude_code_auth::CLAUDE_CODE_OAUTH_TOKEN_ENV, token);
+        }
 
         cmd.arg("-p")
             .arg("--output-format")

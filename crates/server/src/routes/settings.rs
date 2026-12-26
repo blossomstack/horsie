@@ -8,13 +8,16 @@ use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, State};
+use ti_api::common::OkResponse;
 use ti_api::settings::{
-    InstallPluginRequest, InstallPluginResponse, McpServerListResponse, PluginListResponse,
-    ProbeExternalAgentsResponse, ProviderInfo, ProviderListResponse, SetPluginEnabledRequest,
-    Settings, UpdateSettingsRequest,
+    ClaudeCodeAuthStatus, InstallPluginRequest, InstallPluginResponse, McpServerListResponse,
+    PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo, ProviderListResponse,
+    SetPluginEnabledRequest, Settings, StartClaudeCodeSignInResponse,
+    SubmitClaudeCodeSignInCodeRequest, UpdateSettingsRequest,
 };
 use ti_extensions::{
-    discover_plugins, install_plugin_from_source, mcp_bot_scope_id, mcp_space_scope_id,
+    claude_code_token_status, delete_claude_code_token, discover_plugins,
+    install_plugin_from_source, mcp_bot_scope_id, mcp_space_scope_id, resolve_cli_binary,
     set_plugin_enabled,
 };
 use std::sync::Arc;
@@ -96,6 +99,81 @@ pub async fn probe_external_agents(
         .map(|p| to_api_runtime_probe_info(&p))
         .collect();
     Ok(Json(ProbeExternalAgentsResponse::new(probes)))
+}
+
+fn claude_code_auth_status(state: &ServerState) -> ClaudeCodeAuthStatus {
+    let status = claude_code_token_status(&state.data_dir);
+    ClaudeCodeAuthStatus::new(
+        status.configured,
+        status.saved_at.map(|t| t.to_rfc3339()),
+        state.claude_code_sign_in.active_sign_in_id(),
+    )
+}
+
+pub async fn get_claude_code_auth(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<ClaudeCodeAuthStatus>> {
+    Ok(Json(claude_code_auth_status(&state)))
+}
+
+pub async fn sign_out_claude_code(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<ClaudeCodeAuthStatus>> {
+    let removed = delete_claude_code_token(&state.data_dir)
+        .map_err(|e| ServerError::internal(format!("failed to remove Claude Code token: {e}")))?;
+    if removed {
+        state.emit_settings_updated();
+    }
+    Ok(Json(claude_code_auth_status(&state)))
+}
+
+pub async fn start_claude_code_sign_in(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<StartClaudeCodeSignInResponse>> {
+    let configured = state
+        .settings
+        .read()
+        .expect("settings lock poisoned")
+        .external_agents
+        .claude_code
+        .binary_path
+        .clone();
+    let binary = resolve_cli_binary(&configured, "claude").ok_or_else(|| {
+        ServerError::bad_request(
+            "Claude Code CLI not found; install it or set its path in Settings → External Agents",
+        )
+    })?;
+    let started = state.claude_code_sign_in.start(&binary).await?;
+    state.emit_settings_updated();
+    Ok(Json(StartClaudeCodeSignInResponse::new(
+        started.id,
+        started.url,
+        started.expires_at.to_rfc3339(),
+    )))
+}
+
+pub async fn submit_claude_code_sign_in_code(
+    State(state): State<Arc<ServerState>>,
+    Path(sign_in_id): Path<String>,
+    Json(req): Json<SubmitClaudeCodeSignInCodeRequest>,
+) -> ApiResult<Json<ClaudeCodeAuthStatus>> {
+    let result = state
+        .claude_code_sign_in
+        .submit_code(&sign_in_id, &req.code)
+        .await;
+    // The attempt has ended either way, so clients refresh.
+    state.emit_settings_updated();
+    result?;
+    Ok(Json(claude_code_auth_status(&state)))
+}
+
+pub async fn cancel_claude_code_sign_in(
+    State(state): State<Arc<ServerState>>,
+    Path(sign_in_id): Path<String>,
+) -> ApiResult<Json<OkResponse>> {
+    state.claude_code_sign_in.cancel(&sign_in_id).await?;
+    state.emit_settings_updated();
+    Ok(Json(OkResponse::new(true)))
 }
 
 pub async fn list_space_plugins(
