@@ -1,7 +1,7 @@
 use crate::mcp::MCP_PROTOCOL_VERSION;
 use ti_core::{
-    AgentError, ContentBlock, ExtensionHost, ModelRequest, Result, Tool, ToolCall, ToolContext,
-    new_id,
+    Agent, AgentError, AgentRunConfig, ContentBlock, ExtensionHost, Message, ModelRequest,
+    PolicyDenials, Result, Tool, ToolCall, ToolContext, new_id,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -108,12 +108,63 @@ struct BridgeState {
     mcp_session_id: String,
     tools: BTreeMap<String, Arc<dyn Tool>>,
     tool_ctx: ToolContext,
+    policy: BridgePolicy,
+}
+
+/// The native agent's per-call permission decision, applied to every bridged call: the
+/// external CLI is told to allow all bridged tools, so this is the only gate.
+pub struct BridgePolicy {
+    agent: Arc<Agent>,
+    config: AgentRunConfig,
+    history: Vec<Message>,
+    // Held across a decision so calls are judged one at a time, as in a native turn.
+    denials: tokio::sync::Mutex<PolicyDenials>,
+}
+
+impl BridgePolicy {
+    pub fn new(agent: Arc<Agent>, config: AgentRunConfig, history: Vec<Message>) -> Self {
+        Self {
+            agent,
+            config,
+            history,
+            denials: tokio::sync::Mutex::new(PolicyDenials::default()),
+        }
+    }
+
+    async fn authorize(
+        &self,
+        call: &mut ToolCall,
+        tool: &dyn Tool,
+        cancel: CancellationToken,
+    ) -> Option<String> {
+        let mut denials = self.denials.lock().await;
+        match self
+            .agent
+            .authorize_external_tool_call(
+                &self.config,
+                &self.history,
+                call,
+                tool,
+                &mut denials,
+                cancel,
+            )
+            .await
+        {
+            Ok(verdict) => verdict,
+            Err(AgentError::Interrupted) => Some("Tool call cancelled.".to_string()),
+            Err(err) => Some(err.to_string()),
+        }
+    }
 }
 
 impl LocalMcpBridge {
     /// Starts a loopback MCP server exposing ONLY `tools` with `tool_ctx`, and writes a
     /// private temporary `--mcp-config` JSON file pointing to `http://127.0.0.1:<port>/mcp`.
-    pub async fn start(tools: Vec<Arc<dyn Tool>>, tool_ctx: ToolContext) -> Result<Self> {
+    pub async fn start(
+        tools: Vec<Arc<dyn Tool>>,
+        tool_ctx: ToolContext,
+        policy: BridgePolicy,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| AgentError::Provider(format!("failed to bind local MCP bridge: {e}")))?;
@@ -140,6 +191,7 @@ impl LocalMcpBridge {
             mcp_session_id,
             tools: tool_map,
             tool_ctx,
+            policy,
         });
 
         let accept_shutdown = shutdown.clone();
@@ -467,12 +519,27 @@ async fn dispatch_jsonrpc(req: &Value, state: &BridgeState) -> Option<Value> {
                 }));
             };
 
-            let call = ToolCall {
+            let mut call = ToolCall {
                 id: format!("mcp-{}", new_id()),
                 name: tool_name.to_string(),
                 arguments,
                 provider_meta: BTreeMap::new(),
             };
+
+            if let Some(msg) = state
+                .policy
+                .authorize(&mut call, tool.as_ref(), state.tool_ctx.cancel.clone())
+                .await
+            {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    }
+                }));
+            }
 
             match tool.execute(&call, &state.tool_ctx).await {
                 Ok(res) => {
@@ -650,9 +717,11 @@ async fn write_http_response<W: AsyncWriteExt + Unpin>(
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use ti_core::{
-        Extension, ExtensionContext, Hook, HookAction, ProviderRegistry, QuestionBroker,
-        ToolDefinition, ToolRegistry, ToolResult,
+        AgentEvent, ApprovalDecision, ClassifierConfig, Extension, ExtensionContext, Hook,
+        HookAction, PermissionMode, ProviderRegistry, QuestionBroker, RuleOutcome, ToolDefinition,
+        ToolRegistry, ToolResult, ToolRisk,
     };
     use tokio::sync::broadcast;
 
@@ -702,12 +771,203 @@ mod tests {
         }
     }
 
+    fn make_run_config(session_id: &str, mode: PermissionMode, unattended: bool) -> AgentRunConfig {
+        AgentRunConfig {
+            session_id: session_id.to_string(),
+            provider_id: "external".to_string(),
+            model_id: "external".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: mode,
+            unattended,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        }
+    }
+
+    fn make_policy(
+        session_id: &str,
+        mode: PermissionMode,
+        unattended: bool,
+    ) -> (Arc<Agent>, BridgePolicy) {
+        let agent = Agent::new(ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new()));
+        let policy = BridgePolicy::new(
+            agent.clone(),
+            make_run_config(session_id, mode, unattended),
+            Vec::new(),
+        );
+        (agent, policy)
+    }
+
+    async fn call_tool(bridge: &LocalMcpBridge, name: &str, arguments: Value) -> Value {
+        reqwest::Client::new()
+            .post(bridge.url())
+            .header("Authorization", format!("Bearer {}", bridge.bearer_token()))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .send()
+            .await
+            .expect("send tools/call")
+            .json()
+            .await
+            .expect("tools/call json")
+    }
+
+    /// Counts executions; `rule` stands in for a tool-specific `permission_rule`.
+    struct GatedTool {
+        name: &'static str,
+        risk: ToolRisk,
+        rule: Option<fn() -> RuleOutcome>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for GatedTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.name.to_string(),
+                description: "gated test tool".to_string(),
+                input_schema: json!({ "type": "object" }),
+            }
+        }
+
+        fn risk(&self) -> ToolRisk {
+            self.risk
+        }
+
+        fn permission_rule(&self, _mode: PermissionMode, _call: &ToolCall) -> Option<RuleOutcome> {
+            self.rule.map(|r| r())
+        }
+
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text(call.id.clone(), self.name, "ran"))
+        }
+    }
+
+    fn ask_tool(runs: &Arc<AtomicUsize>) -> Arc<dyn Tool> {
+        Arc::new(GatedTool {
+            name: "computer_control",
+            risk: ToolRisk::HighRisk,
+            rule: Some(|| RuleOutcome::AskUser("input actions need approval".to_string())),
+            runs: runs.clone(),
+        })
+    }
+
+    async fn next_approval(
+        rx: &mut broadcast::Receiver<AgentEvent>,
+    ) -> ti_core::ApprovalRequest {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let AgentEvent::ApprovalRequested { request } = rx.recv().await.expect("events") {
+                    break request;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for ApprovalRequested")
+    }
+
+    #[tokio::test]
+    async fn bridged_ask_call_is_denied_when_unattended() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (_agent, policy) = make_policy("sess-unattended", PermissionMode::Ask, true);
+        let bridge =
+            LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-unattended"), policy)
+                .await
+                .expect("bridge starts");
+
+        let resp = call_tool(&bridge, "computer_control", json!({ "action": "click" })).await;
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            resp["result"]["content"][0]["text"],
+            "Blocked in unattended/subagent mode (requires user approval): input actions need approval"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bridged_ask_call_waits_for_user_approval() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (agent, policy) = make_policy("sess-attended", PermissionMode::Ask, false);
+        let mut events = agent.subscribe();
+        let bridge = Arc::new(
+            LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-attended"), policy)
+                .await
+                .expect("bridge starts"),
+        );
+
+        // Approve: the tool runs.
+        let b = bridge.clone();
+        let call = tokio::spawn(async move { call_tool(&b, "computer_control", json!({})).await });
+        let request = next_approval(&mut events).await;
+        assert_eq!(request.session_id, "sess-attended");
+        assert_eq!(request.tool_name, "computer_control");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "must not run before approval");
+        assert!(agent.approval_broker.submit(&request.id, ApprovalDecision::AllowOnce));
+        let resp = call.await.expect("join");
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(resp["result"]["content"][0]["text"], "ran");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Deny: the tool does not run and the user's reason comes back.
+        let b = bridge.clone();
+        let call = tokio::spawn(async move { call_tool(&b, "computer_control", json!({})).await });
+        let request = next_approval(&mut events).await;
+        assert!(
+            agent
+                .approval_broker
+                .submit(&request.id, ApprovalDecision::Deny("not now".to_string()))
+        );
+        let resp = call.await.expect("join");
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(resp["result"]["content"][0]["text"], "Denied by user: not now");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn bridged_call_the_policy_allows_runs_without_approval() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (agent, policy) = make_policy("sess-allowed", PermissionMode::Ask, false);
+        let mut events = agent.subscribe();
+        let tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "space_notes",
+            risk: ToolRisk::ReadOnly,
+            rule: None,
+            runs: runs.clone(),
+        });
+        let bridge = LocalMcpBridge::start(vec![tool], make_tool_ctx("sess-allowed"), policy)
+            .await
+            .expect("bridge starts");
+
+        let resp = call_tool(&bridge, "space_notes", json!({})).await;
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, AgentEvent::ApprovalRequested { .. }),
+                "allowed call must not ask"
+            );
+        }
+        bridge.shutdown().await;
+    }
+
     #[tokio::test]
     async fn mcp_bridge_initialize_list_call_auth_and_teardown() {
         let tool_a: Arc<dyn Tool> = Arc::new(EchoTool {
             name: "space_issues".to_string(),
         });
-        let bridge = LocalMcpBridge::start(vec![tool_a], make_tool_ctx("sess-space-a"))
+        let (_agent, policy) = make_policy("sess-space-a", PermissionMode::FullAuto, false);
+        let bridge = LocalMcpBridge::start(vec![tool_a], make_tool_ctx("sess-space-a"), policy)
             .await
             .expect("bridge starts");
 
@@ -965,7 +1225,8 @@ mod tests {
             subagent_executor: None,
         };
 
-        let bridge = LocalMcpBridge::start(prepared.bridge_tools, tool_ctx)
+        let (_agent, policy) = make_policy("sess-ask-user", PermissionMode::Ask, false);
+        let bridge = LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, policy)
             .await
             .expect("bridge starts");
 

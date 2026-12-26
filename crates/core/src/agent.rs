@@ -57,6 +57,13 @@ pub struct AgentRunConfig {
     pub allowed_tools: Option<Vec<String>>,
 }
 
+/// Per-turn policy denial counters that drive the safety circuit breaker.
+#[derive(Debug, Default)]
+pub struct PolicyDenials {
+    consecutive: usize,
+    total: usize,
+}
+
 pub type SpacePolicyResolver = Arc<dyn Fn(&str) -> Option<SpacePolicyContext> + Send + Sync>;
 pub type PendingMessagesDrainer = Arc<dyn Fn(&str) -> Vec<Message> + Send + Sync>;
 
@@ -573,15 +580,9 @@ impl Agent {
                     return self.handle_interrupt(&config.session_id).await;
                 }
 
-                let mut blocked_reason = None;
-                for hook in self.extensions.hooks() {
-                    if let HookAction::Block(reason) =
-                        hook.before_tool_call(&config.session_id, &mut call).await?
-                    {
-                        blocked_reason = Some(reason);
-                        break;
-                    }
-                }
+                let blocked_reason = self
+                    .before_tool_call_block(&config.session_id, &mut call)
+                    .await?;
 
                 self.emit(AgentEvent::ToolCallStarted {
                     session_id: config.session_id.clone(),
@@ -608,8 +609,8 @@ impl Agent {
                             call.name
                         ),
                     )
-                } else if let Some(reason) = blocked_reason {
-                    ToolResult::error(&call.id, &call.name, format!("Blocked by hook: {reason}"))
+                } else if let Some(msg) = blocked_reason {
+                    ToolResult::error(&call.id, &call.name, msg)
                 } else {
                     let resolved_tool = match self.extensions.tools.get(&call.name) {
                         Ok(tool) => Ok(tool),
@@ -723,6 +724,49 @@ impl Agent {
         })
         .await;
         Ok(max_steps_reason)
+    }
+
+    /// Runs `before_tool_call` hooks; `Some(msg)` when one blocks the call.
+    async fn before_tool_call_block(
+        &self,
+        session_id: &str,
+        call: &mut ToolCall,
+    ) -> Result<Option<String>> {
+        for hook in self.extensions.hooks() {
+            if let HookAction::Block(reason) = hook.before_tool_call(session_id, call).await? {
+                return Ok(Some(format!("Blocked by hook: {reason}")));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Decides a tool call that an external runtime (for example over the MCP bridge) is
+    /// about to run, exactly as a native turn would: `before_tool_call` hooks, then the
+    /// permission policy, asking the user through the approval broker when needed.
+    /// `Ok(None)` allows it, `Ok(Some(msg))` refuses it, `Err(Interrupted)` on cancel.
+    pub async fn authorize_external_tool_call(
+        &self,
+        config: &AgentRunConfig,
+        history: &[Message],
+        call: &mut ToolCall,
+        tool: &dyn Tool,
+        denials: &mut PolicyDenials,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>> {
+        if let Some(msg) = self.before_tool_call_block(&config.session_id, call).await? {
+            return Ok(Some(msg));
+        }
+        self.evaluate_tool_policy(
+            config,
+            history,
+            call,
+            tool,
+            false,
+            &mut denials.consecutive,
+            &mut denials.total,
+            cancel,
+        )
+        .await
     }
 
     fn policy_cache_key(call: &ToolCall) -> String {

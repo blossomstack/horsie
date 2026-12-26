@@ -319,9 +319,7 @@ impl ServerState {
             let cc_settings = settings.clone();
             let cc_runtime = ClaudeCodeRuntime::new(
                 store.clone(),
-                extensions.clone(),
-                agent.question_broker.clone(),
-                agent.approval_broker.clone(),
+                agent.clone(),
                 Arc::new(move || cc_settings.read(|s| s.external_agents.claude_code.clone())),
             );
             let drain_store = store.clone();
@@ -336,9 +334,7 @@ impl ServerState {
             let pi_settings = settings.clone();
             let pi_runtime = PiAgentRuntime::new(
                 store.clone(),
-                extensions.clone(),
-                agent.question_broker.clone(),
-                agent.approval_broker.clone(),
+                agent.clone(),
                 Arc::new(move || pi_settings.read(|s| s.external_agents.pi.clone())),
             );
             let drain_store = store.clone();
