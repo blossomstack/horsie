@@ -4,6 +4,10 @@ use crate::bot_inbox_tool::{
     enqueue_bot_schedule_fired, enqueue_issue_created, enqueue_issue_deleted, enqueue_issue_moved,
     enqueue_issue_reordered, enqueue_issue_updated, enqueue_space_session_event,
 };
+use crate::issue_autocomplete::{
+    IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
+    detect_issue_autocomplete_trigger, filter_and_rank_issue_candidates, truncate_issue_title,
+};
 use crate::jarvis_tools::JarvisStateChange;
 use crate::quick_switcher::{
     QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherWindow,
@@ -65,7 +69,8 @@ actions!(
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{
-    Enter, Input, InputEvent, InputState, Paste, Textarea, TextareaState,
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea,
+    TextareaState,
 };
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::notification::{Notification, NotificationType};
@@ -1054,6 +1059,26 @@ impl Render for DraggedIssuePreview {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssueAutocompleteTarget {
+    /// Main composer shared by coding sessions (`ActiveView::Chat`) and Space Bots (`ActiveView::Bot`).
+    MainComposer,
+    /// Floating Jarvis assistant panel composer.
+    JarvisComposer,
+    /// Issue detail modal comment input.
+    IssueComment,
+}
+
+#[derive(Default)]
+struct IssueAutocompleteState {
+    target: Option<IssueAutocompleteTarget>,
+    trigger: Option<IssueAutocompleteTrigger>,
+    candidates: Vec<IssueAutocompleteCandidate>,
+    selected_idx: usize,
+    pool: Vec<IssueAutocompleteCandidate>,
+    dismissed_at: Option<(IssueAutocompleteTarget, usize)>,
+}
+
 pub struct JarvisApp {
     agent: Arc<Agent>,
     store: Arc<SessionStore>,
@@ -1203,6 +1228,7 @@ pub struct JarvisApp {
 
     // Composer state (3-line default TextareaState + inline narrow Select dropdowns)
     composer_input: Entity<TextareaState>,
+    issue_autocomplete: IssueAutocompleteState,
     pending_attachments: Vec<PendingAttachment>,
     session_drafts: HashMap<String, SessionDraft>,
     space_drafts: HashMap<String, SpaceDraft>,
@@ -2299,6 +2325,60 @@ impl JarvisApp {
             },
         );
 
+        let sub_composer_autocomplete = cx.subscribe_in(
+            &composer_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.refresh_issue_autocomplete(IssueAutocompleteTarget::MainComposer, cx);
+                }
+                InputEvent::Blur => {
+                    if this.issue_autocomplete.target
+                        == Some(IssueAutocompleteTarget::MainComposer)
+                    {
+                        this.close_issue_autocomplete(false, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let sub_jarvis_composer_autocomplete = cx.subscribe_in(
+            &jarvis_composer_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.refresh_issue_autocomplete(IssueAutocompleteTarget::JarvisComposer, cx);
+                }
+                InputEvent::Blur => {
+                    if this.issue_autocomplete.target
+                        == Some(IssueAutocompleteTarget::JarvisComposer)
+                    {
+                        this.close_issue_autocomplete(false, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let sub_issue_comment_autocomplete = cx.subscribe_in(
+            &issue_comment_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.refresh_issue_autocomplete(IssueAutocompleteTarget::IssueComment, cx);
+                }
+                InputEvent::Blur => {
+                    if this.issue_autocomplete.target
+                        == Some(IssueAutocompleteTarget::IssueComment)
+                    {
+                        this.close_issue_autocomplete(false, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
         let app_menu_bar = AppMenuBar::new(cx);
         let sub_bounds = cx.observe_window_bounds(window, |_, _, cx| cx.notify());
         let known_paused_bots: HashSet<String> = store
@@ -2429,6 +2509,7 @@ impl JarvisApp {
             usage_dropdown_open: false,
             copied_message: None,
             composer_input,
+            issue_autocomplete: IssueAutocompleteState::default(),
             pending_attachments: Vec::new(),
             session_drafts: HashMap::new(),
             space_drafts: HashMap::new(),
@@ -2466,6 +2547,9 @@ impl JarvisApp {
             _subscriptions: vec![
                 sub_bounds,
                 sub_q,
+                sub_composer_autocomplete,
+                sub_jarvis_composer_autocomplete,
+                sub_issue_comment_autocomplete,
                 sub_archive_retention,
                 sub_max_subagents,
                 sub_model,
@@ -3946,6 +4030,395 @@ impl JarvisApp {
         }
         self.refresh_selected_issue_comments();
         self.refresh_selected_issue_links();
+    }
+
+    fn autocomplete_input_entity(
+        &self,
+        target: IssueAutocompleteTarget,
+    ) -> &Entity<TextareaState> {
+        match target {
+            IssueAutocompleteTarget::MainComposer => &self.composer_input,
+            IssueAutocompleteTarget::JarvisComposer => &self.jarvis_composer_input,
+            IssueAutocompleteTarget::IssueComment => &self.issue_comment_input,
+        }
+    }
+
+    fn is_issue_autocomplete_open(&self) -> bool {
+        self.issue_autocomplete.target.is_some()
+            && self.issue_autocomplete.trigger.is_some()
+            && !self.issue_autocomplete.candidates.is_empty()
+    }
+
+    fn is_issue_autocomplete_open_for(&self, target: IssueAutocompleteTarget) -> bool {
+        self.issue_autocomplete.target == Some(target)
+            && self.issue_autocomplete.trigger.is_some()
+            && !self.issue_autocomplete.candidates.is_empty()
+    }
+
+    fn load_issue_autocomplete_pool(&mut self) {
+        let spaces = self
+            .store
+            .list_spaces()
+            .unwrap_or_else(|_| self.spaces.clone());
+        let mut pool = Vec::new();
+        for space in spaces {
+            let space_issues = self
+                .store
+                .list_issues_in_space(&space.id)
+                .unwrap_or_default();
+            for issue in space_issues {
+                pool.push(IssueAutocompleteCandidate {
+                    issue_id: issue.id,
+                    space_id: space.id.clone(),
+                    space_name: space.name.clone(),
+                    number: issue.number,
+                    title: issue.title,
+                    status: issue.status,
+                    updated_at: issue.updated_at.to_rfc3339(),
+                });
+            }
+        }
+        self.issue_autocomplete.pool = pool;
+    }
+
+    fn refresh_issue_autocomplete(
+        &mut self,
+        target: IssueAutocompleteTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, cursor, has_selection) = {
+            let state = self.autocomplete_input_entity(target).read(cx);
+            (
+                state.value().to_string(),
+                state.cursor(),
+                !state.selected_range().is_empty(),
+            )
+        };
+
+        if has_selection {
+            if self.issue_autocomplete.target == Some(target) {
+                self.close_issue_autocomplete(false, cx);
+            }
+            return;
+        }
+
+        let Some(trigger) = detect_issue_autocomplete_trigger(&text, cursor) else {
+            let was_open = self.issue_autocomplete.target == Some(target);
+            if was_open || self.issue_autocomplete.dismissed_at.map(|(t, _)| t) == Some(target) {
+                self.close_issue_autocomplete(false, cx);
+            }
+            return;
+        };
+
+        if self.issue_autocomplete.dismissed_at == Some((target, trigger.start)) {
+            return;
+        }
+        self.issue_autocomplete.dismissed_at = None;
+
+        // Refresh the cross-space issue pool whenever the popup transitions to open
+        // (or switches composer target) so newly created issues appear without per-keystroke DB queries.
+        if self.issue_autocomplete.target != Some(target) {
+            self.load_issue_autocomplete_pool();
+        }
+
+        let prev_selected_id = self
+            .issue_autocomplete
+            .candidates
+            .get(self.issue_autocomplete.selected_idx)
+            .map(|c| c.issue_id.clone());
+
+        let candidates = filter_and_rank_issue_candidates(
+            &self.issue_autocomplete.pool,
+            &trigger.query,
+            &self.active_space_id,
+            MAX_AUTOCOMPLETE_RESULTS,
+        );
+
+        let selected_idx = prev_selected_id
+            .and_then(|id| candidates.iter().position(|c| c.issue_id == id))
+            .unwrap_or(0);
+
+        self.issue_autocomplete.target = Some(target);
+        self.issue_autocomplete.trigger = Some(trigger);
+        self.issue_autocomplete.candidates = candidates;
+        self.issue_autocomplete.selected_idx = selected_idx;
+        cx.notify();
+    }
+
+    fn close_issue_autocomplete(&mut self, remember_dismiss: bool, cx: &mut Context<Self>) {
+        if remember_dismiss {
+            self.issue_autocomplete.dismissed_at = self
+                .issue_autocomplete
+                .target
+                .zip(self.issue_autocomplete.trigger.as_ref().map(|t| t.start));
+        } else {
+            self.issue_autocomplete.dismissed_at = None;
+        }
+        self.issue_autocomplete.target = None;
+        self.issue_autocomplete.trigger = None;
+        self.issue_autocomplete.candidates.clear();
+        self.issue_autocomplete.selected_idx = 0;
+        cx.notify();
+    }
+
+    fn move_issue_autocomplete_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.issue_autocomplete.candidates.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.issue_autocomplete.selected_idx as isize + delta).rem_euclid(len as isize);
+        self.issue_autocomplete.selected_idx = next as usize;
+        cx.notify();
+    }
+
+    fn accept_issue_autocomplete_at(
+        &mut self,
+        target: IssueAutocompleteTarget,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.issue_autocomplete.target != Some(target) {
+            return false;
+        }
+        let Some(trigger) = self.issue_autocomplete.trigger.clone() else {
+            return false;
+        };
+        let Some(candidate) = self.issue_autocomplete.candidates.get(idx).cloned() else {
+            return false;
+        };
+
+        let replacement = candidate.insertion_text();
+        let input = self.autocomplete_input_entity(target).clone();
+        self.close_issue_autocomplete(false, cx);
+        input.update(cx, |state, cx| {
+            state.set_selections(vec![(trigger.start..trigger.end, false)], cx);
+            state.replace(replacement, window, cx);
+            state.focus(window, cx);
+        });
+        true
+    }
+
+    fn handle_issue_autocomplete_key_down(
+        &mut self,
+        target: IssueAutocompleteTarget,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_issue_autocomplete_open_for(target) {
+            return false;
+        }
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let m = &ks.modifiers;
+
+        if (key == "up" && !m.platform && !m.alt && !m.control)
+            || (key == "p" && m.control && !m.platform && !m.alt && !m.shift)
+        {
+            self.move_issue_autocomplete_selection(-1, cx);
+            return true;
+        }
+        if (key == "down" && !m.platform && !m.alt && !m.control)
+            || (key == "n" && m.control && !m.platform && !m.alt && !m.shift)
+        {
+            self.move_issue_autocomplete_selection(1, cx);
+            return true;
+        }
+        if (key == "enter" || key == "tab") && !m.shift && !m.platform && !m.control && !m.alt {
+            let idx = self.issue_autocomplete.selected_idx;
+            return self.accept_issue_autocomplete_at(target, idx, window, cx);
+        }
+        if key == "escape" && !m.platform && !m.control && !m.alt {
+            self.close_issue_autocomplete(true, cx);
+            return true;
+        }
+        false
+    }
+
+    fn attach_issue_autocomplete_handlers(
+        &self,
+        el: gpui::Div,
+        target: IssueAutocompleteTarget,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        el.capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+            if this.is_issue_autocomplete_open_for(target) {
+                this.move_issue_autocomplete_selection(-1, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+            if this.is_issue_autocomplete_open_for(target) {
+                this.move_issue_autocomplete_selection(1, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(move |this, _: &IndentInline, window, cx| {
+            if this.is_issue_autocomplete_open_for(target) {
+                let idx = this.issue_autocomplete.selected_idx;
+                this.accept_issue_autocomplete_at(target, idx, window, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+            if this.is_issue_autocomplete_open_for(target) {
+                this.close_issue_autocomplete(true, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+            if this.handle_issue_autocomplete_key_down(target, event, window, cx) {
+                cx.stop_propagation();
+            }
+        }))
+    }
+
+    fn render_issue_autocomplete_popup(
+        &self,
+        target: IssueAutocompleteTarget,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.is_issue_autocomplete_open_for(target) {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let selected_idx = self.issue_autocomplete.selected_idx;
+        let popup_id = match target {
+            IssueAutocompleteTarget::MainComposer => "issue-autocomplete-main",
+            IssueAutocompleteTarget::JarvisComposer => "issue-autocomplete-jarvis",
+            IssueAutocompleteTarget::IssueComment => "issue-autocomplete-comment",
+        };
+
+        let rows: Vec<AnyElement> = self
+            .issue_autocomplete
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, candidate)| {
+                let is_selected = idx == selected_idx;
+                let ref_label = candidate.canonical_ref();
+                let title_label = truncate_issue_title(&candidate.title, 64);
+                let status_label = candidate.status.label();
+                let status_color = match candidate.status {
+                    IssueStatus::Todo => theme.muted_foreground,
+                    IssueStatus::InProgress => rgb(0x58a6ff).into(),
+                    IssueStatus::Review => rgb(0xd29922).into(),
+                    IssueStatus::Done => rgb(0x3fb950).into(),
+                };
+
+                div()
+                    .id(SharedString::from(format!("{popup_id}-row-{idx}")))
+                    .px_3()
+                    .py_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .border_l_2()
+                    .border_color(if is_selected {
+                        theme.primary
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(is_selected, |el| el.bg(theme.secondary))
+                    .hover(|s| s.bg(theme.secondary))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.issue_autocomplete.selected_idx != idx {
+                            this.issue_autocomplete.selected_idx = idx;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.accept_issue_autocomplete_at(target, idx, window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.primary)
+                            .child(ref_label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(title_label),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .child(status_label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            gpui::deferred(
+                div()
+                    .id(popup_id)
+                    .absolute()
+                    .bottom(gpui::relative(1.0))
+                    .left_0()
+                    .right_0()
+                    .mb(px(6.0))
+                    .rounded_lg()
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .bg(theme.sidebar)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("Issue References"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child("↑↓ navigate · ↵/Tab insert · Esc close"),
+                            ),
+                    )
+                    .child(div().flex().flex_col().py_0p5().children(rows)),
+            )
+            .with_priority(10)
+            .into_any_element(),
+        )
     }
 
     fn refresh_selected_issue_comments(&mut self) {
@@ -14887,12 +15360,40 @@ impl JarvisApp {
                                             .into_any_element()
                                     })
                                     .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .pt_1()
-                                            .child(Textarea::new(&self.issue_comment_input))
+                                        self.attach_issue_autocomplete_handlers(
+                                            div()
+                                                .relative()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .pt_1(),
+                                            IssueAutocompleteTarget::IssueComment,
+                                            cx,
+                                        )
+                                        .capture_action(cx.listener(
+                                            |this, action: &Enter, window, cx| {
+                                                if !action.shift
+                                                    && this.is_issue_autocomplete_open_for(
+                                                        IssueAutocompleteTarget::IssueComment,
+                                                    )
+                                                {
+                                                    let idx =
+                                                        this.issue_autocomplete.selected_idx;
+                                                    this.accept_issue_autocomplete_at(
+                                                        IssueAutocompleteTarget::IssueComment,
+                                                        idx,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .children(self.render_issue_autocomplete_popup(
+                                            IssueAutocompleteTarget::IssueComment,
+                                            cx,
+                                        ))
+                                        .child(Textarea::new(&self.issue_comment_input))
                                             .child(
                                                 div()
                                                     .flex()
@@ -16405,11 +16906,16 @@ impl JarvisApp {
                     .pb_4()
                     .child(
                         div()
+                            .relative()
                             .rounded_lg()
                             .border_1()
                             .border_color(theme.border)
                             .flex()
                             .flex_col()
+                            .children(self.render_issue_autocomplete_popup(
+                                IssueAutocompleteTarget::MainComposer,
+                                cx,
+                            ))
                             .when(!self.pending_attachments.is_empty(), |el| {
                                 el.child(
                                     div()
@@ -16574,27 +17080,42 @@ impl JarvisApp {
                             })
                             .child(
                                 // 3-line borderless Input
-                                div()
-                                    .px_2()
-                                    .pt_2()
-                                    // Intercept Cmd+V / Ctrl+V Paste action BEFORE InputState::paste
-                                    // so clipboard images attach directly without needing Shift.
-                                    .capture_action(cx.listener(|this, _: &Paste, _, cx| {
-                                        if this.try_paste_image_from_clipboard(cx) {
+                                self.attach_issue_autocomplete_handlers(
+                                    div().px_2().pt_2(),
+                                    IssueAutocompleteTarget::MainComposer,
+                                    cx,
+                                )
+                                // Intercept Cmd+V / Ctrl+V Paste action BEFORE InputState::paste
+                                // so clipboard images attach directly without needing Shift.
+                                .capture_action(cx.listener(|this, _: &Paste, _, cx| {
+                                    if this.try_paste_image_from_clipboard(cx) {
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                // Intercept plain Enter (or Cmd/Ctrl+Enter) to send immediately;
+                                // let Shift+Enter propagate to Textarea so it inserts a newline.
+                                .capture_action(cx.listener(
+                                    |this, action: &Enter, window, cx| {
+                                        if !action.shift {
+                                            if this.is_issue_autocomplete_open_for(
+                                                IssueAutocompleteTarget::MainComposer,
+                                            ) {
+                                                let idx = this.issue_autocomplete.selected_idx;
+                                                this.accept_issue_autocomplete_at(
+                                                    IssueAutocompleteTarget::MainComposer,
+                                                    idx,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                                return;
+                                            }
+                                            this.send_message(window, cx);
                                             cx.stop_propagation();
                                         }
-                                    }))
-                                    // Intercept plain Enter (or Cmd/Ctrl+Enter) to send immediately;
-                                    // let Shift+Enter propagate to Textarea so it inserts a newline.
-                                    .capture_action(cx.listener(
-                                        |this, action: &Enter, window, cx| {
-                                            if !action.shift {
-                                                this.send_message(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                    .child(Textarea::new(&self.composer_input).appearance(false)),
+                                    },
+                                ))
+                                .child(Textarea::new(&self.composer_input).appearance(false)),
                             )
                             .child(
                                 // Integrated bottom control toolbar inside the composer box
@@ -18253,6 +18774,7 @@ impl JarvisApp {
                         // ---- Composer Footer ----
                         .child(
                             div()
+                                .relative()
                                 .px_3()
                                 .py_2()
                                 .border_t_1()
@@ -18261,24 +18783,45 @@ impl JarvisApp {
                                 .flex()
                                 .items_end()
                                 .gap_2()
+                                .children(self.render_issue_autocomplete_popup(
+                                    IssueAutocompleteTarget::JarvisComposer,
+                                    cx,
+                                ))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .rounded_md()
-                                        .bg(theme.background)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .px_2()
-                                        .py_1()
-                                        .capture_action(cx.listener(
-                                            |this, action: &Enter, window, cx| {
-                                                if !action.shift {
-                                                    this.send_jarvis_message(window, cx);
+                                    self.attach_issue_autocomplete_handlers(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .rounded_md()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .px_2()
+                                            .py_1(),
+                                        IssueAutocompleteTarget::JarvisComposer,
+                                        cx,
+                                    )
+                                    .capture_action(cx.listener(
+                                        |this, action: &Enter, window, cx| {
+                                            if !action.shift {
+                                                if this.is_issue_autocomplete_open_for(
+                                                    IssueAutocompleteTarget::JarvisComposer,
+                                                ) {
+                                                    let idx = this.issue_autocomplete.selected_idx;
+                                                    this.accept_issue_autocomplete_at(
+                                                        IssueAutocompleteTarget::JarvisComposer,
+                                                        idx,
+                                                        window,
+                                                        cx,
+                                                    );
                                                     cx.stop_propagation();
+                                                    return;
                                                 }
-                                            },
-                                        ))
+                                                this.send_jarvis_message(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
                                         .child(
                                             Textarea::new(&self.jarvis_composer_input)
                                                 .appearance(false),
@@ -19170,16 +19713,23 @@ impl Render for JarvisApp {
             .id("jarvis-app-root")
             .track_focus(&self.app_focus_handle)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if matches!(this.active_view, ActiveView::Issues)
-                    && this.selected_issue_id.is_some()
-                    && !this.jarvis_panel_open
-                    && event.keystroke.key == "escape"
+                if event.keystroke.key == "escape"
                     && !event.keystroke.modifiers.platform
                     && !event.keystroke.modifiers.control
                     && !event.keystroke.modifiers.alt
                 {
-                    this.handle_issue_overlay_escape(window, cx);
-                    cx.stop_propagation();
+                    if this.is_issue_autocomplete_open() {
+                        this.close_issue_autocomplete(true, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if matches!(this.active_view, ActiveView::Issues)
+                        && this.selected_issue_id.is_some()
+                        && !this.jarvis_panel_open
+                    {
+                        this.handle_issue_overlay_escape(window, cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {

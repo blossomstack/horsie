@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 mod app;
 mod bot_inbox_tool;
+mod issue_autocomplete;
 mod jarvis_tools;
 mod quick_switcher;
 mod settings;
