@@ -288,6 +288,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some(issues::IssueStatus::Todo),
             None,
             None,
+            None,
         ))
         .send()
         .await
@@ -852,6 +853,7 @@ async fn composite_workspace_view_board_and_rich_sse_deltas() {
             Some("Test description".to_string()),
             Some(issues::IssueStatus::Todo),
             Some(bot.id.clone()),
+            None,
             None,
         ))
         .send()

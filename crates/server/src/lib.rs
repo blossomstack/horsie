@@ -8,6 +8,7 @@ pub mod runtime;
 pub mod settings;
 pub mod space_bot_tools;
 pub mod ti_tools;
+pub mod titles;
 
 use crate::auth::AuthConfig;
 use crate::routes::build_router;

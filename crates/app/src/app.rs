@@ -116,9 +116,9 @@ use ti_core::{
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentsConfig, FileAttachment,
     ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef,
     IssueSessionLink, IssueStatus, TiLink, Message, PermissionMode, PolicyDecisionSource,
-    PolicyVerdict, ProjectMeta, ProviderRegistry, QuestionOption, QuestionRequest,
+    PolicyVerdict, ProjectMeta, QuestionOption, QuestionRequest,
     Role, RuntimeCapabilities, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
-    ThinkingLevel, TitleKind, TitleModelConfig, ToolCall, generate_title,
+    ThinkingLevel, TitleModelConfig, ToolCall,
     is_image_path, is_in_working_hours,
 };
 use ti_extensions::{
@@ -1484,7 +1484,6 @@ pub struct TiApp {
     data_dir: PathBuf,
     window_title: String,
     runtime: Arc<tokio::runtime::Runtime>,
-    providers: Arc<ProviderRegistry>,
     /// The server's provider configs (keys masked), refreshed on `SettingsUpdated`.
     provider_configs: Vec<ProviderConfig>,
     /// The server's live providers and models, for context-window lookups.
@@ -1815,7 +1814,6 @@ impl TiApp {
         data_dir: PathBuf,
         window_title: String,
         runtime: Arc<tokio::runtime::Runtime>,
-        providers: Arc<ProviderRegistry>,
         extension_names: Vec<String>,
         state_changes_tx: tokio::sync::broadcast::Sender<TiStateChange>,
         initial_theme: String,
@@ -3237,7 +3235,6 @@ impl TiApp {
             data_dir,
             window_title,
             runtime,
-            providers,
             provider_configs,
             provider_catalog,
             server_theme: initial_server_theme,
@@ -6742,6 +6739,7 @@ impl TiApp {
                 Some(to_api_issue_status(IssueStatus::Todo)),
                 None,
                 None,
+                None,
             );
             self.runtime
                 .block_on(client.create_space_issue(&self.active_space_id, &req))
@@ -7655,18 +7653,6 @@ impl TiApp {
             capabilities_for_target(&s.target)
         } else {
             RuntimeCapabilities::native()
-        }
-    }
-
-    fn effective_title_classifier_config(&self) -> ClassifierConfig {
-        if self.title_model.is_configured() {
-            ClassifierConfig {
-                provider_id: self.title_model.provider_id.clone(),
-                model_id: self.title_model.model_id.clone(),
-                timeout_secs: self.classifier.timeout_secs,
-            }
-        } else {
-            self.classifier.clone()
         }
     }
 
@@ -8662,9 +8648,6 @@ impl TiApp {
             return;
         }
 
-        let title_prompt = (session.title == "New Session" && !text.is_empty())
-            .then(|| text.clone());
-
         let mut content = Vec::new();
         if !text.is_empty() {
             content.push(ContentBlock::Text { text });
@@ -8686,20 +8669,13 @@ impl TiApp {
             }
         }
 
-        self.dispatch_user_content_to_active_session(
-            &session.id,
-            content,
-            title_prompt,
-            window,
-            cx,
-        );
+        self.dispatch_user_content_to_active_session(&session.id, content, window, cx);
     }
 
     fn dispatch_user_content_to_active_session(
         &mut self,
         session_id: &str,
         content: Vec<ContentBlock>,
-        title_prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8724,10 +8700,6 @@ impl TiApp {
         }
 
         self.start_turn_for_session(session_id, content, cx);
-
-        if let Some(prompt) = title_prompt {
-            self.spawn_session_title_generation(session_id.to_string(), prompt, cx);
-        }
     }
 
     fn interrupt_session_by_id(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -22881,77 +22853,6 @@ impl TiApp {
             .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()))
     }
 
-    fn spawn_session_title_generation(
-        &mut self,
-        session_id: String,
-        prompt: String,
-        cx: &mut Context<Self>,
-    ) {
-        let title_cfg = self.effective_title_classifier_config();
-        if prompt.trim().is_empty() || !title_cfg.is_configured() {
-            return;
-        }
-
-        let providers = self.providers.clone();
-        let classifier_cfg = title_cfg;
-        let fallback_title = default_title_from_text(&prompt);
-        let (tx, mut rx) = futures_mpsc::unbounded::<Option<String>>();
-
-        self.runtime.spawn(async move {
-            let title = generate_title(
-                &providers,
-                &classifier_cfg,
-                TitleKind::Session,
-                &prompt,
-            )
-            .await;
-            let _ = tx.unbounded_send(title);
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Some(generated_title) = rx.next().await.flatten() else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                let Some(ref client) = app.server_client else {
-                    return;
-                };
-                let Ok(current) = app.runtime.block_on(client.get_session(&session_id)) else {
-                    return;
-                };
-                let is_untouched = current.title == "New Session"
-                    || fallback_title.as_deref() == Some(current.title.as_str());
-                if !is_untouched {
-                    return;
-                }
-                let req = UpdateSessionRequest::new(
-                    Some(generated_title.clone()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-                if app
-                    .runtime
-                    .block_on(client.update_session(&session_id, &req))
-                    .is_ok()
-                {
-                    if let Some(active) = app.active_session.as_mut() {
-                        if active.id == session_id {
-                            active.title = generated_title;
-                        }
-                    }
-                    app.refresh_sessions();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     fn create_session_with_space_defaults(
         &mut self,
         space_id: String,
@@ -23119,92 +23020,15 @@ impl TiApp {
             Some(to_api_issue_status(IssueStatus::Todo)),
             None,
             (!api_image_paths.is_empty()).then_some(api_image_paths),
+            // The server swaps the raw text for a generated title and keeps it as the description.
+            (!original_text.is_empty()).then_some(true),
         );
         let Ok(issue_api) = self.runtime.block_on(client.create_space_issue(&space_id, &req)) else {
             return;
         };
         let issue = from_api_issue(issue_api);
-        let issue_id = issue.id.clone();
         self.open_issues_view(cx);
-        self.select_issue(issue_id.clone(), window, cx);
-
-        if original_text.is_empty() || !self.classifier.is_configured() {
-            return;
-        }
-
-        let providers = self.providers.clone();
-        let classifier_cfg = self.classifier.clone();
-        let text_for_title = original_text.clone();
-        let (tx, mut rx) = futures_mpsc::unbounded::<Option<String>>();
-
-        self.runtime.spawn(async move {
-            let generated = generate_title(
-                &providers,
-                &classifier_cfg,
-                TitleKind::Issue,
-                &text_for_title,
-            )
-            .await;
-            let _ = tx.unbounded_send(generated);
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let Some(gen_title) = rx.next().await.flatten() else {
-                return;
-            };
-            if gen_title.trim().is_empty() {
-                return;
-            }
-            let _ = this.update_in(cx, |app, window, cx| {
-                let Some(ref client) = app.server_client else {
-                    return;
-                };
-                let Ok(detail) = app.runtime.block_on(client.get_issue(&issue_id)) else {
-                    return;
-                };
-                let current = from_api_issue(detail.issue);
-                // Avoid overwriting if the user already edited the issue while the title was generating.
-                if current.title != original_text || !current.description.is_empty() {
-                    return;
-                }
-                let new_desc = if gen_title.eq_ignore_ascii_case(&original_text) {
-                    String::new()
-                } else {
-                    original_text.clone()
-                };
-                let req = UpdateIssueRequest::new(
-                    Some(gen_title.clone()),
-                    Some(new_desc.clone()),
-                    None,
-                    None,
-                );
-                if app
-                    .runtime
-                    .block_on(client.update_issue(&issue_id, &req))
-                    .is_ok()
-                {
-                    let mut current = current;
-                    current.title = gen_title;
-                    current.description = new_desc;
-                    app.refresh_issues();
-                    if app.selected_issue_id.as_deref() == Some(issue_id.as_str()) {
-                        let title_untouched =
-                            app.issue_edit_title_input.read(cx).value() == original_text;
-                        let desc_untouched =
-                            app.issue_edit_desc_input.read(cx).value().is_empty();
-                        if title_untouched && desc_untouched {
-                            app.issue_edit_title_input
-                                .update(cx, |s, cx| s.set_value(current.title.clone(), window, cx));
-                            app.issue_edit_desc_input.update(cx, |s, cx| {
-                                s.set_value(current.description.clone(), window, cx)
-                            });
-                        }
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.select_issue(issue.id, window, cx);
     }
 
     fn open_floating_quick_switcher(&mut self, cx: &mut Context<Self>) {
@@ -23436,13 +23260,7 @@ impl TiApp {
             .map(|s| s.id.as_str())
             == Some(bot.session_id.as_str())
         {
-            self.dispatch_user_content_to_active_session(
-                &bot.session_id,
-                content,
-                None,
-                window,
-                cx,
-            );
+            self.dispatch_user_content_to_active_session(&bot.session_id, content, window, cx);
         }
     }
 }
@@ -23906,23 +23724,6 @@ fn format_inbox_muted_events(muted: &[String]) -> String {
 #[cfg(test)]
 fn should_allow_bot_turn(is_paused: bool, unattended: bool) -> bool {
     !is_paused || !unattended
-}
-
-/// Returns whether a paused bot should automatically resume when starting a turn.
-///
-/// Direct user messages (`unattended == false`) to a paused bot automatically unpause the bot
-/// without enqueueing a redundant `bot_resumed` wake-up event. Unattended turns and non-paused
-fn default_title_from_text(text: &str) -> Option<String> {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
-    let truncated: String = collapsed.chars().take(48).collect();
-    if collapsed.chars().count() > 48 {
-        Some(format!("{truncated}…"))
-    } else {
-        Some(truncated)
-    }
 }
 
 /// Returns whether a paused bot should auto-resume for a turn.

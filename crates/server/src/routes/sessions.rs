@@ -283,11 +283,26 @@ pub async fn send_message(
     if !has_content && req.text.trim().is_empty() {
         return Err(ServerError::bad_request("message text cannot be empty"));
     }
-    if state.store.get_session(&session_id)?.is_none() {
-        return Err(ServerError::not_found(format!(
-            "session not found: {session_id}"
-        )));
-    }
+    let session = state
+        .store
+        .get_session(&session_id)?
+        .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
+    // The first user message names a fresh session.
+    let title_prompt = (session.title == "New Session").then(|| {
+        if !req.text.trim().is_empty() {
+            return req.text.trim().to_string();
+        }
+        req.content
+            .iter()
+            .flatten()
+            .filter_map(|b| match b {
+                ti_api::sessions::ContentBlock::Text(t) => Some(t.text.trim()),
+                _ => None,
+            })
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
     let thinking = req.thinking_level.map(from_api_thinking_level);
     let client_message_id = req
         .message_id
@@ -315,6 +330,10 @@ pub async fn send_message(
             )
             .map_err(|e| ServerError::internal(e.to_string()))?
     };
+
+    if let Some(prompt) = title_prompt.filter(|p| !p.is_empty()) {
+        state.spawn_session_title(session_id.clone(), prompt);
+    }
 
     Ok((
         StatusCode::ACCEPTED,

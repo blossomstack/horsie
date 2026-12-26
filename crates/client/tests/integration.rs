@@ -204,6 +204,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
                 Some(IssueStatus::Todo),
                 None,
                 None,
+                None,
             ),
         )
         .await
@@ -215,6 +216,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
                 "Second issue".into(),
                 None,
                 Some(IssueStatus::Todo),
+                None,
                 None,
                 None,
             ),
@@ -671,6 +673,7 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
                 Some("Body".into()),
                 Some(IssueStatus::InProgress),
                 Some(bot.id.clone()),
+                None,
                 None,
             ),
         )
