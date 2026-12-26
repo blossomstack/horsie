@@ -2,12 +2,12 @@ use crate::claude_code::ExternalAgentConfigResolver;
 use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, parse_pi_list_models, parse_pi_version, resolve_cli_binary, run_cli_capture,
 };
-use crate::mcp_bridge::{LocalMcpBridge, prepare_bridge_context};
+use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use chrono::Utc;
 use ti_core::{
-    AgentError, AgentEvent, AgentRunConfig, AgentRuntime, ApprovalBroker, ApprovalDecision,
+    Agent, AgentError, AgentEvent, AgentRunConfig, AgentRuntime, ApprovalBroker, ApprovalDecision,
     ApprovalRequest, ContentBlock, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionAnswer, QuestionBroker,
     QuestionOption, QuestionRequest, RUNTIME_PI, Result, Role, RuntimeCapabilities, RuntimeInfo,
@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 /// External [`AgentRuntime`] backed by the locally installed `pi` CLI (`--mode rpc`).
 pub struct PiAgentRuntime {
     store: Arc<SessionStore>,
+    // Bridged ti tools are authorized through the native agent's decision path.
+    agent: Arc<Agent>,
     extensions: Arc<ExtensionHost>,
     question_broker: Arc<QuestionBroker>,
     approval_broker: Arc<ApprovalBroker>,
@@ -39,17 +41,16 @@ pub struct PiAgentRuntime {
 impl PiAgentRuntime {
     pub fn new(
         store: Arc<SessionStore>,
-        extensions: Arc<ExtensionHost>,
-        question_broker: Arc<QuestionBroker>,
-        approval_broker: Arc<ApprovalBroker>,
+        agent: Arc<Agent>,
         config_resolver: ExternalAgentConfigResolver,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(2048);
         Arc::new(Self {
             store,
-            extensions,
-            question_broker,
-            approval_broker,
+            extensions: agent.extensions.clone(),
+            question_broker: agent.question_broker.clone(),
+            approval_broker: agent.approval_broker.clone(),
+            agent,
             config_resolver,
             pending_messages_drainer: RwLock::new(None),
             events,
@@ -491,7 +492,8 @@ impl AgentRuntime for PiAgentRuntime {
         };
 
         let mcp_bridge = if !prepared.bridge_tools.is_empty() {
-            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx).await?)
+            let policy = BridgePolicy::new(self.agent.clone(), config.clone(), history.clone());
+            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, policy).await?)
         } else {
             None
         };
@@ -1529,9 +1531,7 @@ mod tests {
 
         let runtime = PiAgentRuntime::new(
             store.clone(),
-            extensions,
-            QuestionBroker::new(),
-            ApprovalBroker::new(),
+            Agent::new(extensions),
             Arc::new(move || ext_cfg.clone()),
         );
 
