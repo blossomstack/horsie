@@ -27,7 +27,7 @@ use crate::timeline::{
     tool_call_brief,
 };
 use crate::usage::{
-    BOT_AUTOCOMPACT_KEEP_RECENT, BotAutoCompactInput, BotAutoCompactReason,
+    BOT_AUTOCOMPACT_KEEP_RECENT, BotAutoCompactInput, BotAutoCompactReason, SessionUsageSummary,
     decide_bot_autocompact, format_token_count, format_usd, summarize_session_usage,
 };
 use base64::Engine as _;
@@ -3908,6 +3908,7 @@ impl JarvisApp {
             }
             self.active_session = Some(meta);
             self.active_view = ActiveView::Chat;
+            self.usage_dropdown_open = false;
             self.expanded_groups.clear();
             self.expanded_items.clear();
             self.message_collapse_overrides.clear();
@@ -4669,6 +4670,7 @@ impl JarvisApp {
         self.bot_schedule_expanded_ids.clear();
         self.bot_settings_feedback = None;
         self.bot_settings_tab = tab;
+        self.usage_dropdown_open = false;
         self.refresh_active_bot_schedules();
         self.refresh_active_bot_inbox();
         self.refresh_active_bot_memory_files();
@@ -4678,6 +4680,7 @@ impl JarvisApp {
     }
 
     fn open_bot_settings_for_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage_dropdown_open = false;
         if !self.bot_settings_open {
             self.open_bot_settings(BotSettingsTab::Inbox, window, cx);
         } else {
@@ -4731,6 +4734,7 @@ impl JarvisApp {
         self.refresh_active_bot_inbox();
         self.refresh_active_bot_memory_files();
         self.active_view = ActiveView::Bot;
+        self.usage_dropdown_open = false;
         self.expanded_groups.clear();
         self.expanded_items.clear();
         self.message_collapse_overrides.clear();
@@ -5121,6 +5125,7 @@ impl JarvisApp {
     }
 
     fn toggle_bot_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage_dropdown_open = false;
         if self.bot_settings_open {
             self.reset_bot_settings_state();
             cx.notify();
@@ -5202,6 +5207,7 @@ impl JarvisApp {
 
     fn open_issues_view(&mut self, cx: &mut Context<Self>) {
         self.refresh_issues();
+        self.usage_dropdown_open = false;
         self.active_view = ActiveView::Issues;
         cx.notify();
     }
@@ -5210,6 +5216,7 @@ impl JarvisApp {
 
     fn open_stats_view(&mut self, cx: &mut Context<Self>) {
         self.refresh_stats_summary();
+        self.usage_dropdown_open = false;
         self.settings_tab = SettingsTab::Stats;
         self.active_view = ActiveView::Settings;
         cx.notify();
@@ -11674,6 +11681,19 @@ impl JarvisApp {
             (theme.muted_foreground, "Idle · Auto-compact enabled")
         };
 
+        let (usage_provider_id, usage_model_id) = match self.active_session.as_ref() {
+            Some(s) if s.id == bot.session_id => (s.provider_id.clone(), s.model_id.clone()),
+            _ => (bot.provider_id.clone(), bot.model_id.clone()),
+        };
+        let bot_context_window =
+            self.lookup_model_context_window(&usage_provider_id, &usage_model_id);
+        let bot_usage = summarize_session_usage(
+            &self.messages,
+            &usage_provider_id,
+            &usage_model_id,
+            bot_context_window,
+        );
+
         div()
             .flex_1()
             .h_full()
@@ -11757,6 +11777,14 @@ impl JarvisApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .child(self.render_session_usage_pill(
+                                usage_provider_id,
+                                usage_model_id,
+                                bot_usage,
+                                "bot-usage-btn",
+                                "bot-usage-dropdown",
+                                cx,
+                            ))
                             .when(self.bot_inbox_unread_count > 0, |el| {
                                 let highest_unread_severity = self
                                     .bot_inbox_messages
@@ -15987,6 +16015,325 @@ impl JarvisApp {
             .into_any_element()
     }
 
+    fn render_session_usage_pill(
+        &self,
+        provider_id: String,
+        model_id: String,
+        u: SessionUsageSummary,
+        btn_id: &'static str,
+        dropdown_id: &'static str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let usage_dropdown_open = self.usage_dropdown_open;
+        let ctx_pct_label = u.context_pct_label();
+        let ctx_color = match u.context_ratio() {
+            Some(r) if r >= 0.90 => gpui::Hsla::from(rgb(0xf85149)),
+            Some(r) if r >= 0.70 => gpui::Hsla::from(rgb(0xd29922)),
+            _ => theme.muted_foreground,
+        };
+        let bar_color = match u.context_ratio() {
+            Some(r) if r >= 0.90 => gpui::Hsla::from(rgb(0xf85149)),
+            Some(r) if r >= 0.70 => gpui::Hsla::from(rgb(0xd29922)),
+            _ => gpui::Hsla::from(rgb(0x3fb950)),
+        };
+        let btn_label = match (ctx_pct_label.as_deref(), u.estimated_cost_usd) {
+            (Some(pct), Some(cost)) if u.has_usage() => {
+                format!("Ctx {pct} · {}", format_usd(cost))
+            }
+            (Some(pct), _) => format!("Ctx {pct}"),
+            (None, Some(cost)) => format_usd(cost),
+            (None, None) if u.has_usage() => {
+                format!(
+                    "{} tok",
+                    format_token_count(u.total_input_tokens + u.total_output_tokens)
+                )
+            }
+            (None, None) => "Usage".to_string(),
+        };
+        let ctx_detail = match u.context_window {
+            Some(win) if u.has_usage() => {
+                let pct = ctx_pct_label.as_deref().unwrap_or("0%");
+                format!(
+                    "{} / {} ({pct})",
+                    format_token_count(u.context_used),
+                    format_token_count(win)
+                )
+            }
+            Some(win) => format!("0 / {} (0%)", format_token_count(win)),
+            None => format_token_count(u.context_used),
+        };
+        let bar_width_pct = u
+            .context_ratio()
+            .map(|r| (r.clamp(0.0, 1.0) * 100.0) as f32)
+            .unwrap_or(0.0);
+        let cache_read_str = match u.cache_hit_pct() {
+            Some(pct) => format!(
+                "{} ({pct}%)",
+                format_token_count(u.total_cache_read_tokens)
+            ),
+            None => format_token_count(u.total_cache_read_tokens),
+        };
+        let uncached_input = u.total_input_tokens.saturating_sub(
+            u.total_cache_read_tokens
+                .saturating_add(u.total_cache_write_tokens),
+        );
+
+        div()
+            .relative()
+            .flex_shrink_0()
+            .when(usage_dropdown_open, |el| {
+                el.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.usage_dropdown_open = false;
+                    cx.notify();
+                }))
+            })
+            .child(
+                div()
+                    .id(btn_id)
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(theme.secondary)
+                    .hover(|s| s.bg(theme.secondary_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(ctx_color)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.usage_dropdown_open = !this.usage_dropdown_open;
+                        cx.notify();
+                    }))
+                    .child(btn_label)
+                    .child(
+                        Icon::new(if usage_dropdown_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall(),
+                    ),
+            )
+            .when(usage_dropdown_open, |el| {
+                el.child(
+                    gpui::deferred(
+                        div()
+                            .id(dropdown_id)
+                            .absolute()
+                            .top(px(30.0))
+                            .right_0()
+                            .w(px(280.0))
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            // Header: model & provider
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(model_id),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(provider_id),
+                                    ),
+                            )
+                            // Context window section + progress bar
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Context"),
+                                            )
+                                            .child(div().text_color(ctx_color).child(ctx_detail)),
+                                    )
+                                    .when(u.context_window.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(theme.secondary)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(gpui::relative(bar_width_pct / 100.0))
+                                                        .bg(bar_color),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            // Divider
+                            .child(div().w_full().h(px(1.0)).bg(theme.border))
+                            // Token rows
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Input tokens"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.foreground)
+                                                    .child(format_token_count(u.total_input_tokens)),
+                                            ),
+                                    )
+                                    .when(u.total_cache_read_tokens > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("  Cached read"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(gpui::Hsla::from(rgb(0x3fb950)))
+                                                        .child(cache_read_str),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("  Uncached"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format_token_count(uncached_input)),
+                                                ),
+                                        )
+                                    })
+                                    .when(u.total_cache_write_tokens > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("  Cached write"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format_token_count(
+                                                            u.total_cache_write_tokens,
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Output tokens"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.foreground)
+                                                    .child(format_token_count(
+                                                        u.total_output_tokens,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Turns"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(u.turns_with_usage.to_string()),
+                                            ),
+                                    ),
+                            )
+                            // Estimated cost section
+                            .when_some(u.estimated_cost_usd, |el, cost| {
+                                el.child(div().w_full().h(px(1.0)).bg(theme.border))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Estimated cost"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child(format_usd(cost)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Estimate from list rates"),
+                                    )
+                            }),
+                    )
+                    .with_priority(1),
+                )
+            })
+    }
+
     fn render_chat_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_running = self.active_run().map(|r| r.is_running).unwrap_or(false);
         let timeline_is_empty = self.cached_timeline.is_empty();
@@ -16028,7 +16375,6 @@ impl JarvisApp {
                 summarize_session_usage(&self.messages, &s.provider_id, &s.model_id, context_window),
             )
         });
-        let usage_dropdown_open = self.usage_dropdown_open;
 
         let theme = cx.theme().clone();
         let subagent_reserved = if self.active_subagent_session.is_some() {
@@ -16136,416 +16482,14 @@ impl JarvisApp {
                             .gap_2()
                             .flex_shrink_0()
                             .when_some(session_usage, |el, (provider_id, model_id, u)| {
-                                let ctx_pct_label = u.context_pct_label();
-                                let ctx_color = match u.context_ratio() {
-                                    Some(r) if r >= 0.90 => gpui::Hsla::from(rgb(0xf85149)),
-                                    Some(r) if r >= 0.70 => gpui::Hsla::from(rgb(0xd29922)),
-                                    _ => theme.muted_foreground,
-                                };
-                                let bar_color = match u.context_ratio() {
-                                    Some(r) if r >= 0.90 => gpui::Hsla::from(rgb(0xf85149)),
-                                    Some(r) if r >= 0.70 => gpui::Hsla::from(rgb(0xd29922)),
-                                    _ => gpui::Hsla::from(rgb(0x3fb950)),
-                                };
-                                let btn_label = match (ctx_pct_label.as_deref(), u.estimated_cost_usd) {
-                                    (Some(pct), Some(cost)) if u.has_usage() => {
-                                        format!("Ctx {pct} · {}", format_usd(cost))
-                                    }
-                                    (Some(pct), _) => format!("Ctx {pct}"),
-                                    (None, Some(cost)) => format_usd(cost),
-                                    (None, None) if u.has_usage() => {
-                                        format!("{} tok", format_token_count(u.total_input_tokens + u.total_output_tokens))
-                                    }
-                                    (None, None) => "Usage".to_string(),
-                                };
-                                let ctx_detail = match u.context_window {
-                                    Some(win) if u.has_usage() => {
-                                        let pct = ctx_pct_label.as_deref().unwrap_or("0%");
-                                        format!(
-                                            "{} / {} ({pct})",
-                                            format_token_count(u.context_used),
-                                            format_token_count(win)
-                                        )
-                                    }
-                                    Some(win) => format!("0 / {} (0%)", format_token_count(win)),
-                                    None => format_token_count(u.context_used),
-                                };
-                                let bar_width_pct = u
-                                    .context_ratio()
-                                    .map(|r| (r.clamp(0.0, 1.0) * 100.0) as f32)
-                                    .unwrap_or(0.0);
-                                let cache_read_str = match u.cache_hit_pct() {
-                                    Some(pct) => format!(
-                                        "{} ({pct}%)",
-                                        format_token_count(u.total_cache_read_tokens)
-                                    ),
-                                    None => format_token_count(u.total_cache_read_tokens),
-                                };
-                                let uncached_input = u.total_input_tokens.saturating_sub(
-                                    u.total_cache_read_tokens
-                                        .saturating_add(u.total_cache_write_tokens),
-                                );
-
-                                el.child(
-                                    div()
-                                        .relative()
-                                        .child(
-                                            div()
-                                                .id("session-usage-btn")
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_sm()
-                                                .bg(theme.secondary)
-                                                .hover(|s| s.bg(theme.secondary_hover))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_xs()
-                                                .text_color(ctx_color)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.usage_dropdown_open =
-                                                        !this.usage_dropdown_open;
-                                                    cx.notify();
-                                                }))
-                                                .child(btn_label)
-                                                .child(
-                                                    Icon::new(if usage_dropdown_open {
-                                                        IconName::ChevronUp
-                                                    } else {
-                                                        IconName::ChevronDown
-                                                    })
-                                                    .xsmall(),
-                                                ),
-                                        )
-                                        .when(usage_dropdown_open, |el| {
-                                            el.child(
-                                                gpui::deferred(
-                                                    div()
-                                                        .id("session-usage-dropdown")
-                                                        .absolute()
-                                                        .top(px(30.0))
-                                                        .right_0()
-                                                        .w(px(280.0))
-                                                        .p_3()
-                                                        .rounded_md()
-                                                        .bg(theme.background)
-                                                        .border_1()
-                                                        .border_color(theme.border)
-                                                        .shadow_lg()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_2()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .on_mouse_down_out(cx.listener(
-                                                            |this, _, _, cx| {
-                                                                this.usage_dropdown_open = false;
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        // Header: model & provider
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap_2()
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_weight(
-                                                                            gpui::FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(
-                                                                            theme.foreground,
-                                                                        )
-                                                                        .truncate()
-                                                                        .child(model_id),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            theme.muted_foreground,
-                                                                        )
-                                                                        .child(provider_id),
-                                                                ),
-                                                        )
-                                                        // Context window section + progress bar
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap_1()
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_between()
-                                                                        .text_xs()
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    theme.muted_foreground,
-                                                                                )
-                                                                                .child("Context"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    ctx_color,
-                                                                                )
-                                                                                .child(ctx_detail),
-                                                                        ),
-                                                                )
-                                                                .when(
-                                                                    u.context_window.is_some(),
-                                                                    |el| {
-                                                                        el.child(
-                                                                            div()
-                                                                                .w_full()
-                                                                                .h(px(4.0))
-                                                                                .rounded_full()
-                                                                                .bg(theme.secondary)
-                                                                                .overflow_hidden()
-                                                                                .child(
-                                                                                    div()
-                                                                                        .h_full()
-                                                                                        .w(gpui::relative(
-                                                                                            bar_width_pct
-                                                                                                / 100.0,
-                                                                                        ))
-                                                                                        .bg(bar_color),
-                                                                                ),
-                                                                        )
-                                                                    },
-                                                                ),
-                                                        )
-                                                        // Divider
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .h(px(1.0))
-                                                                .bg(theme.border),
-                                                        )
-                                                        // Token rows
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap_1()
-                                                                .text_xs()
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .justify_between()
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    theme.muted_foreground,
-                                                                                )
-                                                                                .child("Input tokens"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    theme.foreground,
-                                                                                )
-                                                                                .child(
-                                                                                    format_token_count(
-                                                                                        u.total_input_tokens,
-                                                                                    ),
-                                                                                ),
-                                                                        ),
-                                                                )
-                                                                .when(
-                                                                    u.total_cache_read_tokens > 0,
-                                                                    |el| {
-                                                                        el.child(
-                                                                            div()
-                                                                                .flex()
-                                                                                .justify_between()
-                                                                                .child(
-                                                                                    div()
-                                                                                        .text_color(
-                                                                                            theme.muted_foreground,
-                                                                                        )
-                                                                                        .child(
-                                                                                            "  Cached read",
-                                                                                        ),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .text_color(
-                                                                                            gpui::Hsla::from(
-                                                                                                rgb(0x3fb950),
-                                                                                            ),
-                                                                                        )
-                                                                                        .child(
-                                                                                            cache_read_str,
-                                                                                        ),
-                                                                                ),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .flex()
-                                                                                .justify_between()
-                                                                                .child(
-                                                                                    div()
-                                                                                        .text_color(
-                                                                                            theme.muted_foreground,
-                                                                                        )
-                                                                                        .child(
-                                                                                            "  Uncached",
-                                                                                        ),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .text_color(
-                                                                                            theme.muted_foreground,
-                                                                                        )
-                                                                                        .child(
-                                                                                            format_token_count(
-                                                                                                uncached_input,
-                                                                                            ),
-                                                                                        ),
-                                                                                ),
-                                                                        )
-                                                                    },
-                                                                )
-                                                                .when(
-                                                                    u.total_cache_write_tokens > 0,
-                                                                    |el| {
-                                                                        el.child(
-                                                                            div()
-                                                                                .flex()
-                                                                                .justify_between()
-                                                                                .child(
-                                                                                    div()
-                                                                                        .text_color(
-                                                                                            theme.muted_foreground,
-                                                                                        )
-                                                                                        .child(
-                                                                                            "  Cached write",
-                                                                                        ),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .text_color(
-                                                                                            theme.muted_foreground,
-                                                                                        )
-                                                                                        .child(
-                                                                                            format_token_count(
-                                                                                                u.total_cache_write_tokens,
-                                                                                            ),
-                                                                                        ),
-                                                                                ),
-                                                                        )
-                                                                    },
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .justify_between()
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    theme.muted_foreground,
-                                                                                )
-                                                                                .child("Output tokens"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    theme.foreground,
-                                                                                )
-                                                                                .child(
-                                                                                    format_token_count(
-                                                                                        u.total_output_tokens,
-                                                                                    ),
-                                                                                ),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .justify_between()
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    theme.muted_foreground,
-                                                                                )
-                                                                                .child("Turns"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    theme.muted_foreground,
-                                                                                )
-                                                                                .child(
-                                                                                    u.turns_with_usage
-                                                                                        .to_string(),
-                                                                                ),
-                                                                        ),
-                                                                ),
-                                                        )
-                                                        // Estimated cost section
-                                                        .when_some(
-                                                            u.estimated_cost_usd,
-                                                            |el, cost| {
-                                                                el.child(
-                                                                    div()
-                                                                        .w_full()
-                                                                        .h(px(1.0))
-                                                                        .bg(theme.border),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .justify_between()
-                                                                        .text_xs()
-                                                                        .child(
-                                                                            div()
-                                                                                .text_color(
-                                                                                    theme.muted_foreground,
-                                                                                )
-                                                                                .child(
-                                                                                    "Estimated cost",
-                                                                                ),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .font_weight(
-                                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                                )
-                                                                                .text_color(
-                                                                                    theme.foreground,
-                                                                                )
-                                                                                .child(format_usd(
-                                                                                    cost,
-                                                                                )),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            theme.muted_foreground,
-                                                                        )
-                                                                        .child(
-                                                                            "Estimate from list rates",
-                                                                        ),
-                                                                )
-                                                            },
-                                                        ),
-                                                )
-                                                .with_priority(1),
-                                            )
-                                        }),
-                                )
+                                el.child(self.render_session_usage_pill(
+                                    provider_id,
+                                    model_id,
+                                    u,
+                                    "session-usage-btn",
+                                    "session-usage-dropdown",
+                                    cx,
+                                ))
                             })
                             .child(
                                 div()
