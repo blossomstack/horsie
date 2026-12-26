@@ -894,3 +894,69 @@ pub fn to_api_mcp_snapshot(v: &McpServerSnapshot) -> settings::McpServerSnapshot
         v.tool_names.clone(),
     )
 }
+
+/// Every configurable provider, builtins first; `registry` decides `active`.
+pub fn to_api_provider_configs(
+    v: &ServerSettings,
+    registry: &ti_core::ProviderRegistry,
+) -> Vec<settings::ProviderConfig> {
+    let active = |id: &str| registry.get(id).is_ok();
+    let key_set = |k: &Option<String>| k.as_deref().is_some_and(|k| !k.trim().is_empty());
+    let mut out = vec![
+        settings::ProviderConfig::new(
+            "vertex".to_string(),
+            "Google Vertex AI".to_string(),
+            settings::ProviderKind::Vertex,
+            String::new(),
+            false,
+            v.vertex.models.clone(),
+            active("vertex"),
+            Some(v.vertex.project_id.clone()),
+            Some(v.vertex.location.clone()),
+            Some(v.vertex.include_thoughts),
+            Some(ti_providers::detect_adc_status()),
+        ),
+        settings::ProviderConfig::new(
+            "openai".to_string(),
+            v.openai.name.clone(),
+            settings::ProviderKind::OpenAi,
+            v.openai.base_url.clone(),
+            key_set(&v.openai.api_key),
+            v.openai.models.clone(),
+            active("openai"),
+            None,
+            None,
+            None,
+            None,
+        ),
+    ];
+    for c in &v.custom_openai {
+        out.push(settings::ProviderConfig::new(
+            c.id.clone(),
+            c.name.clone(),
+            settings::ProviderKind::CustomOpenAi,
+            c.base_url.clone(),
+            key_set(&c.api_key),
+            c.models.clone(),
+            active(&c.id),
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+    out.push(settings::ProviderConfig::new(
+        "anthropic".to_string(),
+        "Anthropic".to_string(),
+        settings::ProviderKind::Anthropic,
+        v.anthropic.base_url.clone(),
+        key_set(&v.anthropic.api_key),
+        v.anthropic.models.clone(),
+        active("anthropic"),
+        None,
+        None,
+        None,
+        None,
+    ));
+    out
+}

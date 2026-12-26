@@ -742,3 +742,142 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
     sub.close();
     handle.shutdown().await.expect("shutdown server");
 }
+
+/// Serves `GET /v1/models` once per connection, recording each request's Authorization header.
+async fn spawn_models_endpoint(
+    models: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_bg = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let auth = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                });
+            seen_bg.lock().unwrap().push(auth);
+            let body = format!(r#"{{"data":[{models}]}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}/v1"), seen)
+}
+
+#[tokio::test]
+async fn client_provider_configs_mask_keys_and_edit_through_the_server() {
+    use ti_api::settings::{ProviderKind, UpdateProviderConfigRequest};
+
+    let dir = TempDir::new("ti-client-providers");
+    // Pin Anthropic unconfigured so an ANTHROPIC_API_KEY in the env can't leak in.
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"anthropic":{"base_url":"https://api.anthropic.com","api_key":null,"models":["claude-sonnet-4-5"]}}"#,
+    )
+    .unwrap();
+    let token = "client-test-token".to_string();
+    let handle = start_server(ServerConfig::local_ephemeral(dir.path(), Some(token.clone())))
+        .await
+        .expect("start server");
+    let client = TiClient::new(handle.base_url(), Some(token.clone())).unwrap();
+
+    let configs = client.list_provider_configs().await.unwrap();
+    let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, vec!["vertex", "openai", "anthropic"]);
+    let anthropic = configs.iter().find(|c| c.id == "anthropic").unwrap();
+    assert_eq!(anthropic.kind, ProviderKind::Anthropic);
+    assert!(!anthropic.api_key_set && !anthropic.active);
+
+    let set_key = |key: &str| {
+        UpdateProviderConfigRequest::new(None, None, Some(key.to_string()), None, None, None, None)
+    };
+    let anthropic = client
+        .update_provider_config("anthropic", &set_key("sk-secret"))
+        .await
+        .unwrap();
+    assert!(anthropic.api_key_set && anthropic.active);
+    let raw = reqwest::Client::new()
+        .get(format!("{}/api/v1/provider-configs", handle.base_url()))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!raw.contains("sk-secret"), "API key leaked: {raw}");
+    let on_disk = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+    assert!(on_disk.contains("sk-secret"));
+
+    let anthropic = client.add_provider_model("anthropic", "claude-x").await.unwrap();
+    assert_eq!(anthropic.models, vec!["claude-sonnet-4-5", "claude-x"]);
+    let anthropic = client
+        .remove_provider_model("anthropic", "claude-sonnet-4-5")
+        .await
+        .unwrap();
+    assert_eq!(anthropic.models, vec!["claude-x"]);
+    let catalog = client.list_providers().await.unwrap();
+    let live = catalog.iter().find(|p| p.id == "anthropic").expect("anthropic live");
+    assert_eq!(live.models.len(), 1);
+    assert!(live.models[0].context_window > 0);
+
+    // Custom endpoint: created unconfigured, active once it has a base URL.
+    let custom = client.create_custom_provider(None).await.unwrap();
+    assert_eq!(custom.id, "openai-custom-2");
+    assert_eq!(custom.kind, ProviderKind::CustomOpenAi);
+    assert!(!custom.active);
+    let (models_url, seen) = spawn_models_endpoint(r#"{"id":"m-1"},{"id":"m-2"}"#).await;
+    let custom = client
+        .update_provider_config(
+            &custom.id,
+            &UpdateProviderConfigRequest::new(
+                Some("Local".to_string()),
+                Some(models_url.clone()),
+                Some("k-custom".to_string()),
+                None,
+                None,
+                None,
+                Some(vec!["m-1".to_string()]),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(custom.active && custom.api_key_set);
+    assert_eq!(custom.name, "Local");
+    assert!(client.list_providers().await.unwrap().iter().any(|p| p.id == custom.id));
+
+    // Discovery uses the saved key unless the caller overrides it.
+    let found = client
+        .discover_provider_models(&custom.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(found, vec!["m-1", "m-2"]);
+    client
+        .discover_provider_models(&custom.id, Some(models_url), Some(String::new()))
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Some("Bearer k-custom".to_string()), None]
+    );
+
+    client.delete_custom_provider(&custom.id).await.unwrap();
+    assert!(!client.list_provider_configs().await.unwrap().iter().any(|c| c.id == custom.id));
+    assert!(!client.list_providers().await.unwrap().iter().any(|p| p.id == custom.id));
+    assert!(client.delete_custom_provider("anthropic").await.is_err());
+    assert!(client.get_provider_config("nope").await.is_err());
+
+    handle.shutdown().await.expect("shutdown");
+}

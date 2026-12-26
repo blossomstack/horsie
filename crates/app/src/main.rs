@@ -25,7 +25,6 @@ use ti_extensions::{
     SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
     resolve_session_subagent_profile,
 };
-use ti_providers::OpenAiCompatibleProvider;
 use ti_server::runtime::{ServerState, register_bot_tool_extensions};
 use ti_server::settings::SettingsService;
 use ti_server::ti_tools::{TiAdminContext, TiStateChange};
@@ -137,14 +136,7 @@ fn main() {
         }
     };
     let app_settings = AppSettings::load(&data_dir);
-    let _ = store.purge_expired_archived_sessions(app_settings.archive_retention_days);
     let initial_theme = app_settings.theme.clone();
-    let initial_thinking = app_settings.thinking_level;
-    let initial_permission_mode = app_settings.permission_mode;
-    let initial_classifier = app_settings.classifier.clone();
-    let initial_space_id = app_settings.last_space_id.clone();
-    let initial_archive_retention_days = app_settings.archive_retention_days;
-    let initial_max_subagents_per_session = app_settings.max_subagents_per_session;
     let initial_global_hotkey = app_settings.global_hotkey;
     let initial_server_config = app_settings.server.clone();
 
@@ -154,14 +146,8 @@ fn main() {
     let (state_changes_tx, _) = tokio::sync::broadcast::channel::<TiStateChange>(64);
     let server_settings =
         SettingsService::load(data_dir.clone(), providers.clone(), state_changes_tx.clone());
-    let vertex_provider = server_settings.vertex();
-    let openai_provider = server_settings.openai();
-    let anthropic_provider = server_settings.anthropic();
-    let custom_openai_providers: Vec<Arc<OpenAiCompatibleProvider>> = app_settings
-        .custom_openai
-        .into_iter()
-        .map(|cfg| Arc::new(OpenAiCompatibleProvider::new(cfg)))
-        .collect();
+    let _ = store
+        .purge_expired_archived_sessions(server_settings.read(|s| s.archive_retention_days));
 
     let admin_ctx =
         TiAdminContext::new(store.clone(), server_settings.clone(), state_changes_tx.clone());
@@ -348,15 +334,9 @@ fn main() {
         let data_dir = data_dir.clone();
         let window_title = window_title.clone();
         let runtime = runtime.clone();
-        let vertex_provider = vertex_provider.clone();
-        let openai_provider = openai_provider.clone();
-        let anthropic_provider = anthropic_provider.clone();
         let providers = providers.clone();
-        let custom_openai_providers = custom_openai_providers.clone();
         let extension_names = extension_names.clone();
         let initial_theme = initial_theme.clone();
-        let initial_classifier = initial_classifier.clone();
-        let initial_space_id = initial_space_id.clone();
         let initial_server_config = initial_server_config.clone();
         let initial_client = initial_client.clone();
         let local_server_handle = local_server_handle.clone();
@@ -393,19 +373,9 @@ fn main() {
                         window_title,
                         runtime,
                         providers,
-                        vertex_provider,
-                        openai_provider,
-                        custom_openai_providers,
-                        anthropic_provider,
                         extension_names,
                         state_changes_tx,
                         initial_theme,
-                        initial_thinking,
-                        initial_permission_mode,
-                        initial_classifier,
-                        initial_space_id,
-                        initial_archive_retention_days,
-                        initial_max_subagents_per_session,
                         initial_global_hotkey,
                         initial_server_config,
                         initial_client,
