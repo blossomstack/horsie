@@ -16,9 +16,9 @@ struct Bot {
     session_id: String,
     name: String,
     icon: String,
-    provider_id: String,
-    model_id: String,
-    target: AgentTarget,
+    /// Absent: the bot follows the space default, then the global default, at each run.
+    #[skip_if_none]
+    target: Option<AgentTarget>,
     thinking_level: ThinkingLevel,
     bot_dir: String,
     auto_compact_threshold: u64,
@@ -53,10 +53,7 @@ struct CreateBotRequest {
     name: String,
     #[skip_if_none]
     icon: Option<String>,
-    #[skip_if_none]
-    provider_id: Option<String>,
-    #[skip_if_none]
-    model_id: Option<String>,
+    /// Absent: the bot follows the space default, then the global default.
     #[skip_if_none]
     target: Option<AgentTarget>,
     #[skip_if_none]
@@ -71,11 +68,10 @@ struct UpdateBotRequest {
     #[skip_if_none]
     icon: Option<String>,
     #[skip_if_none]
-    provider_id: Option<String>,
-    #[skip_if_none]
-    model_id: Option<String>,
-    #[skip_if_none]
     target: Option<AgentTarget>,
+    /// Makes the bot follow the space default, then the global default.
+    #[skip_if_none]
+    clear_target: Option<bool>,
     #[skip_if_none]
     thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]

@@ -1,9 +1,10 @@
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use ti_api::events::ServerEvent;
 use ti_core::{
-    ContentBlock, ModelRequest, QuestionBroker, Role, ThinkingLevel, ToolCall, ToolContext,
+    AgentTarget, ContentBlock, ModelRequest, QuestionBroker, Role, ThinkingLevel, ToolCall, ToolContext,
     ToolResult,
 };
 use ti_server::runtime::ServerState;
@@ -90,12 +91,7 @@ async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
     let space = state.store.create_space("Alpha").expect("create space");
     let bot = state
         .store
-        .ensure_space_bot(
-            &space.id,
-            "demo",
-            "demo-1",
-            ThinkingLevel::Medium,
-        )
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
         .expect("create bot");
 
     // Hooks hand a bot session its space tools and the inbox, but not the Ti-only admin tools.
@@ -181,6 +177,136 @@ async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
     })
     .await;
     assert!(received.is_ok(), "delegated prompt never reached the session");
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+/// External runtimes point at missing binaries so a bot turn resolves its target and then fails
+/// fast instead of launching a real CLI.
+async fn server_with_fake_external_agents(data: &TempDir) -> ti_server::ServerHandle {
+    std::fs::write(
+        data.0.join("settings.json"),
+        json!({
+            "external_agents": {
+                "claude_code": { "enabled": true, "binary_path": "/nonexistent/ti-test/claude" },
+                "pi": { "enabled": true, "binary_path": "/nonexistent/ti-test/pi" },
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    start_server(ServerConfig::local_ephemeral(
+        data.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server")
+}
+
+/// Sends `text` to `session_id` and waits for the turn to end; returns the session's target.
+async fn run_turn(state: &Arc<ServerState>, session_id: &str, text: &str) -> AgentTarget {
+    state
+        .send_or_queue_content_message_with_id(
+            session_id,
+            vec![ContentBlock::Text { text: text.to_string() }],
+            None,
+            true,
+            None,
+        )
+        .expect("send");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.is_session_running(session_id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("turn ends");
+    state.store.get_session(session_id).unwrap().unwrap().target
+}
+
+#[tokio::test]
+async fn manager_bot_follows_the_global_then_the_space_default() {
+    let data = TempDir::new("ti-srv-bot-follows");
+    let handle = server_with_fake_external_agents(&data).await;
+    let state = handle.state.clone();
+    state
+        .settings
+        .update(|s| s.default_target = Some(AgentTarget::pi(None)))
+        .unwrap();
+    let space = state.store.create_space("Alpha").unwrap();
+    let bot = state.store.ensure_space_bot(&space.id, ThinkingLevel::Medium).unwrap();
+
+    assert_eq!(run_turn(&state, &bot.session_id, "hi").await, AgentTarget::pi(None));
+    assert_eq!(state.store.get_bot(&bot.id).unwrap().unwrap().target, None);
+
+    let cc = AgentTarget::claude_code(Some("opus".to_string()));
+    state.store.update_space_defaults(&space.id, Some(&cc), None).unwrap();
+    assert_eq!(run_turn(&state, &bot.session_id, "again").await, cc);
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn bot_with_an_explicit_target_ignores_the_defaults() {
+    let data = TempDir::new("ti-srv-bot-explicit");
+    let handle = server_with_fake_external_agents(&data).await;
+    let state = handle.state.clone();
+    state
+        .settings
+        .update(|s| s.default_target = Some(AgentTarget::pi(None)))
+        .unwrap();
+    let space = state.store.create_space("Alpha").unwrap();
+    let cc = AgentTarget::claude_code(Some("opus".to_string()));
+    state.store.update_space_defaults(&space.id, Some(&cc), None).unwrap();
+    let explicit = AgentTarget::native("demo", "demo-1");
+    let bot = state
+        .store
+        .create_bot(&space.id, "Pinned", "🤖", "", Some(explicit.clone()), ThinkingLevel::Off)
+        .unwrap();
+
+    assert_eq!(run_turn(&state, &bot.session_id, "hi").await, explicit);
+    assert_eq!(state.store.get_bot(&bot.id).unwrap().unwrap().target, Some(explicit));
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn no_default_target_fails_bot_turns_and_tool_sessions_clearly() {
+    let data = TempDir::new("ti-srv-no-default");
+    let work = TempDir::new("ti-srv-no-default-work");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        data.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let state = handle.state.clone();
+    let space = state.store.create_space("Alpha").unwrap();
+    let bot = state.store.ensure_space_bot(&space.id, ThinkingLevel::Medium).unwrap();
+    const MESSAGE: &str = "No default model: set one in Settings or for this space.";
+
+    let mut events = state.event_tx.subscribe();
+    run_turn(&state, &bot.session_id, "hi").await;
+    let ev = next_matching(&mut events, |ev| matches!(ev, ServerEvent::Error(_))).await;
+    match ev {
+        ServerEvent::Error(e) => {
+            assert_eq!(e.session_id, bot.session_id);
+            assert_eq!(e.message, MESSAGE);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+
+    let res = call_tool(
+        &state,
+        &bot.session_id,
+        work.0.clone(),
+        "space_sessions",
+        json!({ "action": "create", "title": "Delegated" }),
+    )
+    .await;
+    assert!(res.is_error, "expected an error, got {res:?}");
+    let text = format!("{:?}", res.content);
+    assert!(text.contains(MESSAGE), "{text}");
 
     handle.shutdown().await.expect("shutdown");
 }

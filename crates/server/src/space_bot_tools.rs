@@ -1486,20 +1486,10 @@ mod tests {
         let space_a = store.create_space("Alpha").unwrap();
         let space_b = store.create_space("Beta").unwrap();
         let bot_a = store
-            .ensure_space_bot(
-                &space_a.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
             .unwrap();
         let bot_b = store
-            .ensure_space_bot(
-                &space_b.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Medium)
             .unwrap();
 
         let hook = host.hooks().into_iter().next().unwrap();
@@ -1654,20 +1644,10 @@ mod tests {
         let space_a = store.create_space("Alpha").unwrap();
         let space_b = store.create_space("Beta").unwrap();
         let bot_a = store
-            .ensure_space_bot(
-                &space_a.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
             .unwrap();
         let _bot_b = store
-            .ensure_space_bot(
-                &space_b.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Medium)
             .unwrap();
 
         // Pre-create a session & issue in Space B
@@ -1696,7 +1676,9 @@ mod tests {
                     json!({
                         "action": "create",
                         "title": "Implement feature X",
-                        "prompt": "Please implement feature X"
+                        "prompt": "Please implement feature X",
+                        "provider_id": "demo",
+                        "model_id": "demo-1"
                     }),
                 ),
                 &ctx_a,
@@ -1821,12 +1803,7 @@ mod tests {
         let space_a = store.create_space("Ti").unwrap();
         let space_b = store.create_space("OtherSpace").unwrap();
         let bot_a = store
-            .ensure_space_bot(
-                &space_a.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
             .unwrap();
         let issue_b = store
             .create_issue(&space_b.id, "B Issue 1", "secret", IssueStatus::Todo, None)
@@ -2034,12 +2011,7 @@ mod tests {
         let (data_dir, work_dir, store, host, _rx) = make_test_env("space_issues_ordering");
         let space = store.create_space("Board").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "demo",
-                "demo-model",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
         let ctx = tool_ctx(&bot.session_id, work_dir.clone());
         let issues_tool = host.tools.get("space_issues").unwrap();
@@ -2221,12 +2193,7 @@ mod tests {
 
         let space = store.create_space("BotOwned").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         let issues_tool = host.tools.get("space_issues").unwrap();
@@ -2325,20 +2292,10 @@ mod tests {
         let space_b = store.create_space("Beta").unwrap();
 
         let bot_a = store
-            .ensure_space_bot(
-                &space_a.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
             .unwrap();
         let bot_b = store
-            .ensure_space_bot(
-                &space_b.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Medium)
             .unwrap();
 
         // Populate bot A's own plugins/ (SKILL.md + references/)
@@ -2476,12 +2433,7 @@ mod tests {
         let space_a = store.create_space("Alpha").unwrap();
         let space_b = store.create_space("Beta").unwrap();
         let bot_a = store
-            .ensure_space_bot(
-                &space_a.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
             .unwrap();
         let sess_a = store
             .create_session_in_space(
@@ -2741,20 +2693,10 @@ mod tests {
         let space_a = store.create_space("Space A").unwrap();
         let space_b = store.create_space("Space B").unwrap();
         let bot_a = store
-            .ensure_space_bot(
-                &space_a.id,
-                "p",
-                "m",
-                ti_core::ThinkingLevel::Off,
-            )
+            .ensure_space_bot(&space_a.id, ti_core::ThinkingLevel::Off)
             .unwrap();
         let bot_b = store
-            .ensure_space_bot(
-                &space_b.id,
-                "p",
-                "m",
-                ti_core::ThinkingLevel::Off,
-            )
+            .ensure_space_bot(&space_b.id, ti_core::ThinkingLevel::Off)
             .unwrap();
 
         let hook = SpaceBotGateHook {
@@ -2846,12 +2788,7 @@ mod tests {
         let (data_dir, work_dir, store, host, mut rx) = make_test_env("sb_cancel_session");
         let space = store.create_space("Cancel Space").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ti_core::ThinkingLevel::Off,
-            )
+            .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Off)
             .unwrap();
         let tool = host.tools.get("space_sessions").unwrap();
         let tctx = tool_ctx(&bot.session_id, work_dir.clone());
@@ -2961,12 +2898,7 @@ mod tests {
         let (data_dir, work_dir, store, host, _rx) = make_test_env("typed-target");
         let space = store.create_space("TypedTargetSpace").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "vertex",
-                "gemini-2.5-pro",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
         let tctx = tool_ctx(&bot.session_id, work_dir.clone());
         let tool = host.tools.get("space_sessions").unwrap();

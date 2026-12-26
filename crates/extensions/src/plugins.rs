@@ -2004,12 +2004,7 @@ Explore files quickly.
             .create_session_in_space(&space_b.id, None, "p", "m")
             .unwrap();
         let bot_a = store
-            .ensure_space_bot(
-                &space_a.id,
-                "p",
-                "m",
-                ti_core::ThinkingLevel::Off,
-            )
+            .ensure_space_bot(&space_a.id, ti_core::ThinkingLevel::Off)
             .unwrap();
 
         // Install a blocking PreToolUse hook ONLY in Space A's plugins dir

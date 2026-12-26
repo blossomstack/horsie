@@ -1,7 +1,7 @@
 use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
 use ti_core::{
-    AgentTarget, Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, SpaceMeta, ThinkingLevel, Tool,
+    AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, SpaceMeta, ThinkingLevel, Tool,
     ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use ti_extensions::{
@@ -70,15 +70,14 @@ impl TiAdminContext {
         self.settings.update(f)
     }
 
-    /// A tool call's agent target: `target`, else `provider_id`/`model_id` as a native pick, else
-    /// [`SettingsService::default_target`] for `space`.
-    pub(crate) fn target_from_args(
-        &self,
+    /// A tool call's explicit agent target: `target`, else `provider_id` + `model_id` as a native
+    /// pick; `None` when the call names none.
+    pub(crate) fn explicit_target_from_args(
         args: &Value,
-        space: Option<&SpaceMeta>,
-    ) -> std::result::Result<AgentTarget, String> {
+    ) -> std::result::Result<Option<AgentTarget>, String> {
         if let Some(raw) = args.get("target") {
             return serde_json::from_value::<AgentTarget>(raw.clone())
+                .map(Some)
                 .map_err(|e| format!("Invalid 'target' parameter: {e}"));
         }
         let arg = |key: &str| {
@@ -89,15 +88,30 @@ impl TiAdminContext {
                 .map(String::from)
         };
         match (arg("provider_id"), arg("model_id")) {
-            (None, None) => Ok(self.settings.default_target(space)),
-            (provider_id, model_id) => {
-                let (def_p, def_m) = self.settings.default_provider_model();
-                Ok(AgentTarget::native(
-                    provider_id.unwrap_or(def_p),
-                    model_id.unwrap_or(def_m),
-                ))
-            }
+            (None, None) => Ok(None),
+            (Some(provider_id), Some(model_id)) => Ok(Some(AgentTarget::native(provider_id, model_id))),
+            _ => Err("Give both 'provider_id' and 'model_id', or a 'target'.".to_string()),
         }
+    }
+
+    /// A tool call's agent target, else [`SettingsService::default_target`] for `space`.
+    pub(crate) fn target_from_args(
+        &self,
+        args: &Value,
+        space: Option<&SpaceMeta>,
+    ) -> std::result::Result<AgentTarget, String> {
+        match Self::explicit_target_from_args(args)? {
+            Some(target) => Ok(target),
+            None => self.settings.default_target(space).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// What a bot runs on: its own target, else the defaults it follows (`None` when unset).
+    fn effective_bot_target(&self, bot: &BotMeta) -> Option<AgentTarget> {
+        bot.target.clone().or_else(|| {
+            let space = self.store.get_space(&bot.space_id).ok().flatten();
+            self.settings.default_target(space.as_ref()).ok()
+        })
     }
 
     fn resolve_target_space_id(&self, requested: Option<&str>) -> std::result::Result<String, String> {
@@ -509,16 +523,10 @@ impl Tool for TiSpacesTool {
                 match self.admin.store.create_space(name) {
                     Ok(space) => {
                         let settings = self.admin.load_settings();
-                        let (def_prov, def_model) = self.admin.settings.default_provider_model();
                         let space_bot = self
                             .admin
                             .store
-                            .ensure_space_bot(
-                                &space.id,
-                                def_prov,
-                                def_model,
-                                settings.thinking_level,
-                            )
+                            .ensure_space_bot(&space.id, settings.thinking_level)
                             .ok();
                         self.admin.emit(TiStateChange::SpacesUpdated);
                         self.admin.emit(TiStateChange::BotsUpdated);
@@ -1134,15 +1142,19 @@ impl Tool for TiBotsTool {
                     },
                     "provider_id": {
                         "type": "string",
-                        "description": "Legacy native model provider ID (e.g. 'vertex', 'openai', 'anthropic')."
+                        "description": "Native model provider ID (e.g. 'vertex', 'openai', 'anthropic'); give with model_id."
                     },
                     "model_id": {
                         "type": "string",
-                        "description": "Legacy native model ID."
+                        "description": "Native model ID; give with provider_id."
                     },
                     "target": {
                         "type": "object",
-                        "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
+                        "description": "Typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}. Omit on create to follow the space default, then the global default."
+                    },
+                    "clear_target": {
+                        "type": "boolean",
+                        "description": "For update: make the bot follow the space default, then the global default."
                     },
                     "thinking_level": {
                         "type": "string",
@@ -1198,9 +1210,8 @@ impl Tool for TiBotsTool {
                                 "session_id": b.session_id,
                                 "name": b.name,
                                 "icon": b.icon,
-                                "provider_id": b.provider_id,
-                                "model_id": b.model_id,
                                 "target": b.target,
+                                "effective_target": self.admin.effective_bot_target(&b),
                                 "thinking_level": thinking_level_str(b.thinking_level),
                                 "memory_dir": memory_dir.display().to_string(),
                                 "memory_index_path": memory_index_path.display().to_string(),
@@ -1238,7 +1249,7 @@ impl Tool for TiBotsTool {
                 };
                 let space_meta = self.admin.store.get_space(&space_id).ok().flatten();
                 let settings = self.admin.load_settings();
-                let target = match self.admin.target_from_args(&call.arguments, space_meta.as_ref()) {
+                let target = match TiAdminContext::explicit_target_from_args(&call.arguments) {
                     Ok(t) => t,
                     Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
                 };
@@ -1263,7 +1274,7 @@ impl Tool for TiBotsTool {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                match self.admin.store.create_bot_with_target(
+                match self.admin.store.create_bot(
                     &space_id,
                     name,
                     icon,
@@ -1284,9 +1295,8 @@ impl Tool for TiBotsTool {
                                     "session_id": bot.session_id,
                                     "name": bot.name,
                                     "icon": bot.icon,
-                                    "provider_id": bot.provider_id,
-                                    "model_id": bot.model_id,
                                     "target": bot.target,
+                                    "effective_target": self.admin.effective_bot_target(&bot),
                                     "thinking_level": thinking_level_str(bot.thinking_level),
                                 }
                             }))
@@ -1415,8 +1425,6 @@ impl Tool for TiBotsTool {
                                 "space_id": bot.space_id,
                                 "name": bot.name,
                                 "icon": bot.icon,
-                                "provider_id": bot.provider_id,
-                                "model_id": bot.model_id,
                                 "paused": bot.paused,
                             }
                         }))
@@ -1435,42 +1443,13 @@ impl Tool for TiBotsTool {
                             bot.icon = ic.trim().to_string();
                         }
                     }
-                    if let Some(raw_target) = call.arguments.get("target") {
-                        match serde_json::from_value::<ti_core::AgentTarget>(raw_target.clone())
-                        {
-                            Ok(t) => {
-                                let (p, m) = t.legacy_provider_model();
-                                bot.provider_id = p;
-                                bot.model_id = m;
-                                bot.target = t;
-                            }
-                            Err(e) => {
-                                return Ok(ToolResult::error(
-                                    &call.id,
-                                    &call.name,
-                                    format!("Invalid 'target' parameter: {e}"),
-                                ));
-                            }
-                        }
+                    if call.arguments.get("clear_target").and_then(|v| v.as_bool()) == Some(true) {
+                        bot.target = None;
                     } else {
-                        let mut legacy_changed = false;
-                        if let Some(p) = call.arguments.get("provider_id").and_then(|v| v.as_str()) {
-                            if !p.trim().is_empty() {
-                                bot.provider_id = p.trim().to_string();
-                                legacy_changed = true;
-                            }
-                        }
-                        if let Some(m) = call.arguments.get("model_id").and_then(|v| v.as_str()) {
-                            if !m.trim().is_empty() {
-                                bot.model_id = m.trim().to_string();
-                                legacy_changed = true;
-                            }
-                        }
-                        if legacy_changed {
-                            bot.target = ti_core::AgentTarget::native(
-                                bot.provider_id.clone(),
-                                bot.model_id.clone(),
-                            );
+                        match TiAdminContext::explicit_target_from_args(&call.arguments) {
+                            Ok(Some(t)) => bot.target = Some(t),
+                            Ok(None) => {}
+                            Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
                         }
                     }
                     if let Some(tl) = call
@@ -1519,9 +1498,8 @@ impl Tool for TiBotsTool {
                             "space_id": bot.space_id,
                             "name": bot.name,
                             "icon": bot.icon,
-                            "provider_id": bot.provider_id,
-                            "model_id": bot.model_id,
                             "target": bot.target,
+                            "effective_target": self.admin.effective_bot_target(&bot),
                             "paused": bot.paused,
                         }
                     }))
@@ -2096,7 +2074,8 @@ mod tests {
                     arguments: json!({
                         "action": "create",
                         "space_id": space_id,
-                        "title": "Architecture Exploration"
+                        "title": "Architecture Exploration",
+                        "target": { "type": "native", "provider_id": "demo", "model_id": "demo-1" }
                     }),
                     provider_meta: Default::default(),
                 },

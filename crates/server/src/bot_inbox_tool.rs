@@ -1103,16 +1103,11 @@ mod tests {
         let dir = temp_dir("gate");
         let store = SessionStore::open(&dir).unwrap();
         let _ti_bot = store
-            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium)
+            .ensure_builtin_ti_bot(ThinkingLevel::Medium)
             .unwrap();
         let space = store.create_space("Alpha").unwrap();
         let space_bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
         let regular_session = store
             .create_session_in_space(
@@ -1179,16 +1174,11 @@ mod tests {
         let dir = temp_dir("tool_actions");
         let store = SessionStore::open(&dir).unwrap();
         let _ti_bot = store
-            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium)
+            .ensure_builtin_ti_bot(ThinkingLevel::Medium)
             .unwrap();
         let space = store.create_space("Beta").unwrap();
         let space_bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         let tool = BotInboxTool {
@@ -1348,12 +1338,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("Gamma").unwrap();
         let mut bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         // 1. Muted event (`session_created` is muted by default) should not trigger immediate or digest
@@ -1564,12 +1549,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("Delta").unwrap();
         let space_bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
         let regular = store
             .create_session_in_space(
@@ -1629,33 +1609,18 @@ mod tests {
         let dir = temp_dir("app_started_all_bots");
         let store = SessionStore::open(&dir).unwrap();
         let ti_bot = store
-            .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::Medium)
+            .ensure_builtin_ti_bot(ThinkingLevel::Medium)
             .unwrap();
         let default_bot = store
-            .ensure_space_bot(
-                &store.list_spaces().unwrap()[0].id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&store.list_spaces().unwrap()[0].id, ThinkingLevel::Medium)
             .unwrap();
         let space_a = store.create_space("Alpha").unwrap();
         let bot_a = store
-            .ensure_space_bot(
-                &space_a.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
             .unwrap();
         let space_b = store.create_space("Beta").unwrap();
         let bot_b = store
-            .ensure_space_bot(
-                &space_b.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Medium)
             .unwrap();
 
         let started_at = Utc::now();
@@ -1712,12 +1677,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("Work").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         // Confirm default settings are untouched
@@ -1772,12 +1732,7 @@ mod tests {
 
         let muted_space = store.create_space("MutedSpace").unwrap();
         let muted_bot = store
-            .ensure_space_bot(
-                &muted_space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&muted_space.id, ThinkingLevel::Medium)
             .unwrap();
         store
             .update_bot_inbox_settings(
@@ -1791,12 +1746,7 @@ mod tests {
 
         let paused_space = store.create_space("PausedSpace").unwrap();
         let mut paused_bot = store
-            .ensure_space_bot(
-                &paused_space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&paused_space.id, ThinkingLevel::Medium)
             .unwrap();
         paused_bot.paused = true;
         store.update_bot(&paused_bot).unwrap();
@@ -1927,12 +1877,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("ResumeSpace").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         let now = Utc::now();
@@ -1987,12 +1932,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("ResumeGuards").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         let now = Utc::now();
@@ -2060,12 +2000,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("IdleImmediate").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         // Default settings: immediate_min_severity = Urgent, digest_interval_secs = 60
@@ -2130,12 +2065,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("PullOnlyIdle").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         store
@@ -2215,12 +2145,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("IdleGuards").unwrap();
         let mut bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         // 1. Muted event type (`session_created` is muted by default) does NOT wake even when idle
@@ -2326,12 +2251,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("BusyToIdle").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         // While busy (`bot_is_idle == false`), Info notifications coalesce and wait
@@ -2453,12 +2373,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("KanbanSpace").unwrap();
         let mut bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         // 1. issue_created
@@ -2607,12 +2522,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("ReorderSpace").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
         let i1 = store
@@ -2683,12 +2593,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("SchedInboxSpace").unwrap();
         let mut bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
         let regular_session = store
             .create_session_in_space(

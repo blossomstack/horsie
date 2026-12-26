@@ -1190,10 +1190,9 @@ pub struct BotMeta {
     pub session_id: SessionId,
     pub name: String,
     pub icon: String,
-    pub provider_id: String,
-    pub model_id: String,
+    /// `None` follows the space default, then the global default, resolved at each run.
     #[serde(default)]
-    pub target: AgentTarget,
+    pub target: Option<AgentTarget>,
     pub thinking_level: ThinkingLevel,
     pub bot_dir: PathBuf,
     pub auto_compact_threshold: usize,

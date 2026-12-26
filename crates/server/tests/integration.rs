@@ -332,9 +332,10 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             created_space.id.clone(),
             "Space Manager".to_string(),
             Some("🤖".to_string()),
-            Some("demo".to_string()),
-            Some("demo-1".to_string()),
-            None,
+            Some(common::AgentTarget::Native(common::NativeAgentTarget::new(
+                "demo".to_string(),
+                "demo-1".to_string(),
+            ))),
             Some(common::ThinkingLevel::Medium),
             Some("Manage this space".to_string()),
         ))
@@ -785,7 +786,10 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
         .json(&sessions::CreateSessionRequest::new(
             space.id.clone(),
             Some("Composite Session".to_string()),
-            None,
+            Some(common::AgentTarget::Native(common::NativeAgentTarget::new(
+                "demo".to_string(),
+                "demo-1".to_string(),
+            ))),
         ))
         .send()
         .await
@@ -802,8 +806,6 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
             space.id.clone(),
             "Composite Bot".to_string(),
             Some("🤖".to_string()),
-            None,
-            None,
             None,
             None,
             Some("# Composite Bot Instructions".to_string()),
@@ -1015,8 +1017,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
             "Active Manager",
             "bot",
             "system prompt",
-            "openai",
-            "gpt-4o",
+            Some(ti_core::AgentTarget::native("openai", "gpt-4o")),
             ti_core::ThinkingLevel::Off,
         )
         .expect("create active bot");
@@ -1034,8 +1035,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
             "Paused Manager",
             "bot",
             "system prompt",
-            "openai",
-            "gpt-4o",
+            Some(ti_core::AgentTarget::native("openai", "gpt-4o")),
             ti_core::ThinkingLevel::Off,
         )
         .expect("create paused bot");
@@ -1221,17 +1221,22 @@ async fn new_session_without_space_default_uses_the_global_default_target() {
 }
 
 #[tokio::test]
-async fn new_session_without_any_default_target_is_native() {
-    let dir = TempDir::new("ti-srv-native-target");
+async fn new_session_without_any_default_target_is_rejected() {
+    let dir = TempDir::new("ti-srv-no-default-target");
     let (handle, client, token, space_id) =
         server_with_space(&dir, serde_json::json!({})).await;
 
-    let sess = create_untargeted_session(&handle, &client, &token, &space_id).await;
-    assert!(
-        matches!(sess.target, common::AgentTarget::Native(_)),
-        "expected a native fallback, got {:?}",
-        sess.target
-    );
+    let resp = client
+        .post(format!("{}/api/v1/sessions", handle.base_url()))
+        .bearer_auth(&token)
+        .json(&sessions::CreateSessionRequest::new(space_id.clone(), None, None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err: common::ApiError = resp.json().await.unwrap();
+    assert_eq!(err.message, "No default model: set one in Settings or for this space.");
+    assert!(handle.state.store.list_sessions_in_space(&space_id).unwrap().is_empty());
 
     handle.shutdown().await.expect("shutdown");
 }

@@ -227,14 +227,8 @@ pub async fn get_space_view(
         .map(|s| to_api_session(s, state.is_session_running(&s.id)))
         .collect();
 
-    let (default_provider, default_model) = state.settings.default_provider_model();
     let default_thinking = state.settings.read(|s| s.thinking_level);
-    let _ = state.store.ensure_space_bot(
-        &active_space_id,
-        default_provider.clone(),
-        default_model.clone(),
-        default_thinking,
-    );
+    let _ = state.store.ensure_space_bot(&active_space_id, default_thinking);
 
     let bots = state.store.list_bots_in_space(&active_space_id)?;
     let api_bots = bots.iter().map(|b| state.build_bot_summary(b)).collect();
@@ -277,7 +271,7 @@ pub async fn get_space_view(
 
     let root_bot = state
         .store
-        .ensure_builtin_ti_bot(default_provider, default_model, default_thinking)
+        .ensure_builtin_ti_bot(default_thinking)
         .ok()
         .map(|b| state.build_bot_summary(&b));
 
