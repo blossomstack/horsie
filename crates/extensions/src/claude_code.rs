@@ -1202,8 +1202,9 @@ impl ClaudeCodeRuntime {
     }
 }
 
-/// ti already chose which of its tools this session gets, so Claude Code must not
-/// second-guess them: unattended `dontAsk` otherwise denies every unlisted tool.
+/// ti chose which of its tools this session gets and gates every bridged call itself
+/// (`BridgePolicy`), so Claude Code must not second-guess them: unattended `dontAsk`
+/// otherwise denies every unlisted tool.
 fn bridge_allowed_tools(tool_names: &[String]) -> Option<String> {
     if tool_names.is_empty() {
         return None;
