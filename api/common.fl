@@ -1,0 +1,86 @@
+package jarvis.common;
+
+/// Standard API error payload returned on 4xx/5xx responses.
+struct ApiError {
+    code: String,
+    message: String,
+}
+
+/// Simple acknowledgment payload for mutation endpoints.
+struct OkResponse {
+    ok: bool,
+}
+
+/// Server capability flags advertised by `/api/v1/health`.
+struct ServerCapabilities {
+    sse: bool,
+    interactive_brokers: bool,
+    kanban_issues: bool,
+    bots: bool,
+    mcp: bool,
+    plugins: bool,
+}
+
+/// Health and server runtime metadata returned by `GET /api/v1/health`.
+struct HealthResponse {
+    status: String,
+    version: String,
+    uptime_secs: u64,
+    data_dir: String,
+    capabilities: ServerCapabilities,
+}
+
+enum ThinkingLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+enum PermissionMode {
+    Ask,
+    Auto,
+    Plan,
+    FullAuto,
+}
+
+enum PolicyDecisionSource {
+    Rule,
+    Classifier,
+    User,
+    CircuitBreaker,
+}
+
+enum PolicyVerdict {
+    Allow,
+    AskUser,
+    Deny,
+}
+
+enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[type_tag = "type"]
+#[content_tag = "value"]
+union StopReason {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    Interrupted,
+    Error,
+    Other(String),
+}
+
+/// Token usage reported for a single model turn.
+struct Usage {
+    input_tokens: u64,
+    output_tokens: u64,
+    #[skip_if_none]
+    cache_read_tokens: Option<u64>,
+    #[skip_if_none]
+    cache_write_tokens: Option<u64>,
+}

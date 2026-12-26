@@ -1,0 +1,167 @@
+pub mod bots;
+pub mod events;
+pub mod health;
+pub mod issues;
+pub mod sessions;
+pub mod settings;
+pub mod spaces;
+
+use crate::auth::{AuthConfig, bearer_auth_middleware};
+use crate::runtime::ServerState;
+use axum::Router;
+use axum::middleware;
+use axum::routing::{delete, get, post, put};
+use std::sync::Arc;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+
+pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
+    let api_v1 = Router::new()
+        // 1. Health & Server Info
+        .route("/health", get(health::get_health))
+        // 2. Spaces, Projects & Stats
+        .route("/spaces", get(spaces::list_spaces).post(spaces::create_space))
+        .route(
+            "/spaces/{space_id}",
+            get(spaces::get_space)
+                .patch(spaces::update_space)
+                .delete(spaces::delete_space),
+        )
+        .route(
+            "/spaces/{space_id}/permissions",
+            get(spaces::get_space_permissions).put(spaces::update_space_permissions),
+        )
+        .route("/spaces/{space_id}/stats", get(spaces::get_space_stats))
+        .route("/stats", get(spaces::get_global_stats))
+        .route(
+            "/projects",
+            get(spaces::list_projects).post(spaces::create_project),
+        )
+        .route("/projects/{project_id}", delete(spaces::delete_project))
+        // 3. Sessions & Messages
+        .route(
+            "/sessions",
+            get(sessions::list_sessions).post(sessions::create_session),
+        )
+        .route(
+            "/sessions/{session_id}",
+            get(sessions::get_session)
+                .patch(sessions::update_session)
+                .delete(sessions::delete_session),
+        )
+        .route(
+            "/sessions/{session_id}/archive",
+            post(sessions::archive_session),
+        )
+        .route("/sessions/{session_id}/fork", post(sessions::fork_session))
+        .route(
+            "/sessions/{session_id}/messages",
+            get(sessions::list_messages).post(sessions::send_message),
+        )
+        .route(
+            "/sessions/{session_id}/interrupt",
+            post(sessions::interrupt_session),
+        )
+        .route(
+            "/sessions/{session_id}/usage",
+            get(sessions::get_session_usage),
+        )
+        // 4. Real-Time SSE Event Stream & 5. Interactive Brokers
+        .route("/events", get(events::sse_events))
+        .route(
+            "/questions/{request_id}/answer",
+            post(events::submit_question_answer),
+        )
+        .route(
+            "/approvals/{request_id}/decision",
+            post(events::submit_approval_decision),
+        )
+        // 6. Kanban Issues
+        .route(
+            "/spaces/{space_id}/issues",
+            get(issues::list_space_issues).post(issues::create_space_issue),
+        )
+        .route(
+            "/issues/{issue_id}",
+            get(issues::get_issue)
+                .patch(issues::update_issue)
+                .delete(issues::delete_issue),
+        )
+        .route("/issues/{issue_id}/move", post(issues::move_issue))
+        .route("/issues/{issue_id}/reorder", post(issues::reorder_issue))
+        .route(
+            "/issues/{issue_id}/comments",
+            get(issues::list_issue_comments).post(issues::add_issue_comment),
+        )
+        .route("/issues/{issue_id}/links", get(issues::list_issue_links))
+        // 7. Space Manager Bots, Inbox & Schedules
+        .route("/bots", get(bots::list_bots).post(bots::create_bot))
+        .route(
+            "/bots/{bot_id}",
+            get(bots::get_bot)
+                .patch(bots::update_bot)
+                .delete(bots::delete_bot),
+        )
+        .route("/bots/{bot_id}/pause", post(bots::pause_bot))
+        .route("/bots/{bot_id}/resume", post(bots::resume_bot))
+        .route("/bots/{bot_id}/inbox", get(bots::list_bot_inbox))
+        .route("/bots/{bot_id}/inbox/ack", post(bots::ack_bot_inbox))
+        .route(
+            "/bots/{bot_id}/inbox/settings",
+            get(bots::get_bot_inbox_settings).put(bots::update_bot_inbox_settings),
+        )
+        .route(
+            "/bots/{bot_id}/schedules",
+            get(bots::list_bot_schedules).post(bots::create_bot_schedule),
+        )
+        .route(
+            "/bots/{bot_id}/schedules/{schedule_id}",
+            delete(bots::delete_bot_schedule),
+        )
+        .route(
+            "/bots/{bot_id}/schedules/{schedule_id}/pause",
+            post(bots::pause_bot_schedule),
+        )
+        .route(
+            "/bots/{bot_id}/schedules/{schedule_id}/resume",
+            post(bots::resume_bot_schedule),
+        )
+        // 8. Settings, Providers, Models, Plugins & MCP
+        .route(
+            "/settings",
+            get(settings::get_settings).patch(settings::update_settings),
+        )
+        .route("/providers", get(settings::list_providers))
+        .route(
+            "/spaces/{space_id}/plugins",
+            get(settings::list_space_plugins),
+        )
+        .route(
+            "/spaces/{space_id}/plugins/{plugin_id}",
+            put(settings::set_space_plugin_enabled),
+        )
+        .route("/spaces/{space_id}/mcp", get(settings::list_space_mcp))
+        .route(
+            "/spaces/{space_id}/mcp/reload",
+            post(settings::reload_space_mcp),
+        )
+        .route("/bots/{bot_id}/plugins", get(settings::list_bot_plugins))
+        .route(
+            "/bots/{bot_id}/plugins/{plugin_id}",
+            put(settings::set_bot_plugin_enabled),
+        )
+        .route("/bots/{bot_id}/mcp", get(settings::list_bot_mcp))
+        .route("/bots/{bot_id}/mcp/reload", post(settings::reload_bot_mcp))
+        .route_layer(middleware::from_fn_with_state(auth, bearer_auth_middleware));
+
+    Router::new()
+        .nest("/api/v1", api_v1)
+        .with_state(state)
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .layer(TraceLayer::new_for_http())
+}

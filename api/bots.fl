@@ -1,0 +1,187 @@
+package jarvis.bots;
+
+use jarvis.common.ThinkingLevel;
+
+struct BotWorkingHours {
+    enabled: bool,
+    start_at: String,
+    end_at: String,
+    days: Vec<u32>,
+}
+
+struct Bot {
+    id: String,
+    space_id: String,
+    session_id: String,
+    name: String,
+    icon: String,
+    provider_id: String,
+    model_id: String,
+    thinking_level: ThinkingLevel,
+    working_dir: String,
+    bot_dir: String,
+    auto_compact_threshold: u64,
+    paused: bool,
+    working_hours: BotWorkingHours,
+    created_at: String,
+    updated_at: String,
+}
+
+struct BotListResponse {
+    bots: Vec<Bot>,
+}
+
+struct CreateBotRequest {
+    space_id: String,
+    name: String,
+    #[skip_if_none]
+    icon: Option<String>,
+    #[skip_if_none]
+    provider_id: Option<String>,
+    #[skip_if_none]
+    model_id: Option<String>,
+    #[skip_if_none]
+    thinking_level: Option<ThinkingLevel>,
+    #[skip_if_none]
+    working_dir: Option<String>,
+    #[skip_if_none]
+    agent_md: Option<String>,
+}
+
+struct UpdateBotRequest {
+    #[skip_if_none]
+    name: Option<String>,
+    #[skip_if_none]
+    icon: Option<String>,
+    #[skip_if_none]
+    provider_id: Option<String>,
+    #[skip_if_none]
+    model_id: Option<String>,
+    #[skip_if_none]
+    thinking_level: Option<ThinkingLevel>,
+    #[skip_if_none]
+    working_dir: Option<String>,
+    #[skip_if_none]
+    auto_compact_threshold: Option<u64>,
+    #[skip_if_none]
+    working_hours: Option<BotWorkingHours>,
+    #[skip_if_none]
+    agent_md: Option<String>,
+}
+
+enum InboxSeverity {
+    Low,
+    Info,
+    Warning,
+    Urgent,
+}
+
+struct InboxMessage {
+    id: String,
+    bot_id: String,
+    source: String,
+    event_type: String,
+    severity: InboxSeverity,
+    title: String,
+    body: String,
+    metadata_json: String,
+    created_at: String,
+    #[skip_if_none]
+    notified_at: Option<String>,
+    #[skip_if_none]
+    acked_at: Option<String>,
+}
+
+struct InboxMessageListResponse {
+    messages: Vec<InboxMessage>,
+}
+
+struct AckInboxRequest {
+    #[skip_if_none]
+    message_id: Option<String>,
+    #[skip_if_none]
+    all: Option<bool>,
+}
+
+struct AckInboxResponse {
+    acked_count: u64,
+}
+
+struct BotInboxSettings {
+    bot_id: String,
+    immediate_min_severity: InboxSeverity,
+    digest_interval_secs: u64,
+    muted_event_types: Vec<String>,
+    #[skip_if_none]
+    last_digest_at: Option<String>,
+}
+
+struct UpdateBotInboxSettingsRequest {
+    #[skip_if_none]
+    immediate_min_severity: Option<InboxSeverity>,
+    #[skip_if_none]
+    digest_interval_secs: Option<u64>,
+    #[skip_if_none]
+    muted_event_types: Option<Vec<String>>,
+}
+
+struct IntervalSchedule {
+    interval_secs: u64,
+}
+
+struct CronSchedule {
+    expr: String,
+    timezone: String,
+}
+
+#[type_tag = "type"]
+#[content_tag = "value"]
+union ScheduleKind {
+    Once,
+    Interval(IntervalSchedule),
+    Cron(CronSchedule),
+}
+
+struct ScheduledTask {
+    id: String,
+    session_id: String,
+    #[skip_if_none]
+    label: Option<String>,
+    prompt: String,
+    kind: ScheduleKind,
+    #[skip_if_none]
+    next_run_at: Option<String>,
+    #[skip_if_none]
+    last_run_at: Option<String>,
+    run_count: u64,
+    #[skip_if_none]
+    max_runs: Option<u64>,
+    enabled: bool,
+    paused_by_bot: bool,
+    severity: InboxSeverity,
+    created_at: String,
+}
+
+struct ScheduleListResponse {
+    schedules: Vec<ScheduledTask>,
+}
+
+struct CreateScheduleRequest {
+    prompt: String,
+    #[skip_if_none]
+    label: Option<String>,
+    #[skip_if_none]
+    delay_secs: Option<u64>,
+    #[skip_if_none]
+    run_at: Option<String>,
+    #[skip_if_none]
+    interval_secs: Option<u64>,
+    #[skip_if_none]
+    cron: Option<String>,
+    #[skip_if_none]
+    timezone: Option<String>,
+    #[skip_if_none]
+    max_runs: Option<u64>,
+    #[skip_if_none]
+    severity: Option<InboxSeverity>,
+}

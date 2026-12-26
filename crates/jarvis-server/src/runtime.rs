@@ -1,0 +1,619 @@
+use crate::convert::{to_api_server_event, to_api_thinking_level};
+use crate::settings::{ServerSettings, register_providers_from_settings};
+use chrono::{DateTime, Local, Utc};
+use jarvis_api::events::{ServerEvent, StateChangePayload};
+use jarvis_core::{
+    Agent, AgentEvent, AgentRunConfig, ExtensionHost, InboxSeverity, Message, MetricsStore,
+    ProviderRegistry, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
+    evaluate_working_hours_transition, is_in_working_hours,
+};
+use jarvis_extensions::{
+    CoreToolsExtension, McpManager, MetricsExtension, PluginHooksExtension,
+    ProjectContextExtension, ScheduleExtension, ScheduledTask, SessionStore, SessionStoreExtension,
+    SqliteMetricsStore, resolve_session_subagent_profile,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+const BOT_AUTOCOMPACT_KEEP_RECENT: usize = 8;
+const BOT_IDLE_AUTOCOMPACT_SECS: i64 = 10 * 60;
+
+/// Shared headless Jarvis server runtime state.
+pub struct ServerState {
+    pub data_dir: PathBuf,
+    pub started_at: Instant,
+    pub store: Arc<SessionStore>,
+    pub metrics: Arc<SqliteMetricsStore>,
+    pub mcp_manager: Arc<McpManager>,
+    pub providers: Arc<ProviderRegistry>,
+    pub extensions: Arc<ExtensionHost>,
+    pub agent: Arc<Agent>,
+    pub settings: Arc<RwLock<ServerSettings>>,
+    pub event_tx: broadcast::Sender<ServerEvent>,
+    pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub session_thinking_levels: Arc<Mutex<HashMap<String, ThinkingLevel>>>,
+    pub shutdown: CancellationToken,
+}
+
+impl ServerState {
+    pub fn initialize(data_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
+        std::fs::create_dir_all(&data_dir)?;
+        let settings = ServerSettings::load(&data_dir);
+
+        let store = SessionStore::open(&data_dir)?;
+        let metrics = SqliteMetricsStore::open_in_data_dir(&data_dir)?;
+        store.set_metrics_store(metrics.clone());
+
+        let tools = ToolRegistry::new();
+        let providers = ProviderRegistry::new();
+        register_providers_from_settings(&providers, &settings);
+
+        let extensions = ExtensionHost::new(tools, providers.clone());
+        extensions.register_extension(Arc::new(CoreToolsExtension))?;
+        extensions.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))?;
+        extensions.register_extension(Arc::new(ProjectContextExtension::new(store.clone())))?;
+        extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
+        extensions.register_extension(Arc::new(PluginHooksExtension::new(store.clone())))?;
+        let cost_estimator = Arc::new(|_: &str, _: &str, _: u64, _: u64, _: u64, _: u64| None);
+        extensions.register_extension(Arc::new(MetricsExtension::new(
+            store.clone(),
+            metrics.clone() as Arc<dyn MetricsStore>,
+            cost_estimator,
+        )))?;
+
+        let mcp_manager = McpManager::new(store.clone());
+
+        let agent = Agent::new(extensions.clone());
+        {
+            let policy_store = store.clone();
+            agent.set_space_policy_resolver(Arc::new(move |session_id| {
+                Some(policy_store.space_policy_for_session(session_id))
+            }));
+        }
+        {
+            let profile_store = store.clone();
+            agent.set_subagent_profile_resolver(Arc::new(move |session_id, agent_name| {
+                resolve_session_subagent_profile(&profile_store, session_id, agent_name)
+            }));
+        }
+        {
+            let drain_store = store.clone();
+            agent.set_pending_messages_drainer(Arc::new(move |session_id| {
+                drain_store
+                    .drain_pending_messages(session_id)
+                    .unwrap_or_default()
+            }));
+        }
+        agent.set_session_tool_provider(mcp_manager.clone());
+
+        let (event_tx, _) = broadcast::channel(4096);
+        let shutdown = CancellationToken::new();
+
+        let state = Arc::new(Self {
+            data_dir,
+            started_at: Instant::now(),
+            store,
+            metrics,
+            mcp_manager,
+            providers,
+            extensions,
+            agent,
+            settings: Arc::new(RwLock::new(settings)),
+            event_tx,
+            active_runs: Arc::new(Mutex::new(HashMap::new())),
+            session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
+            shutdown,
+        });
+
+        state.spawn_agent_event_bridge();
+        state.spawn_background_loops();
+
+        Ok(state)
+    }
+
+    pub fn emit_state_change(&self, event: ServerEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    pub fn emit_spaces_updated(&self, space_id: Option<String>) {
+        self.emit_state_change(ServerEvent::SpacesUpdated(StateChangePayload::new(
+            space_id.clone(),
+            space_id,
+        )));
+    }
+
+    pub fn emit_sessions_updated(&self, space_id: Option<String>, session_id: Option<String>) {
+        self.emit_state_change(ServerEvent::SessionsUpdated(StateChangePayload::new(
+            space_id,
+            session_id,
+        )));
+    }
+
+    pub fn emit_issues_updated(&self, space_id: Option<String>, issue_id: Option<String>) {
+        self.emit_state_change(ServerEvent::IssuesUpdated(StateChangePayload::new(
+            space_id,
+            issue_id,
+        )));
+    }
+
+    pub fn emit_bots_updated(&self, space_id: Option<String>, bot_id: Option<String>) {
+        self.emit_state_change(ServerEvent::BotsUpdated(StateChangePayload::new(
+            space_id,
+            bot_id,
+        )));
+    }
+
+    pub fn emit_bot_inbox_updated(&self, space_id: Option<String>, bot_id: Option<String>) {
+        self.emit_state_change(ServerEvent::BotInboxUpdated(StateChangePayload::new(
+            space_id,
+            bot_id,
+        )));
+    }
+
+    pub fn emit_settings_updated(&self) {
+        self.emit_state_change(ServerEvent::SettingsUpdated(StateChangePayload::new(
+            None, None,
+        )));
+    }
+
+    pub fn is_session_running(&self, session_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .expect("active_runs mutex poisoned")
+            .contains_key(session_id)
+    }
+
+    pub fn interrupt_session(&self, session_id: &str) -> bool {
+        let token = self
+            .active_runs
+            .lock()
+            .expect("active_runs mutex poisoned")
+            .get(session_id)
+            .cloned();
+        self.agent.question_broker.cancel_session(session_id);
+        self.agent.approval_broker.cancel_session(session_id);
+        if let Some(tok) = token {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn resolve_default_provider_and_model(&self) -> (String, String) {
+        let providers = self.providers.list();
+        if let Some(first) = providers
+            .iter()
+            .find(|p| p.id() != "demo")
+            .or_else(|| providers.first())
+        {
+            let model_id = first
+                .models()
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| "demo-1".to_string());
+            return (first.id().to_string(), model_id);
+        }
+        ("demo".to_string(), "demo-1".to_string())
+    }
+
+    pub fn lookup_model_context_window(&self, provider_id: &str, model_id: &str) -> Option<usize> {
+        let provider = self.providers.get(provider_id).ok()?;
+        provider
+            .models()
+            .into_iter()
+            .find(|m| m.id == model_id)
+            .and_then(|m| m.context_window)
+    }
+
+    /// Sends a user message to a session immediately, or enqueues it if a turn is already active.
+    pub fn send_or_queue_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        thinking_override: Option<ThinkingLevel>,
+        unattended: bool,
+    ) -> anyhow::Result<(String, bool)> {
+        let sess = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("session not found: {session_id}"))?;
+
+        let user_msg = Message::user_text(text);
+        let message_id = user_msg.id.clone();
+
+        if let Some(level) = thinking_override {
+            self.session_thinking_levels
+                .lock()
+                .expect("session_thinking_levels mutex poisoned")
+                .insert(session_id.to_string(), level);
+        }
+
+        // Check if session already has an active turn; if so, enqueue as pending.
+        let cancel_token = {
+            let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            if runs.contains_key(session_id) {
+                self.store.enqueue_pending_message(session_id, &user_msg)?;
+                return Ok((message_id, true));
+            }
+            let tok = self.shutdown.child_token();
+            runs.insert(session_id.to_string(), tok.clone());
+            tok
+        };
+
+        let state = self.clone();
+        let sid = session_id.to_string();
+        let space_id = sess.space_id.clone();
+        tokio::spawn(async move {
+            state.run_session_loop(sid, space_id, user_msg, unattended, cancel_token).await;
+        });
+
+        Ok((message_id, false))
+    }
+
+    async fn run_session_loop(
+        self: Arc<Self>,
+        session_id: String,
+        space_id: String,
+        initial_message: Message,
+        unattended: bool,
+        cancel: CancellationToken,
+    ) {
+        let mut next_message = Some(initial_message);
+
+        while let Some(msg) = next_message {
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            let Ok(Some(sess)) = self.store.get_session(&session_id) else {
+                break;
+            };
+
+            let mut history = self
+                .store
+                .load_messages(&session_id)
+                .unwrap_or_default();
+
+            let (permission_mode, default_thinking, max_subagents, classifier) = {
+                let guard = self.settings.read().expect("settings lock poisoned");
+                (
+                    guard.permission_mode,
+                    guard.thinking_level,
+                    guard.max_subagents_per_session,
+                    guard.classifier.clone(),
+                )
+            };
+
+            let thinking_level = self
+                .session_thinking_levels
+                .lock()
+                .expect("session_thinking_levels mutex poisoned")
+                .get(&session_id)
+                .copied()
+                .unwrap_or(default_thinking);
+
+            let run_cfg = AgentRunConfig {
+                session_id: session_id.clone(),
+                provider_id: sess.provider_id.clone(),
+                model_id: sess.model_id.clone(),
+                working_dir: sess.working_dir.clone(),
+                system_prompt: None,
+                max_tokens: None,
+                temperature: None,
+                thinking_level: Some(thinking_level),
+                max_subagents,
+                permission_mode,
+                unattended,
+                classifier,
+                allowed_tools: None,
+            };
+
+            let _ = self
+                .agent
+                .run_turn(&run_cfg, &mut history, msg.content, cancel.clone())
+                .await;
+
+            // Drain next queued pending message if any arrived while running.
+            next_message = self
+                .store
+                .pop_next_pending_message(&session_id)
+                .ok()
+                .flatten();
+        }
+
+        {
+            let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            runs.remove(&session_id);
+        }
+        self.emit_sessions_updated(Some(space_id), Some(session_id));
+    }
+
+    fn spawn_agent_event_bridge(self: &Arc<Self>) {
+        let mut rx = self.agent.subscribe();
+        let event_tx = self.event_tx.clone();
+        let store = self.store.clone();
+        let shutdown = self.shutdown.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    res = rx.recv() => {
+                        match res {
+                            Ok(ev) => {
+                                let sid = agent_event_session_id(&ev);
+                                let space_id = store
+                                    .get_session(sid)
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.space_id);
+                                let api_ev = to_api_server_event(&ev, space_id);
+                                let _ = event_tx.send(api_ev);
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "SSE agent event bridge lagged");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_background_loops(self: &Arc<Self>) {
+        let state = self.clone();
+        let shutdown = self.shutdown.clone();
+
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut tick_count: u64 = 0;
+            let mut last_working_hours: HashMap<String, Option<bool>> = HashMap::new();
+
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        tick_count = tick_count.wrapping_add(1);
+                        let now = Utc::now();
+
+                        // 1. Claim due scheduled tasks
+                        if let Ok(due_tasks) = state.store.claim_due_schedules(now) {
+                            for task in due_tasks {
+                                state.handle_due_schedule(task);
+                            }
+                        }
+
+                        // 2. Every 5 seconds: bot working hours & bot inbox wake-ups
+                        if tick_count == 1 || tick_count % 5 == 0 {
+                            state.evaluate_bot_working_hours(&mut last_working_hours);
+                            state.process_bot_inbox_wakeups(now);
+                        }
+
+                        // 3. Every 60 seconds: idle bot auto-compaction
+                        if tick_count % 60 == 0 {
+                            state.compact_idle_bots(now);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_due_schedule(self: &Arc<Self>, task: ScheduledTask) {
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&task.session_id) {
+            if bot.paused {
+                return;
+            }
+            let title = task
+                .label
+                .clone()
+                .unwrap_or_else(|| "Scheduled task".to_string());
+            let _ = self.store.enqueue_bot_inbox_message(
+                &bot.id,
+                "schedule",
+                "schedule_fired",
+                task.severity,
+                &title,
+                &task.prompt,
+                "{}",
+            );
+            self.emit_bot_inbox_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+            return;
+        }
+
+        let prompt = format!(
+            "[Scheduled task{}] {}",
+            task.label
+                .as_deref()
+                .map(|l| format!(" \"{l}\""))
+                .unwrap_or_default(),
+            task.prompt
+        );
+        let _ = self.send_or_queue_message(&task.session_id, prompt, None, true);
+    }
+
+    fn evaluate_bot_working_hours(&self, last_states: &mut HashMap<String, Option<bool>>) {
+        let Ok(bots) = self.store.list_all_bots() else {
+            return;
+        };
+        let local_now = Local::now();
+        for bot in bots {
+            let in_hours = is_in_working_hours(&bot.working_hours, local_now);
+            let entry = last_states.entry(bot.id.clone()).or_insert(None);
+            match evaluate_working_hours_transition(&bot.working_hours, bot.paused, in_hours, entry)
+            {
+                WorkingHoursTransition::Pause => {
+                    if self.store.set_bot_paused(&bot.id, true, Utc::now()).is_ok() {
+                        self.emit_bots_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+                    }
+                }
+                WorkingHoursTransition::Resume => {
+                    if self.store.set_bot_paused(&bot.id, false, Utc::now()).is_ok() {
+                        self.emit_bots_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+                    }
+                }
+                WorkingHoursTransition::NoChange => {}
+            }
+        }
+    }
+
+    fn process_bot_inbox_wakeups(self: &Arc<Self>, now: DateTime<Utc>) {
+        let Ok(bots) = self.store.list_bots_with_unnotified_inbox() else {
+            return;
+        };
+        for bot in bots {
+            if bot.paused {
+                continue;
+            }
+            let Ok(unnotified) = self.store.list_unnotified_bot_inbox_messages(&bot.id) else {
+                continue;
+            };
+            if unnotified.is_empty() {
+                continue;
+            }
+            let Ok(inbox_settings) = self.store.get_bot_inbox_settings(&bot.id) else {
+                continue;
+            };
+
+            let unmuted: Vec<_> = unnotified
+                .iter()
+                .filter(|m| !inbox_settings.is_event_muted(&m.event_type))
+                .collect();
+            if unmuted.is_empty() {
+                continue;
+            }
+
+            let has_immediate = unmuted
+                .iter()
+                .any(|m| inbox_settings.should_wake_immediately(&m.event_type, m.severity));
+            let oldest = unmuted.iter().map(|m| m.created_at).min().unwrap_or(now);
+            let digest_due = inbox_settings.is_digest_due(oldest, now);
+
+            if !has_immediate && !digest_due {
+                continue;
+            }
+
+            let ids: Vec<String> = unnotified.iter().map(|m| m.id.clone()).collect();
+            let _ = self.store.mark_bot_inbox_notified(&bot.id, &ids, now);
+            if !has_immediate {
+                let _ = self
+                    .store
+                    .update_bot_inbox_settings(&bot.id, None, None, None, Some(now));
+            }
+
+            let mut lines = Vec::with_capacity(unmuted.len() + 1);
+            lines.push(format!(
+                "[Bot Inbox {} ({} item(s))]",
+                if has_immediate { "Immediate" } else { "Digest" },
+                unmuted.len()
+            ));
+            for m in unmuted {
+                let sev = match m.severity {
+                    InboxSeverity::Low => "low",
+                    InboxSeverity::Info => "info",
+                    InboxSeverity::Warning => "warning",
+                    InboxSeverity::Urgent => "urgent",
+                };
+                lines.push(format!("- [{sev}] ({}) {}: {}", m.event_type, m.title, m.body));
+            }
+            let _ = self.send_or_queue_message(&bot.session_id, lines.join("\n"), None, true);
+            self.emit_bot_inbox_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+        }
+    }
+
+    fn compact_idle_bots(&self, now: DateTime<Utc>) {
+        let Ok(bots) = self.store.list_all_bots() else {
+            return;
+        };
+        for bot in bots {
+            if bot.paused || self.is_session_running(&bot.session_id) {
+                continue;
+            }
+            let Ok(Some(sess)) = self.store.get_session(&bot.session_id) else {
+                continue;
+            };
+            let Ok(messages) = self.store.load_messages(&bot.session_id) else {
+                continue;
+            };
+            if messages.len() <= BOT_AUTOCOMPACT_KEEP_RECENT
+                || messages.len() < bot.auto_compact_threshold
+            {
+                continue;
+            }
+            let last_activity = messages
+                .last()
+                .map(|m| m.created_at.max(sess.updated_at))
+                .unwrap_or(sess.updated_at);
+            if (now - last_activity).num_seconds() < BOT_IDLE_AUTOCOMPACT_SECS {
+                continue;
+            }
+            if let Ok(compacted) = self.store.compact_session_history(
+                &bot.session_id,
+                BOT_AUTOCOMPACT_KEEP_RECENT,
+                None,
+            ) {
+                if compacted > 0 {
+                    tracing::info!(
+                        bot_id = %bot.id,
+                        compacted,
+                        "auto-compacted idle bot session"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Performs clean runtime shutdown: cancels background loops, active turns, pending brokers,
+    /// and stops all MCP servers.
+    pub async fn graceful_shutdown(&self) {
+        self.shutdown.cancel();
+        let active_tokens: Vec<CancellationToken> = {
+            let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            runs.drain().map(|(_, tok)| tok).collect()
+        };
+        for tok in active_tokens {
+            tok.cancel();
+        }
+        self.agent.question_broker.cancel_all();
+        self.agent.approval_broker.cancel_all();
+        self.mcp_manager.stop_all().await;
+    }
+
+    pub fn api_thinking_level_for_session(&self, session_id: &str) -> jarvis_api::common::ThinkingLevel {
+        let level = self
+            .session_thinking_levels
+            .lock()
+            .expect("session_thinking_levels mutex poisoned")
+            .get(session_id)
+            .copied()
+            .unwrap_or_else(|| self.settings.read().expect("settings lock poisoned").thinking_level);
+        to_api_thinking_level(level)
+    }
+}
+
+fn agent_event_session_id(ev: &AgentEvent) -> &str {
+    match ev {
+        AgentEvent::TurnStart { session_id }
+        | AgentEvent::MessageAdded { session_id, .. }
+        | AgentEvent::ThinkingDelta { session_id, .. }
+        | AgentEvent::TextDelta { session_id, .. }
+        | AgentEvent::ToolCallStarted { session_id, .. }
+        | AgentEvent::ToolCallFinished { session_id, .. }
+        | AgentEvent::SubagentStarted { session_id, .. }
+        | AgentEvent::SubagentFinished { session_id, .. }
+        | AgentEvent::QuestionAnswered { session_id, .. }
+        | AgentEvent::ApprovalResolved { session_id, .. }
+        | AgentEvent::ToolPolicyEvaluated { session_id, .. }
+        | AgentEvent::Interrupted { session_id }
+        | AgentEvent::TurnEnd { session_id, .. }
+        | AgentEvent::Error { session_id, .. } => session_id.as_str(),
+        AgentEvent::QuestionAsked { request } => request.session_id.as_str(),
+        AgentEvent::ApprovalRequested { request } => request.session_id.as_str(),
+    }
+}

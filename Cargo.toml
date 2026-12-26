@@ -4,6 +4,8 @@ members = [
     "crates/jarvis-core",
     "crates/jarvis-providers",
     "crates/jarvis-extensions",
+    "crates/jarvis-api",
+    "crates/jarvis-server",
     "crates/jarvis-app",
 ]
 

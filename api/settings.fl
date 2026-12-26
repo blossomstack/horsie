@@ -1,0 +1,113 @@
+package jarvis.settings;
+
+use jarvis.common.PermissionMode;
+use jarvis.common.ThinkingLevel;
+
+struct ClassifierConfig {
+    #[skip_if_none]
+    provider_id: Option<String>,
+    #[skip_if_none]
+    model_id: Option<String>,
+    timeout_secs: u64,
+}
+
+struct Settings {
+    theme: String,
+    thinking_level: ThinkingLevel,
+    permission_mode: PermissionMode,
+    classifier: ClassifierConfig,
+    #[skip_if_none]
+    last_space_id: Option<String>,
+    archive_retention_days: u32,
+    max_subagents_per_session: u64,
+}
+
+struct UpdateSettingsRequest {
+    #[skip_if_none]
+    theme: Option<String>,
+    #[skip_if_none]
+    thinking_level: Option<ThinkingLevel>,
+    #[skip_if_none]
+    permission_mode: Option<PermissionMode>,
+    #[skip_if_none]
+    classifier: Option<ClassifierConfig>,
+    #[skip_if_none]
+    last_space_id: Option<String>,
+    #[skip_if_none]
+    archive_retention_days: Option<u32>,
+    #[skip_if_none]
+    max_subagents_per_session: Option<u64>,
+}
+
+struct ModelInfo {
+    id: String,
+    name: String,
+    context_window: u64,
+    supports_tools: bool,
+    supports_thinking: bool,
+}
+
+struct ProviderInfo {
+    id: String,
+    name: String,
+    models: Vec<ModelInfo>,
+}
+
+struct ProviderListResponse {
+    providers: Vec<ProviderInfo>,
+}
+
+struct PluginInfo {
+    id: String,
+    is_direct: bool,
+    is_custom: bool,
+    name: String,
+    #[skip_if_none]
+    version: Option<String>,
+    #[skip_if_none]
+    description: Option<String>,
+    #[skip_if_none]
+    author: Option<String>,
+    root_dir: String,
+    enabled: bool,
+    skill_count: u64,
+    subagent_count: u64,
+    hook_count: u64,
+    mcp_server_count: u64,
+    skill_names: Vec<String>,
+    subagent_names: Vec<String>,
+    hook_events: Vec<String>,
+    mcp_server_names: Vec<String>,
+}
+
+struct PluginListResponse {
+    plugins: Vec<PluginInfo>,
+}
+
+struct SetPluginEnabledRequest {
+    enabled: bool,
+}
+
+#[type_tag = "type"]
+#[content_tag = "value"]
+union McpServerStatus {
+    Connected,
+    Stopped,
+    Error(String),
+}
+
+struct McpServerSnapshot {
+    scope_id: String,
+    name: String,
+    plugin_id: String,
+    transport_kind: String,
+    transport_detail: String,
+    enabled: bool,
+    status: McpServerStatus,
+    tool_count: u64,
+    tool_names: Vec<String>,
+}
+
+struct McpServerListResponse {
+    servers: Vec<McpServerSnapshot>,
+}

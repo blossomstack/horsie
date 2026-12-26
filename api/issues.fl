@@ -1,0 +1,108 @@
+package jarvis.issues;
+
+enum IssueStatus {
+    Todo,
+    InProgress,
+    Review,
+    Done,
+}
+
+struct Issue {
+    id: String,
+    space_id: String,
+    number: i64,
+    title: String,
+    description: String,
+    status: IssueStatus,
+    position: i64,
+    #[skip_if_none]
+    assigned_bot_id: Option<String>,
+    image_paths: Vec<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+struct IssueComment {
+    id: String,
+    issue_id: String,
+    author_type: String,
+    #[skip_if_none]
+    author_id: Option<String>,
+    author_name: String,
+    body: String,
+    created_at: String,
+}
+
+struct IssueSessionLink {
+    id: String,
+    issue_id: String,
+    session_id: String,
+    is_bot: bool,
+    session_title: String,
+    session_archived: bool,
+    #[skip_if_none]
+    message_id: Option<String>,
+    source_kind: String,
+    #[skip_if_none]
+    snippet: Option<String>,
+    created_at: String,
+}
+
+struct IssueDetail {
+    issue: Issue,
+    comments: Vec<IssueComment>,
+    links: Vec<IssueSessionLink>,
+}
+
+struct IssueListResponse {
+    issues: Vec<Issue>,
+}
+
+struct CreateIssueRequest {
+    title: String,
+    #[skip_if_none]
+    description: Option<String>,
+    #[skip_if_none]
+    status: Option<IssueStatus>,
+    #[skip_if_none]
+    assigned_bot_id: Option<String>,
+}
+
+struct UpdateIssueRequest {
+    #[skip_if_none]
+    title: Option<String>,
+    #[skip_if_none]
+    description: Option<String>,
+    #[skip_if_none]
+    status: Option<IssueStatus>,
+    #[skip_if_none]
+    assigned_bot_id: Option<String>,
+}
+
+struct MoveIssueRequest {
+    status: IssueStatus,
+    #[skip_if_none]
+    position: Option<u64>,
+}
+
+struct ReorderIssueRequest {
+    position: u64,
+}
+
+struct CreateIssueCommentRequest {
+    body: String,
+    #[skip_if_none]
+    author_type: Option<String>,
+    #[skip_if_none]
+    author_id: Option<String>,
+    #[skip_if_none]
+    author_name: Option<String>,
+}
+
+struct IssueCommentListResponse {
+    comments: Vec<IssueComment>,
+}
+
+struct IssueLinkListResponse {
+    links: Vec<IssueSessionLink>,
+}

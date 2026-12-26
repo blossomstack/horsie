@@ -1,0 +1,123 @@
+package jarvis.spaces;
+
+use jarvis.common.ThinkingLevel;
+
+/// Workspace space metadata.
+struct Space {
+    id: String,
+    name: String,
+    created_at: String,
+    #[skip_if_none]
+    default_provider_id: Option<String>,
+    #[skip_if_none]
+    default_model_id: Option<String>,
+    #[skip_if_none]
+    default_thinking_level: Option<ThinkingLevel>,
+    #[skip_if_none]
+    default_project_id: Option<String>,
+    computer_control_enabled: bool,
+    computer_control_allowed_apps: Vec<String>,
+}
+
+struct SpaceListResponse {
+    spaces: Vec<Space>,
+}
+
+struct CreateSpaceRequest {
+    name: String,
+}
+
+struct UpdateSpaceRequest {
+    #[skip_if_none]
+    name: Option<String>,
+    #[skip_if_none]
+    default_provider_id: Option<String>,
+    #[skip_if_none]
+    default_model_id: Option<String>,
+    #[skip_if_none]
+    default_thinking_level: Option<ThinkingLevel>,
+    #[skip_if_none]
+    default_project_id: Option<String>,
+}
+
+struct SpacePermissions {
+    space_id: String,
+    computer_control_enabled: bool,
+    computer_control_allowed_apps: Vec<String>,
+}
+
+struct UpdateSpacePermissionsRequest {
+    #[skip_if_none]
+    computer_control_enabled: Option<bool>,
+    #[skip_if_none]
+    computer_control_allowed_apps: Option<Vec<String>>,
+}
+
+/// Local folder project registered in Jarvis.
+struct Project {
+    id: String,
+    name: String,
+    path: String,
+    created_at: String,
+}
+
+struct ProjectListResponse {
+    projects: Vec<Project>,
+}
+
+struct CreateProjectRequest {
+    #[skip_if_none]
+    name: Option<String>,
+    path: String,
+}
+
+struct ModelUsageBreakdown {
+    provider_id: String,
+    model_id: String,
+    turns: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    estimated_cost_usd: f64,
+}
+
+struct SpaceUsageBreakdown {
+    space_id: String,
+    turns: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    estimated_cost_usd: f64,
+    sessions_created: u64,
+    issues_completed: u64,
+}
+
+struct SourceUsageBreakdown {
+    is_bot: bool,
+    turns: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    estimated_cost_usd: f64,
+}
+
+struct StatsSummary {
+    total_turns: u64,
+    total_input_tokens: u64,
+    total_output_tokens: u64,
+    total_cache_read_tokens: u64,
+    total_cache_write_tokens: u64,
+    total_estimated_cost_usd: f64,
+    sessions_created: u64,
+    sessions_completed: u64,
+    issues_created: u64,
+    issues_completed: u64,
+    #[skip_if_none]
+    avg_issue_cycle_time_secs: Option<f64>,
+    by_model: Vec<ModelUsageBreakdown>,
+    by_space: Vec<SpaceUsageBreakdown>,
+    by_source: Vec<SourceUsageBreakdown>,
+}

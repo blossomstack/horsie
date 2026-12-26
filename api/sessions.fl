@@ -1,0 +1,191 @@
+package jarvis.sessions;
+
+use jarvis.common.Role;
+use jarvis.common.StopReason;
+use jarvis.common.ThinkingLevel;
+use jarvis.common.Usage;
+
+struct Session {
+    id: String,
+    space_id: String,
+    #[skip_if_none]
+    project_id: Option<String>,
+    #[skip_if_none]
+    parent_session_id: Option<String>,
+    #[skip_if_none]
+    parent_tool_call_id: Option<String>,
+    title: String,
+    created_at: String,
+    updated_at: String,
+    provider_id: String,
+    model_id: String,
+    working_dir: String,
+    message_count: u64,
+    #[skip_if_none]
+    archived_at: Option<String>,
+    is_running: bool,
+}
+
+struct SessionListResponse {
+    sessions: Vec<Session>,
+}
+
+struct CreateSessionRequest {
+    #[skip_if_none]
+    space_id: Option<String>,
+    #[skip_if_none]
+    project_id: Option<String>,
+    #[skip_if_none]
+    title: Option<String>,
+    #[skip_if_none]
+    provider_id: Option<String>,
+    #[skip_if_none]
+    model_id: Option<String>,
+    #[skip_if_none]
+    working_dir: Option<String>,
+}
+
+struct UpdateSessionRequest {
+    #[skip_if_none]
+    title: Option<String>,
+    #[skip_if_none]
+    provider_id: Option<String>,
+    #[skip_if_none]
+    model_id: Option<String>,
+    #[skip_if_none]
+    thinking_level: Option<ThinkingLevel>,
+    #[skip_if_none]
+    project_id: Option<String>,
+}
+
+struct ForkSessionRequest {
+    message_id: String,
+    #[skip_if_none]
+    title: Option<String>,
+}
+
+struct ImageAttachment {
+    id: String,
+    media_type: String,
+    data_base64: String,
+    #[skip_if_none]
+    filename: Option<String>,
+    #[skip_if_none]
+    source_path: Option<String>,
+}
+
+struct FileAttachment {
+    id: String,
+    filename: String,
+    media_type: String,
+    size_bytes: u64,
+    #[skip_if_none]
+    source_path: Option<String>,
+    #[skip_if_none]
+    text_content: Option<String>,
+    #[skip_if_none]
+    data_base64: Option<String>,
+}
+
+struct ToolCall {
+    id: String,
+    name: String,
+    arguments: Any,
+}
+
+struct ToolResult {
+    tool_call_id: String,
+    tool_name: String,
+    content: Vec<ContentBlock>,
+    is_error: bool,
+}
+
+struct QuestionOption {
+    id: String,
+    label: String,
+    #[skip_if_none]
+    description: Option<String>,
+}
+
+struct QuestionRequest {
+    id: String,
+    session_id: String,
+    tool_call_id: String,
+    prompt: String,
+    options: Vec<QuestionOption>,
+    allow_multiple: bool,
+    allow_freeform: bool,
+}
+
+struct QuestionAnswer {
+    question_id: String,
+    selected_options: Vec<String>,
+    #[skip_if_none]
+    freeform_text: Option<String>,
+    declined: bool,
+}
+
+struct TextBlock {
+    text: String,
+}
+
+struct ThinkingBlock {
+    text: String,
+    #[skip_if_none]
+    signature: Option<String>,
+}
+
+#[type_tag = "type"]
+#[content_tag = "value"]
+union ContentBlock {
+    Text(TextBlock),
+    Thinking(ThinkingBlock),
+    Image(ImageAttachment),
+    File(FileAttachment),
+    ToolCall(ToolCall),
+    ToolResult(ToolResult),
+    Question(QuestionRequest),
+    QuestionAnswer(QuestionAnswer),
+}
+
+struct Message {
+    id: String,
+    role: Role,
+    content: Vec<ContentBlock>,
+    created_at: String,
+    #[skip_if_none]
+    usage: Option<Usage>,
+    #[skip_if_none]
+    stop_reason: Option<StopReason>,
+}
+
+struct MessageListResponse {
+    session_id: String,
+    messages: Vec<Message>,
+}
+
+struct SendMessageRequest {
+    text: String,
+    #[skip_if_none]
+    thinking_level: Option<ThinkingLevel>,
+}
+
+struct SendMessageResponse {
+    session_id: String,
+    message_id: String,
+    queued: bool,
+}
+
+struct SessionUsageSummary {
+    session_id: String,
+    context_used: u64,
+    #[skip_if_none]
+    context_window: Option<u64>,
+    total_input_tokens: u64,
+    total_output_tokens: u64,
+    total_cache_read_tokens: u64,
+    total_cache_write_tokens: u64,
+    turns_with_usage: u64,
+    #[skip_if_none]
+    estimated_cost_usd: Option<f64>,
+}

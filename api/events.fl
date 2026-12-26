@@ -1,0 +1,203 @@
+package jarvis.events;
+
+use jarvis.common.PolicyDecisionSource;
+use jarvis.common.PolicyVerdict;
+use jarvis.common.StopReason;
+use jarvis.sessions.Message;
+use jarvis.sessions.QuestionAnswer;
+use jarvis.sessions.QuestionRequest;
+use jarvis.sessions.ToolCall;
+use jarvis.sessions.ToolResult;
+
+struct ApprovalRequest {
+    id: String,
+    session_id: String,
+    tool_call_id: String,
+    tool_name: String,
+    arguments: Any,
+    reason: String,
+    source: PolicyDecisionSource,
+}
+
+#[type_tag = "type"]
+#[content_tag = "value"]
+union ApprovalDecision {
+    AllowOnce,
+    AllowForSession,
+    Deny(String),
+}
+
+struct SubmitQuestionAnswerRequest {
+    selected_options: Vec<String>,
+    #[skip_if_none]
+    freeform_text: Option<String>,
+    declined: bool,
+}
+
+struct SubmitApprovalDecisionRequest {
+    decision: ApprovalDecision,
+}
+
+struct BrokerSubmitResponse {
+    delivered: bool,
+}
+
+struct TurnStartEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+}
+
+struct MessageAddedEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    message: Message,
+}
+
+struct ThinkingDeltaEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    delta: String,
+}
+
+struct TextDeltaEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    delta: String,
+}
+
+struct ToolCallStartedEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    call: ToolCall,
+}
+
+struct ToolCallFinishedEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    result: ToolResult,
+}
+
+struct SubagentStartedEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    subagent_id: String,
+    tool_call_id: String,
+    task: String,
+    used: u64,
+    limit: u64,
+}
+
+struct SubagentFinishedEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    subagent_id: String,
+    tool_call_id: String,
+    title: String,
+    summary: String,
+    stop_reason: StopReason,
+    steps: u64,
+    used: u64,
+    limit: u64,
+    is_async: bool,
+}
+
+struct QuestionAskedEvent {
+    #[skip_if_none]
+    space_id: Option<String>,
+    request: QuestionRequest,
+}
+
+struct QuestionAnsweredEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    answer: QuestionAnswer,
+}
+
+struct ApprovalRequestedEvent {
+    #[skip_if_none]
+    space_id: Option<String>,
+    request: ApprovalRequest,
+}
+
+struct ApprovalResolvedEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    approval_id: String,
+    decision: ApprovalDecision,
+}
+
+struct ToolPolicyEvaluatedEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    tool_call_id: String,
+    tool_name: String,
+    source: PolicyDecisionSource,
+    verdict: PolicyVerdict,
+    reason: String,
+}
+
+struct InterruptedEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+}
+
+struct TurnEndEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    stop_reason: StopReason,
+}
+
+struct AgentErrorEvent {
+    session_id: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+    message: String,
+}
+
+struct StateChangePayload {
+    #[skip_if_none]
+    space_id: Option<String>,
+    #[skip_if_none]
+    entity_id: Option<String>,
+}
+
+/// Real-time SSE event union streamed by `GET /api/v1/events`.
+#[type_tag = "type"]
+#[content_tag = "value"]
+union ServerEvent {
+    TurnStart(TurnStartEvent),
+    MessageAdded(MessageAddedEvent),
+    ThinkingDelta(ThinkingDeltaEvent),
+    TextDelta(TextDeltaEvent),
+    ToolCallStarted(ToolCallStartedEvent),
+    ToolCallFinished(ToolCallFinishedEvent),
+    SubagentStarted(SubagentStartedEvent),
+    SubagentFinished(SubagentFinishedEvent),
+    QuestionAsked(QuestionAskedEvent),
+    QuestionAnswered(QuestionAnsweredEvent),
+    ApprovalRequested(ApprovalRequestedEvent),
+    ApprovalResolved(ApprovalResolvedEvent),
+    ToolPolicyEvaluated(ToolPolicyEvaluatedEvent),
+    Interrupted(InterruptedEvent),
+    TurnEnd(TurnEndEvent),
+    Error(AgentErrorEvent),
+    SpacesUpdated(StateChangePayload),
+    SessionsUpdated(StateChangePayload),
+    IssuesUpdated(StateChangePayload),
+    BotsUpdated(StateChangePayload),
+    BotInboxUpdated(StateChangePayload),
+    SettingsUpdated(StateChangePayload),
+}
