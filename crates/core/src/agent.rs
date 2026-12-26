@@ -374,7 +374,7 @@ impl Agent {
             let mut request = ModelRequest {
                 model: config.model_id.clone(),
                 system_prompt: Some(system_prompt.clone()),
-                messages: history.clone(),
+                messages: answer_unanswered_tool_calls(history),
                 tools,
                 max_tokens: config.max_tokens,
                 temperature: config.temperature,
@@ -1893,6 +1893,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_tool_call_is_answered_before_the_next_request() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(RecordingProvider {
+            id: "rec".to_string(),
+            seen_requests: seen.clone(),
+        }));
+        let agent = Agent::new(ExtensionHost::new(ToolRegistry::new(), providers));
+
+        let call = |id: &str| {
+            ContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                arguments: serde_json::json!({}),
+                provider_meta: BTreeMap::new(),
+            })
+        };
+        // The turn died while running "t2": "t1" was answered, "t2" never was, and the
+        // user wrote again afterwards.
+        let mut history = vec![
+            Message::new(Role::User, vec![ContentBlock::Text { text: "run tests".to_string() }]),
+            Message::new(Role::Assistant, vec![call("t1"), call("t2")]),
+            Message::new(
+                Role::Tool,
+                vec![ContentBlock::ToolResult(ToolResult {
+                    tool_call_id: "t1".to_string(),
+                    tool_name: "bash".to_string(),
+                    content: vec![],
+                    is_error: false,
+                })],
+            ),
+            Message::new(Role::User, vec![ContentBlock::Text { text: "resume".to_string() }]),
+        ];
+        let cfg = AgentRunConfig {
+            session_id: "sess-interrupted".to_string(),
+            provider_id: "rec".to_string(),
+            model_id: "m1".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::FullAuto,
+            unattended: false,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        };
+        agent
+            .run_turn(
+                &cfg,
+                &mut history,
+                vec![ContentBlock::Text { text: "continue".to_string() }],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn should succeed");
+
+        let requests = seen.lock().expect("mutex poisoned");
+        let sent = &requests[0];
+        let roles: Vec<Role> = sent.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::User, Role::User]
+        );
+        match &sent[3].content[0] {
+            ContentBlock::ToolResult(r) => {
+                assert_eq!(r.tool_call_id, "t2");
+                assert!(r.is_error);
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+        // Repair is for the provider only; the stored history is untouched.
+        assert_eq!(history.len(), 6);
+    }
+
+    #[tokio::test]
     async fn run_turn_with_messages_persists_separate_user_messages_in_single_turn() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let providers = ProviderRegistry::new();
@@ -2483,4 +2560,55 @@ mod tests {
         assert_eq!(requests[1].len(), 3);
         assert_eq!(requests[1][2].plain_text(), "Wait, one more thing!");
     }
+}
+
+/// A turn killed mid-tool (crash, restart, cancel) leaves a tool call with no result, and
+/// providers reject every later request. Answer such calls with an error result, placed
+/// right after the call's other results, so the session can continue.
+pub fn answer_unanswered_tool_calls(history: &[Message]) -> Vec<Message> {
+    let mut out = Vec::with_capacity(history.len());
+    let mut i = 0;
+    while i < history.len() {
+        let msg = &history[i];
+        out.push(msg.clone());
+        i += 1;
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        let calls: Vec<&ToolCall> = msg
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolCall(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        if calls.is_empty() {
+            continue;
+        }
+        let mut answered = HashSet::new();
+        while i < history.len() && history[i].role == Role::Tool {
+            for b in &history[i].content {
+                if let ContentBlock::ToolResult(r) = b {
+                    answered.insert(r.tool_call_id.clone());
+                }
+            }
+            out.push(history[i].clone());
+            i += 1;
+        }
+        for call in calls.into_iter().filter(|c| !answered.contains(&c.id)) {
+            out.push(Message::new(
+                Role::Tool,
+                vec![ContentBlock::ToolResult(ToolResult {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    content: vec![ContentBlock::Text {
+                        text: "Interrupted: Ti Agent stopped before this tool call finished; its outcome is unknown.".to_string(),
+                    }],
+                    is_error: true,
+                })],
+            ));
+        }
+    }
+    out
 }
