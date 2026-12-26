@@ -1692,8 +1692,7 @@ for raw in sys.stdin:
                 "Bot A",
                 "🤖",
                 "Helper",
-                "openai",
-                "gpt-4o",
+                Some(ti_core::AgentTarget::native("openai", "gpt-4o")),
                 ti_core::ThinkingLevel::Off,
             )
             .unwrap();

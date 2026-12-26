@@ -542,8 +542,7 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
             "Space Manager",
             "🤖",
             "",
-            "demo",
-            "ti-demo-v1",
+            Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
             ThinkingLevel::Medium,
         )
         .unwrap();
@@ -561,7 +560,7 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
 
     // 3. Built-in root Ti Agent bot session cannot be forked
     let ti_bot = store
-        .ensure_builtin_ti_bot("demo", "ti-demo-v1", ThinkingLevel::Medium)
+        .ensure_builtin_ti_bot(ThinkingLevel::Medium)
         .unwrap();
     let ti_msg = Message::user_text("hello ti");
     store
@@ -597,8 +596,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
             "Reviewer",
             "🔍",
             "Review PRs carefully and check for edge cases.",
-            "demo",
-            "ti-demo-v1",
+            Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
             ThinkingLevel::High,
         )
         .unwrap();
@@ -665,8 +663,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
                 "Second Bot",
                 "🤖",
                 "Should fail",
-                "demo",
-                "ti-demo-v1",
+                Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
                 ThinkingLevel::Medium,
             )
             .is_err()
@@ -1095,11 +1092,7 @@ fn test_hidden_root_space_and_builtin_ti_bot() {
 
     // Ensure built-in Ti Agent bot is created in the hidden root space and is idempotent
     let bot1 = store
-        .ensure_builtin_ti_bot(
-            "vertex",
-            "gemini-2.5-pro",
-            ThinkingLevel::Medium,
-        )
+        .ensure_builtin_ti_bot(ThinkingLevel::Medium)
         .unwrap();
     assert_eq!(bot1.id, BUILTIN_TI_BOT_ID);
     assert_eq!(bot1.session_id, BUILTIN_TI_SESSION_ID);
@@ -1109,10 +1102,11 @@ fn test_hidden_root_space_and_builtin_ti_bot() {
     assert!(!bot1.bot_dir.join("memory.md").exists());
 
     let bot2 = store
-        .ensure_builtin_ti_bot("openai", "gpt-4o", ThinkingLevel::High)
+        .ensure_builtin_ti_bot(ThinkingLevel::High)
         .unwrap();
     assert_eq!(bot2.id, bot1.id);
-    assert_eq!(bot2.provider_id, "vertex");
+    assert_eq!(bot2.target, None);
+    assert_eq!(bot2.thinking_level, ThinkingLevel::Medium);
 
     // Built-in Ti Agent bot does not appear in visible spaces and cannot be deleted
     assert!(
@@ -1562,12 +1556,7 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
 
     // 1. Space manager bot gets hierarchical memory/index.md (no flat memory.md)
     let bot = store
-        .ensure_space_bot(
-            &space.id,
-            "demo",
-            "ti-demo-v1",
-            ti_core::ThinkingLevel::Medium,
-        )
+        .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Medium)
         .unwrap();
     let bot_mem_dir = store.bot_memory_dir(&bot.id);
     let bot_index = store.bot_memory_index_path(&bot.id);
@@ -1690,8 +1679,7 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
             "Helper Bot",
             "🤖",
             "You are a helper bot.",
-            "demo",
-            "ti-demo-v1",
+            Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
             ThinkingLevel::Medium,
         )
         .unwrap();
@@ -1808,12 +1796,7 @@ fn bot_pause_persists_across_store_reload_and_reconciliation() {
         let space = store.create_space("PersistPause").unwrap();
         space_id = space.id.clone();
         let bot = store
-            .ensure_space_bot(
-                &space_id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space_id, ThinkingLevel::Medium)
             .unwrap();
         bot_id = bot.id.clone();
         assert!(!bot.paused);
@@ -1831,12 +1814,7 @@ fn bot_pause_persists_across_store_reload_and_reconciliation() {
     assert!(loaded.paused, "paused state must survive SessionStore reload");
 
     let reconciled = reopened
-        .ensure_space_bot(
-            &space_id,
-            "openai",
-            "gpt-4o",
-            ThinkingLevel::Medium,
-        )
+        .ensure_space_bot(&space_id, ThinkingLevel::Medium)
         .unwrap();
     assert!(
         reconciled.paused,
@@ -1880,12 +1858,7 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("SchedSpace").unwrap();
         let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "openai",
-                "gpt-4o",
-                ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
         bot_id = bot.id.clone();
         bot_session_id = bot.session_id.clone();
@@ -2374,23 +2347,13 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     let beta = store.create_space("Beta").unwrap();
 
     let bot_a = store
-        .ensure_space_bot(
-            &alpha.id,
-            "demo",
-            "ti-demo-v1",
-            ThinkingLevel::Medium,
-        )
+        .ensure_space_bot(&alpha.id, ThinkingLevel::Medium)
         .unwrap();
     let bot_b = store
-        .ensure_space_bot(
-            &beta.id,
-            "demo",
-            "ti-demo-v1",
-            ThinkingLevel::Medium,
-        )
+        .ensure_space_bot(&beta.id, ThinkingLevel::Medium)
         .unwrap();
     let root_bot = store
-        .ensure_builtin_ti_bot("demo", "ti-demo-v1", ThinkingLevel::Medium)
+        .ensure_builtin_ti_bot(ThinkingLevel::Medium)
         .unwrap();
     let coding_session = store
         .create_session_in_space(
@@ -3184,19 +3147,10 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
         .create_session_in_space(&alpha.id, None, "mock", "mock-1")
         .unwrap();
     let bot_alpha = store
-        .ensure_space_bot(
-            &alpha.id,
-            "mock",
-            "mock-1",
-            ti_core::ThinkingLevel::Off,
-        )
+        .ensure_space_bot(&alpha.id, ti_core::ThinkingLevel::Off)
         .unwrap();
     let root_bot = store
-        .ensure_builtin_ti_bot(
-            "mock",
-            "mock-1",
-            ti_core::ThinkingLevel::Off,
-        )
+        .ensure_builtin_ti_bot(ti_core::ThinkingLevel::Off)
         .unwrap();
 
     let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));

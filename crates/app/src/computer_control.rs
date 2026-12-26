@@ -4115,12 +4115,7 @@ mod tests {
             )
             .unwrap();
         let space_bot = store
-            .ensure_space_bot(
-                &space.id,
-                "demo",
-                "demo-model",
-                ti_core::ThinkingLevel::Medium,
-            )
+            .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Medium)
             .unwrap();
 
         let tools = ToolRegistry::new();

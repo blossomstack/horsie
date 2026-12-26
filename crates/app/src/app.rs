@@ -621,6 +621,39 @@ fn target_from_option_value((id, model): &(String, String)) -> AgentTarget {
     }
 }
 
+/// Index of a bot's native target in `options`; `None` for other targets or none.
+fn native_option_index(options: &[ModelOption], target: Option<&AgentTarget>) -> Option<IndexPath> {
+    let Some(AgentTarget::Native {
+        provider_id,
+        model_id,
+    }) = target
+    else {
+        return None;
+    };
+    options
+        .iter()
+        .position(|o| &o.value.0 == provider_id && &o.value.1 == model_id)
+        .map(IndexPath::new)
+}
+
+/// `options` behind a blank first entry meaning "no target: follow the default".
+fn with_default_option(options: &[ModelOption], label: &'static str) -> Vec<ModelOption> {
+    let mut out = vec![ModelOption {
+        value: (String::new(), String::new()),
+        label: SharedString::from(label),
+    }];
+    out.extend(options.iter().cloned());
+    out
+}
+
+/// Selection in a [`with_default_option`] list: the default entry when `target` is `None`.
+fn default_or_native_index(options: &[ModelOption], target: Option<&AgentTarget>) -> Option<IndexPath> {
+    match target {
+        None => Some(IndexPath::new(0)),
+        Some(_) => native_option_index(options, target),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OptionalThinkingOption {
     level: Option<ThinkingLevel>,
@@ -2166,12 +2199,9 @@ impl TiApp {
             .searchable(true)
         });
 
-        let bot_model_ix = active_bot.as_ref().and_then(|b| {
-            candidate_models
-                .iter()
-                .position(|o| o.value.0 == b.provider_id && o.value.1 == b.model_id)
-                .map(IndexPath::new)
-        });
+        let bot_model_ix = active_bot
+            .as_ref()
+            .and_then(|b| native_option_index(&candidate_models, b.target.as_ref()));
         let bot_model_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(candidate_models.clone()),
@@ -2537,7 +2567,7 @@ impl TiApp {
             |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
                 if let SelectEvent::Confirm(Some((pid, mid))) = event {
                     this.set_active_bot_target(
-                        AgentTarget::native(pid.clone(), mid.clone()),
+                        Some(AgentTarget::native(pid.clone(), mid.clone())),
                         cx,
                     );
                 }
@@ -2730,10 +2760,6 @@ impl TiApp {
             &custom_openai,
             &anthropic_cfg,
         );
-        let (ti_def_provider, ti_def_model) = ti_candidate_models
-            .first()
-            .map(|o| o.value.clone())
-            .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()));
         let ti_bot = root_bot_opt.unwrap_or_else(|| BotMeta {
             id: "ti".to_string(),
             space_id: ti_extensions::ROOT_SPACE_ID.to_string(),
@@ -2741,9 +2767,7 @@ impl TiApp {
             icon: "🤖".to_string(),
             session_id: "ti-session".to_string(),
             bot_dir: data_dir.join("bots").join("ti"),
-            provider_id: ti_def_provider.clone(),
-            model_id: ti_def_model.clone(),
-            target: AgentTarget::native(ti_def_provider, ti_def_model),
+            target: None,
             thinking_level: initial_thinking,
             auto_compact_threshold: 100,
             paused: false,
@@ -2776,20 +2800,11 @@ impl TiApp {
         let ti_question_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type an answer and press Enter…")
         });
-        let ti_model_ix = ti_candidate_models
-            .iter()
-            .position(|o| o.value.0 == ti_bot.provider_id && o.value.1 == ti_bot.model_id)
-            .map(IndexPath::new)
-            .or_else(|| {
-                if ti_candidate_models.is_empty() {
-                    None
-                } else {
-                    Some(IndexPath::new(0))
-                }
-            });
+        let ti_model_opts = with_default_option(&ti_candidate_models, "Global default");
+        let ti_model_ix = default_or_native_index(&ti_model_opts, ti_bot.target.as_ref());
         let ti_model_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(ti_candidate_models),
+                SearchableVec::new(ti_model_opts),
                 ti_model_ix,
                 window,
                 cx,
@@ -2801,18 +2816,16 @@ impl TiApp {
             window,
             |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
                 if let SelectEvent::Confirm(Some((provider_id, model_id))) = event {
-                    this.ti_bot.provider_id = provider_id.clone();
-                    this.ti_bot.model_id = model_id.clone();
-                    this.ti_bot.target =
-                        AgentTarget::native(provider_id.clone(), model_id.clone());
+                    // The blank option is "Global default": the bot follows it.
+                    this.ti_bot.target = (!provider_id.is_empty())
+                        .then(|| AgentTarget::native(provider_id.clone(), model_id.clone()));
                     this.update_bot_via_client(
                         &this.ti_bot.id.clone(),
                         UpdateBotRequest::new(
                             None,
                             None,
-                            Some(provider_id.clone()),
-                            Some(model_id.clone()),
-                            Some(to_api_agent_target(&this.ti_bot.target)),
+                            this.ti_bot.target.as_ref().map(to_api_agent_target),
+                            Some(this.ti_bot.target.is_none()),
                             None,
                             None,
                             None,
@@ -3159,7 +3172,7 @@ impl TiApp {
                         ti_core::RUNTIME_PI => AgentTarget::pi(m_opt),
                         _ => return,
                     };
-                    this.set_active_bot_target(next, cx);
+                    this.set_active_bot_target(Some(next), cx);
                     this.sync_external_model_selects(window, cx);
                 }
             },
@@ -3712,17 +3725,11 @@ impl TiApp {
         self.new_session_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
         });
-        let ti_selected_ix = candidate_models
-            .iter()
-            .position(|o| {
-                o.value.0 == self.ti_bot.provider_id && o.value.1 == self.ti_bot.model_id
-            })
-            .map(IndexPath::new);
+        let ti_model_opts = with_default_option(&candidate_models, "Global default");
+        let ti_selected_ix = default_or_native_index(&ti_model_opts, self.ti_bot.target.as_ref());
         self.ti_model_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
-            if let Some(ix) = ti_selected_ix {
-                state.set_selected_index(Some(ix), window, cx);
-            }
+            state.set_items(SearchableVec::new(ti_model_opts), window, cx);
+            state.set_selected_index(ti_selected_ix, window, cx);
         });
         let mut classifier_model_opts = vec![ModelOption {
             value: (String::new(), String::new()),
@@ -3764,12 +3771,9 @@ impl TiApp {
             state.set_items(SearchableVec::new(title_model_opts), window, cx);
             state.set_selected_index(title_model_ix, window, cx);
         });
-        let bot_model_ix = self.settings_target_bot().and_then(|b| {
-            candidate_models
-                .iter()
-                .position(|o| o.value.0 == b.provider_id && o.value.1 == b.model_id)
-                .map(IndexPath::new)
-        });
+        let bot_model_ix = self
+            .settings_target_bot()
+            .and_then(|b| native_option_index(&candidate_models, b.target.as_ref()));
         self.bot_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
             state.set_selected_index(bot_model_ix, window, cx);
@@ -3942,12 +3946,12 @@ impl TiApp {
         }
 
         // Active bot external model select (Bot Settings)
-        let bot_ext = self.settings_target_bot().and_then(|b| match &b.target {
-            AgentTarget::ClaudeCode { model } => {
-                Some((ti_core::RUNTIME_CLAUDE_CODE, model.clone()))
+        let bot_ext = self.settings_target_bot().and_then(|b| match b.target {
+            Some(AgentTarget::ClaudeCode { model }) => {
+                Some((ti_core::RUNTIME_CLAUDE_CODE, model))
             }
-            AgentTarget::Pi { model } => Some((ti_core::RUNTIME_PI, model.clone())),
-            AgentTarget::Native { .. } => None,
+            Some(AgentTarget::Pi { model }) => Some((ti_core::RUNTIME_PI, model)),
+            Some(AgentTarget::Native { .. }) | None => None,
         });
         if let Some((rt, cur_model)) = bot_ext {
             let models = self.available_external_models(rt, cur_model.as_deref());
@@ -4687,13 +4691,10 @@ impl TiApp {
                 return Some(from_api_bot(first));
             }
         }
-        let (provider_id, model_id) = self.resolve_space_default_model(space_id);
         let req = CreateBotRequest::new(
             space_id.to_string(),
             "Space Manager".to_string(),
             Some("🤖".to_string()),
-            Some(provider_id),
-            Some(model_id),
             None,
             Some(to_api_thinking_level(self.thinking_level)),
             None,
@@ -6250,7 +6251,6 @@ impl TiApp {
             None,
             None,
             None,
-            None,
             Some(to_api_working_hours(&schedule)),
             None,
         );
@@ -6375,7 +6375,6 @@ impl TiApp {
         let req = UpdateBotRequest::new(
             (!new_name.is_empty()).then_some(new_name),
             Some(self.bot_edit_icon.clone()),
-            None,
             None,
             None,
             None,
@@ -7390,45 +7389,45 @@ impl TiApp {
         cx.notify();
     }
 
-    fn set_active_bot_target(&mut self, target: AgentTarget, cx: &mut Context<Self>) {
-        let Some(mut bot) = self.settings_target_bot() else {
+    /// `None` makes the bot follow the space default, then the global default.
+    fn set_active_bot_target(&mut self, target: Option<AgentTarget>, cx: &mut Context<Self>) {
+        let Some(bot) = self.settings_target_bot() else {
             return;
         };
-        let runtime_changed = bot.target.runtime_id() != target.runtime_id();
-        let (p, m) = target.legacy_provider_model();
-        bot.target = target.clone();
-        bot.provider_id = p.clone();
-        bot.model_id = m.clone();
+        let before = self.bot_effective_target(&bot);
+        let mut next = bot.clone();
+        next.target = target.clone();
+        let after = self.bot_effective_target(&next);
+        let runtime_changed = before.as_ref().map(AgentTarget::runtime_id)
+            != after.as_ref().map(AgentTarget::runtime_id);
         let mut thinking_opt = None;
         if runtime_changed {
-            let runtime_default_thinking = match &bot.target {
-                AgentTarget::ClaudeCode { .. } => {
+            let runtime_default_thinking = match &after {
+                Some(AgentTarget::ClaudeCode { .. }) => {
                     self.external_agents.claude_code.default_thinking_level
                 }
-                AgentTarget::Pi { .. } => self.external_agents.pi.default_thinking_level,
-                AgentTarget::Native { .. } => None,
+                Some(AgentTarget::Pi { .. }) => self.external_agents.pi.default_thinking_level,
+                Some(AgentTarget::Native { .. }) | None => None,
             };
             if let Some(level) = runtime_default_thinking {
-                bot.thinking_level = level;
                 thinking_opt = Some(to_api_thinking_level(level));
             }
         }
         let req = UpdateBotRequest::new(
             None,
             None,
-            Some(p),
-            Some(m),
-            Some(to_api_agent_target(&target)),
+            target.as_ref().map(to_api_agent_target),
+            Some(target.is_none()),
             thinking_opt,
             None,
             None,
             None,
         );
         if let Some(updated) = self.update_bot_via_client(&bot.id, req) {
-            self.bot_settings_feedback = Some(format!(
-                "Agent target updated: {}",
-                updated.target.display_label()
-            ));
+            self.bot_settings_feedback = Some(match &updated.target {
+                Some(t) => format!("Agent target updated: {}", t.display_label()),
+                None => "Agent target: space default".to_string(),
+            });
         } else {
             self.bot_settings_feedback = Some("Failed to update bot target.".to_string());
         }
@@ -7440,7 +7439,6 @@ impl TiApp {
             return;
         };
         let req = UpdateBotRequest::new(
-            None,
             None,
             None,
             None,
@@ -14054,7 +14052,10 @@ impl TiApp {
 
         let (usage_provider_id, usage_model_id) = match self.active_session.as_ref() {
             Some(s) if s.id == bot.session_id => (s.provider_id.clone(), s.model_id.clone()),
-            _ => (bot.provider_id.clone(), bot.model_id.clone()),
+            _ => self
+                .bot_effective_target(&bot)
+                .map(|t| t.legacy_provider_model())
+                .unwrap_or_default(),
         };
         let bot_context_window =
             self.lookup_model_context_window(&usage_provider_id, &usage_model_id);
@@ -15740,29 +15741,49 @@ impl TiApp {
             )
             // Agent Target (enum-driven 1-to-1 mirror of AgentTarget)
             .child({
-                let bot_target = bot.target.clone();
-                let is_native = bot_target.is_native();
-                let is_cc = matches!(bot_target, AgentTarget::ClaudeCode { .. });
-                let is_pi = matches!(bot_target, AgentTarget::Pi { .. });
+                let follows_default = bot.target.is_none();
+                let is_native = matches!(bot.target, Some(AgentTarget::Native { .. }));
+                let is_cc = matches!(bot.target, Some(AgentTarget::ClaudeCode { .. }));
+                let is_pi = matches!(bot.target, Some(AgentTarget::Pi { .. }));
                 let cc_enabled = self.external_agents.claude_code.enabled;
                 let pi_enabled = self.external_agents.pi.enabled;
                 let show_cc = cc_enabled || is_cc;
                 let show_pi = pi_enabled || is_pi;
-                let show_runtime_row = show_cc || show_pi;
+                // The root Ti bot has no space, so it follows the global default only.
+                let default_pill_label = if bot.space_id == ti_extensions::ROOT_SPACE_ID {
+                    "Global default"
+                } else {
+                    "Space default"
+                };
+                let effective_target = self.bot_effective_target(&bot);
+                let follows_label = match &effective_target {
+                    Some(t) if follows_default => format!("Uses {}", t.display_label()),
+                    _ => "No default model: set one in Settings or for this space.".to_string(),
+                };
 
                 let cc_default = self.external_agents.claude_code.default_model.clone();
                 let pi_default = self.external_agents.pi.default_model.clone();
                 let (default_native_p, default_native_m) =
                     self.resolve_space_default_model(&bot.space_id);
-                let bot_caps = capabilities_for_target(&bot_target);
-                let bot_supports_thinking = bot_caps.supports_thinking_level
-                    && (!is_native || model_supports_thinking(&bot.provider_id, &bot.model_id));
+                let bot_supports_thinking = match &effective_target {
+                    Some(t) => {
+                        capabilities_for_target(t).supports_thinking_level
+                            && match t {
+                                AgentTarget::Native {
+                                    provider_id,
+                                    model_id,
+                                } => model_supports_thinking(provider_id, model_id),
+                                _ => true,
+                            }
+                    }
+                    None => false,
+                };
                 let bot_thinking = bot.thinking_level;
 
                 let runtime_pill = |id: &'static str,
                                     label: &'static str,
                                     selected: bool,
-                                    next_target: AgentTarget| {
+                                    next_target: Option<AgentTarget>| {
                     div()
                         .id(SharedString::from(id))
                         .px_2p5()
@@ -15818,59 +15839,71 @@ impl TiApp {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .when(show_runtime_row, |el| {
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .child("Runtime"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child(runtime_pill(
+                                                "bot-target-default",
+                                                default_pill_label,
+                                                follows_default,
+                                                None,
+                                            ))
+                                            .child(runtime_pill(
+                                                "bot-target-native",
+                                                "Native",
+                                                is_native,
+                                                Some(AgentTarget::native(
+                                                    default_native_p,
+                                                    default_native_m,
+                                                )),
+                                            ))
+                                            .when(show_cc, |el| {
+                                                el.child(runtime_pill(
+                                                    "bot-target-claude-code",
+                                                    if cc_enabled {
+                                                        "Claude Code"
+                                                    } else {
+                                                        "Claude Code (Disabled)"
+                                                    },
+                                                    is_cc,
+                                                    Some(AgentTarget::claude_code(cc_default)),
+                                                ))
+                                            })
+                                            .when(show_pi, |el| {
+                                                el.child(runtime_pill(
+                                                    "bot-target-pi",
+                                                    if pi_enabled {
+                                                        "Pi"
+                                                    } else {
+                                                        "Pi (Disabled)"
+                                                    },
+                                                    is_pi,
+                                                    Some(AgentTarget::pi(pi_default)),
+                                                ))
+                                            }),
+                                    ),
+                            )
+                            .when(follows_default, |el| {
                                 el.child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.muted_foreground)
-                                                .child("Runtime"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .flex_wrap()
-                                                .gap_1p5()
-                                                .child(runtime_pill(
-                                                    "bot-target-native",
-                                                    "Native",
-                                                    is_native,
-                                                    AgentTarget::native(
-                                                        default_native_p,
-                                                        default_native_m,
-                                                    ),
-                                                ))
-                                                .when(show_cc, |el| {
-                                                    el.child(runtime_pill(
-                                                        "bot-target-claude-code",
-                                                        if cc_enabled {
-                                                            "Claude Code"
-                                                        } else {
-                                                            "Claude Code (Disabled)"
-                                                        },
-                                                        is_cc,
-                                                        AgentTarget::claude_code(cc_default),
-                                                    ))
-                                                })
-                                                .when(show_pi, |el| {
-                                                    el.child(runtime_pill(
-                                                        "bot-target-pi",
-                                                        if pi_enabled {
-                                                            "Pi"
-                                                        } else {
-                                                            "Pi (Disabled)"
-                                                        },
-                                                        is_pi,
-                                                        AgentTarget::pi(pi_default),
-                                                    ))
-                                                }),
-                                        ),
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(follows_label.clone()),
                                 )
                             })
                             .when(is_native, |el| {
@@ -22707,6 +22740,26 @@ impl TiApp {
         });
     }
 
+    /// What a bot runs on: its own target, else the space default, else the global default
+    /// (as the server resolves it: defaults on a disabled external runtime are skipped).
+    fn bot_effective_target(&self, bot: &BotMeta) -> Option<AgentTarget> {
+        if let Some(target) = &bot.target {
+            return Some(target.clone());
+        }
+        let usable = |t: &AgentTarget| match t {
+            AgentTarget::Native { .. } => true,
+            AgentTarget::ClaudeCode { .. } => self.external_agents.claude_code.enabled,
+            AgentTarget::Pi { .. } => self.external_agents.pi.enabled,
+        };
+        self.spaces
+            .iter()
+            .find(|s| s.id == bot.space_id)
+            .and_then(|s| s.default_target.clone())
+            .into_iter()
+            .chain(self.default_target.clone())
+            .find(|t| usable(t))
+    }
+
     fn resolve_space_default_model(&self, space_id: &str) -> (String, String) {
         let space = self.spaces.iter().find(|s| s.id == space_id);
         let candidates = self.candidate_model_options();
@@ -22745,13 +22798,20 @@ impl TiApp {
             .find(|s| s.id == space_id)
             .cloned();
 
-        // The server picks the target: space default, then global default, then native.
+        // The server picks the target: space default, then global default, else a 400.
         let created_meta = if let Some(ref client) = self.server_client {
             let req = CreateSessionRequest::new(space_id.clone(), None, None);
-            self.runtime
-                .block_on(client.create_session(&req))
-                .ok()
-                .map(from_api_session)
+            match self.runtime.block_on(client.create_session(&req)) {
+                Ok(sess) => Some(from_api_session(sess)),
+                Err(ti_client::ClientError::Api { message, .. }) => {
+                    self.push_toast(NotificationType::Error, message, window, cx);
+                    None
+                }
+                Err(err) => {
+                    self.push_toast(NotificationType::Error, err.to_string(), window, cx);
+                    None
+                }
+            }
         } else {
             None
         };

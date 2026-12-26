@@ -746,6 +746,29 @@ impl ServerState {
         Ok((message_id, false))
     }
 
+    /// Points a defaults-following bot's backing session at the current space/global default.
+    /// `Ok(None)` when `sess` is not such a bot or already matches.
+    fn follow_bot_default_target(&self, sess: &SessionMeta) -> Result<Option<SessionMeta>, String> {
+        let Ok(Some(bot)) = self.store.get_bot_by_session_id(&sess.id) else {
+            return Ok(None);
+        };
+        if bot.target.is_some() {
+            return Ok(None);
+        }
+        let space = self.store.get_space(&sess.space_id).ok().flatten();
+        let target = self
+            .settings
+            .default_target(space.as_ref())
+            .map_err(|e| e.to_string())?;
+        if target == sess.target {
+            return Ok(None);
+        }
+        self.store
+            .set_session_target(&sess.id, &target)
+            .and_then(|_| self.store.get_session(&sess.id))
+            .map_err(|e| format!("failed to apply the default target: {e}"))
+    }
+
     async fn run_session_loop(
         self: Arc<Self>,
         session_id: String,
@@ -761,9 +784,31 @@ impl ServerState {
                 break;
             }
 
-            let Ok(Some(sess)) = self.store.get_session(&session_id) else {
+            let Ok(Some(mut sess)) = self.store.get_session(&session_id) else {
                 break;
             };
+
+            match self.follow_bot_default_target(&sess) {
+                Ok(Some(resolved)) => sess = resolved,
+                Ok(None) => {}
+                Err(message) => {
+                    tracing::warn!(session_id = %session_id, error = %message, "bot turn skipped");
+                    let api_ev = to_api_server_event(
+                        &AgentEvent::Error {
+                            session_id: session_id.clone(),
+                            message,
+                        },
+                        Some(space_id.clone()),
+                    );
+                    let _ = self.event_tx.send(api_ev);
+                    next_message = self
+                        .store
+                        .pop_next_pending_message(&session_id)
+                        .ok()
+                        .flatten();
+                    continue;
+                }
+            }
 
             let mut history = self
                 .store

@@ -15,6 +15,18 @@ use tokio::sync::broadcast;
 
 pub const DEFAULT_ARCHIVE_RETENTION_DAYS: u32 = 30;
 
+/// Nothing named a target and neither the space nor the settings has a usable default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoDefaultTarget;
+
+impl std::fmt::Display for NoDefaultTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No default model: set one in Settings or for this space.")
+    }
+}
+
+impl std::error::Error for NoDefaultTarget {}
+
 fn default_theme() -> String {
     "dark".to_string()
 }
@@ -180,9 +192,9 @@ impl SettingsService {
         self.anthropic.clone()
     }
 
-    /// Target for a new session or bot that names none: the space's default, then the global
-    /// default, then the first native model. A default on a disabled external runtime is skipped.
-    pub fn default_target(&self, space: Option<&SpaceMeta>) -> AgentTarget {
+    /// Target for a new session, or a bot run, that names none: the space's default, then the
+    /// global default. A default on a disabled external runtime is skipped.
+    pub fn default_target(&self, space: Option<&SpaceMeta>) -> Result<AgentTarget, NoDefaultTarget> {
         let usable = |t: &AgentTarget, ext: &ExternalAgentsConfig| match t {
             AgentTarget::Native { .. } => true,
             AgentTarget::ClaudeCode { .. } => ext.claude_code.enabled,
@@ -195,28 +207,7 @@ impl SettingsService {
                 .chain(s.default_target.clone())
                 .find(|t| usable(t, &s.external_agents))
         })
-        .unwrap_or_else(|| {
-            let (provider_id, model_id) = self.default_provider_model();
-            AgentTarget::native(provider_id, model_id)
-        })
-    }
-
-    /// The first model of the first registered non-demo provider (demo when nothing else is).
-    pub fn default_provider_model(&self) -> (String, String) {
-        let providers = self.registry.list();
-        if let Some(first) = providers
-            .iter()
-            .find(|p| p.id() != "demo")
-            .or_else(|| providers.first())
-        {
-            let model_id = first
-                .models()
-                .first()
-                .map(|m| m.id.clone())
-                .unwrap_or_else(|| "demo-1".to_string());
-            return (first.id().to_string(), model_id);
-        }
-        ("demo".to_string(), "demo-1".to_string())
+        .ok_or(NoDefaultTarget)
     }
 
     fn sync_providers(&self, s: &ServerSettings) {

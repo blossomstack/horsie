@@ -67,6 +67,12 @@ impl From<ti_extensions::SignInError> for ServerError {
     }
 }
 
+impl From<crate::settings::NoDefaultTarget> for ServerError {
+    fn from(err: crate::settings::NoDefaultTarget) -> Self {
+        Self::bad_request(err.to_string())
+    }
+}
+
 impl From<ti_core::AgentError> for ServerError {
     fn from(err: ti_core::AgentError) -> Self {
         Self::internal(err.to_string())

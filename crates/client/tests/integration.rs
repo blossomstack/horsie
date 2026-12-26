@@ -9,6 +9,7 @@ use ti_api::issues::{
     CreateIssueCommentRequest, CreateIssueRequest, IssueStatus, MoveIssueRequest,
     ReorderIssueRequest, UpdateIssueRequest,
 };
+use ti_api::common::{AgentTarget, NativeAgentTarget};
 use ti_api::sessions::{CreateSessionRequest, UpdateSessionRequest};
 use ti_api::settings::UpdateSettingsRequest;
 use ti_api::spaces::{
@@ -124,7 +125,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .create_session(&CreateSessionRequest::new(
             space.id.clone(),
             Some("Client Session".into()),
-            None,
+            Some(AgentTarget::Native(NativeAgentTarget::new("demo".into(), "demo-1".into()))),
         ))
         .await
         .expect("create session");
@@ -257,11 +258,9 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             space.id.clone(),
             "Ops Bot".into(),
             Some("🤖".into()),
+            None,
+            None,
             Some("# Ops".into()),
-            None,
-            None,
-            None,
-            None,
         ))
         .await
         .expect("create bot");
@@ -272,7 +271,6 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             &bot.id,
             &UpdateBotRequest::new(
                 Some("Ops Bot v2".into()),
-                None,
                 None,
                 None,
                 None,
@@ -616,7 +614,7 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
         .create_session(&CreateSessionRequest::new(
             space.id.clone(),
             Some("Client View Session".into()),
-            None,
+            Some(AgentTarget::Native(NativeAgentTarget::new("demo".into(), "demo-1".into()))),
         ))
         .await
         .expect("create session");
@@ -626,8 +624,6 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
             space.id.clone(),
             "Client Bot".into(),
             Some("🤖".into()),
-            None,
-            None,
             None,
             None,
             Some("# Instructions".into()),

@@ -94,7 +94,7 @@ pub async fn create_session(
         .ok_or_else(|| ServerError::not_found(format!("space not found: {space_id}")))?;
     let target = match req.target {
         Some(ref api_target) => from_api_agent_target(api_target),
-        None => state.settings.default_target(Some(&space)),
+        None => state.settings.default_target(Some(&space))?,
     };
 
     let title = req.title.unwrap_or_else(|| "New Session".to_string());
