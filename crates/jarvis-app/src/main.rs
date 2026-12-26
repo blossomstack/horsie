@@ -23,9 +23,10 @@ use jarvis_tools::{JarvisAdminContext, JarvisAdminExtension, JarvisStateChange};
 use space_bot_tools::SpaceBotExtension;
 use jarvis_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
 use jarvis_extensions::{
-    ComputerControlExtension, CoreToolsExtension, MetricsExtension, PluginHooksExtension,
-    ProjectContextExtension, ScheduleExtension, SessionStore, SessionStoreExtension,
-    SqliteMetricsStore, backfill_metrics_from_session_store, resolve_session_subagent_profile,
+    ComputerControlExtension, CoreToolsExtension, McpManager, MetricsExtension,
+    PluginHooksExtension, ProjectContextExtension, ScheduleExtension, SessionStore,
+    SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
+    resolve_session_subagent_profile,
 };
 use jarvis_providers::{AnthropicProvider, OpenAiCompatibleProvider, VertexProvider};
 use settings::AppSettings;
@@ -227,6 +228,11 @@ fn main() {
             .drain_pending_messages(session_id)
             .unwrap_or_default()
     }));
+    let mcp_manager = McpManager::new(store.clone());
+    agent.set_session_tool_provider(mcp_manager.clone());
+
+    let mcp_manager_exit = mcp_manager.clone();
+    let runtime_exit = runtime.clone();
 
     let app = gpui_kit::application().with_assets(JarvisAssets);
     app.on_reopen(|_cx| {
@@ -234,6 +240,16 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            let quit_mcp = mcp_manager.clone();
+            let quit_rt = runtime.clone();
+            cx.on_app_quit(move |_cx| {
+                let mcp = quit_mcp.clone();
+                let rt = quit_rt.clone();
+                async move {
+                    let _ = rt.spawn(async move { mcp.stop_all().await }).await;
+                }
+            })
+            .detach();
             #[cfg(target_os = "macos")]
             set_macos_dock_icon();
             let tray_rx = system_tray::init_system_tray(
@@ -253,6 +269,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let agent = agent.clone();
         let store = store.clone();
+        let mcp_manager = mcp_manager.clone();
         let metrics = metrics.clone();
         let data_dir = data_dir.clone();
         let window_title = window_title.clone();
@@ -295,6 +312,7 @@ fn main() {
                     JarvisApp::new(
                         agent,
                         store,
+                        mcp_manager,
                         metrics,
                         data_dir,
                         window_title,
@@ -324,4 +342,5 @@ fn main() {
 
         cx.activate(true);
     });
+    runtime_exit.block_on(mcp_manager_exit.stop_all());
 }

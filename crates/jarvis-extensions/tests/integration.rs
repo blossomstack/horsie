@@ -2899,6 +2899,298 @@ fn bot_working_hours_migration_and_persistence() {
 }
 
 #[tokio::test]
+async fn agent_run_turn_discovers_and_executes_scoped_mcp_tools_with_policy_routing() {
+    use async_trait::async_trait;
+    use futures::stream;
+    use jarvis_core::{
+        Agent, AgentRunConfig, ClassifierConfig, ContentBlock, ExtensionHost, ModelCapabilities,
+        ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent, PermissionMode,
+        ProviderRegistry, StopReason, ToolRegistry,
+    };
+    use jarvis_extensions::{CoreToolsExtension, McpManager, SessionStore};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    struct McpInspectProvider {
+        seen_tools: Arc<Mutex<Vec<Vec<String>>>>,
+        call_mcp_tool: bool,
+    }
+
+    #[async_trait]
+    impl ModelProvider for McpInspectProvider {
+        fn id(&self) -> &str {
+            "mcp-mock"
+        }
+
+        fn name(&self) -> &str {
+            "MCP Mock"
+        }
+
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![ModelInfo {
+                id: "mock-1".to_string(),
+                provider_id: "mcp-mock".to_string(),
+                name: "Mock 1".to_string(),
+                context_window: Some(32_000),
+                capabilities: ModelCapabilities {
+                    streaming: true,
+                    tool_use: true,
+                    thinking: false,
+                    vision: false,
+                },
+            }]
+        }
+
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> jarvis_core::Result<ModelEventStream> {
+            let tool_names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
+            let step = {
+                let mut g = self.seen_tools.lock().unwrap();
+                g.push(tool_names);
+                g.len()
+            };
+
+            let events = if self.call_mcp_tool && step == 1 {
+                vec![
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: "tc-mcp-1".to_string(),
+                        name: "mcp__demo__ping".to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta {
+                        id: "tc-mcp-1".to_string(),
+                        delta: r#"{"msg":"from-agent"}"#.to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallEnd {
+                        id: "tc-mcp-1".to_string(),
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ]
+            } else {
+                let last_tool_text = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|m| {
+                        m.content.iter().find_map(|b| match b {
+                            ContentBlock::ToolResult(tr) => Some(tr.text_summary()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_else(|| "no-tool".to_string());
+                vec![
+                    Ok(ModelStreamEvent::TextDelta(format!(
+                        "REPLY:{last_tool_text}"
+                    ))),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]
+            };
+
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    let dir = temp_dir("agent_mcp_e2e");
+    let store = SessionStore::open(&dir).unwrap();
+    let space_a = store.create_space("Alpha").unwrap();
+    let space_b = store.create_space("Beta").unwrap();
+
+    let space_a_plugins = store.space_plugins_dir(&space_a.id);
+    std::fs::create_dir_all(&space_a_plugins).unwrap();
+    let script_path = space_a_plugins.join("ping_mcp.py");
+    std::fs::write(
+        &script_path,
+        r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    if req_id is None:
+        continue
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "demo", "version": "1.0"}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "ping", "description": "Ping MCP server", "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}}]}}
+    elif m == "tools/call":
+        t = (msg.get("params") or {}).get("arguments", {}).get("msg", "")
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": f"PONG:{t}"}], "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "not found"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        space_a_plugins.join(".mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "demo": {
+                    "command": "python3",
+                    "args": [script_path.to_string_lossy()]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let sess_a = store
+        .create_session_in_space(&space_a.id, None, None, "mcp-mock", "mock-1", dir.clone())
+        .unwrap();
+    let sess_b = store
+        .create_session_in_space(&space_b.id, None, None, "mcp-mock", "mock-1", dir.clone())
+        .unwrap();
+
+    let seen_tools = Arc::new(Mutex::new(Vec::new()));
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(McpInspectProvider {
+        seen_tools: seen_tools.clone(),
+        call_mcp_tool: true,
+    }));
+    let tools = ToolRegistry::new();
+    let host = ExtensionHost::new(tools, providers);
+    host.register_extension(Arc::new(CoreToolsExtension)).unwrap();
+
+    let mcp_manager = McpManager::new(store.clone());
+    let agent = Agent::new(host);
+    agent.set_session_tool_provider(mcp_manager.clone());
+
+    // 1. Space A in Auto + unattended mode: MCP tool is advertised to LLM,
+    //    and policy blocks it because MCP tools require user approval by default.
+    let mut hist_auto = Vec::new();
+    let stop = agent
+        .run_turn(
+            &AgentRunConfig {
+                session_id: sess_a.id.clone(),
+                provider_id: "mcp-mock".to_string(),
+                model_id: "mock-1".to_string(),
+                working_dir: dir.clone(),
+                system_prompt: None,
+                max_tokens: None,
+                temperature: None,
+                thinking_level: None,
+                max_subagents: 0,
+                permission_mode: PermissionMode::Auto,
+                unattended: true,
+                classifier: ClassifierConfig::default(),
+                allowed_tools: None,
+            },
+            &mut hist_auto,
+            vec![ContentBlock::Text {
+                text: "ping".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+    assert!(
+        seen_tools.lock().unwrap()[0].contains(&"mcp__demo__ping".to_string()),
+        "expected mcp__demo__ping in Space A tool definitions"
+    );
+    assert!(
+        hist_auto
+            .last()
+            .unwrap()
+            .plain_text()
+            .contains("requires user approval"),
+        "expected Auto+unattended to block MCP tool requiring approval, got: {}",
+        hist_auto.last().unwrap().plain_text()
+    );
+
+    // 2. Space A in FullAuto mode: MCP tool executes end-to-end and returns PONG:from-agent.
+    seen_tools.lock().unwrap().clear();
+    let mut hist_full = Vec::new();
+    let stop = agent
+        .run_turn(
+            &AgentRunConfig {
+                session_id: sess_a.id.clone(),
+                provider_id: "mcp-mock".to_string(),
+                model_id: "mock-1".to_string(),
+                working_dir: dir.clone(),
+                system_prompt: None,
+                max_tokens: None,
+                temperature: None,
+                thinking_level: None,
+                max_subagents: 0,
+                permission_mode: PermissionMode::FullAuto,
+                unattended: true,
+                classifier: ClassifierConfig::default(),
+                allowed_tools: None,
+            },
+            &mut hist_full,
+            vec![ContentBlock::Text {
+                text: "ping".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+    assert_eq!(
+        hist_full.last().unwrap().plain_text(),
+        "REPLY:PONG:from-agent"
+    );
+
+    // 3. Space B does NOT see Space A's MCP tool in ModelRequest.tools and cannot call it.
+    seen_tools.lock().unwrap().clear();
+    let mut hist_b = Vec::new();
+    let _ = agent
+        .run_turn(
+            &AgentRunConfig {
+                session_id: sess_b.id.clone(),
+                provider_id: "mcp-mock".to_string(),
+                model_id: "mock-1".to_string(),
+                working_dir: dir.clone(),
+                system_prompt: None,
+                max_tokens: None,
+                temperature: None,
+                thinking_level: None,
+                max_subagents: 0,
+                permission_mode: PermissionMode::FullAuto,
+                unattended: true,
+                classifier: ClassifierConfig::default(),
+                allowed_tools: None,
+            },
+            &mut hist_b,
+            vec![ContentBlock::Text {
+                text: "ping".to_string(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !seen_tools.lock().unwrap()[0].contains(&"mcp__demo__ping".to_string()),
+        "Space B must not see Space A's MCP tool"
+    );
+    assert!(
+        hist_b.last().unwrap().plain_text().contains("not found")
+            || hist_b
+                .last()
+                .unwrap()
+                .plain_text()
+                .contains("mcp__demo__ping"),
+        "Space B call to Space A's MCP tool must fail with ToolNotFound, got: {}",
+        hist_b.last().unwrap().plain_text()
+    );
+
+    mcp_manager.stop_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_bots() {
     use async_trait::async_trait;
     use jarvis_core::{

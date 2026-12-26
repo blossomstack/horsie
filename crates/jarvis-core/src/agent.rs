@@ -14,7 +14,7 @@ use crate::subagent::{
     SubagentExecutor, SubagentOutcome, SubagentProfile, SubagentProfileResolver, SubagentRecord,
     SubagentRequest, SubagentSpawned, SubagentStatus, SubagentTracker,
 };
-use crate::tool::{ToolContext, ToolRisk};
+use crate::tool::{SessionToolProvider, Tool, ToolContext, ToolRisk};
 use crate::types::{
     ApprovalDecision, ApprovalRequest, ClassifierConfig, ContentBlock, Message, PermissionMode,
     PolicyDecisionSource, PolicyVerdict, Role, SessionId, SessionMeta, StopReason, ThinkingLevel,
@@ -81,6 +81,7 @@ pub struct Agent {
     space_policy_resolver: Arc<RwLock<Option<SpacePolicyResolver>>>,
     subagent_profile_resolver: Arc<RwLock<Option<SubagentProfileResolver>>>,
     pending_messages_drainer: Arc<RwLock<Option<PendingMessagesDrainer>>>,
+    session_tool_provider: Arc<RwLock<Option<Arc<dyn SessionToolProvider>>>>,
     max_steps: usize,
 }
 
@@ -97,6 +98,7 @@ impl Agent {
             space_policy_resolver: Arc::new(RwLock::new(None)),
             subagent_profile_resolver: Arc::new(RwLock::new(None)),
             pending_messages_drainer: Arc::new(RwLock::new(None)),
+            session_tool_provider: Arc::new(RwLock::new(None)),
             max_steps: DEFAULT_MAX_STEPS,
         })
     }
@@ -129,6 +131,36 @@ impl Agent {
             .write()
             .expect("pending messages drainer poisoned");
         *guard = Some(drainer);
+    }
+
+    /// Registers a dynamic per-session tool provider (such as space- or bot-scoped MCP servers).
+    pub fn set_session_tool_provider(&self, provider: Arc<dyn SessionToolProvider>) {
+        let mut guard = self
+            .session_tool_provider
+            .write()
+            .expect("session tool provider poisoned");
+        *guard = Some(provider);
+    }
+
+    async fn resolve_session_tools(&self, session_id: &str) -> Vec<Arc<dyn Tool>> {
+        let provider = self
+            .session_tool_provider
+            .read()
+            .expect("session tool provider poisoned")
+            .clone();
+        match provider {
+            Some(p) => p.list_tools(session_id).await,
+            None => Vec::new(),
+        }
+    }
+
+    async fn resolve_session_tool(&self, session_id: &str, name: &str) -> Option<Arc<dyn Tool>> {
+        let provider = self
+            .session_tool_provider
+            .read()
+            .expect("session tool provider poisoned")
+            .clone()?;
+        provider.get_tool(session_id, name).await
     }
 
     fn drain_pending_messages(&self, session_id: &str) -> Vec<Message> {
@@ -313,6 +345,15 @@ impl Agent {
             }
 
             let mut tools = self.extensions.tools.definitions();
+            let mut static_names: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
+            let mut dynamic_tools: HashMap<String, Arc<dyn Tool>> = HashMap::new();
+            for dyn_tool in self.resolve_session_tools(&config.session_id).await {
+                let def = dyn_tool.definition();
+                if static_names.insert(def.name.clone()) {
+                    dynamic_tools.insert(def.name.clone(), dyn_tool);
+                    tools.push(def);
+                }
+            }
             if is_subagent {
                 tools.retain(|t| t.name != SUBAGENT_TOOL_NAME && t.name != "ask_user");
             } else if config.max_subagents == 0 {
@@ -569,7 +610,21 @@ impl Agent {
                 } else if let Some(reason) = blocked_reason {
                     ToolResult::error(&call.id, &call.name, format!("Blocked by hook: {reason}"))
                 } else {
-                    match self.extensions.tools.get(&call.name) {
+                    let resolved_tool = match self.extensions.tools.get(&call.name) {
+                        Ok(tool) => Ok(tool),
+                        Err(err) => {
+                            if let Some(tool) = dynamic_tools.get(&call.name).cloned() {
+                                Ok(tool)
+                            } else if let Some(tool) =
+                                self.resolve_session_tool(&config.session_id, &call.name).await
+                            {
+                                Ok(tool)
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    };
+                    match resolved_tool {
                         Ok(tool) => {
                             let policy_error = match self
                                 .evaluate_tool_policy(

@@ -49,6 +49,21 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult>;
 }
 
+/// Dynamic per-session tool provider (for example, space- or bot-scoped MCP servers).
+#[async_trait]
+pub trait SessionToolProvider: Send + Sync {
+    /// Lists all dynamic tools currently available to `session_id`.
+    async fn list_tools(&self, session_id: &str) -> Vec<Arc<dyn Tool>>;
+
+    /// Resolves a single dynamic tool by name for `session_id`.
+    async fn get_tool(&self, session_id: &str, name: &str) -> Option<Arc<dyn Tool>> {
+        self.list_tools(session_id)
+            .await
+            .into_iter()
+            .find(|t| t.definition().name == name)
+    }
+}
+
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: RwLock<BTreeMap<String, Arc<dyn Tool>>>,

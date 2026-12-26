@@ -3644,6 +3644,7 @@ dependencies = [
  "jarvis-core",
  "jarvis-providers",
  "regex",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

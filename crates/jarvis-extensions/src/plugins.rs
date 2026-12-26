@@ -1313,9 +1313,11 @@ pub struct DiscoveredPlugin {
     pub skill_count: usize,
     pub subagent_count: usize,
     pub hook_count: usize,
+    pub mcp_server_count: usize,
     pub skill_names: Vec<String>,
     pub subagent_names: Vec<String>,
     pub hook_events: Vec<String>,
+    pub mcp_server_names: Vec<String>,
 }
 
 /// Discovers all plugin bundles and direct items inside `plugins_dir` (including disabled ones)
@@ -1349,8 +1351,18 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
         plugins_dir,
         DIRECT_PLUGIN_ID,
     );
+    let direct_mcp = crate::mcp::load_mcp_servers_from_file(
+        &plugins_dir.join(crate::mcp::MCP_CONFIG_FILENAME),
+        plugins_dir,
+        DIRECT_PLUGIN_ID,
+        state.is_enabled(DIRECT_PLUGIN_ID),
+    );
 
-    if !direct_skills.is_empty() || !direct_agents.is_empty() || !direct_hooks.is_empty() {
+    if !direct_skills.is_empty()
+        || !direct_agents.is_empty()
+        || !direct_hooks.is_empty()
+        || !direct_mcp.is_empty()
+    {
         let mut hook_events: Vec<String> = direct_hooks
             .iter()
             .map(|h| h.event.as_str().to_string())
@@ -1365,7 +1377,7 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             name: "Direct Plugins".to_string(),
             version: None,
             description: Some(
-                "Unbundled skills/, agents/, and hooks/hooks.json placed directly in the plugins directory."
+                "Unbundled skills/, agents/, hooks/hooks.json, and .mcp.json placed directly in the plugins directory."
                     .to_string(),
             ),
             author: None,
@@ -1374,6 +1386,7 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             skill_count: direct_skills.len(),
             subagent_count: direct_agents.len(),
             hook_count: direct_hooks.len(),
+            mcp_server_count: direct_mcp.len(),
             skill_names: direct_skills
                 .into_iter()
                 .map(|s| s.frontmatter.name)
@@ -1383,6 +1396,7 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
                 .map(|a| a.frontmatter.name)
                 .collect(),
             hook_events,
+            mcp_server_names: direct_mcp.into_iter().map(|m| m.name).collect(),
         });
     }
 
@@ -1424,14 +1438,26 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             &entry,
             bundle_id,
         );
+        let mcp_servers = crate::mcp::load_mcp_servers_from_file(
+            &entry.join(crate::mcp::MCP_CONFIG_FILENAME),
+            &entry,
+            bundle_id,
+            state.is_enabled(bundle_id),
+        );
 
-        // For `plugins/custom/`, only surface it when it contains at least one skill, subagent, or hook.
+        // For `plugins/custom/`, only surface it when it contains at least one component.
         // For other bundles, skip unrelated subdirectories that have neither a manifest nor components.
         if is_custom {
-            if skills.is_empty() && agents.is_empty() && hooks.is_empty() {
+            if skills.is_empty() && agents.is_empty() && hooks.is_empty() && mcp_servers.is_empty()
+            {
                 continue;
             }
-        } else if manifest.is_none() && skills.is_empty() && agents.is_empty() && hooks.is_empty() {
+        } else if manifest.is_none()
+            && skills.is_empty()
+            && agents.is_empty()
+            && hooks.is_empty()
+            && mcp_servers.is_empty()
+        {
             continue;
         }
 
@@ -1488,9 +1514,11 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
             skill_count: skills.len(),
             subagent_count: agents.len(),
             hook_count: hooks.len(),
+            mcp_server_count: mcp_servers.len(),
             skill_names: skills.into_iter().map(|s| s.frontmatter.name).collect(),
             subagent_names: agents.into_iter().map(|a| a.frontmatter.name).collect(),
             hook_events,
+            mcp_server_names: mcp_servers.into_iter().map(|m| m.name).collect(),
         };
         if is_custom {
             custom_bundle = Some(discovered);

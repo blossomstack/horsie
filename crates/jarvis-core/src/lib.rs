@@ -39,8 +39,9 @@ pub use paths::{
     resolve_window_title_with, set_data_dir, shutdown_request_path, write_pid_file,
 };
 pub use policy::{
-    COMPUTER_CONTROL_TOOL_NAME, RuleOutcome, SpacePolicyContext, evaluate_deterministic,
-    evaluate_deterministic_with_context, is_computer_control_read_only_action,
+    COMPUTER_CONTROL_TOOL_NAME, MCP_TOOL_PREFIX, RuleOutcome, SpacePolicyContext,
+    evaluate_deterministic, evaluate_deterministic_with_context,
+    is_computer_control_read_only_action, is_mcp_tool_name,
 };
 pub use provider::{
     ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent,
@@ -54,7 +55,7 @@ pub use subagent::{
     SubagentTracker,
 };
 pub use title::{TitleKind, generate_title, sanitize_generated_title};
-pub use tool::{Tool, ToolContext, ToolDefinition, ToolRegistry, ToolRisk};
+pub use tool::{SessionToolProvider, Tool, ToolContext, ToolDefinition, ToolRegistry, ToolRisk};
 pub use types::{
     ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta, BotWorkingHours,
     ClassifierConfig, ContentBlock, FileAttachment, ImageAttachment, InboxMessage, InboxSeverity,

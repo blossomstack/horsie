@@ -4,6 +4,14 @@ use std::path::{Component, Path, PathBuf};
 
 pub const COMPUTER_CONTROL_TOOL_NAME: &str = "computer_control";
 
+/// Prefix used for dynamically discovered external MCP tools (`mcp__<server>__<tool>`).
+pub const MCP_TOOL_PREFIX: &str = "mcp__";
+
+/// Returns `true` if `name` is a namespaced external MCP tool (`mcp__*`).
+pub fn is_mcp_tool_name(name: &str) -> bool {
+    name.starts_with(MCP_TOOL_PREFIX)
+}
+
 /// Space-scoped permission flags evaluated dynamically by deterministic policy rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpacePolicyContext {
@@ -177,6 +185,10 @@ pub fn evaluate_deterministic_with_context(
             }
         }
         "bot_inbox" => RuleOutcome::Allow("Bot inbox self-management auto-approved".to_string()),
+        name if is_mcp_tool_name(name) => RuleOutcome::AskUser(format!(
+            "External MCP tool '{}' requires confirmation",
+            call.name
+        )),
         _ => RuleOutcome::NeedsClassifier(format!(
             "Tool '{}' requires safety review in Auto mode",
             call.name
@@ -1614,6 +1626,33 @@ mod tests {
         );
         assert!(matches!(
             evaluate_deterministic_with_context(PermissionMode::FullAuto, &own_hook, ToolRisk::Mutating, &ws, space_a_ctx),
+            RuleOutcome::Allow(_)
+        ));
+    }
+
+    #[test]
+    fn mcp_tools_require_approval_by_default() {
+        let ws = PathBuf::from("/tmp/ws");
+        let mcp_call = make_call("mcp__demo__echo", json!({ "text": "hello" }));
+
+        assert!(is_mcp_tool_name("mcp__demo__echo"));
+        assert!(!is_mcp_tool_name("bash"));
+        assert!(!is_mcp_tool_name("mcp_echo"));
+
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Ask, &mcp_call, ToolRisk::Mutating, &ws),
+            RuleOutcome::AskUser(_)
+        ));
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Auto, &mcp_call, ToolRisk::Mutating, &ws),
+            RuleOutcome::AskUser(_)
+        ));
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::Plan, &mcp_call, ToolRisk::Mutating, &ws),
+            RuleOutcome::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_deterministic(PermissionMode::FullAuto, &mcp_call, ToolRisk::Mutating, &ws),
             RuleOutcome::Allow(_)
         ));
     }

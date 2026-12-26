@@ -1,6 +1,7 @@
 pub mod background_jobs;
 pub mod computer_control;
 pub mod core_tools;
+pub mod mcp;
 pub mod metrics_store;
 pub mod plugins;
 pub mod project_context;
@@ -22,6 +23,14 @@ pub use computer_control::{
     resolve_coordinates, split_text_for_typing,
 };
 pub use core_tools::CoreToolsExtension;
+pub use mcp::{
+    DEFAULT_MCP_CALL_TIMEOUT, DEFAULT_MCP_REQUEST_TIMEOUT, DiscoveredMcpServer,
+    MCP_CONFIG_FILENAME, MCP_PROTOCOL_VERSION, McpCallToolResult, McpClient, McpManager,
+    McpRemoteTool, McpServerSnapshot, McpServerStatus, McpTransportConfig,
+    discover_mcp_servers_in_plugins_dir, format_mcp_tool_name, load_mcp_servers_from_file,
+    mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json, parse_sse_jsonrpc_response,
+    sanitize_mcp_identifier,
+};
 pub use metrics_store::{
     BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
     backfill_metrics_from_session_store,

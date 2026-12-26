@@ -93,10 +93,11 @@ use jarvis_core::{
 };
 use jarvis_extensions::{
     ComputerControlPermissions, DiscoveredPlugin, EnableComputerControlOutcome,
-    MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL, ScheduleKind,
-    ScheduledTask, SessionStore, check_computer_control_permissions, discover_plugins,
-    enable_space_computer_control, install_plugin_from_source, open_macos_privacy_settings,
-    set_plugin_enabled,
+    MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL, McpManager,
+    McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask, SessionStore,
+    check_computer_control_permissions, discover_plugins, enable_space_computer_control,
+    install_plugin_from_source, mcp_bot_scope_id, mcp_space_scope_id,
+    open_macos_privacy_settings, set_plugin_enabled,
 };
 use jarvis_providers::{
     AnthropicProvider, OpenAiCompatibleProvider, OpenAiConfig, VertexProvider, detect_adc_status,
@@ -1150,11 +1151,16 @@ pub struct JarvisApp {
     bot_inbox_expanded_ids: HashSet<String>,
     bot_plugins: Vec<DiscoveredPlugin>,
     bot_plugin_install_input: Entity<InputState>,
+    bot_mcp_servers: Vec<McpServerSnapshot>,
+    bot_mcp_loading: bool,
 
     // Space-scoped plugins (strictly isolated per space)
     space_plugins: Vec<DiscoveredPlugin>,
     space_plugin_install_input: Entity<InputState>,
     space_plugin_feedback: Option<String>,
+    space_mcp_servers: Vec<McpServerSnapshot>,
+    space_mcp_loading: bool,
+    mcp_manager: Arc<McpManager>,
 
     // Built-in floating Jarvis root bot (lives in hidden root space)
     jarvis_bot: BotMeta,
@@ -1366,6 +1372,7 @@ impl JarvisApp {
     pub fn new(
         agent: Arc<Agent>,
         store: Arc<SessionStore>,
+        mcp_manager: Arc<McpManager>,
         metrics: Arc<dyn jarvis_core::MetricsStore>,
         data_dir: PathBuf,
         window_title: String,
@@ -2454,9 +2461,14 @@ impl JarvisApp {
             bot_inbox_expanded_ids: HashSet::new(),
             bot_plugins: Vec::new(),
             bot_plugin_install_input,
+            bot_mcp_servers: Vec::new(),
+            bot_mcp_loading: false,
             space_plugins: initial_space_plugins,
             space_plugin_install_input,
             space_plugin_feedback: None,
+            space_mcp_servers: Vec::new(),
+            space_mcp_loading: false,
+            mcp_manager,
             jarvis_bot,
             jarvis_panel_open: false,
             jarvis_messages,
@@ -3565,7 +3577,7 @@ impl JarvisApp {
         self.active_space_id = space_id;
         self.persist_last_space();
         self.space_plugin_feedback = None;
-        self.refresh_active_space_plugins();
+        self.refresh_active_space_plugins(false, cx);
         let _ = self.ensure_space_bot_for(&self.active_space_id);
         self.sessions = self
             .store
@@ -4543,18 +4555,89 @@ impl JarvisApp {
             .collect();
     }
 
-    fn refresh_active_bot_plugins(&mut self) {
+    fn refresh_active_bot_plugins(&mut self, force_reload_mcp: bool, cx: &mut Context<Self>) {
         let Some(bot) = self.active_bot.as_ref() else {
             self.bot_plugins.clear();
+            self.bot_mcp_servers.clear();
+            self.bot_mcp_loading = false;
             return;
         };
         let dir = self.store.bot_plugins_dir(&bot.id);
         self.bot_plugins = discover_plugins(&dir, true);
+        self.sync_bot_mcp_servers(force_reload_mcp, cx);
     }
 
-    fn refresh_active_space_plugins(&mut self) {
+    fn refresh_active_space_plugins(&mut self, force_reload_mcp: bool, cx: &mut Context<Self>) {
         let dir = self.store.space_plugins_dir(&self.active_space_id);
         self.space_plugins = discover_plugins(&dir, false);
+        self.sync_space_mcp_servers(force_reload_mcp, cx);
+    }
+
+    fn sync_space_mcp_servers(&mut self, force_reload: bool, cx: &mut Context<Self>) {
+        let space_id = self.active_space_id.clone();
+        let scope_id = mcp_space_scope_id(&space_id);
+        let dir = self.store.space_plugins_dir(&space_id);
+        let manager = self.mcp_manager.clone();
+        self.space_mcp_loading = true;
+
+        let (tx, mut rx) = futures_mpsc::unbounded::<Vec<McpServerSnapshot>>();
+        self.runtime.spawn(async move {
+            let snapshots = if force_reload {
+                manager.reload_scope(&scope_id, &dir).await
+            } else {
+                manager.ensure_scope_connected(&scope_id, &dir).await
+            };
+            let _ = tx.unbounded_send(snapshots);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Some(snapshots) = rx.next().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.active_space_id == space_id {
+                        app.space_mcp_servers = snapshots;
+                        app.space_mcp_loading = false;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn sync_bot_mcp_servers(&mut self, force_reload: bool, cx: &mut Context<Self>) {
+        let Some(bot) = self.active_bot.as_ref() else {
+            self.bot_mcp_servers.clear();
+            self.bot_mcp_loading = false;
+            return;
+        };
+        let bot_id = bot.id.clone();
+        let scope_id = mcp_bot_scope_id(&bot_id);
+        let dir = self.store.bot_plugins_dir(&bot_id);
+        let manager = self.mcp_manager.clone();
+        self.bot_mcp_loading = true;
+
+        let (tx, mut rx) = futures_mpsc::unbounded::<Vec<McpServerSnapshot>>();
+        self.runtime.spawn(async move {
+            let snapshots = if force_reload {
+                manager.reload_scope(&scope_id, &dir).await
+            } else {
+                manager.ensure_scope_connected(&scope_id, &dir).await
+            };
+            let _ = tx.unbounded_send(snapshots);
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Some(snapshots) = rx.next().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot_id.as_str()) {
+                        app.bot_mcp_servers = snapshots;
+                        app.bot_mcp_loading = false;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn toggle_bot_plugin(&mut self, plugin_id: String, enabled: bool, cx: &mut Context<Self>) {
@@ -4564,7 +4647,7 @@ impl JarvisApp {
         let dir = self.store.bot_plugins_dir(&bot.id);
         match set_plugin_enabled(&dir, &plugin_id, enabled) {
             Ok(_) => {
-                self.refresh_active_bot_plugins();
+                self.refresh_active_bot_plugins(true, cx);
                 self.bot_settings_feedback = Some(format!(
                     "{} plugin '{}'.",
                     if enabled { "Enabled" } else { "Disabled" },
@@ -4582,7 +4665,7 @@ impl JarvisApp {
         let dir = self.store.space_plugins_dir(&self.active_space_id);
         match set_plugin_enabled(&dir, &plugin_id, enabled) {
             Ok(_) => {
-                self.refresh_active_space_plugins();
+                self.refresh_active_space_plugins(true, cx);
                 self.space_plugin_feedback = Some(format!(
                     "{} plugin '{}'.",
                     if enabled { "Enabled" } else { "Disabled" },
@@ -4606,7 +4689,7 @@ impl JarvisApp {
             Ok(name) => {
                 self.bot_plugin_install_input
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.refresh_active_bot_plugins();
+                self.refresh_active_bot_plugins(true, cx);
                 self.bot_settings_feedback = Some(format!("Installed plugin '{name}'."));
             }
             Err(err) => {
@@ -4623,7 +4706,7 @@ impl JarvisApp {
             Ok(name) => {
                 self.space_plugin_install_input
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.refresh_active_space_plugins();
+                self.refresh_active_space_plugins(true, cx);
                 self.space_plugin_feedback = Some(format!("Installed plugin '{name}'."));
             }
             Err(err) => {
@@ -4674,7 +4757,7 @@ impl JarvisApp {
         self.refresh_active_bot_schedules();
         self.refresh_active_bot_inbox();
         self.refresh_active_bot_memory_files();
-        self.refresh_active_bot_plugins();
+        self.refresh_active_bot_plugins(false, cx);
         self.bot_settings_open = true;
         cx.notify();
     }
@@ -8623,6 +8706,8 @@ impl JarvisApp {
                                     this.sync_space_select(window, cx);
                                     if this.settings_tab == SettingsTab::Stats {
                                         this.refresh_stats_summary();
+                                    } else if this.settings_tab == SettingsTab::SpacesAndProjects {
+                                        this.refresh_active_space_plugins(false, cx);
                                     }
                                     ActiveView::Settings
                                 };
@@ -8763,7 +8848,7 @@ impl JarvisApp {
                                     SettingsTab::SpacesAndProjects => {
                                         this.computer_control_permissions =
                                             check_computer_control_permissions();
-                                        this.refresh_active_space_plugins();
+                                        this.refresh_active_space_plugins(false, cx);
                                     }
                                     SettingsTab::Stats => {
                                         this.refresh_stats_summary();
@@ -10398,9 +10483,11 @@ impl JarvisApp {
                 // Plugins for the active space (isolated per space)
                 self.render_plugins_card(
                     &format!("Plugins for Space \"{active_space_name}\""),
-                    "Skills, custom subagents (agents/*.md), and lifecycle hooks (hooks/hooks.json) scoped to coding sessions in this space.",
+                    "Skills, custom subagents (agents/*.md), lifecycle hooks (hooks/hooks.json), and MCP servers (.mcp.json) scoped to coding sessions in this space.",
                     &self.store.space_plugins_dir(&self.active_space_id),
                     &self.space_plugins,
+                    &self.space_mcp_servers,
+                    self.space_mcp_loading,
                     &self.space_plugin_install_input,
                     self.space_plugin_feedback.as_deref(),
                     false,
@@ -11910,7 +11997,7 @@ impl JarvisApp {
                                             this.refresh_active_bot_memory_files();
                                         }
                                         BotSettingsTab::Plugins => {
-                                            this.refresh_active_bot_plugins();
+                                            this.refresh_active_bot_plugins(false, cx);
                                         }
                                         BotSettingsTab::General => {}
                                     }
@@ -12005,9 +12092,11 @@ impl JarvisApp {
         let plugins_dir = self.store.bot_plugins_dir(&bot.id);
         self.render_plugins_card(
             &format!("Plugins for Bot \"{}\"", bot.name),
-            "Isolated to this bot only — bot plugins never leak into coding sessions or other bots.",
+            "Isolated to this bot only — bot plugins & MCP servers never leak into coding sessions or other bots.",
             &plugins_dir,
             &self.bot_plugins,
+            &self.bot_mcp_servers,
+            self.bot_mcp_loading,
             &self.bot_plugin_install_input,
             None,
             true,
@@ -12023,6 +12112,8 @@ impl JarvisApp {
         subtitle: &str,
         plugins_dir: &PathBuf,
         plugins: &[DiscoveredPlugin],
+        mcp_servers: &[McpServerSnapshot],
+        mcp_loading: bool,
         install_input: &Entity<InputState>,
         feedback: Option<&str>,
         is_bot: bool,
@@ -12103,9 +12194,9 @@ impl JarvisApp {
                                 .label("Refresh")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if is_bot {
-                                        this.refresh_active_bot_plugins();
+                                        this.refresh_active_bot_plugins(false, cx);
                                     } else {
-                                        this.refresh_active_space_plugins();
+                                        this.refresh_active_space_plugins(false, cx);
                                     }
                                     cx.notify();
                                 })),
@@ -12379,6 +12470,23 @@ impl JarvisApp {
                                             .text_color(theme.foreground)
                                             .child(hooks_label),
                                     )
+                                    .when(plugin.mcp_server_count > 0, |row| {
+                                        let mcp_label = if plugin.mcp_server_count == 1 {
+                                            "1 MCP".to_string()
+                                        } else {
+                                            format!("{} MCP", plugin.mcp_server_count)
+                                        };
+                                        row.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(theme.secondary)
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(mcp_label),
+                                        )
+                                    })
                                     .when_some(plugin.author.clone(), |row, author| {
                                         row.child(
                                             div()
@@ -12391,6 +12499,210 @@ impl JarvisApp {
                     }))
                     .into_any_element()
             })
+            // MCP Servers (`.mcp.json`) section
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("MCP Servers (.mcp.json)"),
+                                    )
+                                    .when(mcp_loading, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Connecting…"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "{scope_key}-mcp-reload"
+                                )))
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::Redo2)
+                                .label("Reload")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_bot {
+                                        this.refresh_active_bot_plugins(true, cx);
+                                    } else {
+                                        this.refresh_active_space_plugins(true, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(if mcp_servers.is_empty() {
+                        div()
+                            .p_2p5()
+                            .rounded_sm()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "No MCP servers configured. Add a standard mcpServers .mcp.json in the plugins folder, plugins/custom/, or any plugin bundle.",
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .children(mcp_servers.iter().map(|srv| {
+                                let (status_text, status_color, error_detail) = match &srv.status {
+                                    McpServerStatus::Connected => {
+                                        ("Connected", enabled_color, None)
+                                    }
+                                    McpServerStatus::Stopped => {
+                                        ("Stopped", disabled_color, None)
+                                    }
+                                    McpServerStatus::Error(msg) => {
+                                        ("Error", err_color, Some(msg.clone()))
+                                    }
+                                };
+                                let tools_label = if srv.tool_count == 1 {
+                                    "1 tool".to_string()
+                                } else {
+                                    format!("{} tools", srv.tool_count)
+                                };
+                                let tools_preview = if srv.tool_names.is_empty() {
+                                    None
+                                } else {
+                                    Some(srv.tool_names.join(", "))
+                                };
+
+                                div()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .size(px(7.0))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(status_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(srv.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(theme.secondary)
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(srv.transport_kind),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(theme.secondary)
+                                                            .text_xs()
+                                                            .text_color(status_color)
+                                                            .child(status_text),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(theme.secondary)
+                                                            .text_xs()
+                                                            .text_color(theme.foreground)
+                                                            .child(tools_label),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(srv.transport_detail.clone()),
+                                    )
+                                    .when_some(tools_preview, |card, preview| {
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(format!("Tools: {preview}")),
+                                        )
+                                    })
+                                    .when_some(error_detail, |card, err_msg| {
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(err_color)
+                                                .child(err_msg),
+                                        )
+                                    })
+                            }))
+                            .into_any_element()
+                    }),
+            )
     }
 
     fn render_bot_settings_general_tab(
