@@ -1386,6 +1386,7 @@ pub struct InboxMessage {
 pub struct BotInboxSettings {
     pub bot_id: String,
     /// Un-muted events with `severity >= immediate_min_severity` trigger an immediate wake-up.
+    /// `Low` events never trigger a wake-up on their own (see [`Self::can_trigger_wakeup`]).
     pub immediate_min_severity: InboxSeverity,
     /// Periodic digest interval in seconds (`0` = pull-only / no automatic digest).
     pub digest_interval_secs: u64,
@@ -1402,7 +1403,10 @@ impl BotInboxSettings {
             bot_id: bot_id.into(),
             immediate_min_severity: InboxSeverity::Urgent,
             digest_interval_secs: 60,
-            muted_event_types: vec!["session_created".to_string()],
+            muted_event_types: vec![
+                "session_created".to_string(),
+                "issue_reordered".to_string(),
+            ],
             last_digest_at: None,
         }
     }
@@ -1413,8 +1417,15 @@ impl BotInboxSettings {
             .any(|m| m.eq_ignore_ascii_case(event_type))
     }
 
+    /// Whether an event may cause a wake-up at all, immediate or digest. Muted and `Low` events
+    /// never do; they only ride along in a digest something else triggered, or wait for the bot
+    /// to read its inbox.
+    pub fn can_trigger_wakeup(&self, event_type: &str, severity: InboxSeverity) -> bool {
+        severity > InboxSeverity::Low && !self.is_event_muted(event_type)
+    }
+
     pub fn should_wake_immediately(&self, event_type: &str, severity: InboxSeverity) -> bool {
-        !self.is_event_muted(event_type) && severity >= self.immediate_min_severity
+        self.can_trigger_wakeup(event_type, severity) && severity >= self.immediate_min_severity
     }
 
     /// Returns `true` when a digest wake-up is due given the oldest un-notified un-muted message
@@ -1454,12 +1465,21 @@ mod inbox_tests {
         assert_eq!(settings.immediate_min_severity, InboxSeverity::Urgent);
         assert_eq!(settings.digest_interval_secs, 60);
         assert!(settings.is_event_muted("session_created"));
+        assert!(settings.is_event_muted("issue_reordered"));
+        assert!(!settings.can_trigger_wakeup("issue_updated", InboxSeverity::Low));
+        assert!(settings.can_trigger_wakeup("issue_created", InboxSeverity::Info));
         assert!(!settings.is_event_muted("session_finished"));
 
         assert!(!settings.should_wake_immediately("session_created", InboxSeverity::Urgent));
         assert!(!settings.should_wake_immediately("session_finished", InboxSeverity::Info));
         assert!(settings.should_wake_immediately("session_failed", InboxSeverity::Urgent));
         assert!(settings.should_wake_immediately("app_started", InboxSeverity::Urgent));
+
+        // Low never wakes the bot, even with the immediate threshold lowered to Low.
+        let mut eager = settings.clone();
+        eager.immediate_min_severity = InboxSeverity::Low;
+        assert!(!eager.should_wake_immediately("issue_updated", InboxSeverity::Low));
+        assert!(eager.should_wake_immediately("issue_created", InboxSeverity::Info));
 
         let t0 = Utc::now();
         assert!(!settings.is_digest_due(t0, t0 + chrono::Duration::seconds(59)));

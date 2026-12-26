@@ -166,7 +166,7 @@ pub async fn archive_session(
         .store
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
-    state.interrupt_session(&session_id);
+    state.cancel_without_report(&session_id);
     let _ = state.store.drain_pending_messages(&session_id);
     state.store.archive_session(&session_id)?;
     if let Ok(Some(updated)) = state.store.get_session(&session_id) {
@@ -185,7 +185,7 @@ pub async fn delete_session(
         .store
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
-    state.interrupt_session(&session_id);
+    state.cancel_without_report(&session_id);
     state.store.delete_session(&session_id)?;
     state.emit_session_deleted(sess.space_id, session_id);
     Ok(Json(OkResponse::new(true)))

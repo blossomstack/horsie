@@ -9,6 +9,7 @@ use ti_core::{
     AgentTarget, BotMeta, ContentBlock, InboxMessage, InboxSeverity, QuestionBroker, SessionMeta,
     ThinkingLevel, ToolCall, ToolContext,
 };
+use ti_api::events::ServerEvent;
 use ti_server::runtime::ServerState;
 use ti_server::{ServerConfig, ServerHandle, start_server};
 use tokio::sync::broadcast;
@@ -137,7 +138,10 @@ fn session_lifecycle_events(state: &ServerState, bot: &BotMeta) -> Vec<InboxMess
         .list_bot_inbox_messages(&bot.id, false, 100)
         .unwrap()
         .into_iter()
-        .filter(|m| m.event_type == "session_finished" || m.event_type == "session_failed")
+        .filter(|m| {
+            ["session_finished", "session_failed", "session_interrupted"]
+                .contains(&m.event_type.as_str())
+        })
         .collect()
 }
 
@@ -229,27 +233,77 @@ fn tool_ctx(session_id: &str) -> ToolContext {
     }
 }
 
+/// Starts a long demo turn and returns once the runtime is streaming it, so an interrupt hits a
+/// turn that is really running.
+async fn start_slow_turn(state: &Arc<ServerState>, session_id: &str) {
+    let mut events = state.event_tx.subscribe();
+    send(state, session_id, "slow run");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(ServerEvent::TextDelta(e)) if e.session_id == session_id => return,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("slow turn starts streaming");
+}
+
+fn assistant_messages(state: &ServerState, session_id: &str) -> usize {
+    state
+        .store
+        .load_messages(session_id)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == ti_core::Role::Assistant)
+        .count()
+}
+
 #[tokio::test]
-async fn interrupts_bot_turns_and_bot_cancels() {
+async fn interrupts_archives_and_own_turns() {
     let data = TempDir::new("ti-inbox-interrupt");
     let handle = start(&data, "/nonexistent/ti-test/claude").await;
     let state = handle.state.clone();
     let (space_id, bot) = space_with_manager(&state);
+    let base = handle.base_url();
+    let client = reqwest::Client::new();
 
-    // A user interrupt is reported.
-    let user_stopped = session(&state, &space_id, "Stopped", AgentTarget::native("demo", "demo-1"));
-    send(&state, &user_stopped.id, "slow task");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(state.interrupt_session(&user_stopped.id));
-    wait_idle(&state, &user_stopped.id).await;
-    let failed = session_events(&state, &bot, &user_stopped.id, "session_failed");
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert!(failed[0].body.contains("interrupted"), "body: {}", failed[0].body);
+    // A user pressing Stop is reported as `session_interrupted` (Info), not as a failure.
+    let stopped = session(&state, &space_id, "Stopped", AgentTarget::native("demo", "demo-1"));
+    start_slow_turn(&state, &stopped.id).await;
+    assert!(state.interrupt_session(&stopped.id));
+    wait_idle(&state, &stopped.id).await;
+    let interrupted = session_events(&state, &bot, &stopped.id, "session_interrupted");
+    assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+    assert_eq!(interrupted[0].severity, InboxSeverity::Info);
+    assert_eq!(interrupted[0].title, "Session interrupted: Stopped");
+    assert!(session_events(&state, &bot, &stopped.id, "session_failed").is_empty());
+
+    // A user archiving a running session over HTTP is not reported.
+    let user_archived =
+        session(&state, &space_id, "User archived", AgentTarget::native("demo", "demo-1"));
+    start_slow_turn(&state, &user_archived.id).await;
+    client
+        .post(format!("{base}/api/v1/sessions/{}/archive", user_archived.id))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_idle(&state, &user_archived.id).await;
+    assert!(
+        session_lifecycle_events(&state, &bot)
+            .iter()
+            .all(|m| !m.metadata_json.contains(&user_archived.id)),
+        "user archive must not notify the bot"
+    );
 
     // The manager archiving a running session it delegated is not reported back to it.
     let archived = session(&state, &space_id, "Archived", AgentTarget::native("demo", "demo-1"));
-    send(&state, &archived.id, "slow task");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    start_slow_turn(&state, &archived.id).await;
     let tool = state.extensions.tools.get("space_sessions").expect("tool");
     let call = ToolCall {
         id: "call-archive".to_string(),
@@ -261,14 +315,28 @@ async fn interrupts_bot_turns_and_bot_cancels() {
     assert!(!res.is_error, "archive failed: {res:?}");
     wait_idle(&state, &archived.id).await;
     assert!(
-        session_events(&state, &bot, &archived.id, "session_failed").is_empty(),
+        session_lifecycle_events(&state, &bot)
+            .iter()
+            .all(|m| !m.metadata_json.contains(&archived.id)),
         "bot-initiated cancel must not notify the bot"
     );
 
-    // The manager's own turns never land in its inbox.
-    let before = session_lifecycle_events(&state, &bot).len();
+    // The manager's own turns run but never land in its inbox.
+    let mut demo_bot = state.store.get_bot(&bot.id).unwrap().unwrap();
+    demo_bot.target = Some(AgentTarget::native("demo", "demo-1"));
+    state.store.update_bot(&demo_bot).expect("update bot");
+    state
+        .store
+        .set_session_target(&bot.session_id, &AgentTarget::native("demo", "demo-1"))
+        .expect("set bot session target");
+    let replies_before = assistant_messages(&state, &bot.session_id);
+    let events_before = session_lifecycle_events(&state, &bot).len();
     run_turn(&state, &bot.session_id, "hello").await;
-    assert_eq!(session_lifecycle_events(&state, &bot).len(), before);
+    assert!(
+        assistant_messages(&state, &bot.session_id) > replies_before,
+        "the bot's turn must really run"
+    );
+    assert_eq!(session_lifecycle_events(&state, &bot).len(), events_before);
 
     handle.shutdown().await.expect("shutdown");
 }
@@ -324,16 +392,25 @@ async fn user_issue_edits_reach_the_manager_inbox() {
         .error_for_status()
         .unwrap();
 
-    let types: Vec<String> = state
+    let events: Vec<(String, InboxSeverity)> = state
         .store
         .list_bot_inbox_messages(&bot.id, false, 100)
         .unwrap()
         .into_iter()
         .filter(|m| m.event_type.starts_with("issue_"))
-        .map(|m| m.event_type)
+        .map(|m| (m.event_type, m.severity))
         .collect();
-    for expected in ["issue_created", "issue_updated", "issue_moved", "issue_deleted"] {
-        assert!(types.iter().any(|t| t == expected), "missing {expected}: {types:?}");
+    for (expected, severity) in [
+        ("issue_created", InboxSeverity::Info),
+        ("issue_updated", InboxSeverity::Low),
+        // Moving into in_progress is Warning; other moves are Info.
+        ("issue_moved", InboxSeverity::Warning),
+        ("issue_deleted", InboxSeverity::Info),
+    ] {
+        assert!(
+            events.iter().any(|(t, s)| t == expected && *s == severity),
+            "missing {expected} at {severity:?}: {events:?}"
+        );
     }
 
     handle.shutdown().await.expect("shutdown");
@@ -381,6 +458,64 @@ async fn delegated_space_sessions_turn_reports_finished() {
     .await
     .expect("session_finished reaches the manager");
     assert_eq!(finished[0].title, "Session finished: Delegated");
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn low_events_never_wake_the_manager_on_their_own() {
+    let data = TempDir::new("ti-inbox-low");
+    let handle = start(&data, "/nonexistent/ti-test/claude").await;
+    let state = handle.state.clone();
+    let (space_id, bot) = space_with_manager(&state);
+    // A 1 s digest: anything that may wake the bot would do so on the next 5 s tick.
+    state
+        .store
+        .update_bot_inbox_settings(&bot.id, Some(InboxSeverity::Low), Some(1), None, None)
+        .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::new();
+    let issue = state
+        .store
+        .create_issue(&space_id, "Groom me", String::new(), ti_core::IssueStatus::Todo, None)
+        .unwrap();
+    client
+        .patch(format!("{base}/api/v1/issues/{}", issue.id))
+        .bearer_auth(TOKEN)
+        .json(&json!({ "title": "Groomed" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let low = state.store.list_unnotified_bot_inbox_messages(&bot.id).unwrap();
+    assert_eq!(low.len(), 1, "{low:?}");
+    assert_eq!(low[0].severity, InboxSeverity::Low);
+
+    // Two wake-up ticks pass with only the Low event queued: no wake-up claims it.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(
+        state.store.list_unnotified_bot_inbox_messages(&bot.id).unwrap().len(),
+        1,
+        "a Low event woke the bot"
+    );
+
+    // An Info event wakes the bot, and the Low event is delivered with it.
+    client
+        .delete(format!("{base}/api/v1/issues/{}", issue.id))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !state.store.list_unnotified_bot_inbox_messages(&bot.id).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the Info event wakes the bot and delivers the Low one too");
 
     handle.shutdown().await.expect("shutdown");
 }

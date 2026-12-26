@@ -383,6 +383,10 @@ fn extract_bot_inbox_key_param(event_type: &str, clean_title: &str) -> Option<St
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        "session_interrupted" => strip_prefix_ignore_ascii_case(clean, "Session interrupted:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         "issue_created" | "issue_updated" | "issue_deleted" | "issue_reordered" => {
             extract_issue_number_and_rest(clean).and_then(|(num, rest)| {
                 let (_, title_part) = rest.split_once(": ")?;
