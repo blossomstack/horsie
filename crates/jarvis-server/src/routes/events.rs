@@ -54,8 +54,18 @@ fn event_matches_filter(
         | ServerEvent::SessionsUpdated(p)
         | ServerEvent::IssuesUpdated(p)
         | ServerEvent::BotsUpdated(p)
-        | ServerEvent::BotInboxUpdated(p)
         | ServerEvent::SettingsUpdated(p) => (p.space_id.as_deref(), None),
+        ServerEvent::SessionUpdated(e) => {
+            (Some(e.session.space_id.as_str()), Some(e.session.id.as_str()))
+        }
+        ServerEvent::SessionDeleted(e) => {
+            (Some(e.space_id.as_str()), Some(e.session_id.as_str()))
+        }
+        ServerEvent::IssueUpdated(e) => (Some(e.issue.space_id.as_str()), None),
+        ServerEvent::IssueDeleted(e) => (Some(e.space_id.as_str()), None),
+        ServerEvent::BotUpdated(e) => (Some(e.bot.space_id.as_str()), None),
+        ServerEvent::BotDeleted(e) => (Some(e.space_id.as_str()), None),
+        ServerEvent::BotInboxUpdated(e) => (Some(e.space_id.as_str()), None),
     };
 
     if let Some(target_session) = session_filter {

@@ -5,12 +5,16 @@ use futures::channel::mpsc as futures_mpsc;
 use jarvis_api::{bots, common, events, issues, sessions, settings, spaces};
 use jarvis_client::{ConnectionState, JarvisClient, StreamItem};
 use jarvis_core::{
-    AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotMeta, BotWorkingHours,
-    ContentBlock, ExternalAgentConfig, ExternalAgentsConfig, FileAttachment, ImageAttachment,
-    IssueComment, IssueMeta, IssueSessionLink, IssueStatus, Message, PermissionMode,
-    PolicyDecisionSource, PolicyVerdict, QuestionAnswer, QuestionOption, QuestionRequest, Role,
-    SessionMeta, SpaceMeta, StopReason, ThinkingLevel, TitleModelConfig, ToolCall, ToolResult,
-    Usage,
+    AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
+    BotWorkingHours, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig, FileAttachment,
+    ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueSessionLink,
+    IssueStatus, Message, MetricsSummary, ModelUsageBreakdown, PermissionMode, PolicyDecisionSource,
+    PolicyVerdict, ProjectMeta, QuestionAnswer, QuestionOption, QuestionRequest, Role, SessionMeta,
+    SourceUsageBreakdown, SpaceMeta, SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig,
+    ToolCall, ToolResult, Usage,
+};
+use jarvis_extensions::{
+    DiscoveredPlugin, McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -220,7 +224,7 @@ fn from_api_question_option(v: sessions::QuestionOption) -> QuestionOption {
     }
 }
 
-fn from_api_question_request(v: sessions::QuestionRequest) -> QuestionRequest {
+pub fn from_api_question_request(v: sessions::QuestionRequest) -> QuestionRequest {
     QuestionRequest {
         id: v.id,
         session_id: v.session_id,
@@ -229,6 +233,93 @@ fn from_api_question_request(v: sessions::QuestionRequest) -> QuestionRequest {
         options: v.options.into_iter().map(from_api_question_option).collect(),
         allow_multiple: v.allow_multiple,
         allow_freeform: v.allow_freeform,
+    }
+}
+
+pub fn from_api_approval_request(v: sessions::ApprovalRequest) -> ApprovalRequest {
+    ApprovalRequest {
+        id: v.id,
+        session_id: v.session_id,
+        tool_call_id: v.tool_call_id,
+        tool_name: v.tool_name,
+        arguments: v.arguments,
+        reason: v.reason,
+        source: from_api_policy_source(v.source),
+    }
+}
+
+pub fn to_api_content_block(v: &ContentBlock) -> sessions::ContentBlock {
+    match v {
+        ContentBlock::Text { text } => {
+            sessions::ContentBlock::Text(sessions::TextBlock::new(text.clone()))
+        }
+        ContentBlock::Thinking { text, signature } => {
+            sessions::ContentBlock::Thinking(sessions::ThinkingBlock::new(
+                text.clone(),
+                signature.clone(),
+            ))
+        }
+        ContentBlock::Image(img) => sessions::ContentBlock::Image(sessions::ImageAttachment::new(
+            img.id.clone(),
+            img.media_type.clone(),
+            img.data_base64.clone(),
+            img.filename.clone(),
+            img.source_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        )),
+        ContentBlock::File(file) => sessions::ContentBlock::File(sessions::FileAttachment::new(
+            file.id.clone(),
+            file.filename.clone(),
+            file.media_type.clone(),
+            file.size_bytes,
+            file.source_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            file.text_content.clone(),
+            file.data_base64.clone(),
+        )),
+        ContentBlock::ToolCall(tc) => sessions::ContentBlock::ToolCall(sessions::ToolCall::new(
+            tc.id.clone(),
+            tc.name.clone(),
+            tc.arguments.clone(),
+        )),
+        ContentBlock::ToolResult(tr) => {
+            sessions::ContentBlock::ToolResult(sessions::ToolResult::new(
+                tr.tool_call_id.clone(),
+                tr.tool_name.clone(),
+                tr.content.iter().map(to_api_content_block).collect(),
+                tr.is_error,
+            ))
+        }
+        ContentBlock::Question(q) => {
+            sessions::ContentBlock::Question(sessions::QuestionRequest::new(
+                q.id.clone(),
+                q.session_id.clone(),
+                q.tool_call_id.clone(),
+                q.prompt.clone(),
+                q.options
+                    .iter()
+                    .map(|o| {
+                        sessions::QuestionOption::new(
+                            o.id.clone(),
+                            o.label.clone(),
+                            o.description.clone(),
+                        )
+                    })
+                    .collect(),
+                q.allow_multiple,
+                q.allow_freeform,
+            ))
+        }
+        ContentBlock::QuestionAnswer(a) => {
+            sessions::ContentBlock::QuestionAnswer(sessions::QuestionAnswer::new(
+                a.question_id.clone(),
+                a.selected_options.clone(),
+                a.freeform_text.clone(),
+                a.declined,
+            ))
+        }
     }
 }
 
@@ -457,6 +548,202 @@ pub fn from_api_bot(v: bots::Bot) -> BotMeta {
         },
         created_at: parse_dt(&v.created_at),
         updated_at: parse_dt(&v.updated_at),
+    }
+}
+
+pub fn to_api_working_hours(v: &BotWorkingHours) -> bots::BotWorkingHours {
+    bots::BotWorkingHours::new(
+        v.enabled,
+        v.start_at.clone(),
+        v.end_at.clone(),
+        v.days.iter().map(|&d| d as u32).collect(),
+    )
+}
+
+pub fn from_api_project(v: spaces::Project) -> ProjectMeta {
+    ProjectMeta {
+        id: v.id,
+        name: v.name,
+        path: PathBuf::from(v.path),
+        created_at: parse_dt(&v.created_at),
+    }
+}
+
+pub fn from_api_inbox_severity(v: bots::InboxSeverity) -> InboxSeverity {
+    match v {
+        bots::InboxSeverity::Low => InboxSeverity::Low,
+        bots::InboxSeverity::Info => InboxSeverity::Info,
+        bots::InboxSeverity::Warning => InboxSeverity::Warning,
+        bots::InboxSeverity::Urgent => InboxSeverity::Urgent,
+    }
+}
+
+#[allow(dead_code)]
+pub fn to_api_inbox_severity(v: InboxSeverity) -> bots::InboxSeverity {
+    match v {
+        InboxSeverity::Low => bots::InboxSeverity::Low,
+        InboxSeverity::Info => bots::InboxSeverity::Info,
+        InboxSeverity::Warning => bots::InboxSeverity::Warning,
+        InboxSeverity::Urgent => bots::InboxSeverity::Urgent,
+    }
+}
+
+pub fn from_api_inbox_message(v: bots::InboxMessage) -> InboxMessage {
+    InboxMessage {
+        id: v.id,
+        bot_id: v.bot_id,
+        source: v.source,
+        event_type: v.event_type,
+        severity: from_api_inbox_severity(v.severity),
+        title: v.title,
+        body: v.body,
+        metadata_json: v.metadata_json,
+        created_at: parse_dt(&v.created_at),
+        notified_at: v.notified_at.as_deref().map(parse_dt),
+        acked_at: v.acked_at.as_deref().map(parse_dt),
+    }
+}
+
+pub fn from_api_bot_inbox_settings(v: bots::BotInboxSettings) -> BotInboxSettings {
+    BotInboxSettings {
+        bot_id: v.bot_id,
+        immediate_min_severity: from_api_inbox_severity(v.immediate_min_severity),
+        digest_interval_secs: v.digest_interval_secs,
+        muted_event_types: v.muted_event_types,
+        last_digest_at: v.last_digest_at.as_deref().map(parse_dt),
+    }
+}
+
+pub fn from_api_schedule(v: bots::ScheduledTask) -> ScheduledTask {
+    let kind = match v.kind {
+        bots::ScheduleKind::Once => ScheduleKind::Once,
+        bots::ScheduleKind::Interval(i) => ScheduleKind::Interval {
+            interval_secs: i.interval_secs,
+        },
+        bots::ScheduleKind::Cron(c) => ScheduleKind::Cron {
+            expr: c.expr,
+            timezone: c.timezone,
+        },
+    };
+    ScheduledTask {
+        id: v.id,
+        session_id: v.session_id,
+        label: v.label,
+        prompt: v.prompt,
+        kind,
+        next_run_at: v.next_run_at.as_deref().map(parse_dt),
+        last_run_at: v.last_run_at.as_deref().map(parse_dt),
+        run_count: v.run_count,
+        max_runs: v.max_runs,
+        enabled: v.enabled,
+        paused_by_bot: v.paused_by_bot,
+        severity: from_api_inbox_severity(v.severity),
+        created_at: parse_dt(&v.created_at),
+    }
+}
+
+pub fn from_api_plugin_info(v: settings::PluginInfo) -> DiscoveredPlugin {
+    DiscoveredPlugin {
+        id: v.id,
+        is_direct: v.is_direct,
+        is_custom: v.is_custom,
+        name: v.name,
+        version: v.version,
+        description: v.description,
+        author: v.author,
+        root_dir: PathBuf::from(v.root_dir),
+        enabled: v.enabled,
+        skill_count: v.skill_count as usize,
+        subagent_count: v.subagent_count as usize,
+        hook_count: v.hook_count as usize,
+        mcp_server_count: v.mcp_server_count as usize,
+        skill_names: v.skill_names,
+        subagent_names: v.subagent_names,
+        hook_events: v.hook_events,
+        mcp_server_names: v.mcp_server_names,
+    }
+}
+
+pub fn from_api_mcp_snapshot(v: settings::McpServerSnapshot) -> McpServerSnapshot {
+    let transport_kind: &'static str = match v.transport_kind.as_str() {
+        "stdio" => "stdio",
+        "http" => "http",
+        "sse" => "sse",
+        _ => "stdio",
+    };
+    let status = match v.status {
+        settings::McpServerStatus::Connected => McpServerStatus::Connected,
+        settings::McpServerStatus::Stopped => McpServerStatus::Stopped,
+        settings::McpServerStatus::Error(err) => McpServerStatus::Error(err),
+    };
+    McpServerSnapshot {
+        scope_id: v.scope_id,
+        name: v.name,
+        plugin_id: v.plugin_id,
+        transport_kind,
+        transport_detail: v.transport_detail,
+        enabled: v.enabled,
+        status,
+        tool_count: v.tool_count as usize,
+        tool_names: v.tool_names,
+    }
+}
+
+pub fn from_api_stats(v: spaces::StatsSummary) -> MetricsSummary {
+    MetricsSummary {
+        total_turns: v.total_turns,
+        total_input_tokens: v.total_input_tokens,
+        total_output_tokens: v.total_output_tokens,
+        total_cache_read_tokens: v.total_cache_read_tokens,
+        total_cache_write_tokens: v.total_cache_write_tokens,
+        total_estimated_cost_usd: v.total_estimated_cost_usd,
+        sessions_created: v.sessions_created,
+        sessions_completed: v.sessions_completed,
+        issues_created: v.issues_created,
+        issues_completed: v.issues_completed,
+        avg_issue_cycle_time_secs: v.avg_issue_cycle_time_secs,
+        by_model: v
+            .by_model
+            .into_iter()
+            .map(|m| ModelUsageBreakdown {
+                provider_id: m.provider_id,
+                model_id: m.model_id,
+                turns: m.turns,
+                input_tokens: m.input_tokens,
+                output_tokens: m.output_tokens,
+                cache_read_tokens: m.cache_read_tokens,
+                cache_write_tokens: m.cache_write_tokens,
+                estimated_cost_usd: m.estimated_cost_usd,
+            })
+            .collect(),
+        by_space: v
+            .by_space
+            .into_iter()
+            .map(|s| SpaceUsageBreakdown {
+                space_id: s.space_id,
+                turns: s.turns,
+                input_tokens: s.input_tokens,
+                output_tokens: s.output_tokens,
+                cache_read_tokens: s.cache_read_tokens,
+                cache_write_tokens: s.cache_write_tokens,
+                estimated_cost_usd: s.estimated_cost_usd,
+                sessions_created: s.sessions_created,
+                issues_completed: s.issues_completed,
+            })
+            .collect(),
+        by_source: v
+            .by_source
+            .into_iter()
+            .map(|s| SourceUsageBreakdown {
+                is_bot: s.is_bot,
+                turns: s.turns,
+                input_tokens: s.input_tokens,
+                output_tokens: s.output_tokens,
+                cache_read_tokens: s.cache_read_tokens,
+                cache_write_tokens: s.cache_write_tokens,
+                estimated_cost_usd: s.estimated_cost_usd,
+            })
+            .collect(),
     }
 }
 

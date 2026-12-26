@@ -33,6 +33,22 @@ struct BotListResponse {
     bots: Vec<Bot>,
 }
 
+/// Bot metadata enriched with live unread inbox count and running status.
+struct BotSummary {
+    bot: Bot,
+    unread_inbox_count: u64,
+    is_running: bool,
+}
+
+struct AgentMdResponse {
+    bot_id: String,
+    content: String,
+}
+
+struct UpdateAgentMdRequest {
+    content: String,
+}
+
 struct CreateBotRequest {
     space_id: String,
     name: String,

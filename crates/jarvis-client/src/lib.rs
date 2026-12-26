@@ -8,32 +8,36 @@ pub use jarvis_api;
 pub use sse::{ConnectionState, EventSubscription, StreamItem};
 
 use jarvis_api::bots::{
-    AckInboxRequest, AckInboxResponse, Bot, BotInboxSettings, BotListResponse, CreateBotRequest,
-    CreateScheduleRequest, InboxMessage, InboxMessageListResponse, ScheduleListResponse,
-    ScheduledTask, UpdateBotInboxSettingsRequest, UpdateBotRequest,
+    AckInboxRequest, AckInboxResponse, AgentMdResponse, Bot, BotInboxSettings, BotListResponse,
+    CreateBotRequest, CreateScheduleRequest, InboxMessage, InboxMessageListResponse,
+    ScheduleListResponse, ScheduledTask, UpdateAgentMdRequest, UpdateBotInboxSettingsRequest,
+    UpdateBotRequest,
 };
-use jarvis_api::common::{HealthResponse, OkResponse};
+use jarvis_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
 use jarvis_api::events::{
     BrokerSubmitResponse, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
 use jarvis_api::issues::{
-    CreateIssueCommentRequest, CreateIssueRequest, Issue, IssueComment, IssueCommentListResponse,
-    IssueDetail, IssueLinkListResponse, IssueListResponse, IssueSessionLink, MoveIssueRequest,
-    ReorderIssueRequest, UpdateIssueRequest,
+    CreateIssueCommentRequest, CreateIssueLinkRequest, CreateIssueRequest, Issue, IssueComment,
+    IssueCommentListResponse, IssueDetail, IssueLinkListResponse, IssueListResponse,
+    IssueSessionLink, MoveIssueRequest, ReorderIssueRequest, SpaceBoardResponse,
+    UpdateIssueRequest,
 };
 use jarvis_api::sessions::{
-    CreateSessionRequest, ForkSessionRequest, MessageListResponse, SendMessageRequest,
-    SendMessageResponse, Session, SessionListResponse, SessionUsageSummary, UpdateSessionRequest,
+    CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
+    MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
+    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
 };
 use jarvis_api::settings::{
-    McpServerListResponse, McpServerSnapshot, PluginInfo, PluginListResponse,
-    ProbeExternalAgentsResponse, ProviderInfo, ProviderListResponse, RuntimeProbeInfo,
-    SetPluginEnabledRequest, Settings, UpdateSettingsRequest,
+    InstallPluginRequest, InstallPluginResponse, McpServerListResponse, McpServerSnapshot,
+    PluginInfo, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
+    ProviderListResponse, RuntimeProbeInfo, SetPluginEnabledRequest, Settings,
+    UpdateSettingsRequest,
 };
 use jarvis_api::spaces::{
     CreateProjectRequest, CreateSpaceRequest, Project, ProjectListResponse, Space,
     SpaceListResponse, SpacePermissions, StatsSummary, UpdateSpacePermissionsRequest,
-    UpdateSpaceRequest,
+    UpdateSpaceRequest, WorkspaceResponse,
 };
 use reqwest::{Client, Method, RequestBuilder, Url};
 use serde::Serialize;
@@ -204,6 +208,23 @@ impl JarvisClient {
         self.get_json(&["spaces", space_id], &[]).await
     }
 
+    pub async fn get_workspace(
+        &self,
+        space_id: &str,
+        include_archived: bool,
+    ) -> ClientResult<WorkspaceResponse> {
+        let mut query = Vec::new();
+        if include_archived {
+            query.push(("include_archived", "true"));
+        }
+        self.get_json(&["spaces", space_id, "workspace"], &query)
+            .await
+    }
+
+    pub async fn get_space_memory(&self, space_id: &str) -> ClientResult<MemoryFilesResponse> {
+        self.get_json(&["spaces", space_id, "memory"], &[]).await
+    }
+
     pub async fn create_space(&self, req: &CreateSpaceRequest) -> ClientResult<Space> {
         self.post_json(&["spaces"], req).await
     }
@@ -362,6 +383,61 @@ impl JarvisClient {
         self.get_json(&["sessions", session_id, "usage"], &[]).await
     }
 
+    pub async fn get_session_view(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+        before_id: Option<&str>,
+        text_only: bool,
+    ) -> ClientResult<SessionViewResponse> {
+        let limit_str = limit.map(|l| l.to_string());
+        let mut query = Vec::new();
+        if text_only {
+            query.push(("text_only", "true"));
+        }
+        if let Some(ref l) = limit_str {
+            query.push(("limit", l.as_str()));
+        }
+        if let Some(bid) = before_id {
+            query.push(("before_id", bid));
+        }
+        self.get_json(&["sessions", session_id, "view"], &query)
+            .await
+    }
+
+    pub async fn get_subagent_view(
+        &self,
+        tool_call_id: &str,
+        limit: Option<usize>,
+    ) -> ClientResult<SessionViewResponse> {
+        let limit_str = limit.map(|l| l.to_string());
+        let mut query = Vec::new();
+        if let Some(ref l) = limit_str {
+            query.push(("limit", l.as_str()));
+        }
+        self.get_json(&["subagents", tool_call_id, "view"], &query)
+            .await
+    }
+
+    pub async fn compact_session(
+        &self,
+        session_id: &str,
+        keep_recent: u64,
+    ) -> ClientResult<CompactSessionResponse> {
+        let req = CompactSessionRequest::new(keep_recent);
+        self.post_json(&["sessions", session_id, "compact"], &req)
+            .await
+    }
+
+    pub async fn remove_pending_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> ClientResult<OkResponse> {
+        self.delete_json(&["sessions", session_id, "pending", message_id])
+            .await
+    }
+
     // -------------------------------------------------------------------------
     // 4. Real-Time SSE Event Stream & 5. Interactive Brokers
     // -------------------------------------------------------------------------
@@ -432,6 +508,20 @@ impl JarvisClient {
         Ok(resp.issues)
     }
 
+    pub async fn get_space_board(&self, space_id: &str) -> ClientResult<SpaceBoardResponse> {
+        self.get_json(&["spaces", space_id, "board"], &[]).await
+    }
+
+    pub async fn get_issue_by_number(
+        &self,
+        space_id: &str,
+        number: i64,
+    ) -> ClientResult<IssueDetail> {
+        let num = number.to_string();
+        self.get_json(&["spaces", space_id, "issues", "by-number", &num], &[])
+            .await
+    }
+
     pub async fn create_space_issue(
         &self,
         space_id: &str,
@@ -492,6 +582,14 @@ impl JarvisClient {
         Ok(resp.links)
     }
 
+    pub async fn add_issue_link(
+        &self,
+        issue_id: &str,
+        req: &CreateIssueLinkRequest,
+    ) -> ClientResult<OkResponse> {
+        self.post_json(&["issues", issue_id, "links"], req).await
+    }
+
     // -------------------------------------------------------------------------
     // 7. Space Manager Bots, Inbox & Schedules
     // -------------------------------------------------------------------------
@@ -527,6 +625,23 @@ impl JarvisClient {
 
     pub async fn resume_bot(&self, bot_id: &str) -> ClientResult<Bot> {
         self.post_empty(&["bots", bot_id, "resume"]).await
+    }
+
+    pub async fn get_bot_agent_md(&self, bot_id: &str) -> ClientResult<AgentMdResponse> {
+        self.get_json(&["bots", bot_id, "agent-md"], &[]).await
+    }
+
+    pub async fn update_bot_agent_md(
+        &self,
+        bot_id: &str,
+        content: String,
+    ) -> ClientResult<AgentMdResponse> {
+        let req = UpdateAgentMdRequest::new(content);
+        self.put_json(&["bots", bot_id, "agent-md"], &req).await
+    }
+
+    pub async fn get_bot_memory(&self, bot_id: &str) -> ClientResult<MemoryFilesResponse> {
+        self.get_json(&["bots", bot_id, "memory"], &[]).await
     }
 
     pub async fn list_bot_inbox(
@@ -662,6 +777,16 @@ impl JarvisClient {
         Ok(resp.plugins)
     }
 
+    pub async fn install_space_plugin(
+        &self,
+        space_id: &str,
+        source: String,
+    ) -> ClientResult<InstallPluginResponse> {
+        let req = InstallPluginRequest::new(source);
+        self.post_json(&["spaces", space_id, "plugins", "install"], &req)
+            .await
+    }
+
     pub async fn list_space_mcp(&self, space_id: &str) -> ClientResult<Vec<McpServerSnapshot>> {
         let resp: McpServerListResponse = self.get_json(&["spaces", space_id, "mcp"], &[]).await?;
         Ok(resp.servers)
@@ -690,6 +815,16 @@ impl JarvisClient {
             .put_json(&["bots", bot_id, "plugins", plugin_id], &req)
             .await?;
         Ok(resp.plugins)
+    }
+
+    pub async fn install_bot_plugin(
+        &self,
+        bot_id: &str,
+        source: String,
+    ) -> ClientResult<InstallPluginResponse> {
+        let req = InstallPluginRequest::new(source);
+        self.post_json(&["bots", bot_id, "plugins", "install"], &req)
+            .await
     }
 
     pub async fn list_bot_mcp(&self, bot_id: &str) -> ClientResult<Vec<McpServerSnapshot>> {

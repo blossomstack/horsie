@@ -1,5 +1,6 @@
 use crate::convert::{
-    from_api_agent_target, from_api_thinking_level, to_api_message, to_api_session,
+    from_api_agent_target, from_api_content_block, from_api_thinking_level, to_api_message,
+    to_api_session,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
@@ -8,13 +9,22 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use jarvis_api::common::OkResponse;
 use jarvis_api::sessions::{
-    CreateSessionRequest, ForkSessionRequest, MessageListResponse, SendMessageRequest,
-    SendMessageResponse, Session, SessionListResponse, SessionUsageSummary, UpdateSessionRequest,
+    CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
+    MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
+    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
 };
 use jarvis_extensions::DEFAULT_SPACE_ID;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SessionViewQuery {
+    #[serde(default)]
+    pub text_only: bool,
+    pub limit: Option<usize>,
+    pub before_id: Option<String>,
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListSessionsQuery {
@@ -113,7 +123,7 @@ pub async fn create_session(
         working_dir,
     )?;
 
-    state.emit_sessions_updated(Some(sess.space_id.clone()), Some(sess.id.clone()));
+    state.emit_session_updated(&sess);
     Ok((StatusCode::CREATED, Json(to_api_session(&sess, false))))
 }
 
@@ -156,10 +166,22 @@ pub async fn update_session(
             .insert(session_id.clone(), from_api_thinking_level(level));
     }
 
-    if let Some(ref project_id) = req.project_id {
+    if req.clear_project_id.unwrap_or(false) {
+        let wd = req
+            .working_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| existing.working_dir.clone());
+        state.store.update_session_project(&session_id, None, &wd)?;
+    } else if let Some(ref project_id) = req.project_id {
+        let wd = req
+            .working_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| existing.working_dir.clone());
         state
             .store
-            .update_session_project(&session_id, Some(project_id.as_str()), &existing.working_dir)?;
+            .update_session_project(&session_id, Some(project_id.as_str()), &wd)?;
     }
 
     let updated = state
@@ -167,7 +189,7 @@ pub async fn update_session(
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
 
-    state.emit_sessions_updated(Some(updated.space_id.clone()), Some(updated.id.clone()));
+    state.emit_session_updated(&updated);
     Ok(Json(to_api_session(
         &updated,
         state.is_session_running(&updated.id),
@@ -183,8 +205,13 @@ pub async fn archive_session(
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
     state.interrupt_session(&session_id);
+    let _ = state.store.drain_pending_messages(&session_id);
     state.store.archive_session(&session_id)?;
-    state.emit_sessions_updated(Some(sess.space_id), Some(session_id));
+    if let Ok(Some(updated)) = state.store.get_session(&session_id) {
+        state.emit_session_updated(&updated);
+    } else {
+        state.emit_session_deleted(sess.space_id, session_id);
+    }
     Ok(Json(OkResponse::new(true)))
 }
 
@@ -198,7 +225,7 @@ pub async fn delete_session(
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
     state.interrupt_session(&session_id);
     state.store.delete_session(&session_id)?;
-    state.emit_sessions_updated(Some(sess.space_id), Some(session_id));
+    state.emit_session_deleted(sess.space_id, session_id);
     Ok(Json(OkResponse::new(true)))
 }
 
@@ -220,10 +247,7 @@ pub async fn fork_session(
         .store
         .get_session(&forked.id)?
         .unwrap_or(forked);
-    state.emit_sessions_updated(
-        Some(final_meta.space_id.clone()),
-        Some(final_meta.id.clone()),
-    );
+    state.emit_session_updated(&final_meta);
     Ok((StatusCode::CREATED, Json(to_api_session(&final_meta, false))))
 }
 
@@ -255,7 +279,8 @@ pub async fn send_message(
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> ApiResult<(StatusCode, Json<SendMessageResponse>)> {
-    if req.text.trim().is_empty() {
+    let has_content = req.content.as_ref().map(|c| !c.is_empty()).unwrap_or(false);
+    if !has_content && req.text.trim().is_empty() {
         return Err(ServerError::bad_request("message text cannot be empty"));
     }
     if state.store.get_session(&session_id)?.is_none() {
@@ -264,9 +289,16 @@ pub async fn send_message(
         )));
     }
     let thinking = req.thinking_level.map(from_api_thinking_level);
-    let (message_id, queued) = state
-        .send_or_queue_message(&session_id, req.text, thinking, false)
-        .map_err(|e| ServerError::internal(e.to_string()))?;
+    let (message_id, queued) = if let Some(blocks) = req.content.filter(|c| !c.is_empty()) {
+        let domain_blocks = blocks.into_iter().map(from_api_content_block).collect();
+        state
+            .send_or_queue_content_message(&session_id, domain_blocks, thinking, false)
+            .map_err(|e| ServerError::internal(e.to_string()))?
+    } else {
+        state
+            .send_or_queue_message(&session_id, req.text, thinking, false)
+            .map_err(|e| ServerError::internal(e.to_string()))?
+    };
 
     Ok((
         StatusCode::ACCEPTED,
@@ -296,43 +328,77 @@ pub async fn get_session_usage(
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
     let messages = state.store.load_messages(&session_id)?;
-    let context_window = state
-        .lookup_model_context_window(&sess.provider_id, &sess.model_id)
-        .map(|w| w as u64);
+    Ok(Json(state.build_session_usage(&sess, &messages)))
+}
 
-    let mut context_used = 0u64;
-    let mut total_input = 0u64;
-    let mut total_output = 0u64;
-    let mut total_cache_read = 0u64;
-    let mut total_cache_write = 0u64;
-    let mut turns_with_usage = 0u64;
+/// Composite single-round-trip session view (`GET /api/v1/sessions/{session_id}/view`).
+pub async fn get_session_view(
+    State(state): State<Arc<ServerState>>,
+    Path(session_id): Path<String>,
+    Query(query): Query<SessionViewQuery>,
+) -> ApiResult<Json<SessionViewResponse>> {
+    let sess = state
+        .store
+        .get_session(&session_id)?
+        .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
+    let view = state
+        .build_session_view(
+            &sess,
+            query.limit,
+            query.before_id.as_deref(),
+            query.text_only,
+        )
+        .map_err(|e| ServerError::internal(e.to_string()))?;
+    Ok(Json(view))
+}
 
-    for msg in &messages {
-        let Some(u) = &msg.usage else {
-            continue;
-        };
-        if u.is_empty() {
-            continue;
-        }
-        turns_with_usage += 1;
-        if u.input_tokens > 0 {
-            context_used = u.input_tokens;
-        }
-        total_input = total_input.saturating_add(u.input_tokens);
-        total_output = total_output.saturating_add(u.output_tokens);
-        total_cache_read = total_cache_read.saturating_add(u.cache_read_tokens.unwrap_or(0));
-        total_cache_write = total_cache_write.saturating_add(u.cache_write_tokens.unwrap_or(0));
-    }
+/// Composite single-round-trip subagent session view by parent tool call ID (`GET /api/v1/subagents/{tool_call_id}/view`).
+pub async fn get_subagent_view(
+    State(state): State<Arc<ServerState>>,
+    Path(tool_call_id): Path<String>,
+    Query(query): Query<SessionViewQuery>,
+) -> ApiResult<Json<SessionViewResponse>> {
+    let sess = state
+        .store
+        .get_subagent_session_by_tool_call(&tool_call_id)?
+        .ok_or_else(|| {
+            ServerError::not_found(format!("subagent session not found for tool call: {tool_call_id}"))
+        })?;
+    let view = state
+        .build_session_view(
+            &sess,
+            query.limit,
+            query.before_id.as_deref(),
+            query.text_only,
+        )
+        .map_err(|e| ServerError::internal(e.to_string()))?;
+    Ok(Json(view))
+}
 
-    Ok(Json(SessionUsageSummary::new(
-        session_id,
-        context_used,
-        context_window,
-        total_input,
-        total_output,
-        total_cache_read,
-        total_cache_write,
-        turns_with_usage,
-        None,
+pub async fn compact_session(
+    State(state): State<Arc<ServerState>>,
+    Path(session_id): Path<String>,
+    Json(req): Json<CompactSessionRequest>,
+) -> ApiResult<Json<CompactSessionResponse>> {
+    let sess = state
+        .store
+        .get_session(&session_id)?
+        .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
+    let compacted = state
+        .store
+        .compact_session_history(&session_id, req.keep_recent as usize, None)?;
+    let updated = state.store.get_session(&session_id)?.unwrap_or(sess);
+    state.emit_session_updated(&updated);
+    Ok(Json(CompactSessionResponse::new(
+        compacted as u64,
+        to_api_session(&updated, state.is_session_running(&updated.id)),
     )))
+}
+
+pub async fn remove_pending_message(
+    State(state): State<Arc<ServerState>>,
+    Path((_session_id, message_id)): Path<(String, String)>,
+) -> ApiResult<Json<OkResponse>> {
+    state.store.remove_pending_message(&message_id)?;
+    Ok(Json(OkResponse::new(true)))
 }

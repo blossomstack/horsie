@@ -1,11 +1,20 @@
-use crate::convert::{to_api_server_event, to_api_thinking_level};
+use crate::convert::{
+    to_api_approval_request, to_api_bot, to_api_issue, to_api_message, to_api_question_request,
+    to_api_server_event, to_api_session, to_api_thinking_level,
+};
 use crate::settings::{ServerSettings, register_providers_from_settings};
 use chrono::{DateTime, Local, Utc};
-use jarvis_api::events::{ServerEvent, StateChangePayload};
+use jarvis_api::bots::BotSummary;
+use jarvis_api::events::{
+    BotDeletedEvent, BotInboxUpdatedEvent, BotUpdatedEvent, IssueDeletedEvent, IssueUpdatedEvent,
+    ServerEvent, SessionDeletedEvent, SessionUpdatedEvent, StateChangePayload,
+};
+use jarvis_api::sessions::{ActiveSubagentInfo, SessionUsageSummary, SessionViewResponse};
 use jarvis_core::{
-    Agent, AgentEvent, AgentRunConfig, ExtensionHost, InboxSeverity, Message, MetricsStore,
-    NativeAgentRuntime, ProviderRegistry, RuntimeRegistry, ThinkingLevel, ToolRegistry,
-    WorkingHoursTransition, evaluate_working_hours_transition, is_in_working_hours,
+    Agent, AgentEvent, AgentRunConfig, BotMeta, ContentBlock, ExtensionHost, InboxSeverity,
+    IssueMeta, Message, MetricsStore, NativeAgentRuntime, ProviderRegistry, Role, RuntimeRegistry,
+    SessionMeta, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
+    evaluate_working_hours_transition, is_in_working_hours,
 };
 use jarvis_extensions::{
     ClaudeCodeRuntime, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
@@ -216,10 +225,35 @@ impl ServerState {
         )));
     }
 
+    pub fn emit_session_updated(&self, session: &SessionMeta) {
+        let api_session = to_api_session(session, self.is_session_running(&session.id));
+        self.emit_state_change(ServerEvent::SessionUpdated(SessionUpdatedEvent::new(
+            api_session,
+        )));
+    }
+
+    pub fn emit_session_deleted(&self, space_id: String, session_id: String) {
+        self.emit_state_change(ServerEvent::SessionDeleted(SessionDeletedEvent::new(
+            space_id, session_id,
+        )));
+    }
+
     pub fn emit_issues_updated(&self, space_id: Option<String>, issue_id: Option<String>) {
         self.emit_state_change(ServerEvent::IssuesUpdated(StateChangePayload::new(
             space_id,
             issue_id,
+        )));
+    }
+
+    pub fn emit_issue_updated(&self, issue: &IssueMeta) {
+        self.emit_state_change(ServerEvent::IssueUpdated(IssueUpdatedEvent::new(
+            to_api_issue(issue),
+        )));
+    }
+
+    pub fn emit_issue_deleted(&self, space_id: String, issue_id: String) {
+        self.emit_state_change(ServerEvent::IssueDeleted(IssueDeletedEvent::new(
+            space_id, issue_id,
         )));
     }
 
@@ -230,10 +264,41 @@ impl ServerState {
         )));
     }
 
-    pub fn emit_bot_inbox_updated(&self, space_id: Option<String>, bot_id: Option<String>) {
-        self.emit_state_change(ServerEvent::BotInboxUpdated(StateChangePayload::new(
+    pub fn unread_bot_inbox_count(&self, bot_id: &str) -> u64 {
+        self.store
+            .list_bot_inbox_messages(bot_id, true, 1000)
+            .map(|list| list.len() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn build_bot_summary(&self, bot: &BotMeta) -> BotSummary {
+        BotSummary::new(
+            to_api_bot(bot),
+            self.unread_bot_inbox_count(&bot.id),
+            self.is_session_running(&bot.session_id),
+        )
+    }
+
+    pub fn emit_bot_updated(&self, bot: &BotMeta) {
+        self.emit_state_change(ServerEvent::BotUpdated(BotUpdatedEvent::new(
+            to_api_bot(bot),
+            self.unread_bot_inbox_count(&bot.id),
+            self.is_session_running(&bot.session_id),
+        )));
+    }
+
+    pub fn emit_bot_deleted(&self, space_id: String, bot_id: String) {
+        self.emit_state_change(ServerEvent::BotDeleted(BotDeletedEvent::new(
+            space_id, bot_id,
+        )));
+    }
+
+    pub fn emit_bot_inbox_updated(&self, space_id: String, bot_id: String) {
+        let unread_count = self.unread_bot_inbox_count(&bot_id);
+        self.emit_state_change(ServerEvent::BotInboxUpdated(BotInboxUpdatedEvent::new(
             space_id,
             bot_id,
+            unread_count,
         )));
     }
 
@@ -241,6 +306,136 @@ impl ServerState {
         self.emit_state_change(ServerEvent::SettingsUpdated(StateChangePayload::new(
             None, None,
         )));
+    }
+
+    pub fn build_session_usage(
+        &self,
+        sess: &SessionMeta,
+        messages: &[Message],
+    ) -> SessionUsageSummary {
+        let context_window = self
+            .lookup_model_context_window(&sess.provider_id, &sess.model_id)
+            .map(|w| w as u64);
+
+        let mut context_used = 0u64;
+        let mut total_input = 0u64;
+        let mut total_output = 0u64;
+        let mut total_cache_read = 0u64;
+        let mut total_cache_write = 0u64;
+        let mut turns_with_usage = 0u64;
+
+        for msg in messages {
+            let Some(u) = &msg.usage else {
+                continue;
+            };
+            if u.is_empty() {
+                continue;
+            }
+            turns_with_usage += 1;
+            if u.input_tokens > 0 {
+                context_used = u.input_tokens;
+            }
+            total_input = total_input.saturating_add(u.input_tokens);
+            total_output = total_output.saturating_add(u.output_tokens);
+            total_cache_read = total_cache_read.saturating_add(u.cache_read_tokens.unwrap_or(0));
+            total_cache_write = total_cache_write.saturating_add(u.cache_write_tokens.unwrap_or(0));
+        }
+
+        SessionUsageSummary::new(
+            sess.id.clone(),
+            context_used,
+            context_window,
+            total_input,
+            total_output,
+            total_cache_read,
+            total_cache_write,
+            turns_with_usage,
+            None,
+        )
+    }
+
+    pub fn build_session_view(
+        &self,
+        sess: &SessionMeta,
+        limit: Option<usize>,
+        before_id: Option<&str>,
+        text_only: bool,
+    ) -> anyhow::Result<SessionViewResponse> {
+        let all_messages = self.store.load_messages(&sess.id)?;
+        let usage = self.build_session_usage(sess, &all_messages);
+
+        let end_idx = if let Some(bid) = before_id {
+            all_messages
+                .iter()
+                .position(|m| m.id == bid)
+                .unwrap_or(all_messages.len())
+        } else {
+            all_messages.len()
+        };
+
+        let (start_idx, has_more) = if let Some(lim) = limit {
+            if end_idx > lim {
+                (end_idx - lim, true)
+            } else {
+                (0, false)
+            }
+        } else {
+            (0, false)
+        };
+
+        let slice = &all_messages[start_idx..end_idx];
+        let oldest_message_id = slice.first().map(|m| m.id.clone());
+        let api_messages = slice
+            .iter()
+            .map(|m| to_api_message(m, text_only))
+            .collect();
+
+        let pending_question = self
+            .agent
+            .question_broker
+            .pending_for_session(&sess.id)
+            .map(|q| to_api_question_request(&q));
+        let pending_approval = self
+            .agent
+            .approval_broker
+            .pending_for_session(&sess.id)
+            .map(|a| to_api_approval_request(&a));
+
+        let active_subagents = self
+            .agent
+            .subagents
+            .list_for_parent(&sess.id)
+            .into_iter()
+            .filter(|r| r.status == jarvis_core::SubagentStatus::Running)
+            .map(|r| {
+                ActiveSubagentInfo::new(
+                    r.subagent_id.clone(),
+                    r.tool_call_id,
+                    r.title,
+                    r.subagent_id,
+                )
+            })
+            .collect();
+
+        let pending_messages = self
+            .store
+            .list_pending_messages(&sess.id)
+            .unwrap_or_default()
+            .iter()
+            .map(|m| to_api_message(m, text_only))
+            .collect();
+
+        Ok(SessionViewResponse::new(
+            to_api_session(sess, self.is_session_running(&sess.id)),
+            api_messages,
+            has_more,
+            oldest_message_id,
+            usage,
+            pending_question,
+            pending_approval,
+            active_subagents,
+            pending_messages,
+        ))
     }
 
     pub fn is_session_running(&self, session_id: &str) -> bool {
@@ -308,12 +503,41 @@ impl ServerState {
         thinking_override: Option<ThinkingLevel>,
         unattended: bool,
     ) -> anyhow::Result<(String, bool)> {
+        self.send_or_queue_content_message(
+            session_id,
+            vec![ContentBlock::Text { text }],
+            thinking_override,
+            unattended,
+        )
+    }
+
+    /// Sends a multimodal user message (text, images, files) to a session immediately, or enqueues it.
+    pub fn send_or_queue_content_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        thinking_override: Option<ThinkingLevel>,
+        unattended: bool,
+    ) -> anyhow::Result<(String, bool)> {
         let sess = self
             .store
             .get_session(session_id)?
             .ok_or_else(|| anyhow::anyhow!("session not found: {session_id}"))?;
 
-        let user_msg = Message::user_text(text);
+        // Auto-resume a paused bot when the user sends an interactive message directly.
+        if !unattended {
+            if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+                if bot.paused {
+                    if self.store.set_bot_paused(&bot.id, false, Utc::now()).is_ok() {
+                        if let Ok(Some(resumed)) = self.store.get_bot(&bot.id) {
+                            self.emit_bot_updated(&resumed);
+                        }
+                    }
+                }
+            }
+        }
+
+        let user_msg = Message::new(Role::User, content);
         let message_id = user_msg.id.clone();
 
         if let Some(level) = thinking_override {
@@ -334,6 +558,8 @@ impl ServerState {
             runs.insert(session_id.to_string(), tok.clone());
             tok
         };
+
+        self.emit_session_updated(&sess);
 
         let state = self.clone();
         let sid = session_id.to_string();
@@ -441,7 +667,11 @@ impl ServerState {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
         }
-        self.emit_sessions_updated(Some(space_id), Some(session_id));
+        if let Ok(Some(updated)) = self.store.get_session(&session_id) {
+            self.emit_session_updated(&updated);
+        } else {
+            self.emit_sessions_updated(Some(space_id), Some(session_id));
+        }
     }
 
     fn spawn_agent_event_bridge(self: &Arc<Self>) {
@@ -534,7 +764,7 @@ impl ServerState {
                 &task.prompt,
                 "{}",
             );
-            self.emit_bot_inbox_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+            self.emit_bot_inbox_updated(bot.space_id.clone(), bot.id.clone());
             return;
         }
 
@@ -561,12 +791,16 @@ impl ServerState {
             {
                 WorkingHoursTransition::Pause => {
                     if self.store.set_bot_paused(&bot.id, true, Utc::now()).is_ok() {
-                        self.emit_bots_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+                        if let Ok(Some(updated)) = self.store.get_bot(&bot.id) {
+                            self.emit_bot_updated(&updated);
+                        }
                     }
                 }
                 WorkingHoursTransition::Resume => {
                     if self.store.set_bot_paused(&bot.id, false, Utc::now()).is_ok() {
-                        self.emit_bots_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+                        if let Ok(Some(updated)) = self.store.get_bot(&bot.id) {
+                            self.emit_bot_updated(&updated);
+                        }
                     }
                 }
                 WorkingHoursTransition::NoChange => {}
@@ -634,7 +868,7 @@ impl ServerState {
                 lines.push(format!("- [{sev}] ({}) {}: {}", m.event_type, m.title, m.body));
             }
             let _ = self.send_or_queue_message(&bot.session_id, lines.join("\n"), None, true);
-            self.emit_bot_inbox_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+            self.emit_bot_inbox_updated(bot.space_id.clone(), bot.id.clone());
         }
     }
 

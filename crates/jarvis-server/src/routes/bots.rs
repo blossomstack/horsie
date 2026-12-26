@@ -10,11 +10,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
 use jarvis_api::bots::{
-    AckInboxRequest, AckInboxResponse, Bot, BotInboxSettings, BotListResponse, CreateBotRequest,
-    CreateScheduleRequest, InboxMessageListResponse, ScheduleListResponse, ScheduledTask,
-    UpdateBotInboxSettingsRequest, UpdateBotRequest,
+    AckInboxRequest, AckInboxResponse, AgentMdResponse, Bot, BotInboxSettings, BotListResponse,
+    CreateBotRequest, CreateScheduleRequest, InboxMessageListResponse, ScheduleListResponse,
+    ScheduledTask, UpdateAgentMdRequest, UpdateBotInboxSettingsRequest, UpdateBotRequest,
 };
-use jarvis_api::common::OkResponse;
+use jarvis_api::common::{MemoryFilesResponse, OkResponse};
 use jarvis_core::{InboxSeverity, ThinkingLevel, new_id};
 use jarvis_extensions::scheduler::{CronExpr, MIN_INTERVAL_SECS};
 use jarvis_extensions::{ScheduleKind, ScheduledTask as DomainScheduledTask};
@@ -98,7 +98,7 @@ pub async fn create_bot(
         working_dir,
     )?;
 
-    state.emit_bots_updated(Some(bot.space_id.clone()), Some(bot.id.clone()));
+    state.emit_bot_updated(&bot);
     Ok((StatusCode::CREATED, Json(to_api_bot(&bot))))
 }
 
@@ -163,7 +163,7 @@ pub async fn update_bot(
     }
 
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
-    state.emit_bots_updated(Some(updated.space_id.clone()), Some(updated.id.clone()));
+    state.emit_bot_updated(&updated);
     Ok(Json(to_api_bot(&updated)))
 }
 
@@ -177,7 +177,7 @@ pub async fn delete_bot(
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
     state.interrupt_session(&bot.session_id);
     state.store.delete_bot(&bot_id)?;
-    state.emit_bots_updated(Some(bot.space_id), Some(bot_id));
+    state.emit_bot_deleted(bot.space_id, bot_id);
     Ok(Json(OkResponse::new(true)))
 }
 
@@ -189,9 +189,11 @@ pub async fn pause_bot(
         .store
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    state.interrupt_session(&bot.session_id);
+    let _ = state.store.clear_pending_messages(&bot.session_id);
     state.store.set_bot_paused(&bot_id, true, Utc::now())?;
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
-    state.emit_bots_updated(Some(updated.space_id.clone()), Some(updated.id.clone()));
+    state.emit_bot_updated(&updated);
     Ok(Json(to_api_bot(&updated)))
 }
 
@@ -205,8 +207,63 @@ pub async fn resume_bot(
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
     state.store.set_bot_paused(&bot_id, false, Utc::now())?;
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
-    state.emit_bots_updated(Some(updated.space_id.clone()), Some(updated.id.clone()));
+    state.emit_bot_updated(&updated);
     Ok(Json(to_api_bot(&updated)))
+}
+
+pub async fn get_bot_agent_md(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<AgentMdResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let content = state.store.read_bot_agent_md(&bot);
+    Ok(Json(AgentMdResponse::new(bot_id, content)))
+}
+
+pub async fn update_bot_agent_md(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+    Json(req): Json<UpdateAgentMdRequest>,
+) -> ApiResult<Json<AgentMdResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    state.store.write_bot_agent_md(&bot, &req.content)?;
+    state.emit_bot_updated(&bot);
+    Ok(Json(AgentMdResponse::new(bot_id, req.content)))
+}
+
+pub async fn get_bot_memory(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<MemoryFilesResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let _ = state.store.ensure_bot_memory(&bot.id, &bot.name);
+    let memory_dir = state.store.bot_memory_dir(&bot.id);
+    let index_path = state.store.bot_memory_index_path(&bot.id);
+    let files = state
+        .store
+        .list_bot_memory_files(&bot.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            p.strip_prefix(&memory_dir)
+                .ok()
+                .map(|rel| rel.to_string_lossy().into_owned())
+        })
+        .collect();
+    Ok(Json(MemoryFilesResponse::new(
+        memory_dir.to_string_lossy().into_owned(),
+        index_path.to_string_lossy().into_owned(),
+        files,
+    )))
 }
 
 pub async fn list_bot_inbox(
@@ -250,7 +307,7 @@ pub async fn ack_bot_inbox(
         ));
     };
 
-    state.emit_bot_inbox_updated(Some(bot.space_id), Some(bot_id));
+    state.emit_bot_inbox_updated(bot.space_id, bot_id);
     Ok(Json(AckInboxResponse::new(acked)))
 }
 
@@ -282,7 +339,7 @@ pub async fn update_bot_inbox_settings(
         req.muted_event_types,
         None,
     )?;
-    state.emit_bot_inbox_updated(Some(bot.space_id), Some(bot_id));
+    state.emit_bot_inbox_updated(bot.space_id, bot_id);
     Ok(Json(to_api_bot_inbox_settings(&updated_settings)))
 }
 

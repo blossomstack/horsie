@@ -66,6 +66,8 @@ struct CreateIssueRequest {
     status: Option<IssueStatus>,
     #[skip_if_none]
     assigned_bot_id: Option<String>,
+    #[skip_if_none]
+    image_paths: Option<Vec<String>>,
 }
 
 struct UpdateIssueRequest {
@@ -105,4 +107,26 @@ struct IssueCommentListResponse {
 
 struct IssueLinkListResponse {
     links: Vec<IssueSessionLink>,
+}
+
+struct CreateIssueLinkRequest {
+    session_id: String,
+    #[skip_if_none]
+    message_id: Option<String>,
+    source_kind: String,
+    #[skip_if_none]
+    snippet: Option<String>,
+}
+
+/// Issue summary item returned in `GET /api/v1/spaces/{id}/board`.
+struct BoardIssueItem {
+    issue: Issue,
+    comment_count: u64,
+    link_count: u64,
+}
+
+/// Composite single-round-trip Kanban board response (`GET /api/v1/spaces/{id}/board`).
+struct SpaceBoardResponse {
+    space_id: String,
+    issues: Vec<BoardIssueItem>,
 }

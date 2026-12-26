@@ -337,8 +337,69 @@ pub fn to_api_message(v: &Message, text_only: bool) -> sessions::Message {
     )
 }
 
-pub fn to_api_approval_request(v: &ApprovalRequest) -> events::ApprovalRequest {
-    events::ApprovalRequest::new(
+pub fn from_api_content_block(v: sessions::ContentBlock) -> ContentBlock {
+    match v {
+        sessions::ContentBlock::Text(b) => ContentBlock::Text { text: b.text },
+        sessions::ContentBlock::Thinking(b) => ContentBlock::Thinking {
+            text: b.text,
+            signature: b.signature,
+        },
+        sessions::ContentBlock::Image(i) => ContentBlock::Image(ImageAttachment {
+            id: i.id,
+            media_type: i.media_type,
+            data_base64: i.data_base64,
+            filename: i.filename,
+            source_path: i.source_path.map(std::path::PathBuf::from),
+        }),
+        sessions::ContentBlock::File(f) => ContentBlock::File(FileAttachment {
+            id: f.id,
+            filename: f.filename,
+            media_type: f.media_type,
+            size_bytes: f.size_bytes,
+            source_path: f.source_path.map(std::path::PathBuf::from),
+            text_content: f.text_content,
+            data_base64: f.data_base64,
+        }),
+        sessions::ContentBlock::ToolCall(tc) => ContentBlock::ToolCall(ToolCall {
+            id: tc.id,
+            name: tc.name,
+            arguments: tc.arguments,
+            provider_meta: Default::default(),
+        }),
+        sessions::ContentBlock::ToolResult(tr) => ContentBlock::ToolResult(ToolResult {
+            tool_call_id: tr.tool_call_id,
+            tool_name: tr.tool_name,
+            content: tr.content.into_iter().map(from_api_content_block).collect(),
+            is_error: tr.is_error,
+        }),
+        sessions::ContentBlock::Question(q) => ContentBlock::Question(QuestionRequest {
+            id: q.id,
+            session_id: q.session_id,
+            tool_call_id: q.tool_call_id,
+            prompt: q.prompt,
+            options: q
+                .options
+                .into_iter()
+                .map(|o| QuestionOption {
+                    id: o.id,
+                    label: o.label,
+                    description: o.description,
+                })
+                .collect(),
+            allow_multiple: q.allow_multiple,
+            allow_freeform: q.allow_freeform,
+        }),
+        sessions::ContentBlock::QuestionAnswer(a) => ContentBlock::QuestionAnswer(QuestionAnswer {
+            question_id: a.question_id,
+            selected_options: a.selected_options,
+            freeform_text: a.freeform_text,
+            declined: a.declined,
+        }),
+    }
+}
+
+pub fn to_api_approval_request(v: &ApprovalRequest) -> sessions::ApprovalRequest {
+    sessions::ApprovalRequest::new(
         v.id.clone(),
         v.session_id.clone(),
         v.tool_call_id.clone(),

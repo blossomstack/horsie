@@ -9,11 +9,13 @@ use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, State};
 use jarvis_api::settings::{
-    McpServerListResponse, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
-    ProviderListResponse, SetPluginEnabledRequest, Settings, UpdateSettingsRequest,
+    InstallPluginRequest, InstallPluginResponse, McpServerListResponse, PluginListResponse,
+    ProbeExternalAgentsResponse, ProviderInfo, ProviderListResponse, SetPluginEnabledRequest,
+    Settings, UpdateSettingsRequest,
 };
 use jarvis_extensions::{
-    discover_plugins, mcp_bot_scope_id, mcp_space_scope_id, set_plugin_enabled,
+    discover_plugins, install_plugin_from_source, mcp_bot_scope_id, mcp_space_scope_id,
+    set_plugin_enabled,
 };
 use std::sync::Arc;
 
@@ -234,4 +236,45 @@ pub async fn reload_bot_mcp(
     Ok(Json(McpServerListResponse::new(
         snapshots.iter().map(to_api_mcp_snapshot).collect(),
     )))
+}
+
+pub async fn install_space_plugin(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+    Json(req): Json<InstallPluginRequest>,
+) -> ApiResult<Json<InstallPluginResponse>> {
+    if state.store.get_space(&space_id)?.is_none() {
+        return Err(ServerError::not_found(format!(
+            "space not found: {space_id}"
+        )));
+    }
+    let dir = state.store.space_plugins_dir(&space_id);
+    let installed_name = install_plugin_from_source(&dir, &req.source)
+        .map_err(|e| ServerError::bad_request(format!("failed to install plugin: {e}")))?;
+    let plugins = discover_plugins(&dir, false)
+        .iter()
+        .map(to_api_plugin_info)
+        .collect();
+    state.emit_spaces_updated(Some(space_id));
+    Ok(Json(InstallPluginResponse::new(installed_name, plugins)))
+}
+
+pub async fn install_bot_plugin(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+    Json(req): Json<InstallPluginRequest>,
+) -> ApiResult<Json<InstallPluginResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let dir = state.store.bot_plugins_dir(&bot_id);
+    let installed_name = install_plugin_from_source(&dir, &req.source)
+        .map_err(|e| ServerError::bad_request(format!("failed to install plugin: {e}")))?;
+    let plugins = discover_plugins(&dir, true)
+        .iter()
+        .map(to_api_plugin_info)
+        .collect();
+    state.emit_bot_updated(&bot);
+    Ok(Json(InstallPluginResponse::new(installed_name, plugins)))
 }

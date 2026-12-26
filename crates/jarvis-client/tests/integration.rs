@@ -86,6 +86,9 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
                 None,
                 None,
                 None,
+                None,
+                None,
+                None,
             ),
         )
         .await
@@ -149,7 +152,16 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     let sess_updated = client
         .update_session(
             &sess.id,
-            &UpdateSessionRequest::new(Some("Updated Title".into()), None, None, None, None, None),
+            &UpdateSessionRequest::new(
+                Some("Updated Title".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
         )
         .await
         .expect("update session");
@@ -191,6 +203,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
                 Some("Initial description".into()),
                 Some(IssueStatus::Todo),
                 None,
+                None,
             ),
         )
         .await
@@ -198,7 +211,13 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     let issue2 = client
         .create_space_issue(
             &space.id,
-            &CreateIssueRequest::new("Second issue".into(), None, Some(IssueStatus::Todo), None),
+            &CreateIssueRequest::new(
+                "Second issue".into(),
+                None,
+                Some(IssueStatus::Todo),
+                None,
+                None,
+            ),
         )
         .await
         .expect("create issue 2");
@@ -585,4 +604,141 @@ async fn client_sse_streams_events_and_auto_reconnects_after_server_restart() {
 
     sub.close();
     handle2.shutdown().await.expect("shutdown server 2");
+}
+
+#[tokio::test]
+async fn client_composite_endpoints_and_sse_rich_deltas() {
+    let dir = TempDir::new("client-composite");
+    let token = "client-composite-token".to_string();
+    let cfg = ServerConfig::local_ephemeral(dir.path().to_path_buf(), Some(token.clone()));
+    let handle = start_server(cfg).await.expect("start server");
+    let client = JarvisClient::new(handle.base_url(), Some(token)).expect("build client");
+
+    let mut sub = client
+        .subscribe_events(None, None)
+        .expect("subscribe events");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match sub.recv().await {
+                Some(StreamItem::State(ConnectionState::Connected)) => break,
+                Some(_) => continue,
+                None => panic!("SSE closed before connected"),
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for SSE Connected");
+
+    // Create space, session, bot, issue, and delete issue while streaming SSE
+    let space = client
+        .create_space(&CreateSpaceRequest::new("Client Composite".into()))
+        .await
+        .expect("create space");
+
+    let session = client
+        .create_session(&CreateSessionRequest::new(
+            Some(space.id.clone()),
+            None,
+            Some("Client View Session".into()),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .expect("create session");
+
+    let bot = client
+        .create_bot(&CreateBotRequest::new(
+            space.id.clone(),
+            "Client Bot".into(),
+            Some("🤖".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("# Instructions".into()),
+        ))
+        .await
+        .expect("create bot");
+
+    let issue = client
+        .create_space_issue(
+            &space.id,
+            &CreateIssueRequest::new(
+                "Client Board Issue".into(),
+                Some("Body".into()),
+                Some(IssueStatus::InProgress),
+                Some(bot.id.clone()),
+                None,
+            ),
+        )
+        .await
+        .expect("create issue");
+
+    // Composite 1: get_workspace
+    let ws = client
+        .get_workspace(&space.id, false)
+        .await
+        .expect("get_workspace");
+    assert_eq!(ws.active_space_id, space.id);
+    assert!(ws.sessions.iter().any(|s| s.id == session.id));
+    assert_eq!(ws.bots.len(), 1);
+    assert_eq!(ws.bots[0].bot.id, bot.id);
+    assert_eq!(ws.open_issue_count, 1);
+
+    // Composite 2: get_session_view
+    let view = client
+        .get_session_view(&session.id, Some(20), None, false)
+        .await
+        .expect("get_session_view");
+    assert_eq!(view.session.id, session.id);
+    assert!(!view.has_more_messages);
+
+    // Composite 3: get_space_board
+    let board = client
+        .get_space_board(&space.id)
+        .await
+        .expect("get_space_board");
+    assert_eq!(board.issues.len(), 1);
+    assert_eq!(board.issues[0].issue.id, issue.id);
+
+    // Delete issue to trigger IssueDeleted SSE delta
+    client.delete_issue(&issue.id).await.expect("delete issue");
+
+    // Verify rich SSE deltas arrived over the live HTTP SSE stream
+    let mut saw_session = false;
+    let mut saw_bot = false;
+    let mut saw_issue_updated = false;
+    let mut saw_issue_deleted = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_session && saw_bot && saw_issue_updated && saw_issue_deleted) {
+            match sub.recv().await {
+                Some(StreamItem::Event(ServerEvent::SessionUpdated(e)))
+                    if e.session.id == session.id =>
+                {
+                    saw_session = true;
+                }
+                Some(StreamItem::Event(ServerEvent::BotUpdated(e))) if e.bot.id == bot.id => {
+                    saw_bot = true;
+                }
+                Some(StreamItem::Event(ServerEvent::IssueUpdated(e))) if e.issue.id == issue.id => {
+                    saw_issue_updated = true;
+                }
+                Some(StreamItem::Event(ServerEvent::IssueDeleted(e)))
+                    if e.issue_id == issue.id && e.space_id == space.id =>
+                {
+                    saw_issue_deleted = true;
+                }
+                Some(_) => continue,
+                None => panic!("SSE stream ended before all rich deltas received"),
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for rich SSE deltas");
+
+    sub.close();
+    handle.shutdown().await.expect("shutdown server");
 }

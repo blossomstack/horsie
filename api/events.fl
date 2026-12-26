@@ -1,23 +1,17 @@
 package jarvis.events;
 
+use jarvis.bots.Bot;
 use jarvis.common.PolicyDecisionSource;
 use jarvis.common.PolicyVerdict;
 use jarvis.common.StopReason;
+use jarvis.issues.Issue;
+use jarvis.sessions.ApprovalRequest;
 use jarvis.sessions.Message;
 use jarvis.sessions.QuestionAnswer;
 use jarvis.sessions.QuestionRequest;
+use jarvis.sessions.Session;
 use jarvis.sessions.ToolCall;
 use jarvis.sessions.ToolResult;
-
-struct ApprovalRequest {
-    id: String,
-    session_id: String,
-    tool_call_id: String,
-    tool_name: String,
-    arguments: Any,
-    reason: String,
-    source: PolicyDecisionSource,
-}
 
 #[type_tag = "type"]
 #[content_tag = "value"]
@@ -174,6 +168,41 @@ struct StateChangePayload {
     entity_id: Option<String>,
 }
 
+struct SessionUpdatedEvent {
+    session: Session,
+}
+
+struct SessionDeletedEvent {
+    space_id: String,
+    session_id: String,
+}
+
+struct IssueUpdatedEvent {
+    issue: Issue,
+}
+
+struct IssueDeletedEvent {
+    space_id: String,
+    issue_id: String,
+}
+
+struct BotUpdatedEvent {
+    bot: Bot,
+    unread_inbox_count: u64,
+    is_running: bool,
+}
+
+struct BotDeletedEvent {
+    space_id: String,
+    bot_id: String,
+}
+
+struct BotInboxUpdatedEvent {
+    space_id: String,
+    bot_id: String,
+    unread_count: u64,
+}
+
 /// Real-time SSE event union streamed by `GET /api/v1/events`.
 #[type_tag = "type"]
 #[content_tag = "value"]
@@ -196,8 +225,14 @@ union ServerEvent {
     Error(AgentErrorEvent),
     SpacesUpdated(StateChangePayload),
     SessionsUpdated(StateChangePayload),
+    SessionUpdated(SessionUpdatedEvent),
+    SessionDeleted(SessionDeletedEvent),
     IssuesUpdated(StateChangePayload),
+    IssueUpdated(IssueUpdatedEvent),
+    IssueDeleted(IssueDeletedEvent),
     BotsUpdated(StateChangePayload),
-    BotInboxUpdated(StateChangePayload),
+    BotUpdated(BotUpdatedEvent),
+    BotDeleted(BotDeletedEvent),
+    BotInboxUpdated(BotInboxUpdatedEvent),
     SettingsUpdated(StateChangePayload),
 }

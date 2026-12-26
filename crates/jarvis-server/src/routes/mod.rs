@@ -28,6 +28,11 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
                 .delete(spaces::delete_space),
         )
         .route(
+            "/spaces/{space_id}/workspace",
+            get(spaces::get_space_workspace),
+        )
+        .route("/spaces/{space_id}/memory", get(spaces::get_space_memory))
+        .route(
             "/spaces/{space_id}/permissions",
             get(spaces::get_space_permissions).put(spaces::update_space_permissions),
         )
@@ -63,6 +68,22 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             post(sessions::interrupt_session),
         )
         .route(
+            "/sessions/{session_id}/view",
+            get(sessions::get_session_view),
+        )
+        .route(
+            "/sessions/{session_id}/compact",
+            post(sessions::compact_session),
+        )
+        .route(
+            "/sessions/{session_id}/pending/{message_id}",
+            delete(sessions::remove_pending_message),
+        )
+        .route(
+            "/subagents/{tool_call_id}/view",
+            get(sessions::get_subagent_view),
+        )
+        .route(
             "/sessions/{session_id}/usage",
             get(sessions::get_session_usage),
         )
@@ -77,9 +98,14 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             post(events::submit_approval_decision),
         )
         // 6. Kanban Issues
+        .route("/spaces/{space_id}/board", get(issues::get_space_board))
         .route(
             "/spaces/{space_id}/issues",
             get(issues::list_space_issues).post(issues::create_space_issue),
+        )
+        .route(
+            "/spaces/{space_id}/issues/by-number/{number}",
+            get(issues::get_issue_by_number),
         )
         .route(
             "/issues/{issue_id}",
@@ -93,7 +119,10 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             "/issues/{issue_id}/comments",
             get(issues::list_issue_comments).post(issues::add_issue_comment),
         )
-        .route("/issues/{issue_id}/links", get(issues::list_issue_links))
+        .route(
+            "/issues/{issue_id}/links",
+            get(issues::list_issue_links).post(issues::add_issue_link),
+        )
         // 7. Space Manager Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))
         .route(
@@ -104,6 +133,11 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         )
         .route("/bots/{bot_id}/pause", post(bots::pause_bot))
         .route("/bots/{bot_id}/resume", post(bots::resume_bot))
+        .route(
+            "/bots/{bot_id}/agent-md",
+            get(bots::get_bot_agent_md).put(bots::update_bot_agent_md),
+        )
+        .route("/bots/{bot_id}/memory", get(bots::get_bot_memory))
         .route("/bots/{bot_id}/inbox", get(bots::list_bot_inbox))
         .route("/bots/{bot_id}/inbox/ack", post(bots::ack_bot_inbox))
         .route(
@@ -141,6 +175,10 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             get(settings::list_space_plugins),
         )
         .route(
+            "/spaces/{space_id}/plugins/install",
+            post(settings::install_space_plugin),
+        )
+        .route(
             "/spaces/{space_id}/plugins/{plugin_id}",
             put(settings::set_space_plugin_enabled),
         )
@@ -150,6 +188,10 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             post(settings::reload_space_mcp),
         )
         .route("/bots/{bot_id}/plugins", get(settings::list_bot_plugins))
+        .route(
+            "/bots/{bot_id}/plugins/install",
+            post(settings::install_bot_plugin),
+        )
         .route(
             "/bots/{bot_id}/plugins/{plugin_id}",
             put(settings::set_bot_plugin_enabled),

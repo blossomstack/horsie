@@ -331,17 +331,23 @@ pub fn format_usd(cost: f64) -> String {
 }
 
 /// Context usage ratio threshold (> 50%) for compacting an idle bot session.
+#[allow(dead_code)]
 pub const BOT_AUTOCOMPACT_IDLE_CONTEXT_RATIO: f64 = 0.50;
 /// Context usage ratio threshold (> 70%) for compacting a bot session anytime.
+#[allow(dead_code)]
 pub const BOT_AUTOCOMPACT_ACTIVE_CONTEXT_RATIO: f64 = 0.70;
 /// Minimum idle duration (5 minutes) before the idle (> 50%) compaction threshold applies.
+#[allow(dead_code)]
 pub const BOT_AUTOCOMPACT_IDLE_MIN_SECS: i64 = 5 * 60;
 /// Number of most recent messages preserved intact when auto-compacting a bot session.
+#[allow(dead_code)]
 pub const BOT_AUTOCOMPACT_KEEP_RECENT: usize = 16;
 /// Default fallback message-count threshold when the model's `context_window` is unknown.
+#[allow(dead_code)]
 pub const BOT_AUTOCOMPACT_DEFAULT_MESSAGE_THRESHOLD: usize = 1000;
 
 /// Inputs to the pure bot auto-compaction decision function.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct BotAutoCompactInput {
     /// Context usage ratio (`context_used / context_window`), or `None` when `context_window`
@@ -358,6 +364,7 @@ pub struct BotAutoCompactInput {
 }
 
 /// Reason a bot session should be auto-compacted.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BotAutoCompactReason {
     /// Context usage exceeded the active (> 70%) threshold.
@@ -378,6 +385,7 @@ pub enum BotAutoCompactReason {
 ///   - Otherwise do not compact.
 /// - When `context_ratio` is `None` (unknown `context_window` or no usage metadata):
 ///   - Fall back to `message_count >= fallback_message_threshold` (default 1000).
+#[allow(dead_code)]
 pub fn decide_bot_autocompact(input: BotAutoCompactInput) -> Option<BotAutoCompactReason> {
     if let Some(ratio) = input.context_ratio {
         if ratio > BOT_AUTOCOMPACT_ACTIVE_CONTEXT_RATIO {

@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 /// and tracks per-session `AllowForSession` rules.
 #[derive(Debug, Default)]
 pub struct ApprovalBroker {
-    pending: Mutex<HashMap<String, (SessionId, oneshot::Sender<ApprovalDecision>)>>,
+    pending: Mutex<HashMap<String, (ApprovalRequest, oneshot::Sender<ApprovalDecision>)>>,
     session_allowances: Mutex<HashMap<SessionId, HashSet<String>>>,
 }
 
@@ -81,7 +81,7 @@ impl ApprovalBroker {
                 .pending
                 .lock()
                 .expect("approval broker pending mutex poisoned");
-            guard.insert(approval_id.clone(), (session_id.clone(), tx));
+            guard.insert(approval_id.clone(), (request.clone(), tx));
         }
 
         let _ = events.send(AgentEvent::ApprovalRequested {
@@ -124,12 +124,23 @@ impl ApprovalBroker {
         }
     }
 
+    pub fn pending_for_session(&self, session_id: &str) -> Option<ApprovalRequest> {
+        let guard = self
+            .pending
+            .lock()
+            .expect("approval broker pending mutex poisoned");
+        guard
+            .values()
+            .find(|(req, _)| req.session_id == session_id)
+            .map(|(req, _)| req.clone())
+    }
+
     pub fn cancel_session(&self, session_id: &str) {
         let mut guard = self
             .pending
             .lock()
             .expect("approval broker pending mutex poisoned");
-        guard.retain(|_, (sid, _)| sid != session_id);
+        guard.retain(|_, (req, _)| req.session_id != session_id);
     }
 
     pub fn cancel_all(&self) {

@@ -168,6 +168,9 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some("demo-1".to_string()),
             Some(common::ThinkingLevel::High),
             None,
+            None,
+            None,
+            None,
         ))
         .send()
         .await
@@ -253,6 +256,8 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             None,
             Some(common::ThinkingLevel::Low),
             None,
+            None,
+            None,
         ))
         .send()
         .await
@@ -281,6 +286,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             "Build server mode".to_string(),
             Some("Phase 1".to_string()),
             Some(issues::IssueStatus::Todo),
+            None,
             None,
         ))
         .send()
@@ -554,6 +560,7 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
         .json(&sessions::SendMessageRequest::new(
             "Hello Jarvis server!".to_string(),
             None,
+            None,
         ))
         .send()
         .await
@@ -723,6 +730,247 @@ async fn interactive_question_and_approval_broker_http_roundtrips() {
 
     let decision = a_task.await.unwrap().expect("approval broker resolved");
     assert_eq!(decision, ApprovalDecision::AllowForSession);
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn composite_workspace_view_board_and_rich_sse_deltas() {
+    let dir = TempDir::new("composite");
+    let token = "test-composite-token".to_string();
+    let cfg = ServerConfig::local_ephemeral(dir.path().to_path_buf(), Some(token.clone()));
+    let handle = start_server(cfg).await.expect("start server");
+    let base = handle.base_url();
+    let client = reqwest::Client::new();
+
+    // Subscribe to broadcast directly to assert rich SSE delta events
+    let mut ev_rx = handle.state.event_tx.subscribe();
+
+    // Create space
+    let space: spaces::Space = client
+        .post(format!("{base}/api/v1/spaces"))
+        .bearer_auth(&token)
+        .json(&spaces::CreateSpaceRequest::new("Composite Space".to_string()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Create session -> expect SessionUpdated rich delta
+    let session: sessions::Session = client
+        .post(format!("{base}/api/v1/sessions"))
+        .bearer_auth(&token)
+        .json(&sessions::CreateSessionRequest::new(
+            Some(space.id.clone()),
+            None,
+            Some("Composite Session".to_string()),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Create bot -> expect BotUpdated rich delta
+    let bot: bots::Bot = client
+        .post(format!("{base}/api/v1/bots"))
+        .bearer_auth(&token)
+        .json(&bots::CreateBotRequest::new(
+            space.id.clone(),
+            "Composite Bot".to_string(),
+            Some("🤖".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("# Composite Bot Instructions".to_string()),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Enqueue an inbox message so unread_inbox_count == 1
+    let _ = handle.state.store.enqueue_bot_inbox_message(
+        &bot.id,
+        "test",
+        "test_event",
+        jarvis_core::InboxSeverity::Info,
+        "Test title",
+        "Test body",
+        "{}",
+    );
+    handle
+        .state
+        .emit_bot_inbox_updated(space.id.clone(), bot.id.clone());
+
+    // Create issue + comment -> expect IssueUpdated rich delta
+    let issue: issues::Issue = client
+        .post(format!("{base}/api/v1/spaces/{}/issues", space.id))
+        .bearer_auth(&token)
+        .json(&issues::CreateIssueRequest::new(
+            "Composite Issue".to_string(),
+            Some("Test description".to_string()),
+            Some(issues::IssueStatus::Todo),
+            Some(bot.id.clone()),
+            None,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _comment: issues::IssueComment = client
+        .post(format!("{base}/api/v1/issues/{}/comments", issue.id))
+        .bearer_auth(&token)
+        .json(&issues::CreateIssueCommentRequest::new(
+            "Looks good".to_string(),
+            None,
+            None,
+            None,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1. Verify GET /api/v1/spaces/{id}/workspace composite single-round-trip
+    let workspace: spaces::WorkspaceResponse = client
+        .get(format!("{base}/api/v1/spaces/{}/workspace", space.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(workspace.active_space_id, space.id);
+    assert!(workspace.spaces.iter().any(|s| s.id == space.id));
+    assert!(workspace.sessions.iter().any(|s| s.id == session.id));
+    assert_eq!(workspace.bots.len(), 1);
+    assert_eq!(workspace.bots[0].bot.id, bot.id);
+    assert_eq!(workspace.bots[0].unread_inbox_count, 1);
+    assert_eq!(workspace.open_issue_count, 1);
+    assert!(workspace.root_bot.is_some());
+
+    // 2. Verify GET /api/v1/spaces/{id}/board composite single-round-trip
+    let board: issues::SpaceBoardResponse = client
+        .get(format!("{base}/api/v1/spaces/{}/board", space.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board.space_id, space.id);
+    assert_eq!(board.issues.len(), 1);
+    assert_eq!(board.issues[0].issue.id, issue.id);
+    assert_eq!(board.issues[0].comment_count, 1);
+
+    // 3. Verify GET /api/v1/sessions/{id}/view composite single-round-trip with pagination
+    let m1 = jarvis_core::Message::user_text("msg 1");
+    let m2 = jarvis_core::Message::user_text("msg 2");
+    let m3 = jarvis_core::Message::user_text("msg 3");
+    handle.state.store.append_message(&session.id, &m1).unwrap();
+    handle.state.store.append_message(&session.id, &m2).unwrap();
+    handle.state.store.append_message(&session.id, &m3).unwrap();
+
+    let view: sessions::SessionViewResponse = client
+        .get(format!("{base}/api/v1/sessions/{}/view?limit=2", session.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view.session.id, session.id);
+    assert_eq!(view.messages.len(), 2);
+    assert!(view.has_more_messages);
+    assert_eq!(view.oldest_message_id.as_deref(), Some(m2.id.as_str()));
+
+    let older: sessions::SessionViewResponse = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}/view?limit=2&before_id={}",
+            session.id, m2.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(older.messages.len(), 1);
+    assert!(!older.has_more_messages);
+    assert_eq!(older.messages[0].id, m1.id);
+
+    // 4. Verify rich SSE delta events were emitted
+    let mut saw_session_updated = false;
+    let mut saw_bot_updated = false;
+    let mut saw_bot_inbox = false;
+    let mut saw_issue_updated = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            events::ServerEvent::SessionUpdated(e) if e.session.id == session.id => {
+                saw_session_updated = true;
+            }
+            events::ServerEvent::BotUpdated(e) if e.bot.id == bot.id => {
+                saw_bot_updated = true;
+            }
+            events::ServerEvent::BotInboxUpdated(e)
+                if e.bot_id == bot.id && e.unread_count == 1 =>
+            {
+                saw_bot_inbox = true;
+            }
+            events::ServerEvent::IssueUpdated(e) if e.issue.id == issue.id => {
+                saw_issue_updated = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_session_updated, "expected SessionUpdated rich delta");
+    assert!(saw_bot_updated, "expected BotUpdated rich delta");
+    assert!(saw_bot_inbox, "expected BotInboxUpdated rich delta with unread_count=1");
+    assert!(saw_issue_updated, "expected IssueUpdated rich delta");
+
+    // 5. Verify bot agent.md & memory endpoints
+    let md: bots::AgentMdResponse = client
+        .get(format!("{base}/api/v1/bots/{}/agent-md", bot.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(md.content.contains("Composite Bot Instructions"));
+
+    let mem: common::MemoryFilesResponse = client
+        .get(format!("{base}/api/v1/bots/{}/memory", bot.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!mem.memory_dir.is_empty());
 
     handle.shutdown().await.expect("shutdown");
 }

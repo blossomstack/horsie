@@ -111,3 +111,10 @@ union AgentTarget {
     ClaudeCode(ClaudeCodeAgentTarget),
     Pi(PiAgentTarget),
 }
+
+/// Memory directory metadata and markdown file list for a space or bot.
+struct MemoryFilesResponse {
+    memory_dir: String,
+    index_path: String,
+    files: Vec<String>,
+}

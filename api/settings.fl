@@ -142,6 +142,15 @@ struct SetPluginEnabledRequest {
     enabled: bool,
 }
 
+struct InstallPluginRequest {
+    source: String,
+}
+
+struct InstallPluginResponse {
+    installed_name: String,
+    plugins: Vec<PluginInfo>,
+}
+
 #[type_tag = "type"]
 #[content_tag = "value"]
 union McpServerStatus {

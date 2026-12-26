@@ -8,9 +8,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use jarvis_api::common::OkResponse;
 use jarvis_api::issues::{
-    CreateIssueCommentRequest, CreateIssueRequest, Issue, IssueComment, IssueCommentListResponse,
-    IssueDetail, IssueLinkListResponse, IssueListResponse, MoveIssueRequest, ReorderIssueRequest,
-    UpdateIssueRequest,
+    BoardIssueItem, CreateIssueCommentRequest, CreateIssueLinkRequest, CreateIssueRequest, Issue,
+    IssueComment, IssueCommentListResponse, IssueDetail, IssueLinkListResponse, IssueListResponse,
+    MoveIssueRequest, ReorderIssueRequest, SpaceBoardResponse, UpdateIssueRequest,
 };
 use jarvis_core::IssueStatus;
 use serde::Deserialize;
@@ -49,14 +49,27 @@ pub async fn create_space_issue(
         .status
         .map(from_api_issue_status)
         .unwrap_or(IssueStatus::Todo);
-    let issue = state.store.create_issue(
-        &space_id,
-        title,
-        req.description.unwrap_or_default(),
-        status,
-        req.assigned_bot_id,
-    )?;
-    state.emit_issues_updated(Some(space_id), Some(issue.id.clone()));
+    let issue = if let Some(image_paths) = req.image_paths.filter(|v| !v.is_empty()) {
+        let paths: Vec<std::path::PathBuf> =
+            image_paths.into_iter().map(std::path::PathBuf::from).collect();
+        state.store.create_issue_with_images(
+            &space_id,
+            title,
+            req.description.unwrap_or_default(),
+            status,
+            req.assigned_bot_id,
+            paths,
+        )?
+    } else {
+        state.store.create_issue(
+            &space_id,
+            title,
+            req.description.unwrap_or_default(),
+            status,
+            req.assigned_bot_id,
+        )?
+    };
+    state.emit_issue_updated(&issue);
     Ok((StatusCode::CREATED, Json(to_api_issue(&issue))))
 }
 
@@ -110,7 +123,7 @@ pub async fn update_issue(
         .store
         .get_issue(&issue_id)?
         .unwrap_or(issue);
-    state.emit_issues_updated(Some(updated.space_id.clone()), Some(updated.id.clone()));
+    state.emit_issue_updated(&updated);
     Ok(Json(to_api_issue(&updated)))
 }
 
@@ -125,7 +138,7 @@ pub async fn move_issue(
         status,
         req.position.map(|p| p as usize),
     )?;
-    state.emit_issues_updated(Some(updated.space_id.clone()), Some(updated.id.clone()));
+    state.emit_issue_updated(&updated);
     Ok(Json(to_api_issue(&updated)))
 }
 
@@ -135,7 +148,7 @@ pub async fn reorder_issue(
     Json(req): Json<ReorderIssueRequest>,
 ) -> ApiResult<Json<Issue>> {
     let updated = state.store.reorder_issue(&issue_id, req.position as usize)?;
-    state.emit_issues_updated(Some(updated.space_id.clone()), Some(updated.id.clone()));
+    state.emit_issue_updated(&updated);
     Ok(Json(to_api_issue(&updated)))
 }
 
@@ -148,7 +161,7 @@ pub async fn delete_issue(
         .get_issue(&issue_id)?
         .ok_or_else(|| ServerError::not_found(format!("issue not found: {issue_id}")))?;
     state.store.delete_issue(&issue_id)?;
-    state.emit_issues_updated(Some(existing.space_id), Some(issue_id));
+    state.emit_issue_deleted(existing.space_id, issue_id);
     Ok(Json(OkResponse::new(true)))
 }
 
@@ -189,7 +202,7 @@ pub async fn add_issue_comment(
         author_name,
         body,
     )?;
-    state.emit_issues_updated(Some(issue.space_id), Some(issue_id));
+    state.emit_issue_updated(&issue);
     Ok((StatusCode::CREATED, Json(to_api_issue_comment(&comment))))
 }
 
@@ -204,6 +217,70 @@ pub async fn list_issue_links(
     }
     let links = state.store.list_issue_session_links(&issue_id)?;
     Ok(Json(IssueLinkListResponse::new(
+        links.iter().map(to_api_issue_link).collect(),
+    )))
+}
+
+pub async fn add_issue_link(
+    State(state): State<Arc<ServerState>>,
+    Path(issue_id): Path<String>,
+    Json(req): Json<CreateIssueLinkRequest>,
+) -> ApiResult<Json<OkResponse>> {
+    let issue = state
+        .store
+        .get_issue(&issue_id)?
+        .ok_or_else(|| ServerError::not_found(format!("issue not found: {issue_id}")))?;
+    state.store.link_issue_to_session(
+        &issue_id,
+        &req.session_id,
+        req.message_id.as_deref(),
+        &req.source_kind,
+        req.snippet.as_deref(),
+    )?;
+    state.emit_issue_updated(&issue);
+    Ok(Json(OkResponse::new(true)))
+}
+
+/// Composite single-round-trip Kanban board (`GET /api/v1/spaces/{space_id}/board`).
+pub async fn get_space_board(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+) -> ApiResult<Json<SpaceBoardResponse>> {
+    let issues = state.store.list_issues_in_space(&space_id)?;
+    let items = issues
+        .iter()
+        .map(|issue| {
+            let comment_count = state
+                .store
+                .list_issue_comments(&issue.id)
+                .map(|c| c.len() as u64)
+                .unwrap_or(0);
+            let link_count = state
+                .store
+                .list_issue_session_links(&issue.id)
+                .map(|l| l.len() as u64)
+                .unwrap_or(0);
+            BoardIssueItem::new(to_api_issue(issue), comment_count, link_count)
+        })
+        .collect();
+    Ok(Json(SpaceBoardResponse::new(space_id, items)))
+}
+
+pub async fn get_issue_by_number(
+    State(state): State<Arc<ServerState>>,
+    Path((space_id, number)): Path<(String, i64)>,
+) -> ApiResult<Json<IssueDetail>> {
+    let issue = state
+        .store
+        .get_issue_by_number(&space_id, number)?
+        .ok_or_else(|| {
+            ServerError::not_found(format!("issue #{number} not found in space {space_id}"))
+        })?;
+    let comments = state.store.list_issue_comments(&issue.id)?;
+    let links = state.store.list_issue_session_links(&issue.id)?;
+    Ok(Json(IssueDetail::new(
+        to_api_issue(&issue),
+        comments.iter().map(to_api_issue_comment).collect(),
         links.iter().map(to_api_issue_link).collect(),
     )))
 }

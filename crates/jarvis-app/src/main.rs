@@ -238,42 +238,109 @@ fn main() {
     let mcp_manager = McpManager::new(store.clone());
     agent.set_session_tool_provider(mcp_manager.clone());
 
+    let extension_names = extensions.extension_names();
+
+    // Closure owned by main.rs to start an embedded loopback jarvis-server on demand
+    // (on boot in Local Mode, or if the user switches back from Remote Mode to Local Mode).
+    // JarvisApp itself holds ZERO SessionStore / MetricsStore / McpManager / Agent handles!
+    let local_server_starter: Arc<dyn Fn() -> anyhow::Result<ServerHandle> + Send + Sync> = {
+        let rt = runtime.clone();
+        let data_dir = data_dir.clone();
+        let store = store.clone();
+        let metrics = metrics.clone();
+        let mcp_manager = mcp_manager.clone();
+        let providers = providers.clone();
+        let extensions = extensions.clone();
+        let agent = agent.clone();
+        let state_changes_tx = state_changes_tx.clone();
+        Arc::new(move || {
+            let server_settings = ServerSettings::load(&data_dir);
+            let ephemeral_token = format!("jvs_local_{}", uuid::Uuid::new_v4().simple());
+            let srv_cfg = ServerConfig::local_ephemeral(data_dir.clone(), Some(ephemeral_token));
+            let data_dir = data_dir.clone();
+            let store = store.clone();
+            let metrics = metrics.clone();
+            let mcp_manager = mcp_manager.clone();
+            let providers = providers.clone();
+            let extensions = extensions.clone();
+            let agent = agent.clone();
+            let mut state_rx = state_changes_tx.subscribe();
+            rt.block_on(async move {
+                let server_state = ServerState::from_shared_components(
+                    data_dir,
+                    store,
+                    metrics,
+                    mcp_manager,
+                    providers,
+                    extensions,
+                    agent,
+                    server_settings,
+                    true,
+                );
+                // Bridge JarvisAdminExtension / SpaceBotExtension state changes into SSE broadcasts
+                let bridge_state = server_state.clone();
+                let bridge_shutdown = server_state.shutdown.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = bridge_shutdown.cancelled() => break,
+                            ev = state_rx.recv() => {
+                                match ev {
+                                    Ok(JarvisStateChange::SettingsUpdated) => {
+                                        bridge_state.emit_settings_updated();
+                                    }
+                                    Ok(JarvisStateChange::SpacesUpdated) => {
+                                        bridge_state.emit_spaces_updated(None);
+                                    }
+                                    Ok(JarvisStateChange::BotsUpdated) => {
+                                        bridge_state.emit_bots_updated(None, None);
+                                    }
+                                    Ok(JarvisStateChange::SessionsUpdated) => {
+                                        bridge_state.emit_sessions_updated(None, None);
+                                    }
+                                    Ok(JarvisStateChange::IssuesUpdated) => {
+                                        bridge_state.emit_issues_updated(None, None);
+                                    }
+                                    Ok(JarvisStateChange::BotInboxUpdated { bot_id }) => {
+                                        let space_id = bridge_state
+                                            .store
+                                            .get_bot(&bot_id)
+                                            .ok()
+                                            .flatten()
+                                            .map(|b| b.space_id)
+                                            .unwrap_or_default();
+                                        bridge_state.emit_bot_inbox_updated(space_id, bot_id);
+                                    }
+                                    Ok(_) => {}
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }
+                });
+                start_server_with_state(srv_cfg, server_state).await
+            })
+        })
+    };
+
     // Start local in-process loopback jarvis-server in Local mode (default),
     // or connect directly to remote_url in Remote mode.
     let local_server_handle: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
     let initial_client: Option<JarvisClient> = match initial_server_config.mode {
-        ServerMode::Local => {
-            let server_settings = ServerSettings::load(&data_dir);
-            let ephemeral_token = format!("jvs_local_{}", uuid::Uuid::new_v4().simple());
-            let srv_cfg = ServerConfig::local_ephemeral(data_dir.clone(), Some(ephemeral_token));
-            let res = runtime.block_on(async {
-                let server_state = ServerState::from_shared_components(
-                    data_dir.clone(),
-                    store.clone(),
-                    metrics.clone(),
-                    mcp_manager.clone(),
-                    providers.clone(),
-                    extensions.clone(),
-                    agent.clone(),
-                    server_settings,
-                    false,
-                );
-                start_server_with_state(srv_cfg, server_state).await
-            });
-            match res {
-                Ok(handle) => {
-                    let base_url = handle.base_url();
-                    let tok = handle.token().map(str::to_string);
-                    tracing::info!(url = %base_url, "started local embedded jarvis-server");
-                    *local_server_handle.lock().expect("local_server lock") = Some(handle);
-                    JarvisClient::new(&base_url, tok).ok()
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to start local embedded jarvis-server");
-                    None
-                }
+        ServerMode::Local => match (local_server_starter)() {
+            Ok(handle) => {
+                let base_url = handle.base_url();
+                let tok = handle.token().map(str::to_string);
+                tracing::info!(url = %base_url, "started local embedded jarvis-server");
+                *local_server_handle.lock().expect("local_server lock") = Some(handle);
+                JarvisClient::new(&base_url, tok).ok()
             }
-        }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to start local embedded jarvis-server");
+                None
+            }
+        },
         ServerMode::Remote => {
             let url = initial_server_config.remote_url.trim();
             if url.is_empty() {
@@ -341,10 +408,6 @@ fn main() {
         Theme::change(mode, None, cx);
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
-        let agent = agent.clone();
-        let store = store.clone();
-        let mcp_manager = mcp_manager.clone();
-        let metrics = metrics.clone();
         let data_dir = data_dir.clone();
         let window_title = window_title.clone();
         let runtime = runtime.clone();
@@ -353,12 +416,14 @@ fn main() {
         let anthropic_provider = anthropic_provider.clone();
         let providers = providers.clone();
         let custom_openai_providers = custom_openai_providers.clone();
+        let extension_names = extension_names.clone();
         let initial_theme = initial_theme.clone();
         let initial_classifier = initial_classifier.clone();
         let initial_space_id = initial_space_id.clone();
         let initial_server_config = initial_server_config.clone();
         let initial_client = initial_client.clone();
         let local_server_handle = local_server_handle.clone();
+        let local_server_starter = local_server_starter.clone();
         let state_changes_tx = state_changes_tx.clone();
 
         let mut titlebar = TitleBar::title_bar_options();
@@ -387,10 +452,6 @@ fn main() {
                     .expect("tray receiver should only be consumed once");
                 cx.new(|cx| {
                     JarvisApp::new(
-                        agent,
-                        store,
-                        mcp_manager,
-                        metrics,
                         data_dir,
                         window_title,
                         runtime,
@@ -399,6 +460,7 @@ fn main() {
                         openai_provider,
                         custom_openai_providers,
                         anthropic_provider,
+                        extension_names,
                         state_changes_tx,
                         initial_theme,
                         initial_thinking,
@@ -411,6 +473,7 @@ fn main() {
                         initial_server_config,
                         initial_client,
                         local_server_handle,
+                        local_server_starter,
                         tray_rx,
                         window,
                         cx,

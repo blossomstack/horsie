@@ -1,6 +1,7 @@
 package jarvis.sessions;
 
 use jarvis.common.AgentTarget;
+use jarvis.common.PolicyDecisionSource;
 use jarvis.common.Role;
 use jarvis.common.StopReason;
 use jarvis.common.ThinkingLevel;
@@ -64,6 +65,10 @@ struct UpdateSessionRequest {
     thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]
     project_id: Option<String>,
+    #[skip_if_none]
+    working_dir: Option<String>,
+    #[skip_if_none]
+    clear_project_id: Option<bool>,
 }
 
 struct ForkSessionRequest {
@@ -176,6 +181,8 @@ struct SendMessageRequest {
     text: String,
     #[skip_if_none]
     thinking_level: Option<ThinkingLevel>,
+    #[skip_if_none]
+    content: Option<Vec<ContentBlock>>,
 }
 
 struct SendMessageResponse {
@@ -196,4 +203,46 @@ struct SessionUsageSummary {
     turns_with_usage: u64,
     #[skip_if_none]
     estimated_cost_usd: Option<f64>,
+}
+
+struct ApprovalRequest {
+    id: String,
+    session_id: String,
+    tool_call_id: String,
+    tool_name: String,
+    arguments: Any,
+    reason: String,
+    source: PolicyDecisionSource,
+}
+
+struct ActiveSubagentInfo {
+    subagent_id: String,
+    tool_call_id: String,
+    task: String,
+    session_id: String,
+}
+
+/// Composite single-round-trip view payload for opening a session (`GET /api/v1/sessions/{id}/view`).
+struct SessionViewResponse {
+    session: Session,
+    messages: Vec<Message>,
+    has_more_messages: bool,
+    #[skip_if_none]
+    oldest_message_id: Option<String>,
+    usage: SessionUsageSummary,
+    #[skip_if_none]
+    pending_question: Option<QuestionRequest>,
+    #[skip_if_none]
+    pending_approval: Option<ApprovalRequest>,
+    active_subagents: Vec<ActiveSubagentInfo>,
+    pending_messages: Vec<Message>,
+}
+
+struct CompactSessionRequest {
+    keep_recent: u64,
+}
+
+struct CompactSessionResponse {
+    compacted_count: u64,
+    session: Session,
 }

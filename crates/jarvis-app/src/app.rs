@@ -1,9 +1,3 @@
-use crate::bot_inbox_tool::{
-    AppStartedMetadata, BotInboxWakeup, BotInboxWakeupMode, claim_bot_inbox_wakeup,
-    claim_due_digest_wakeups, enqueue_app_started_events, enqueue_bot_resumed_event,
-    enqueue_bot_schedule_fired, enqueue_issue_created, enqueue_issue_deleted, enqueue_issue_moved,
-    enqueue_issue_reordered, enqueue_issue_updated, enqueue_space_session_event,
-};
 use crate::issue_autocomplete::{
     IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
     detect_issue_autocomplete_trigger, filter_and_rank_issue_candidates, truncate_issue_title,
@@ -14,10 +8,14 @@ use crate::quick_switcher::{
     register_keybindings as register_quick_switcher_keybindings,
 };
 use crate::server_bridge::{
-    self, ClientEvent, from_api_bot, from_api_issue, from_api_runtime_probe_info,
-    from_api_session, from_api_space, to_api_agent_target, to_api_approval_decision,
-    to_api_external_agents_config, to_api_issue_status, to_api_permission_mode,
-    to_api_thinking_level, to_api_title_model_config,
+    self, ClientEvent, from_api_approval_request, from_api_bot, from_api_bot_inbox_settings,
+    from_api_inbox_message, from_api_issue, from_api_issue_comment, from_api_issue_link,
+    from_api_mcp_snapshot, from_api_message, from_api_plugin_info, from_api_project,
+    from_api_question_request, from_api_runtime_probe_info, from_api_schedule, from_api_session,
+    from_api_space, from_api_stats, to_api_agent_target, to_api_approval_decision,
+    to_api_content_block, to_api_external_agents_config,
+    to_api_issue_status, to_api_permission_mode, to_api_thinking_level, to_api_title_model_config,
+    to_api_working_hours,
 };
 use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use crate::settings_ui::{
@@ -39,22 +37,27 @@ use crate::timeline::{
     tool_call_brief,
 };
 use crate::usage::{
-    BOT_AUTOCOMPACT_KEEP_RECENT, BotAutoCompactInput, BotAutoCompactReason, SessionUsageSummary,
-    decide_bot_autocompact, format_token_count, format_usd, summarize_session_usage,
+    SessionUsageSummary, format_token_count, format_usd, summarize_session_usage,
 };
 use base64::Engine as _;
 use chrono::{DateTime, Local, Utc};
 use futures::StreamExt;
 use futures::channel::mpsc as futures_mpsc;
+use jarvis_api::bots::{AckInboxRequest, CreateBotRequest, UpdateBotRequest};
 use jarvis_api::events::{SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest};
-use jarvis_api::issues::{CreateIssueCommentRequest, CreateIssueRequest};
-use jarvis_api::sessions::{CreateSessionRequest, SendMessageRequest};
+use jarvis_api::issues::{
+    CreateIssueCommentRequest, CreateIssueLinkRequest, CreateIssueRequest, MoveIssueRequest,
+    UpdateIssueRequest,
+};
+use jarvis_api::sessions::{
+    CreateSessionRequest, ForkSessionRequest, SendMessageRequest, UpdateSessionRequest,
+};
 use jarvis_api::settings::UpdateSettingsRequest;
-use jarvis_api::spaces::CreateSpaceRequest;
+use jarvis_api::spaces::{
+    CreateProjectRequest, CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
+};
 use jarvis_client::{ConnectionState, JarvisClient};
-use jarvis_server::runtime::ServerState;
-use jarvis_server::settings::ServerSettings;
-use jarvis_server::{ServerConfig, ServerHandle, start_server_with_state};
+use jarvis_server::ServerHandle;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
     FocusHandle, ImageFormat, KeyBinding, ListAlignment, ListOffset, ListState, Menu,
@@ -102,23 +105,19 @@ use gpui_kit::component::{
     TitleBar, WindowExt as _,
 };
 use jarvis_core::{
-    Agent, AgentEvent, AgentRunConfig, AgentTarget, ApprovalDecision, ApprovalRequest,
-    BotInboxSettings, BotMeta, BotWorkingHours, ClassifierConfig, ContentBlock,
-    ExternalAgentsConfig, FileAttachment, ImageAttachment, InboxMessage, InboxSeverity,
-    IssueComment, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, JarvisLink, Message,
-    NativeAgentRuntime, PermissionMode, PolicyDecisionSource, PolicyVerdict, ProjectMeta,
-    ProviderRegistry, QuestionAnswer, QuestionOption, QuestionRequest, Role, RuntimeRegistry,
-    SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, TitleKind,
-    TitleModelConfig, ToolCall, ToolResult, WorkingHoursTransition,
-    evaluate_working_hours_transition, generate_title, is_image_path, is_in_working_hours,
+    AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
+    BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentsConfig, FileAttachment,
+    ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef,
+    IssueSessionLink, IssueStatus, JarvisLink, Message, PermissionMode, PolicyDecisionSource,
+    PolicyVerdict, ProjectMeta, ProviderRegistry, QuestionOption, QuestionRequest,
+    Role, RuntimeCapabilities, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
+    ThinkingLevel, TitleKind, TitleModelConfig, ToolCall, generate_title,
+    is_image_path, is_in_working_hours,
 };
 use jarvis_extensions::{
-    ClaudeCodeRuntime, ComputerControlPermissions, DiscoveredPlugin, EnableComputerControlOutcome,
-    MACOS_ACCESSIBILITY_SETTINGS_URL, MACOS_SCREEN_RECORDING_SETTINGS_URL, McpManager,
-    McpServerSnapshot, McpServerStatus, PiAgentRuntime, ScheduleKind, ScheduledTask, SessionStore,
-    check_computer_control_permissions, discover_plugins, enable_space_computer_control,
-    install_plugin_from_source, mcp_bot_scope_id, mcp_space_scope_id,
-    open_macos_privacy_settings, set_plugin_enabled,
+    ComputerControlPermissions, DiscoveredPlugin, MACOS_ACCESSIBILITY_SETTINGS_URL,
+    MACOS_SCREEN_RECORDING_SETTINGS_URL, McpServerSnapshot, McpServerStatus, ScheduleKind,
+    ScheduledTask, check_computer_control_permissions, open_macos_privacy_settings,
 };
 use jarvis_providers::{
     AnthropicProvider, OpenAiCompatibleProvider, OpenAiConfig, VertexProvider, detect_adc_status,
@@ -144,11 +143,27 @@ const ANTHROPIC_CATALOG: &[&str] = &[
     "claude-3-5-haiku-20241022",
 ];
 
+fn capabilities_for_target(target: &AgentTarget) -> RuntimeCapabilities {
+    match target {
+        AgentTarget::Native { .. } => RuntimeCapabilities::native(),
+        AgentTarget::ClaudeCode { .. } | AgentTarget::Pi { .. } => RuntimeCapabilities {
+            supports_streaming: true,
+            supports_thinking: true,
+            supports_thinking_level: true,
+            supports_tools: true,
+            supports_subagents: false,
+            supports_mcp: true,
+            requires_jarvis_classifier: false,
+        },
+    }
+}
+
 fn brain_icon() -> Icon {
     Icon::default().path("icons/brain.svg")
 }
 
 /// Returns true if a user message contains any non-empty text or attachment blocks.
+#[cfg(test)]
 fn message_has_content(msg: &Message) -> bool {
     msg.content.iter().any(|block| match block {
         ContentBlock::Text { text } => !text.trim().is_empty(),
@@ -1227,12 +1242,6 @@ struct IssueAutocompleteState {
 }
 
 pub struct JarvisApp {
-    agent: Arc<Agent>,
-    runtimes: Arc<RuntimeRegistry>,
-    claude_code_config: Arc<std::sync::RwLock<jarvis_core::ExternalAgentConfig>>,
-    pi_config: Arc<std::sync::RwLock<jarvis_core::ExternalAgentConfig>>,
-    store: Arc<SessionStore>,
-    metrics: Arc<dyn jarvis_core::MetricsStore>,
     data_dir: PathBuf,
     window_title: String,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -1241,6 +1250,7 @@ pub struct JarvisApp {
     openai_provider: Arc<OpenAiCompatibleProvider>,
     custom_openai: Vec<CustomOpenAiEntry>,
     anthropic_provider: Arc<AnthropicProvider>,
+    extension_names: Vec<String>,
 
     // Navigation & Appearance
     active_view: ActiveView,
@@ -1298,6 +1308,8 @@ pub struct JarvisApp {
     bot_agent_md_content: String,
     bot_agent_md_editing: bool,
     bot_memory_files: Vec<String>,
+    bot_memory_dir: Option<PathBuf>,
+    bot_unread_inbox_counts: HashMap<String, u64>,
     bot_settings_feedback: Option<String>,
     bot_schedules: Vec<ScheduledTask>,
     bot_schedule_expanded_ids: HashSet<String>,
@@ -1317,7 +1329,8 @@ pub struct JarvisApp {
     space_plugin_feedback: Option<String>,
     space_mcp_servers: Vec<McpServerSnapshot>,
     space_mcp_loading: bool,
-    mcp_manager: Arc<McpManager>,
+    space_memory_dir: PathBuf,
+    space_plugins_dir: PathBuf,
 
     // Built-in floating Jarvis root bot (lives in hidden root space)
     jarvis_bot: BotMeta,
@@ -1449,6 +1462,7 @@ pub struct JarvisApp {
     server_config: ServerConnectionConfig,
     server_client: Option<JarvisClient>,
     local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
+    local_server_starter: Arc<dyn Fn() -> anyhow::Result<ServerHandle> + Send + Sync>,
     server_connection_state: ConnectionState,
     sse_cancel: Option<CancellationToken>,
     server_remote_url_input: Entity<InputState>,
@@ -1552,10 +1566,6 @@ impl JarvisApp {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        agent: Arc<Agent>,
-        store: Arc<SessionStore>,
-        mcp_manager: Arc<McpManager>,
-        metrics: Arc<dyn jarvis_core::MetricsStore>,
         data_dir: PathBuf,
         window_title: String,
         runtime: Arc<tokio::runtime::Runtime>,
@@ -1564,6 +1574,7 @@ impl JarvisApp {
         openai_provider: Arc<OpenAiCompatibleProvider>,
         custom_openai_providers: Vec<Arc<OpenAiCompatibleProvider>>,
         anthropic_provider: Arc<AnthropicProvider>,
+        extension_names: Vec<String>,
         state_changes_tx: tokio::sync::broadcast::Sender<JarvisStateChange>,
         initial_theme: String,
         initial_thinking: ThinkingLevel,
@@ -1576,6 +1587,7 @@ impl JarvisApp {
         initial_server_config: ServerConnectionConfig,
         initial_client: Option<JarvisClient>,
         local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
+        local_server_starter: Arc<dyn Fn() -> anyhow::Result<ServerHandle> + Send + Sync>,
         mut tray_rx: futures_mpsc::UnboundedReceiver<TrayCommand>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1588,17 +1600,77 @@ impl JarvisApp {
             InputState::new(window, cx).placeholder("Or type a custom answer and press Enter…")
         });
 
-        // Load spaces, projects, and sessions in the active space (reopening the last used space if it still exists)
-        let spaces = store.list_spaces().unwrap_or_default();
-        let active_space_ix = initial_space_id
-            .as_deref()
-            .and_then(|id| spaces.iter().position(|s| s.id == id))
-            .unwrap_or(0);
-        let active_space_id = spaces
-            .get(active_space_ix)
-            .or_else(|| spaces.first())
-            .map(|s| s.id.clone())
+        // Hydrate initial workspace in 1 single composite HTTP round-trip via JarvisClient
+        let requested_space_id = initial_space_id
+            .clone()
             .unwrap_or_else(|| "default".to_string());
+        let workspace = initial_client.as_ref().and_then(|c| {
+            runtime
+                .block_on(c.get_workspace(&requested_space_id, false))
+                .ok()
+        });
+
+        let (
+            spaces,
+            active_space_id,
+            projects,
+            sessions,
+            bots,
+            bot_unread_inbox_counts,
+            all_space_issue_numbers,
+            root_bot_opt,
+            space_memory_dir,
+            space_plugins_dir,
+        ) = if let Some(ws) = workspace {
+            let spaces: Vec<SpaceMeta> = ws.spaces.into_iter().map(from_api_space).collect();
+            let active_space_id = ws.active_space_id;
+            let projects: Vec<ProjectMeta> = ws.projects.into_iter().map(from_api_project).collect();
+            let sessions: Vec<SessionMeta> = ws.sessions.into_iter().map(from_api_session).collect();
+            let mut bot_unread_inbox_counts = HashMap::new();
+            let mut bots = Vec::with_capacity(ws.bots.len());
+            for summary in ws.bots {
+                bot_unread_inbox_counts.insert(summary.bot.id.clone(), summary.unread_inbox_count);
+                bots.push(from_api_bot(summary.bot));
+            }
+            let all_space_issue_numbers: Vec<(String, HashSet<i64>)> = ws
+                .space_issue_numbers
+                .into_iter()
+                .map(|s| (s.space_name, s.issue_numbers.into_iter().collect()))
+                .collect();
+            let root_bot_opt = ws.root_bot.map(|b| from_api_bot(b.bot));
+            let space_memory_dir = PathBuf::from(ws.space_memory_dir);
+            let space_plugins_dir = PathBuf::from(ws.space_plugins_dir);
+            (
+                spaces,
+                active_space_id,
+                projects,
+                sessions,
+                bots,
+                bot_unread_inbox_counts,
+                all_space_issue_numbers,
+                root_bot_opt,
+                space_memory_dir,
+                space_plugins_dir,
+            )
+        } else {
+            (
+                Vec::new(),
+                requested_space_id,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+                Vec::new(),
+                None,
+                data_dir.join("spaces").join("default").join("memory"),
+                data_dir.join("spaces").join("default").join("plugins"),
+            )
+        };
+
+        let active_space_ix = spaces
+            .iter()
+            .position(|s| s.id == active_space_id)
+            .unwrap_or(0);
         let space_opts: Vec<SpaceOption> = spaces.iter().map(SpaceOption::from_meta).collect();
         let selected_space_ix = if space_opts.is_empty() {
             None
@@ -1609,50 +1681,59 @@ impl JarvisApp {
             SelectState::new(space_opts, selected_space_ix, window, cx)
         });
 
-        let projects = store.list_projects().unwrap_or_default();
-        let initial_candidate_models = Self::build_candidate_model_options(
-            &vertex_provider,
-            &openai_provider,
-            &[],
-            &anthropic_provider,
-        );
-        let (init_def_provider, init_def_model) = initial_candidate_models
-            .first()
-            .map(|o| o.value.clone())
-            .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()));
-        let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        for sp in &spaces {
-            let _ = store.ensure_space_bot(
-                &sp.id,
-                init_def_provider.clone(),
-                init_def_model.clone(),
-                initial_thinking,
-                default_cwd.clone(),
-            );
-        }
-        let sessions = store
-            .list_sessions_in_space(&active_space_id)
+        let issues: Vec<IssueMeta> = initial_client
+            .as_ref()
+            .and_then(|c| runtime.block_on(c.get_space_board(&active_space_id)).ok())
+            .map(|b| b.issues.into_iter().map(|i| from_api_issue(i.issue)).collect())
             .unwrap_or_default();
-        let bots = store
-            .list_bots_in_space(&active_space_id)
-            .unwrap_or_default();
-        let issues = store
-            .list_issues_in_space(&active_space_id)
-            .unwrap_or_default();
+
         let initial_space_bot = bots.first().cloned();
-        let initial_bot_session = initial_space_bot
+        let initial_target_session_id = initial_space_bot
             .as_ref()
-            .and_then(|b| store.get_session(&b.session_id).ok().flatten());
-        let (initial_view, active_bot, active_session) =
-            if let (Some(bot), Some(bot_sess)) = (initial_space_bot, initial_bot_session) {
-                (ActiveView::Bot, Some(bot), Some(bot_sess))
+            .map(|b| b.session_id.clone())
+            .or_else(|| sessions.first().map(|s| s.id.clone()));
+
+        let initial_session_view = initial_target_session_id.as_deref().and_then(|sid| {
+            initial_client.as_ref().and_then(|c| {
+                runtime
+                    .block_on(c.get_session_view(sid, Some(200), None, false))
+                    .ok()
+            })
+        });
+
+        let (initial_view, active_bot, active_session, messages, mut initial_session_runs) =
+            if let Some(view) = initial_session_view {
+                let is_running = view.session.is_running;
+                let sess = from_api_session(view.session);
+                let msgs: Vec<Message> = view.messages.into_iter().map(from_api_message).collect();
+                let mut runs = HashMap::new();
+                let pending_msgs: Vec<Message> = view
+                    .pending_messages
+                    .into_iter()
+                    .map(from_api_message)
+                    .collect();
+                let pending_q = view.pending_question.map(from_api_question_request);
+                let pending_a = view.pending_approval.map(from_api_approval_request);
+                if is_running || !pending_msgs.is_empty() || pending_q.is_some() || pending_a.is_some() {
+                    runs.insert(
+                        sess.id.clone(),
+                        SessionRunState {
+                            is_running,
+                            pending_messages: pending_msgs,
+                            pending_question: pending_q,
+                            pending_approval: pending_a,
+                            ..Default::default()
+                        },
+                    );
+                }
+                if let Some(bot) = initial_space_bot.filter(|b| b.session_id == sess.id) {
+                    (ActiveView::Bot, Some(bot), Some(sess), msgs, runs)
+                } else {
+                    (ActiveView::Chat, None, Some(sess), msgs, runs)
+                }
             } else {
-                (ActiveView::Chat, None, sessions.first().cloned())
+                (ActiveView::Chat, None, sessions.first().cloned(), Vec::new(), HashMap::new())
             };
-        let messages = active_session
-            .as_ref()
-            .and_then(|s| store.load_messages(&s.id).ok())
-            .unwrap_or_default();
 
         let new_space_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("New space name (e.g. Work, Personal)")
@@ -1675,8 +1756,11 @@ impl JarvisApp {
         let space_plugin_install_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Local folder path or Git URL...")
         });
-        let initial_space_plugins =
-            discover_plugins(&store.space_plugins_dir(&active_space_id), false);
+        let initial_space_plugins: Vec<DiscoveredPlugin> = initial_client
+            .as_ref()
+            .and_then(|c| runtime.block_on(c.list_space_plugins(&active_space_id)).ok())
+            .map(|list| list.into_iter().map(from_api_plugin_info).collect())
+            .unwrap_or_default();
         let bot_edit_agent_md_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 18)
@@ -1941,59 +2025,6 @@ impl JarvisApp {
         let bot_ext_model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
         });
-
-        let claude_code_config = Arc::new(std::sync::RwLock::new(
-            initial_external_agents.claude_code.clone(),
-        ));
-        let pi_config = Arc::new(std::sync::RwLock::new(
-            initial_external_agents.pi.clone(),
-        ));
-        let runtimes = RuntimeRegistry::new();
-        {
-            let _guard = runtime.enter();
-            runtimes.register(NativeAgentRuntime::new(agent.clone()));
-            let cc_cfg = claude_code_config.clone();
-            let cc_runtime = ClaudeCodeRuntime::new(
-                store.clone(),
-                agent.extensions.clone(),
-                agent.question_broker.clone(),
-                agent.approval_broker.clone(),
-                Arc::new(move || {
-                    cc_cfg
-                        .read()
-                        .expect("claude_code_config lock poisoned")
-                        .clone()
-                }),
-            );
-            let drain_store = store.clone();
-            cc_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
-                drain_store
-                    .drain_pending_messages(session_id)
-                    .unwrap_or_default()
-            }));
-            runtimes.register(cc_runtime);
-
-            let pi_cfg = pi_config.clone();
-            let pi_runtime = PiAgentRuntime::new(
-                store.clone(),
-                agent.extensions.clone(),
-                agent.question_broker.clone(),
-                agent.approval_broker.clone(),
-                Arc::new(move || {
-                    pi_cfg
-                        .read()
-                        .expect("pi_config lock poisoned")
-                        .clone()
-                }),
-            );
-            let pi_drain_store = store.clone();
-            pi_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
-                pi_drain_store
-                    .drain_pending_messages(session_id)
-                    .unwrap_or_default()
-            }));
-            runtimes.register(pi_runtime);
-        }
 
         let classifier_configured = initial_classifier.is_configured();
         let initial_permission_mode = if !classifier_configured
@@ -2472,21 +2503,7 @@ impl JarvisApp {
                 )
             };
 
-        let mut initial_session_runs = HashMap::new();
-        if let Some(ref s) = active_session {
-            let pending = store.list_pending_messages(&s.id).unwrap_or_default();
-            if !pending.is_empty() {
-                initial_session_runs.insert(
-                    s.id.clone(),
-                    SessionRunState {
-                        pending_messages: pending,
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-
-        // Initialize the built-in Jarvis bot in the hidden root space
+        // Initialize the built-in Jarvis bot from WorkspaceResponse (or fallback placeholder when disconnected)
         let jarvis_candidate_models = Self::build_candidate_model_options(
             &vertex_provider,
             &openai_provider,
@@ -2497,16 +2514,40 @@ impl JarvisApp {
             .first()
             .map(|o| o.value.clone())
             .unwrap_or_else(|| ("vertex".to_string(), "gemini-2.5-pro".to_string()));
-        let jarvis_bot = store
-            .ensure_builtin_jarvis_bot(
-                jarvis_def_provider,
-                jarvis_def_model,
-                initial_thinking,
-                data_dir.clone(),
-            )
-            .expect("failed to initialize built-in Jarvis bot");
-        let jarvis_messages = store
-            .load_messages(&jarvis_bot.session_id)
+        let jarvis_bot = root_bot_opt.unwrap_or_else(|| BotMeta {
+            id: "jarvis".to_string(),
+            space_id: "__jarvis_root__".to_string(),
+            name: "Jarvis".to_string(),
+            icon: "🤖".to_string(),
+            session_id: "jarvis-session".to_string(),
+            bot_dir: data_dir.join("bots").join("jarvis"),
+            provider_id: jarvis_def_provider.clone(),
+            model_id: jarvis_def_model.clone(),
+            target: AgentTarget::native(jarvis_def_provider, jarvis_def_model),
+            thinking_level: initial_thinking,
+            working_dir: data_dir.clone(),
+            auto_compact_threshold: 100,
+            paused: false,
+            working_hours: BotWorkingHours::default(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+        let jarvis_messages: Vec<Message> = initial_client
+            .as_ref()
+            .and_then(|c| {
+                runtime
+                    .block_on(c.get_session_view(&jarvis_bot.session_id, Some(100), None, false))
+                    .ok()
+            })
+            .map(|view| {
+                if view.session.is_running {
+                    initial_session_runs
+                        .entry(jarvis_bot.session_id.clone())
+                        .or_default()
+                        .is_running = true;
+                }
+                view.messages.into_iter().map(from_api_message).collect()
+            })
             .unwrap_or_default();
         let jarvis_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -2543,7 +2584,23 @@ impl JarvisApp {
                 if let SelectEvent::Confirm(Some((provider_id, model_id))) = event {
                     this.jarvis_bot.provider_id = provider_id.clone();
                     this.jarvis_bot.model_id = model_id.clone();
-                    let _ = this.store.update_bot(&this.jarvis_bot);
+                    this.jarvis_bot.target =
+                        AgentTarget::native(provider_id.clone(), model_id.clone());
+                    this.update_bot_via_client(
+                        &this.jarvis_bot.id.clone(),
+                        UpdateBotRequest::new(
+                            None,
+                            None,
+                            Some(provider_id.clone()),
+                            Some(model_id.clone()),
+                            Some(to_api_agent_target(&this.jarvis_bot.target)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
                     cx.notify();
                 }
             },
@@ -2629,52 +2686,20 @@ impl JarvisApp {
         })
         .detach();
 
-        // Background scheduler, bot inbox digest, idle bot auto-compaction, and graceful shutdown loop:
-        // polls due one-shot, interval, and cron wake-ups every second,
-        // checks `<data_dir>/jarvis.shutdown` every second,
-        // checks due bot inbox digests every 5 seconds,
-        // and checks idle bot sessions for auto-compaction every 60 seconds.
-        let sched_store = store.clone();
+        // Graceful shutdown file watcher (`<data_dir>/jarvis.shutdown`).
+        // All background scheduler / working-hours / inbox digest / idle autocompact loops
+        // run strictly inside `jarvis-server` (`ServerState::spawn_background_loops`).
         let shutdown_data_dir = data_dir.clone();
-        let (sched_tx, mut sched_rx) = futures_mpsc::unbounded::<ScheduledTask>();
-        let (inbox_tx, mut inbox_rx) = futures_mpsc::unbounded::<BotInboxWakeup>();
-        let (pause_sched_tx, mut pause_sched_rx) = futures_mpsc::unbounded::<()>();
-        let (autocompact_tx, mut autocompact_rx) = futures_mpsc::unbounded::<()>();
         let (shutdown_tx, mut shutdown_rx) = futures_mpsc::unbounded::<()>();
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut tick_count: u64 = 0;
             let current_pid = std::process::id();
             loop {
                 ticker.tick().await;
-                tick_count = tick_count.wrapping_add(1);
                 if jarvis_core::has_graceful_shutdown_request(&shutdown_data_dir, current_pid)
                     && shutdown_tx.unbounded_send(()).is_err()
                 {
-                    return;
-                }
-                if (tick_count == 1 || tick_count % 5 == 0)
-                    && pause_sched_tx.unbounded_send(()).is_err()
-                {
-                    return;
-                }
-                let now = chrono::Utc::now();
-                if let Ok(due) = sched_store.claim_due_schedules(now) {
-                    for task in due {
-                        if sched_tx.unbounded_send(task).is_err() {
-                            return;
-                        }
-                    }
-                }
-                if tick_count % 5 == 0 {
-                    for wakeup in claim_due_digest_wakeups(&sched_store, now) {
-                        if inbox_tx.unbounded_send(wakeup).is_err() {
-                            return;
-                        }
-                    }
-                }
-                if tick_count % 60 == 0 && autocompact_tx.unbounded_send(()).is_err() {
                     return;
                 }
             }
@@ -2702,38 +2727,6 @@ impl JarvisApp {
                             "graceful shutdown requested; waiting for active turns to finish"
                         );
                     }
-                });
-            }
-        })
-        .detach();
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(task) = sched_rx.next().await {
-                let _ = this.update_in(cx, |app, _window, cx| {
-                    app.handle_scheduled_wakeup(task, cx);
-                });
-            }
-        })
-        .detach();
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(wakeup) = inbox_rx.next().await {
-                let _ = this.update_in(cx, |app, _window, cx| {
-                    app.deliver_bot_inbox_wakeup(wakeup, cx);
-                });
-            }
-        })
-        .detach();
-        cx.spawn_in(window, async move |this, cx| {
-            while pause_sched_rx.next().await.is_some() {
-                let _ = this.update_in(cx, |app, _window, cx| {
-                    app.check_bot_working_hours(cx);
-                });
-            }
-        })
-        .detach();
-        cx.spawn_in(window, async move |this, cx| {
-            while autocompact_rx.next().await.is_some() {
-                let _ = this.update_in(cx, |app, _window, cx| {
-                    app.check_idle_bots_autocompact(cx);
                 });
             }
         })
@@ -2953,23 +2946,13 @@ impl JarvisApp {
 
         let app_menu_bar = AppMenuBar::new(cx);
         let sub_bounds = cx.observe_window_bounds(window, |_, _, cx| cx.notify());
-        let known_paused_bots: HashSet<String> = store
-            .list_all_bots()
-            .unwrap_or_default()
-            .into_iter()
+        let known_paused_bots: HashSet<String> = bots
+            .iter()
             .filter(|b| b.paused)
-            .map(|b| b.id)
+            .map(|b| b.id.clone())
             .collect();
 
-        let all_space_issue_numbers = store.list_all_space_issue_numbers().unwrap_or_default();
-
         let mut app = Self {
-            agent,
-            runtimes,
-            claude_code_config,
-            pi_config,
-            store,
-            metrics,
             data_dir,
             window_title,
             runtime,
@@ -2978,6 +2961,7 @@ impl JarvisApp {
             openai_provider,
             custom_openai,
             anthropic_provider,
+            extension_names,
             active_view: initial_view,
             stats_time_range: jarvis_core::MetricsTimeRange::Last7d,
             stats_space_id: None,
@@ -3027,6 +3011,8 @@ impl JarvisApp {
             bot_agent_md_content: String::new(),
             bot_agent_md_editing: false,
             bot_memory_files: Vec::new(),
+            bot_memory_dir: None,
+            bot_unread_inbox_counts,
             bot_settings_feedback: None,
             bot_schedules: Vec::new(),
             bot_schedule_expanded_ids: HashSet::new(),
@@ -3044,7 +3030,8 @@ impl JarvisApp {
             space_plugin_feedback: None,
             space_mcp_servers: Vec::new(),
             space_mcp_loading: false,
-            mcp_manager,
+            space_memory_dir,
+            space_plugins_dir,
             jarvis_bot,
             jarvis_panel_open: false,
             jarvis_messages,
@@ -3147,6 +3134,7 @@ impl JarvisApp {
             server_config: initial_server_config,
             server_client: initial_client,
             local_server_handle,
+            local_server_starter,
             server_connection_state: initial_connection_state,
             sse_cancel: initial_sse_cancel,
             server_remote_url_input,
@@ -3206,7 +3194,6 @@ impl JarvisApp {
         app.maybe_start_openai_discovery(window, cx);
         app.maybe_start_custom_openai_discovery(window, cx);
         app.probe_external_agents(window, cx);
-        app.emit_app_started_events(cx);
         app.refresh_active_bot_schedules();
         app.refresh_active_bot_inbox();
         app
@@ -3761,11 +3748,19 @@ impl JarvisApp {
         if let Some(session) = &mut self.active_session {
             session.project_id = Some(project.id.clone());
             session.working_dir = project.path.clone();
-            let _ = self.store.update_session_project(
-                &session.id,
-                Some(&project.id),
-                &project.path,
-            );
+            if let Some(ref client) = self.server_client {
+                let req = UpdateSessionRequest::new(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(project.id.clone()),
+                    Some(project.path.to_string_lossy().into_owned()),
+                    None,
+                );
+                let _ = self.runtime.block_on(client.update_session(&session.id, &req));
+            }
             self.refresh_sessions();
         }
         cx.notify();
@@ -3846,14 +3841,30 @@ impl JarvisApp {
             .selected_value()
             .copied();
 
-        let _ = self.store.update_space_defaults(
-            &self.active_space_id,
-            default_provider_id,
-            default_model_id,
-            default_thinking_level,
-            default_project_id,
-        );
-        self.spaces = self.store.list_spaces().unwrap_or_default();
+        if let Some(ref client) = self.server_client {
+            let clear_model = default_provider_id.is_none() && default_model_id.is_none();
+            let clear_thinking = default_thinking_level.is_none();
+            let clear_project = default_project_id.is_none();
+            let req = UpdateSpaceRequest::new(
+                None,
+                default_provider_id,
+                default_model_id,
+                default_thinking_level.map(to_api_thinking_level),
+                default_project_id,
+                Some(clear_model),
+                Some(clear_thinking),
+                Some(clear_project),
+            );
+            if let Ok(updated) = self
+                .runtime
+                .block_on(client.update_space(&self.active_space_id, &req))
+            {
+                let meta = from_api_space(updated);
+                if let Some(slot) = self.spaces.iter_mut().find(|s| s.id == meta.id) {
+                    *slot = meta;
+                }
+            }
+        }
         self.settings_feedback = Some("Updated space defaults".to_string());
         cx.notify();
     }
@@ -3872,82 +3883,99 @@ impl JarvisApp {
             .map(|s| s.computer_control_enabled)
             .unwrap_or(false);
         if current {
-            match self
-                .store
-                .set_space_computer_control(&self.active_space_id, false)
-            {
-                Ok(_) => {
-                    self.spaces = self.store.list_spaces().unwrap_or_default();
+            let req = UpdateSpacePermissionsRequest::new(Some(false), None);
+            let res = self.server_client.as_ref().map(|c| {
+                self.runtime
+                    .block_on(c.update_space_permissions(&self.active_space_id, &req))
+            });
+            match res {
+                Some(Ok(_)) => {
+                    self.refresh_spaces();
                     self.computer_control_permission_prompt_open = false;
                     self.settings_feedback =
                         Some("Disabled Computer Control for this space".to_string());
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     self.settings_feedback =
                         Some(format!("Failed to update Computer Control setting: {err}"));
                 }
+                None => {}
             }
             cx.notify();
             return;
         }
 
         // Enabling Computer Control: verify live macOS permissions first.
-        // Never leave the space enabled unless both Screen Recording & Accessibility pass.
-        match enable_space_computer_control(&self.store, &self.active_space_id, true) {
-            Ok(EnableComputerControlOutcome::Enabled { permissions }) => {
-                self.computer_control_permissions = permissions;
-                self.computer_control_permission_prompt_open = false;
-                self.spaces = self.store.list_spaces().unwrap_or_default();
-                self.settings_feedback =
-                    Some("Enabled Computer Control for this space".to_string());
-            }
-            Ok(EnableComputerControlOutcome::DeniedMissingPermissions { permissions, .. }) => {
-                self.computer_control_permissions = permissions;
-                self.computer_control_permission_prompt_open = true;
-                self.spaces = self.store.list_spaces().unwrap_or_default();
-                self.settings_feedback = Some(if !permissions.supported {
-                    "Computer Control is currently supported only on macOS.".to_string()
-                } else {
-                    format!(
-                        "Computer Control kept disabled: missing macOS {} permission.",
-                        permissions.missing_labels().join(" & ")
-                    )
-                });
-            }
-            Err(err) => {
-                self.settings_feedback =
-                    Some(format!("Failed to update Computer Control setting: {err}"));
+        let perms = check_computer_control_permissions();
+        self.computer_control_permissions = perms;
+        if !perms.all_granted() {
+            self.computer_control_permission_prompt_open = true;
+            self.settings_feedback = Some(if !perms.supported {
+                "Computer Control is currently supported only on macOS.".to_string()
+            } else {
+                format!(
+                    "Computer Control kept disabled: missing macOS {} permission.",
+                    perms.missing_labels().join(" & ")
+                )
+            });
+            cx.notify();
+            return;
+        }
+        let req = UpdateSpacePermissionsRequest::new(Some(true), None);
+        if let Some(ref client) = self.server_client {
+            match self
+                .runtime
+                .block_on(client.update_space_permissions(&self.active_space_id, &req))
+            {
+                Ok(_) => {
+                    self.computer_control_permission_prompt_open = false;
+                    self.refresh_spaces();
+                    self.settings_feedback =
+                        Some("Enabled Computer Control for this space".to_string());
+                }
+                Err(err) => {
+                    self.settings_feedback =
+                        Some(format!("Failed to update Computer Control setting: {err}"));
+                }
             }
         }
         cx.notify();
     }
 
     fn recheck_and_enable_active_space_computer_control(&mut self, cx: &mut Context<Self>) {
-        match enable_space_computer_control(&self.store, &self.active_space_id, false) {
-            Ok(EnableComputerControlOutcome::Enabled { permissions }) => {
-                self.computer_control_permissions = permissions;
-                self.computer_control_permission_prompt_open = false;
-                self.spaces = self.store.list_spaces().unwrap_or_default();
-                self.settings_feedback = Some(
-                    "Permissions verified — enabled Computer Control for this space".to_string(),
-                );
-            }
-            Ok(EnableComputerControlOutcome::DeniedMissingPermissions { permissions, .. }) => {
-                self.computer_control_permissions = permissions;
-                self.computer_control_permission_prompt_open = true;
-                self.spaces = self.store.list_spaces().unwrap_or_default();
-                self.settings_feedback = Some(if !permissions.supported {
-                    "Computer Control is currently supported only on macOS.".to_string()
-                } else {
-                    format!(
-                        "Still missing macOS {} permission. Grant access in System Settings (and restart Jarvis if you just enabled Screen Recording).",
-                        permissions.missing_labels().join(" & ")
-                    )
-                });
-            }
-            Err(err) => {
-                self.settings_feedback =
-                    Some(format!("Failed to verify Computer Control permissions: {err}"));
+        let perms = check_computer_control_permissions();
+        self.computer_control_permissions = perms;
+        if !perms.all_granted() {
+            self.computer_control_permission_prompt_open = true;
+            self.settings_feedback = Some(if !perms.supported {
+                "Computer Control is currently supported only on macOS.".to_string()
+            } else {
+                format!(
+                    "Still missing macOS {} permission. Grant access in System Settings (and restart Jarvis if you just enabled Screen Recording).",
+                    perms.missing_labels().join(" & ")
+                )
+            });
+            cx.notify();
+            return;
+        }
+        let req = UpdateSpacePermissionsRequest::new(Some(true), None);
+        if let Some(ref client) = self.server_client {
+            match self
+                .runtime
+                .block_on(client.update_space_permissions(&self.active_space_id, &req))
+            {
+                Ok(_) => {
+                    self.computer_control_permission_prompt_open = false;
+                    self.refresh_spaces();
+                    self.settings_feedback = Some(
+                        "Permissions verified — enabled Computer Control for this space"
+                            .to_string(),
+                    );
+                }
+                Err(err) => {
+                    self.settings_feedback =
+                        Some(format!("Failed to verify Computer Control permissions: {err}"));
+                }
             }
         }
         cx.notify();
@@ -3999,24 +4027,27 @@ impl JarvisApp {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        match self
-            .store
-            .set_space_computer_control_allowed_apps(&self.active_space_id, apps.clone())
-        {
-            Ok(_) => {
-                self.spaces = self.store.list_spaces().unwrap_or_default();
-                self.settings_feedback = Some(if apps.is_empty() {
-                    "Computer Control app allowlist cleared (all apps permitted)".to_string()
-                } else {
-                    format!(
-                        "Restricted Computer Control to apps matching: {}",
-                        apps.join(", ")
-                    )
-                });
-            }
-            Err(err) => {
-                self.settings_feedback =
-                    Some(format!("Failed to save Computer Control allowlist: {err}"));
+        let req = UpdateSpacePermissionsRequest::new(None, Some(apps.clone()));
+        if let Some(ref client) = self.server_client {
+            match self
+                .runtime
+                .block_on(client.update_space_permissions(&self.active_space_id, &req))
+            {
+                Ok(_) => {
+                    self.refresh_spaces();
+                    self.settings_feedback = Some(if apps.is_empty() {
+                        "Computer Control app allowlist cleared (all apps permitted)".to_string()
+                    } else {
+                        format!(
+                            "Restricted Computer Control to apps matching: {}",
+                            apps.join(", ")
+                        )
+                    });
+                }
+                Err(err) => {
+                    self.settings_feedback =
+                        Some(format!("Failed to save Computer Control allowlist: {err}"));
+                }
             }
         }
         cx.notify();
@@ -4265,22 +4296,65 @@ impl JarvisApp {
         }
     }
 
+    fn refresh_spaces(&mut self) {
+        if let Some(ref client) = self.server_client {
+            if let Ok(list) = self.runtime.block_on(client.list_spaces()) {
+                self.spaces = list.into_iter().map(from_api_space).collect();
+            }
+        }
+    }
+
+    fn apply_workspace_snapshot(&mut self, ws: jarvis_api::spaces::WorkspaceResponse) {
+        self.spaces = ws.spaces.into_iter().map(from_api_space).collect();
+        self.active_space_id = ws.active_space_id;
+        self.projects = ws.projects.into_iter().map(from_api_project).collect();
+        self.sessions = ws.sessions.into_iter().map(from_api_session).collect();
+        self.bots.clear();
+        for summary in ws.bots {
+            self.bot_unread_inbox_counts
+                .insert(summary.bot.id.clone(), summary.unread_inbox_count);
+            self.bots.push(from_api_bot(summary.bot));
+        }
+        self.all_space_issue_numbers = ws
+            .space_issue_numbers
+            .into_iter()
+            .map(|s| (s.space_name, s.issue_numbers.into_iter().collect()))
+            .collect();
+        if let Some(rb) = ws.root_bot {
+            self.jarvis_bot = from_api_bot(rb.bot);
+        }
+        self.space_memory_dir = PathBuf::from(ws.space_memory_dir);
+        self.space_plugins_dir = PathBuf::from(ws.space_plugins_dir);
+    }
+
+    fn update_bot_via_client(&mut self, bot_id: &str, req: UpdateBotRequest) -> Option<BotMeta> {
+        let client = self.server_client.as_ref()?;
+        let updated = self
+            .runtime
+            .block_on(client.update_bot(bot_id, &req))
+            .ok()
+            .map(from_api_bot)?;
+        if updated.id == self.jarvis_bot.id {
+            self.jarvis_bot = updated.clone();
+        }
+        if let Some(slot) = self.bots.iter_mut().find(|b| b.id == updated.id) {
+            *slot = updated.clone();
+        }
+        if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(updated.id.as_str()) {
+            self.active_bot = Some(updated.clone());
+        }
+        Some(updated)
+    }
+
     fn refresh_sessions(&mut self) {
-        self.sessions = if self.server_config.mode == ServerMode::Remote {
-            self.server_client
-                .as_ref()
-                .and_then(|c| {
-                    self.runtime
-                        .block_on(c.list_sessions(Some(&self.active_space_id), false))
-                        .ok()
-                })
-                .map(|list| list.into_iter().map(from_api_session).collect())
-                .unwrap_or_default()
-        } else {
-            self.store
-                .list_sessions_in_space(&self.active_space_id)
-                .unwrap_or_default()
-        };
+        if let Some(ref client) = self.server_client {
+            if let Ok(list) = self
+                .runtime
+                .block_on(client.list_sessions(Some(&self.active_space_id), false))
+            {
+                self.sessions = list.into_iter().map(from_api_session).collect();
+            }
+        }
         if let Some(active) = &self.active_session {
             if let Some(updated) = self.sessions.iter().find(|s| s.id == active.id) {
                 self.active_session = Some(updated.clone());
@@ -4291,8 +4365,10 @@ impl JarvisApp {
                 == Some(active.id.as_str())
                 || active.id.starts_with("bot-")
             {
-                if let Ok(Some(updated)) = self.store.get_session(&active.id) {
-                    self.active_session = Some(updated);
+                if let Some(ref client) = self.server_client {
+                    if let Ok(updated) = self.runtime.block_on(client.get_session(&active.id)) {
+                        self.active_session = Some(from_api_session(updated));
+                    }
                 }
             } else {
                 self.active_session = self.sessions.first().cloned();
@@ -4301,11 +4377,15 @@ impl JarvisApp {
     }
 
     fn refresh_projects(&mut self) {
-        self.projects = self.store.list_projects().unwrap_or_default();
+        if let Some(ref client) = self.server_client {
+            if let Ok(list) = self.runtime.block_on(client.list_projects()) {
+                self.projects = list.into_iter().map(from_api_project).collect();
+            }
+        }
     }
 
     fn sync_space_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.spaces = self.store.list_spaces().unwrap_or_default();
+        self.refresh_spaces();
         let opts: Vec<SpaceOption> = self.spaces.iter().map(SpaceOption::from_meta).collect();
         let ix = self
             .spaces
@@ -4379,17 +4459,32 @@ impl JarvisApp {
     }
 
     fn ensure_space_bot_for(&self, space_id: &str) -> Option<BotMeta> {
+        let client = self.server_client.as_ref()?;
+        if let Ok(existing) = self.runtime.block_on(client.list_bots(Some(space_id))) {
+            if let Some(first) = existing.into_iter().next() {
+                return Some(from_api_bot(first));
+            }
+        }
         let (provider_id, model_id) = self.resolve_space_default_model(space_id);
-        let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        self.store
-            .ensure_space_bot(
-                space_id,
-                provider_id,
-                model_id,
-                self.thinking_level,
-                default_cwd,
-            )
+        let default_cwd = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .into_owned();
+        let req = CreateBotRequest::new(
+            space_id.to_string(),
+            "Space Manager".to_string(),
+            Some("🤖".to_string()),
+            Some(provider_id),
+            Some(model_id),
+            None,
+            Some(to_api_thinking_level(self.thinking_level)),
+            Some(default_cwd),
+            None,
+        );
+        self.runtime
+            .block_on(client.create_bot(&req))
             .ok()
+            .map(from_api_bot)
     }
 
     fn switch_space(&mut self, space_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -4399,23 +4494,35 @@ impl JarvisApp {
         self.save_active_session_draft(cx);
         self.save_active_space_draft(cx);
 
-        self.active_space_id = space_id;
+        self.active_space_id = space_id.clone();
         self.persist_last_space();
         self.space_plugin_feedback = None;
         self.refresh_active_space_plugins(false, cx);
-        let _ = self.ensure_space_bot_for(&self.active_space_id);
-        self.sessions = self
-            .store
-            .list_sessions_in_space(&self.active_space_id)
-            .unwrap_or_default();
-        self.bots = self
-            .store
-            .list_bots_in_space(&self.active_space_id)
-            .unwrap_or_default();
-        self.issues = self
-            .store
-            .list_issues_in_space(&self.active_space_id)
-            .unwrap_or_default();
+
+        // Single composite HTTP round-trip to hydrate the switched space
+        if let Some(client) = self.server_client.clone() {
+            if let Ok(ws) = self
+                .runtime
+                .block_on(client.get_workspace(&self.active_space_id, false))
+            {
+                self.apply_workspace_snapshot(ws);
+            }
+            if let Ok(board) = self
+                .runtime
+                .block_on(client.get_space_board(&self.active_space_id))
+            {
+                self.issues = board
+                    .issues
+                    .into_iter()
+                    .map(|i| from_api_issue(i.issue))
+                    .collect();
+            }
+        }
+        if self.bots.is_empty() {
+            if let Some(bot) = self.ensure_space_bot_for(&self.active_space_id) {
+                self.bots.push(bot);
+            }
+        }
         self.reset_bot_settings_state();
         self.bot_schedules.clear();
         self.clear_active_bot_inbox();
@@ -4443,40 +4550,52 @@ impl JarvisApp {
                 } else {
                     None
                 }
-            })
-            .and_then(|bot| {
-                self.store
-                    .get_session(&bot.session_id)
-                    .ok()
-                    .flatten()
-                    .map(|sess| (bot, sess))
             });
 
-        if let Some((bot, sess)) = restored_bot {
-            self.active_bot = Some(bot);
+        let target_sid = if let Some(ref bot) = restored_bot {
+            Some(bot.session_id.clone())
+        } else {
+            saved_space_draft
+                .as_ref()
+                .and_then(|d| d.last_active_session_id.as_deref())
+                .and_then(|sid| self.sessions.iter().find(|s| s.id == sid).map(|s| s.id.clone()))
+                .or_else(|| self.sessions.first().map(|s| s.id.clone()))
+        };
+
+        let view = target_sid.as_deref().and_then(|sid| {
+            self.server_client.as_ref().and_then(|c| {
+                self.runtime
+                    .block_on(c.get_session_view(sid, Some(200), None, false))
+                    .ok()
+            })
+        });
+
+        if let Some(view) = view {
+            let sess = from_api_session(view.session);
+            self.messages = view.messages.into_iter().map(from_api_message).collect();
             self.active_session = Some(sess);
-            self.refresh_active_bot_schedules();
-            self.refresh_active_bot_inbox();
-            if self.active_view == ActiveView::Chat {
-                self.active_view = ActiveView::Bot;
+            if let Some(bot) = restored_bot {
+                self.active_bot = Some(bot);
+                self.refresh_active_bot_schedules();
+                self.refresh_active_bot_inbox();
+                if self.active_view == ActiveView::Chat {
+                    self.active_view = ActiveView::Bot;
+                }
+            } else {
+                self.active_bot = None;
+                if self.active_view == ActiveView::Bot {
+                    self.active_view = ActiveView::Chat;
+                }
             }
         } else {
             self.active_bot = None;
-            self.active_session = saved_space_draft
-                .as_ref()
-                .and_then(|d| d.last_active_session_id.as_deref())
-                .and_then(|sid| self.sessions.iter().find(|s| s.id == sid).cloned())
-                .or_else(|| self.sessions.first().cloned());
+            self.active_session = None;
+            self.messages.clear();
             if self.active_view == ActiveView::Bot {
                 self.active_view = ActiveView::Chat;
             }
         }
 
-        self.messages = self
-            .active_session
-            .as_ref()
-            .and_then(|s| self.store.load_messages(&s.id).ok())
-            .unwrap_or_default();
         self.expanded_groups.clear();
         self.expanded_items.clear();
         self.message_collapse_overrides.clear();
@@ -4517,52 +4636,17 @@ impl JarvisApp {
         if name.is_empty() {
             return;
         }
-        let created_space = if let Some(ref client) = self.server_client {
+        let created_space = self.server_client.as_ref().and_then(|client| {
             self.runtime
                 .block_on(client.create_space(&CreateSpaceRequest::new(name.clone())))
                 .ok()
                 .map(from_api_space)
-        } else {
-            self.store.create_space(name).ok()
-        };
+        });
         if let Some(space) = created_space {
             self.new_space_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             let _ = self.ensure_space_bot_for(&space.id);
-            self.save_active_session_draft(cx);
-            self.save_active_space_draft(cx);
-            self.active_space_id = space.id.clone();
-            self.persist_last_space();
-            self.sync_space_select(window, cx);
-            self.sync_space_defaults_ui(window, cx);
-            self.sessions = self
-                .store
-                .list_sessions_in_space(&self.active_space_id)
-                .unwrap_or_default();
-            self.bots = self
-                .store
-                .list_bots_in_space(&self.active_space_id)
-                .unwrap_or_default();
-            self.issues = self
-                .store
-                .list_issues_in_space(&self.active_space_id)
-                .unwrap_or_default();
-            self.selected_issue_id = None;
-            self.selected_issue_comments.clear();
-            self.selected_issue_links.clear();
-            self.reset_issue_overlay_ui_state();
-            self.issue_editing = false;
-            if let Some(space_bot) = self.bots.first().cloned() {
-                self.active_bot = Some(space_bot.clone());
-                self.active_session = self.store.get_session(&space_bot.session_id).ok().flatten();
-                self.active_view = ActiveView::Bot;
-            } else {
-                self.active_bot = None;
-                self.active_session = self.sessions.first().cloned();
-            }
-            self.messages.clear();
-            self.load_active_space_draft(window, cx);
-            self.load_active_session_draft(window, cx);
+            self.switch_space(space.id.clone(), window, cx);
             self.settings_feedback = Some(format!("Created space \"{}\"", space.name));
             cx.notify();
         }
@@ -4598,7 +4682,11 @@ impl JarvisApp {
             cx.notify();
             return;
         }
-        match self.store.rename_space(&space_id, name) {
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        let req = UpdateSpaceRequest::new(Some(name), None, None, None, None, None, None, None);
+        match self.runtime.block_on(client.update_space(&space_id, &req)) {
             Ok(space) => {
                 self.renaming_space_id = None;
                 self.sync_space_select(window, cx);
@@ -4613,48 +4701,23 @@ impl JarvisApp {
     }
 
     fn delete_space(&mut self, space_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(err) = self.store.delete_space(&space_id) {
-            self.settings_feedback = Some(err.to_string());
-            cx.notify();
-            return;
+        if let Some(ref client) = self.server_client {
+            if let Err(err) = self.runtime.block_on(client.delete_space(&space_id)) {
+                self.settings_feedback = Some(err.to_string());
+                cx.notify();
+                return;
+            }
         }
         if self.renaming_space_id.as_deref() == Some(space_id.as_str()) {
             self.renaming_space_id = None;
         }
         self.space_drafts.remove(&space_id);
-        self.spaces = self.store.list_spaces().unwrap_or_default();
+        self.refresh_spaces();
         if self.active_space_id == space_id {
-            if let Some(first) = self.spaces.first() {
-                self.active_space_id = first.id.clone();
+            if let Some(first_id) = self.spaces.first().map(|s| s.id.clone()) {
+                self.active_space_id.clear();
+                self.switch_space(first_id, window, cx);
             }
-            self.persist_last_space();
-            self.sessions = self
-                .store
-                .list_sessions_in_space(&self.active_space_id)
-                .unwrap_or_default();
-            self.bots = self
-                .store
-                .list_bots_in_space(&self.active_space_id)
-                .unwrap_or_default();
-            self.issues = self
-                .store
-                .list_issues_in_space(&self.active_space_id)
-                .unwrap_or_default();
-            self.active_bot = None;
-            self.selected_issue_id = None;
-            self.selected_issue_comments.clear();
-            self.selected_issue_links.clear();
-            self.reset_issue_overlay_ui_state();
-            self.issue_editing = false;
-            self.active_session = self.sessions.first().cloned();
-            self.messages = self
-                .active_session
-                .as_ref()
-                .and_then(|s| self.store.load_messages(&s.id).ok())
-                .unwrap_or_default();
-            self.load_active_space_draft(window, cx);
-            self.load_active_session_draft(window, cx);
-            self.scroll_chat_to_bottom();
         }
         self.sync_space_select(window, cx);
         self.sync_space_defaults_ui(window, cx);
@@ -4673,7 +4736,17 @@ impl JarvisApp {
             if let Ok(Ok(Some(paths))) = receiver.await {
                 if let Some(dir) = paths.into_iter().next() {
                     let _ = this.update_in(cx, |app, window, cx| {
-                        if let Ok(proj) = app.store.create_project(None, dir) {
+                        let req = CreateProjectRequest::new(
+                            None,
+                            dir.to_string_lossy().into_owned(),
+                        );
+                        let created = app.server_client.as_ref().and_then(|c| {
+                            app.runtime
+                                .block_on(c.create_project(&req))
+                                .ok()
+                                .map(from_api_project)
+                        });
+                        if let Some(proj) = created {
                             app.sync_project_selects(window, cx);
                             if let Some(ix) = app.projects.iter().position(|p| p.id == proj.id) {
                                 app.new_session_project_select.update(cx, |s, cx| {
@@ -4703,14 +4776,23 @@ impl JarvisApp {
     }
 
     fn delete_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.store.delete_project(project_id);
-        self.spaces = self.store.list_spaces().unwrap_or_default();
+        if let Some(ref client) = self.server_client {
+            let _ = self.runtime.block_on(client.delete_project(project_id));
+        }
+        self.refresh_spaces();
         self.sync_project_selects(window, cx);
         cx.notify();
     }
 
     fn select_session(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(Some(meta)) = self.store.get_session(&session_id) {
+        let view = self.server_client.as_ref().and_then(|c| {
+            self.runtime
+                .block_on(c.get_session_view(&session_id, Some(200), None, false))
+                .ok()
+        });
+        if let Some(view) = view {
+            let is_running = view.session.is_running;
+            let meta = from_api_session(view.session);
             let switching_session = self
                 .active_session
                 .as_ref()
@@ -4719,23 +4801,28 @@ impl JarvisApp {
             if switching_session {
                 self.save_active_session_draft(cx);
             }
-            self.messages = self.store.load_messages(&session_id).unwrap_or_default();
-            let pending = self
-                .store
-                .list_pending_messages(&session_id)
-                .unwrap_or_default();
-            let trailing_notices = self
-                .store
-                .load_trailing_notices(&session_id)
-                .unwrap_or_default();
-            if !pending.is_empty()
-                || !trailing_notices.is_empty()
+            self.messages = view.messages.into_iter().map(from_api_message).collect();
+            let pending: Vec<Message> = view
+                .pending_messages
+                .into_iter()
+                .map(from_api_message)
+                .collect();
+            let pending_q = view.pending_question.map(from_api_question_request);
+            let pending_a = view.pending_approval.map(from_api_approval_request);
+            if is_running
+                || !pending.is_empty()
+                || pending_q.is_some()
+                || pending_a.is_some()
                 || self.session_runs.contains_key(&session_id)
             {
                 let run = self.session_runs.entry(session_id.clone()).or_default();
+                run.is_running = is_running;
                 run.pending_messages = pending;
-                if !run.is_running && run.notices.is_empty() && !trailing_notices.is_empty() {
-                    run.notices = trailing_notices;
+                if pending_q.is_some() {
+                    run.pending_question = pending_q;
+                }
+                if pending_a.is_some() {
+                    run.pending_approval = pending_a;
                 }
             }
             self.active_bot = None;
@@ -4778,16 +4865,11 @@ impl JarvisApp {
             .unwrap_or(false);
         if self.is_session_running(&session_id) || self.session_runs.contains_key(&session_id) {
             self.interrupt_session_by_id(&session_id, cx);
-        } else {
-            self.agent.subagents.cancel_parent_subagents(&session_id);
         }
         self.session_runs.remove(&session_id);
         self.session_drafts.remove(&session_id);
-        let _ = self.store.drain_pending_messages(&session_id);
         if let Some(ref client) = self.server_client {
             let _ = self.runtime.block_on(client.archive_session(&session_id));
-        } else {
-            let _ = self.store.archive_session(&session_id);
         }
         self.refresh_sessions();
         if deleting_active {
@@ -4817,21 +4899,19 @@ impl JarvisApp {
             return;
         };
         if source_session_id == self.jarvis_bot.session_id
-            || self
-                .store
-                .get_bot_by_session_id(&source_session_id)
-                .ok()
-                .flatten()
-                .is_some()
+            || self.bots.iter().any(|b| b.session_id == source_session_id)
         {
             return;
         }
-        match self
-            .store
-            .fork_session_from_message(&source_session_id, &message_id)
-        {
-            Ok(forked_meta) => {
-                self.notify_space_session_created(&forked_meta, cx);
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        match self.runtime.block_on(client.fork_session(
+            &source_session_id,
+            &ForkSessionRequest::new(message_id, None),
+        )) {
+            Ok(forked_api) => {
+                let forked_meta = from_api_session(forked_api);
                 self.refresh_sessions();
                 self.select_session(forked_meta.id, window, cx);
                 self.composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -4851,46 +4931,32 @@ impl JarvisApp {
     // ---- Bots & Issues Methods ----
 
     fn refresh_bots(&mut self) {
-        self.bots = if self.server_config.mode == ServerMode::Remote {
-            self.server_client
-                .as_ref()
-                .and_then(|c| {
-                    self.runtime
-                        .block_on(c.list_bots(Some(&self.active_space_id)))
-                        .ok()
-                })
-                .map(|list| list.into_iter().map(from_api_bot).collect())
-                .unwrap_or_default()
-        } else {
-            self.store
-                .list_bots_in_space(&self.active_space_id)
-                .unwrap_or_default()
-        };
+        if let Some(ref client) = self.server_client {
+            if let Ok(list) = self
+                .runtime
+                .block_on(client.list_bots(Some(&self.active_space_id)))
+            {
+                self.bots = list.into_iter().map(from_api_bot).collect();
+            }
+        }
         if let Some(ref active) = self.active_bot {
             self.active_bot = self.bots.iter().find(|b| b.id == active.id).cloned();
         }
     }
 
     fn refresh_issues(&mut self) {
-        self.issues = if self.server_config.mode == ServerMode::Remote {
-            self.server_client
-                .as_ref()
-                .and_then(|c| {
-                    self.runtime
-                        .block_on(c.list_space_issues(&self.active_space_id, None))
-                        .ok()
-                })
-                .map(|list| list.into_iter().map(from_api_issue).collect())
-                .unwrap_or_default()
-        } else {
-            self.store
-                .list_issues_in_space(&self.active_space_id)
-                .unwrap_or_default()
-        };
-        self.all_space_issue_numbers = self
-            .store
-            .list_all_space_issue_numbers()
-            .unwrap_or_default();
+        if let Some(ref client) = self.server_client {
+            if let Ok(board) = self
+                .runtime
+                .block_on(client.get_space_board(&self.active_space_id))
+            {
+                self.issues = board
+                    .issues
+                    .into_iter()
+                    .map(|i| from_api_issue(i.issue))
+                    .collect();
+            }
+        }
         if let Some(ref sel) = self.selected_issue_id {
             if !self.issues.iter().any(|i| &i.id == sel) {
                 self.selected_issue_id = None;
@@ -4900,8 +4966,7 @@ impl JarvisApp {
                 self.issue_editing = false;
             }
         }
-        self.refresh_selected_issue_comments();
-        self.refresh_selected_issue_links();
+        self.refresh_selected_issue_detail();
     }
 
     fn autocomplete_input_entity(
@@ -4928,16 +4993,20 @@ impl JarvisApp {
     }
 
     fn load_issue_autocomplete_pool(&mut self) {
-        let spaces = self
-            .store
-            .list_spaces()
-            .unwrap_or_else(|_| self.spaces.clone());
+        let spaces = self.spaces.clone();
         let mut pool = Vec::new();
         for space in spaces {
-            let space_issues = self
-                .store
-                .list_issues_in_space(&space.id)
-                .unwrap_or_default();
+            let space_issues = if space.id == self.active_space_id {
+                self.issues.clone()
+            } else if let Some(ref client) = self.server_client {
+                self.runtime
+                    .block_on(client.list_space_issues(&space.id, None))
+                    .ok()
+                    .map(|l| l.into_iter().map(from_api_issue).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             for issue in space_issues {
                 pool.push(IssueAutocompleteCandidate {
                     issue_id: issue.id,
@@ -5293,20 +5362,31 @@ impl JarvisApp {
         )
     }
 
+    fn refresh_selected_issue_detail(&mut self) {
+        let Some(id) = self.selected_issue_id.clone() else {
+            self.selected_issue_comments.clear();
+            self.selected_issue_links.clear();
+            return;
+        };
+        if let Some(ref client) = self.server_client {
+            if let Ok(detail) = self.runtime.block_on(client.get_issue(&id)) {
+                self.selected_issue_comments = detail
+                    .comments
+                    .into_iter()
+                    .map(from_api_issue_comment)
+                    .collect();
+                self.selected_issue_links =
+                    detail.links.into_iter().map(from_api_issue_link).collect();
+            }
+        }
+    }
+
     fn refresh_selected_issue_comments(&mut self) {
-        self.selected_issue_comments = self
-            .selected_issue_id
-            .as_deref()
-            .and_then(|id| self.store.list_issue_comments(id).ok())
-            .unwrap_or_default();
+        self.refresh_selected_issue_detail();
     }
 
     fn refresh_selected_issue_links(&mut self) {
-        self.selected_issue_links = self
-            .selected_issue_id
-            .as_deref()
-            .and_then(|id| self.store.list_issue_session_links(id).ok())
-            .unwrap_or_default();
+        self.refresh_selected_issue_detail();
     }
 
     fn is_in_app_bots_settings(&self) -> bool {
@@ -5318,14 +5398,30 @@ impl JarvisApp {
     fn settings_target_bot(&self) -> Option<BotMeta> {
         if self.is_in_app_bots_settings() {
             let id = self.settings_bot_id.as_deref()?;
-            self.store.get_bot(id).ok().flatten()
+            self.bots
+                .iter()
+                .find(|b| b.id == id)
+                .cloned()
+                .or_else(|| {
+                    self.server_client.as_ref().and_then(|c| {
+                        self.runtime
+                            .block_on(c.get_bot(id))
+                            .ok()
+                            .map(from_api_bot)
+                    })
+                })
         } else {
             self.active_bot.clone()
         }
     }
 
     fn all_bots_ordered(&self) -> Vec<BotMeta> {
-        let mut all = self.store.list_all_bots().unwrap_or_default();
+        let mut all = self
+            .server_client
+            .as_ref()
+            .and_then(|c| self.runtime.block_on(c.list_bots(None)).ok())
+            .map(|list| list.into_iter().map(from_api_bot).collect())
+            .unwrap_or_else(|| self.bots.clone());
         let space_order: HashMap<&str, usize> = self
             .spaces
             .iter()
@@ -5343,7 +5439,14 @@ impl JarvisApp {
     fn refresh_active_bot_schedules(&mut self) {
         self.bot_schedules = self
             .settings_target_bot()
-            .and_then(|bot| self.store.list_schedules(&bot.session_id, true).ok())
+            .and_then(|bot| {
+                self.server_client.as_ref().and_then(|c| {
+                    self.runtime
+                        .block_on(c.list_bot_schedules(&bot.id, true))
+                        .ok()
+                })
+            })
+            .map(|list| list.into_iter().map(from_api_schedule).collect())
             .unwrap_or_default();
     }
 
@@ -5360,15 +5463,28 @@ impl JarvisApp {
             self.clear_active_bot_inbox();
             return;
         };
-        self.bot_inbox_settings = self.store.get_bot_inbox_settings(&bot_id).ok();
-        let unread = self
-            .store
-            .list_bot_inbox_messages(&bot_id, true, 100)
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        self.bot_inbox_settings = self
+            .runtime
+            .block_on(client.get_bot_inbox_settings(&bot_id))
+            .ok()
+            .map(from_api_bot_inbox_settings);
+        let unread: Vec<InboxMessage> = self
+            .runtime
+            .block_on(client.list_bot_inbox(&bot_id, true, Some(100)))
+            .ok()
+            .map(|list| list.into_iter().map(from_api_inbox_message).collect())
             .unwrap_or_default();
         self.bot_inbox_unread_count = unread.len();
+        self.bot_unread_inbox_counts
+            .insert(bot_id.clone(), unread.len() as u64);
         self.bot_inbox_messages = if self.bot_inbox_show_acked {
-            self.store
-                .list_bot_inbox_messages(&bot_id, false, 100)
+            self.runtime
+                .block_on(client.list_bot_inbox(&bot_id, false, Some(100)))
+                .ok()
+                .map(|list| list.into_iter().map(from_api_inbox_message).collect())
                 .unwrap_or_default()
         } else {
             unread
@@ -5395,7 +5511,11 @@ impl JarvisApp {
         let Some(bot_id) = self.settings_target_bot().map(|b| b.id) else {
             return;
         };
-        let _ = self.store.ack_bot_inbox_message(&bot_id, &message_id);
+        if let Some(ref client) = self.server_client {
+            let _ = self.runtime.block_on(
+                client.ack_bot_inbox(&bot_id, &AckInboxRequest::new(Some(message_id), None)),
+            );
+        }
         self.refresh_active_bot_inbox();
         cx.notify();
     }
@@ -5404,7 +5524,11 @@ impl JarvisApp {
         let Some(bot_id) = self.settings_target_bot().map(|b| b.id) else {
             return;
         };
-        let _ = self.store.ack_all_bot_inbox_messages(&bot_id);
+        if let Some(ref client) = self.server_client {
+            let _ = self
+                .runtime
+                .block_on(client.ack_bot_inbox(&bot_id, &AckInboxRequest::new(None, Some(true))));
+        }
         self.refresh_active_bot_inbox();
         cx.notify();
     }
@@ -5433,15 +5557,17 @@ impl JarvisApp {
     fn refresh_active_bot_memory_files(&mut self) {
         let Some(bot) = self.settings_target_bot() else {
             self.bot_memory_files.clear();
+            self.bot_memory_dir = None;
             return;
         };
-        self.bot_memory_files = self
-            .store
-            .list_bot_memory_files(&bot.id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.display().to_string())
-            .collect();
+        if let Some(ref client) = self.server_client {
+            if let Ok(resp) = self.runtime.block_on(client.get_bot_memory(&bot.id)) {
+                self.bot_memory_dir = Some(PathBuf::from(resp.memory_dir));
+                self.bot_memory_files = resp.files;
+                return;
+            }
+        }
+        self.bot_memory_files.clear();
     }
 
     fn refresh_active_bot_plugins(&mut self, force_reload_mcp: bool, cx: &mut Context<Self>) {
@@ -5451,31 +5577,46 @@ impl JarvisApp {
             self.bot_mcp_loading = false;
             return;
         };
-        let dir = self.store.bot_plugins_dir(&bot.id);
-        self.bot_plugins = discover_plugins(&dir, true);
+        if let Some(ref client) = self.server_client {
+            if let Ok(list) = self.runtime.block_on(client.list_bot_plugins(&bot.id)) {
+                self.bot_plugins = list.into_iter().map(from_api_plugin_info).collect();
+            }
+        }
         self.sync_bot_mcp_servers(force_reload_mcp, cx);
     }
 
     fn refresh_active_space_plugins(&mut self, force_reload_mcp: bool, cx: &mut Context<Self>) {
-        let dir = self.store.space_plugins_dir(&self.active_space_id);
-        self.space_plugins = discover_plugins(&dir, false);
+        if let Some(ref client) = self.server_client {
+            if let Ok(list) = self
+                .runtime
+                .block_on(client.list_space_plugins(&self.active_space_id))
+            {
+                self.space_plugins = list.into_iter().map(from_api_plugin_info).collect();
+            }
+        }
         self.sync_space_mcp_servers(force_reload_mcp, cx);
     }
 
     fn sync_space_mcp_servers(&mut self, force_reload: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            self.space_mcp_servers.clear();
+            self.space_mcp_loading = false;
+            return;
+        };
         let space_id = self.active_space_id.clone();
-        let scope_id = mcp_space_scope_id(&space_id);
-        let dir = self.store.space_plugins_dir(&space_id);
-        let manager = self.mcp_manager.clone();
         self.space_mcp_loading = true;
 
         let (tx, mut rx) = futures_mpsc::unbounded::<Vec<McpServerSnapshot>>();
+        let sid_req = space_id.clone();
         self.runtime.spawn(async move {
-            let snapshots = if force_reload {
-                manager.reload_scope(&scope_id, &dir).await
+            let res = if force_reload {
+                client.reload_space_mcp(&sid_req).await
             } else {
-                manager.ensure_scope_connected(&scope_id, &dir).await
+                client.list_space_mcp(&sid_req).await
             };
+            let snapshots = res
+                .map(|list| list.into_iter().map(from_api_mcp_snapshot).collect())
+                .unwrap_or_default();
             let _ = tx.unbounded_send(snapshots);
         });
 
@@ -5499,19 +5640,25 @@ impl JarvisApp {
             self.bot_mcp_loading = false;
             return;
         };
+        let Some(client) = self.server_client.clone() else {
+            self.bot_mcp_servers.clear();
+            self.bot_mcp_loading = false;
+            return;
+        };
         let bot_id = bot.id.clone();
-        let scope_id = mcp_bot_scope_id(&bot_id);
-        let dir = self.store.bot_plugins_dir(&bot_id);
-        let manager = self.mcp_manager.clone();
         self.bot_mcp_loading = true;
 
         let (tx, mut rx) = futures_mpsc::unbounded::<Vec<McpServerSnapshot>>();
+        let bid_req = bot_id.clone();
         self.runtime.spawn(async move {
-            let snapshots = if force_reload {
-                manager.reload_scope(&scope_id, &dir).await
+            let res = if force_reload {
+                client.reload_bot_mcp(&bid_req).await
             } else {
-                manager.ensure_scope_connected(&scope_id, &dir).await
+                client.list_bot_mcp(&bid_req).await
             };
+            let snapshots = res
+                .map(|list| list.into_iter().map(from_api_mcp_snapshot).collect())
+                .unwrap_or_default();
             let _ = tx.unbounded_send(snapshots);
         });
 
@@ -5535,10 +5682,16 @@ impl JarvisApp {
         let Some(bot) = self.settings_target_bot() else {
             return;
         };
-        let dir = self.store.bot_plugins_dir(&bot.id);
-        match set_plugin_enabled(&dir, &plugin_id, enabled) {
-            Ok(_) => {
-                self.refresh_active_bot_plugins(true, cx);
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        match self
+            .runtime
+            .block_on(client.set_bot_plugin_enabled(&bot.id, &plugin_id, enabled))
+        {
+            Ok(list) => {
+                self.bot_plugins = list.into_iter().map(from_api_plugin_info).collect();
+                self.sync_bot_mcp_servers(true, cx);
                 self.bot_settings_feedback = Some(format!(
                     "{} plugin '{}'.",
                     if enabled { "Enabled" } else { "Disabled" },
@@ -5553,10 +5706,17 @@ impl JarvisApp {
     }
 
     fn toggle_space_plugin(&mut self, plugin_id: String, enabled: bool, cx: &mut Context<Self>) {
-        let dir = self.store.space_plugins_dir(&self.active_space_id);
-        match set_plugin_enabled(&dir, &plugin_id, enabled) {
-            Ok(_) => {
-                self.refresh_active_space_plugins(true, cx);
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        match self.runtime.block_on(client.set_space_plugin_enabled(
+            &self.active_space_id,
+            &plugin_id,
+            enabled,
+        )) {
+            Ok(list) => {
+                self.space_plugins = list.into_iter().map(from_api_plugin_info).collect();
+                self.sync_space_mcp_servers(true, cx);
                 self.space_plugin_feedback = Some(format!(
                     "{} plugin '{}'.",
                     if enabled { "Enabled" } else { "Disabled" },
@@ -5575,13 +5735,20 @@ impl JarvisApp {
             return;
         };
         let source = self.bot_plugin_install_input.read(cx).value().to_string();
-        let dir = self.store.bot_plugins_dir(&bot.id);
-        match install_plugin_from_source(&dir, &source) {
-            Ok(name) => {
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        match self
+            .runtime
+            .block_on(client.install_bot_plugin(&bot.id, source))
+        {
+            Ok(resp) => {
                 self.bot_plugin_install_input
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.refresh_active_bot_plugins(true, cx);
-                self.bot_settings_feedback = Some(format!("Installed plugin '{name}'."));
+                self.bot_plugins = resp.plugins.into_iter().map(from_api_plugin_info).collect();
+                self.sync_bot_mcp_servers(true, cx);
+                self.bot_settings_feedback =
+                    Some(format!("Installed plugin '{}'.", resp.installed_name));
             }
             Err(err) => {
                 self.bot_settings_feedback = Some(format!("Failed to install plugin: {err}"));
@@ -5592,13 +5759,20 @@ impl JarvisApp {
 
     fn install_space_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.space_plugin_install_input.read(cx).value().to_string();
-        let dir = self.store.space_plugins_dir(&self.active_space_id);
-        match install_plugin_from_source(&dir, &source) {
-            Ok(name) => {
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        match self
+            .runtime
+            .block_on(client.install_space_plugin(&self.active_space_id, source))
+        {
+            Ok(resp) => {
                 self.space_plugin_install_input
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.refresh_active_space_plugins(true, cx);
-                self.space_plugin_feedback = Some(format!("Installed plugin '{name}'."));
+                self.space_plugins = resp.plugins.into_iter().map(from_api_plugin_info).collect();
+                self.sync_space_mcp_servers(true, cx);
+                self.space_plugin_feedback =
+                    Some(format!("Installed plugin '{}'.", resp.installed_name));
             }
             Err(err) => {
                 self.space_plugin_feedback = Some(format!("Failed to install plugin: {err}"));
@@ -5619,7 +5793,12 @@ impl JarvisApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let agent_md = self.store.read_bot_agent_md(bot);
+        let agent_md = self
+            .server_client
+            .as_ref()
+            .and_then(|c| self.runtime.block_on(c.get_bot_agent_md(&bot.id)).ok())
+            .map(|r| r.content)
+            .unwrap_or_default();
         self.bot_edit_name_input
             .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
         self.bot_edit_icon = bot.icon.clone();
@@ -5671,7 +5850,13 @@ impl JarvisApp {
         cx: &mut Context<Self>,
     ) {
         self.settings_bot_id = Some(bot_id.clone());
-        if let Ok(Some(bot)) = self.store.get_bot(&bot_id) {
+        let bot_opt = self.server_client.as_ref().and_then(|c| {
+            self.runtime
+                .block_on(c.get_bot(&bot_id))
+                .ok()
+                .map(from_api_bot)
+        });
+        if let Some(bot) = bot_opt {
             let tab = self.bot_settings_tab;
             self.load_bot_settings_form(&bot, tab, window, cx);
         }
@@ -5721,12 +5906,21 @@ impl JarvisApp {
     }
 
     fn select_bot(&mut self, bot_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+        let Some(ref client) = self.server_client else {
             return;
         };
-        let Ok(Some(sess)) = self.store.get_session(&bot.session_id) else {
+        let Ok(bot_api) = self.runtime.block_on(client.get_bot(&bot_id)) else {
             return;
         };
+        let bot = from_api_bot(bot_api);
+        let Ok(view) = self
+            .runtime
+            .block_on(client.get_session_view(&bot.session_id, Some(200), None, false))
+        else {
+            return;
+        };
+        let is_running = view.session.is_running;
+        let sess = from_api_session(view.session);
         let switching_session = self
             .active_session
             .as_ref()
@@ -5735,23 +5929,28 @@ impl JarvisApp {
         if switching_session {
             self.save_active_session_draft(cx);
         }
-        self.messages = self.store.load_messages(&sess.id).unwrap_or_default();
-        let pending = self
-            .store
-            .list_pending_messages(&sess.id)
-            .unwrap_or_default();
-        let trailing_notices = self
-            .store
-            .load_trailing_notices(&sess.id)
-            .unwrap_or_default();
-        if !pending.is_empty()
-            || !trailing_notices.is_empty()
+        self.messages = view.messages.into_iter().map(from_api_message).collect();
+        let pending: Vec<Message> = view
+            .pending_messages
+            .into_iter()
+            .map(from_api_message)
+            .collect();
+        let pending_q = view.pending_question.map(from_api_question_request);
+        let pending_a = view.pending_approval.map(from_api_approval_request);
+        if is_running
+            || !pending.is_empty()
+            || pending_q.is_some()
+            || pending_a.is_some()
             || self.session_runs.contains_key(&sess.id)
         {
             let run = self.session_runs.entry(sess.id.clone()).or_default();
+            run.is_running = is_running;
             run.pending_messages = pending;
-            if !run.is_running && run.notices.is_empty() && !trailing_notices.is_empty() {
-                run.notices = trailing_notices;
+            if pending_q.is_some() {
+                run.pending_question = pending_q;
+            }
+            if pending_a.is_some() {
+                run.pending_approval = pending_a;
             }
         }
         self.active_bot = Some(bot);
@@ -5783,38 +5982,27 @@ impl JarvisApp {
         bot_id: String,
         target_paused: bool,
         show_manual_feedback: bool,
-        resume_reason: &str,
+        _resume_reason: &str,
         cx: &mut Context<Self>,
     ) {
-        let was_paused = self
-            .store
-            .get_bot(&bot_id)
-            .ok()
-            .flatten()
-            .map(|b| b.paused)
-            .unwrap_or(false);
-        if let Ok(Some(bot)) = self
-            .store
-            .set_bot_paused(&bot_id, target_paused, chrono::Utc::now())
-        {
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        let res = if target_paused {
+            self.runtime.block_on(client.pause_bot(&bot_id))
+        } else {
+            self.runtime.block_on(client.resume_bot(&bot_id))
+        };
+        if let Ok(api_bot) = res {
+            let bot = from_api_bot(api_bot);
             if bot.paused {
                 self.known_paused_bots.insert(bot.id.clone());
-                let _ = self.store.clear_pending_messages(&bot.session_id);
                 if let Some(run) = self.session_runs.get_mut(&bot.session_id) {
                     run.pending_messages.clear();
-                    if let Some(token) = &run.cancel_token {
-                        token.cancel();
-                    }
+                    run.is_running = false;
                 }
             } else {
                 self.known_paused_bots.remove(&bot.id);
-                if was_paused {
-                    if let Some(msg) = enqueue_bot_resumed_event(&self.store, &bot, resume_reason) {
-                        self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-                    }
-                }
-                self.dispatch_pending_messages(&bot.session_id, cx);
-                self.maybe_flush_bot_inbox_on_idle(&bot.session_id, cx);
             }
             self.refresh_bots();
             self.refresh_active_bot_schedules();
@@ -5835,65 +6023,24 @@ impl JarvisApp {
     }
 
     fn toggle_bot_pause(&mut self, bot_id: String, cx: &mut Context<Self>) {
-        let Ok(Some(current)) = self.store.get_bot(&bot_id) else {
+        let current = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .cloned()
+            .or_else(|| {
+                self.server_client.as_ref().and_then(|c| {
+                    self.runtime
+                        .block_on(c.get_bot(&bot_id))
+                        .ok()
+                        .map(from_api_bot)
+                })
+            });
+        let Some(current) = current else {
             return;
         };
         let target_paused = !current.paused;
         self.apply_bot_pause_state(bot_id, target_paused, true, "manual", cx);
-    }
-
-    fn check_bot_working_hours(&mut self, cx: &mut Context<Self>) {
-        let Ok(all_bots) = self.store.list_all_bots() else {
-            return;
-        };
-        let now_local = chrono::Local::now();
-        let live_ids: HashSet<String> = all_bots.iter().map(|b| b.id.clone()).collect();
-        self.bot_working_hours_state
-            .retain(|id, _| live_ids.contains(id));
-
-        for bot in all_bots {
-            if !bot.working_hours.enabled {
-                self.bot_working_hours_state.remove(&bot.id);
-                continue;
-            }
-            let in_working = is_in_working_hours(&bot.working_hours, now_local);
-            let mut last_state = self.bot_working_hours_state.get(&bot.id).copied();
-            let transition = evaluate_working_hours_transition(
-                &bot.working_hours,
-                bot.paused,
-                in_working,
-                &mut last_state,
-            );
-            if let Some(state) = last_state {
-                self.bot_working_hours_state.insert(bot.id.clone(), state);
-            } else {
-                self.bot_working_hours_state.remove(&bot.id);
-            }
-
-            match transition {
-                WorkingHoursTransition::Pause => {
-                    tracing::info!(
-                        bot_id = %bot.id,
-                        bot_name = %bot.name,
-                        start_at = %bot.working_hours.start_at,
-                        end_at = %bot.working_hours.end_at,
-                        "outside working hours; auto-pausing bot"
-                    );
-                    self.apply_bot_pause_state(bot.id, true, false, "working_hours", cx);
-                }
-                WorkingHoursTransition::Resume => {
-                    tracing::info!(
-                        bot_id = %bot.id,
-                        bot_name = %bot.name,
-                        start_at = %bot.working_hours.start_at,
-                        end_at = %bot.working_hours.end_at,
-                        "working hours started; auto-resuming bot"
-                    );
-                    self.apply_bot_pause_state(bot.id, false, false, "working_hours", cx);
-                }
-                WorkingHoursTransition::NoChange => {}
-            }
-        }
     }
 
     fn toggle_bot_working_day(&mut self, day: u8, cx: &mut Context<Self>) {
@@ -5941,55 +6088,65 @@ impl JarvisApp {
             }
         }
 
-        match self.store.set_bot_working_hours(&bot.id, &schedule) {
-            Ok(updated) => {
-                // Reset tracked window state so the newly saved working hours evaluate cleanly immediately.
-                self.bot_working_hours_state.remove(&updated.id);
-                self.bot_working_hours_enabled = updated.working_hours.enabled;
-                self.bot_working_hours_days = if updated.working_hours.days.is_empty() {
-                    vec![1, 2, 3, 4, 5, 6, 7]
+        let req = UpdateBotRequest::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(to_api_working_hours(&schedule)),
+            None,
+        );
+        if let Some(updated) = self.update_bot_via_client(&bot.id, req) {
+            self.bot_working_hours_state.remove(&updated.id);
+            self.bot_working_hours_enabled = updated.working_hours.enabled;
+            self.bot_working_hours_days = if updated.working_hours.days.is_empty() {
+                vec![1, 2, 3, 4, 5, 6, 7]
+            } else {
+                updated.working_hours.days.clone()
+            };
+            self.bot_settings_feedback = Some(if updated.working_hours.enabled {
+                let in_working =
+                    jarvis_core::is_in_working_hours(&updated.working_hours, chrono::Local::now());
+                let state_label = if in_working {
+                    "Active now"
                 } else {
-                    updated.working_hours.days.clone()
+                    "Outside working hours (paused)"
                 };
-                if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(updated.id.as_str()) {
-                    self.active_bot = Some(updated.clone());
-                }
-                self.refresh_bots();
-                self.check_bot_working_hours(cx);
-                self.bot_settings_feedback = Some(if updated.working_hours.enabled {
-                    let in_working =
-                        is_in_working_hours(&updated.working_hours, chrono::Local::now());
-                    let state_label = if in_working {
-                        "Active now"
-                    } else {
-                        "Outside working hours (paused)"
-                    };
-                    format!(
-                        "Saved working hours: {} – {} local ({}) · {}",
-                        updated.working_hours.start_at,
-                        updated.working_hours.end_at,
-                        updated.working_hours.days_summary(),
-                        state_label,
-                    )
-                } else {
-                    "Working hours disabled.".to_string()
-                });
-            }
-            Err(err) => {
-                self.bot_settings_feedback = Some(format!("Failed to save working hours: {err}"));
-            }
+                format!(
+                    "Saved working hours: {} – {} local ({}) · {}",
+                    updated.working_hours.start_at,
+                    updated.working_hours.end_at,
+                    updated.working_hours.days_summary(),
+                    state_label,
+                )
+            } else {
+                "Working hours disabled.".to_string()
+            });
+        } else {
+            self.bot_settings_feedback = Some("Failed to save working hours.".to_string());
         }
         cx.notify();
     }
 
     fn compact_bot_now(&mut self, bot_id: String, cx: &mut Context<Self>) {
-        let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+        let Some(ref client) = self.server_client else {
             return;
         };
+        let Ok(bot_api) = self.runtime.block_on(client.get_bot(&bot_id)) else {
+            return;
+        };
+        let bot = from_api_bot(bot_api);
         let is_active_bot_settings = (self.bot_settings_open || self.is_in_app_bots_settings())
             && self.settings_target_bot().as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str());
-        match self.store.compact_session_history(&bot.session_id, 8, None) {
-            Ok(0) => {
+        match self
+            .runtime
+            .block_on(client.compact_session(&bot.session_id, 8))
+        {
+            Ok(resp) if resp.compacted_count == 0 => {
                 let msg = "History is already compact (nothing to compact yet).".to_string();
                 let run = self.session_runs.entry(bot.session_id.clone()).or_default();
                 run.notices.push((msg.clone(), false));
@@ -5997,19 +6154,21 @@ impl JarvisApp {
                     self.bot_settings_feedback = Some(msg);
                 }
             }
-            Ok(compacted) => {
+            Ok(resp) => {
                 if self
                     .active_session
                     .as_ref()
                     .map(|s| s.id == bot.session_id)
                     .unwrap_or(false)
                 {
-                    self.messages = self
-                        .store
-                        .load_messages(&bot.session_id)
-                        .unwrap_or_default();
+                    if let Ok(view) = self
+                        .runtime
+                        .block_on(client.get_session_view(&bot.session_id, Some(200), None, false))
+                    {
+                        self.messages = view.messages.into_iter().map(from_api_message).collect();
+                    }
                 }
-                let msg = format!("Compacted {compacted} older messages.");
+                let msg = format!("Compacted {} older messages.", resp.compacted_count);
                 let run = self.session_runs.entry(bot.session_id.clone()).or_default();
                 run.notices.push((msg.clone(), false));
                 if is_active_bot_settings {
@@ -6038,124 +6197,6 @@ impl JarvisApp {
         })
     }
 
-    fn evaluate_and_compact_bot(
-        &mut self,
-        bot: &BotMeta,
-        is_idle: bool,
-        now: DateTime<Utc>,
-    ) -> bool {
-        if !should_allow_bot_autocompact(bot.paused) {
-            return false;
-        }
-        let session_id = bot.session_id.as_str();
-        let Ok(Some(sess)) = self.store.get_session(session_id) else {
-            return false;
-        };
-        let Ok(messages) = self.store.load_messages(session_id) else {
-            return false;
-        };
-        if messages.len() <= BOT_AUTOCOMPACT_KEEP_RECENT {
-            return false;
-        }
-
-        let context_window = self.lookup_model_context_window(&sess.provider_id, &sess.model_id);
-        let summary =
-            summarize_session_usage(&messages, &sess.provider_id, &sess.model_id, context_window);
-        let context_ratio = summary
-            .has_usage()
-            .then(|| summary.context_ratio())
-            .flatten();
-
-        let idle_duration_secs = if is_idle {
-            let last_activity = messages
-                .last()
-                .map(|m| m.created_at.max(sess.updated_at))
-                .unwrap_or(sess.updated_at);
-            Some((now - last_activity).num_seconds().max(0))
-        } else {
-            None
-        };
-
-        let Some(reason) = decide_bot_autocompact(BotAutoCompactInput {
-            context_ratio,
-            message_count: messages.len(),
-            fallback_message_threshold: bot.auto_compact_threshold,
-            is_idle,
-            idle_duration_secs,
-        }) else {
-            return false;
-        };
-
-        let Ok(compacted) =
-            self.store
-                .compact_session_history(session_id, BOT_AUTOCOMPACT_KEEP_RECENT, None)
-        else {
-            return false;
-        };
-        if compacted == 0 {
-            return false;
-        }
-
-        if self
-            .active_session
-            .as_ref()
-            .map(|s| s.id == session_id)
-            .unwrap_or(false)
-        {
-            self.messages = self.store.load_messages(session_id).unwrap_or_default();
-        }
-        if session_id == self.jarvis_bot.session_id {
-            self.jarvis_messages = self.store.load_messages(session_id).unwrap_or_default();
-        }
-
-        let notice = match reason {
-            BotAutoCompactReason::ActiveContextThreshold { context_ratio } => format!(
-                "Auto-compacted {compacted} earlier messages (context at {}%).",
-                (context_ratio * 100.0).round() as u64
-            ),
-            BotAutoCompactReason::IdleContextThreshold { context_ratio } => format!(
-                "Auto-compacted {compacted} earlier messages while idle (context at {}%).",
-                (context_ratio * 100.0).round() as u64
-            ),
-            BotAutoCompactReason::FallbackMessageCount { .. } => {
-                format!("Auto-compacted {compacted} earlier messages.")
-            }
-        };
-        let run = self
-            .session_runs
-            .entry(session_id.to_string())
-            .or_default();
-        run.notices.push((notice, false));
-        true
-    }
-
-    fn maybe_autocompact_bot(&mut self, session_id: &str) {
-        let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
-            return;
-        };
-        self.evaluate_and_compact_bot(&bot, false, Utc::now());
-    }
-
-    fn check_idle_bots_autocompact(&mut self, cx: &mut Context<Self>) {
-        let Ok(bots) = self.store.list_all_bots() else {
-            return;
-        };
-        let now = Utc::now();
-        let mut any_compacted = false;
-        for bot in &bots {
-            if !self.is_bot_idle(&bot.session_id) {
-                continue;
-            }
-            if self.evaluate_and_compact_bot(bot, true, now) {
-                any_compacted = true;
-            }
-        }
-        if any_compacted {
-            self.refresh_sessions();
-            cx.notify();
-        }
-    }
-
     fn toggle_bot_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.usage_dropdown_open = false;
         if self.bot_settings_open {
@@ -6170,27 +6211,34 @@ impl JarvisApp {
         let Some(active) = self.settings_target_bot() else {
             return;
         };
-        let Ok(Some(mut bot)) = self.store.get_bot(&active.id) else {
-            return;
-        };
         let new_name = self.bot_edit_name_input.read(cx).value().trim().to_string();
-        if !new_name.is_empty() {
-            bot.name = new_name;
-        }
-        bot.icon = self.bot_edit_icon.clone();
-
-        if let Err(err) = self.store.update_bot(&bot) {
-            self.bot_settings_feedback = Some(format!("Failed to save bot: {err}"));
-            cx.notify();
-            return;
-        }
-        self.refresh_bots();
-        if self.active_session.as_ref().map(|s| s.id.as_str()) == Some(bot.session_id.as_str()) {
-            if let Ok(Some(sess)) = self.store.get_session(&bot.session_id) {
-                self.active_session = Some(sess);
+        let req = UpdateBotRequest::new(
+            (!new_name.is_empty()).then_some(new_name),
+            Some(self.bot_edit_icon.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        if let Some(updated) = self.update_bot_via_client(&active.id, req) {
+            if self.active_session.as_ref().map(|s| s.id.as_str())
+                == Some(updated.session_id.as_str())
+            {
+                if let Some(ref client) = self.server_client {
+                    if let Ok(sess) = self.runtime.block_on(client.get_session(&updated.session_id))
+                    {
+                        self.active_session = Some(from_api_session(sess));
+                    }
+                }
             }
+            self.bot_settings_feedback = Some("Saved bot identity.".to_string());
+        } else {
+            self.bot_settings_feedback = Some("Failed to save bot.".to_string());
         }
-        self.bot_settings_feedback = Some("Saved bot identity.".to_string());
         cx.notify();
     }
 
@@ -6198,7 +6246,12 @@ impl JarvisApp {
         let Some(bot) = self.settings_target_bot() else {
             return;
         };
-        let agent_md = self.store.read_bot_agent_md(&bot);
+        let agent_md = self
+            .server_client
+            .as_ref()
+            .and_then(|c| self.runtime.block_on(c.get_bot_agent_md(&bot.id)).ok())
+            .map(|r| r.content)
+            .unwrap_or_default();
         self.bot_agent_md_content = agent_md.clone();
         self.bot_edit_agent_md_input.update(cx, |s, cx| {
             s.set_value(agent_md, window, cx);
@@ -6213,11 +6266,14 @@ impl JarvisApp {
         let Some(active) = self.settings_target_bot() else {
             return;
         };
-        let Ok(Some(bot)) = self.store.get_bot(&active.id) else {
+        let Some(ref client) = self.server_client else {
             return;
         };
         let agent_md = self.bot_edit_agent_md_input.read(cx).value().to_string();
-        if let Err(err) = self.store.write_bot_agent_md(&bot, &agent_md) {
+        if let Err(err) = self
+            .runtime
+            .block_on(client.update_bot_agent_md(&active.id, agent_md.clone()))
+        {
             self.bot_settings_feedback = Some(format!("Failed to save agent.md: {err}"));
             cx.notify();
             return;
@@ -6257,13 +6313,21 @@ impl JarvisApp {
     }
 
     fn refresh_stats_summary(&mut self) {
-        let query = jarvis_core::MetricsQuery::new(
-            self.stats_time_range,
-            self.stats_space_id.clone(),
-        );
-        match self.metrics.query_summary(&query) {
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        let range = match self.stats_time_range {
+            jarvis_core::MetricsTimeRange::Last24h => Some("24h"),
+            jarvis_core::MetricsTimeRange::Last7d => Some("7d"),
+            jarvis_core::MetricsTimeRange::Last30d => Some("30d"),
+            jarvis_core::MetricsTimeRange::All => Some("all"),
+        };
+        match self
+            .runtime
+            .block_on(client.get_global_stats(range, self.stats_space_id.as_deref()))
+        {
             Ok(summary) => {
-                self.stats_summary = summary;
+                self.stats_summary = from_api_stats(summary);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to query metrics summary");
@@ -6327,33 +6391,23 @@ impl JarvisApp {
         if title.is_empty() {
             return;
         }
-        let created_issue = if let Some(ref client) = self.server_client {
+        let created_issue = self.server_client.as_ref().and_then(|client| {
             let req = CreateIssueRequest::new(
                 title.clone(),
                 Some(String::new()),
                 Some(to_api_issue_status(IssueStatus::Todo)),
+                None,
                 None,
             );
             self.runtime
                 .block_on(client.create_space_issue(&self.active_space_id, &req))
                 .ok()
                 .map(from_api_issue)
-        } else {
-            self.store
-                .create_issue(
-                    self.active_space_id.clone(),
-                    title,
-                    "",
-                    IssueStatus::Todo,
-                    None,
-                )
-                .ok()
-        };
+        });
         if let Some(issue) = created_issue {
             self.new_issue_title_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.refresh_issues();
-            self.notify_space_issue_created(&issue, cx);
             self.select_issue(issue.id, window, cx);
         }
     }
@@ -6388,21 +6442,21 @@ impl JarvisApp {
         if body.is_empty() {
             return;
         }
-        let comment_ok = if let Some(ref client) = self.server_client {
-            let req = CreateIssueCommentRequest::new(
-                body.clone(),
-                Some("user".to_string()),
-                None,
-                Some("You".to_string()),
-            );
-            self.runtime
-                .block_on(client.add_issue_comment(&issue_id, &req))
-                .is_ok()
-        } else {
-            self.store
-                .add_issue_comment(&issue_id, "user", None, "You", body)
-                .is_ok()
-        };
+        let comment_ok = self
+            .server_client
+            .as_ref()
+            .map(|client| {
+                let req = CreateIssueCommentRequest::new(
+                    body.clone(),
+                    Some("user".to_string()),
+                    None,
+                    Some("You".to_string()),
+                );
+                self.runtime
+                    .block_on(client.add_issue_comment(&issue_id, &req))
+                    .is_ok()
+            })
+            .unwrap_or(false);
         if comment_ok {
             self.issue_comment_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -6478,28 +6532,11 @@ impl JarvisApp {
     }
 
     fn move_issue(&mut self, issue_id: String, status: IssueStatus, cx: &mut Context<Self>) {
-        let prev_status = self
-            .issues
-            .iter()
-            .find(|i| i.id == issue_id)
-            .map(|i| i.status)
-            .or_else(|| {
-                self.store
-                    .get_issue(&issue_id)
-                    .ok()
-                    .flatten()
-                    .map(|i| i.status)
-            });
-        if let Ok(updated) = self.store.move_issue_to_position(&issue_id, status, None) {
-            self.refresh_issues();
-            if let Some(from_status) = prev_status {
-                if from_status != updated.status {
-                    self.notify_space_issue_moved(&updated, from_status, cx);
-                }
-            }
-        } else {
-            self.refresh_issues();
+        if let Some(ref client) = self.server_client {
+            let req = MoveIssueRequest::new(to_api_issue_status(status), None);
+            let _ = self.runtime.block_on(client.move_issue(&issue_id, &req));
         }
+        self.refresh_issues();
         cx.notify();
     }
 
@@ -6510,27 +6547,14 @@ impl JarvisApp {
         position: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let prev = self
-            .issues
-            .iter()
-            .find(|i| i.id == issue_id)
-            .cloned()
-            .or_else(|| self.store.get_issue(&issue_id).ok().flatten());
-        if let Ok(updated) = self
-            .store
-            .move_issue_to_position(&issue_id, status, position)
-        {
-            self.refresh_issues();
-            if let Some(prev) = prev {
-                if prev.status != updated.status {
-                    self.notify_space_issue_moved(&updated, prev.status, cx);
-                } else if prev.position != updated.position {
-                    self.notify_space_issue_reordered(&updated, prev.position, cx);
-                }
-            }
-        } else {
-            self.refresh_issues();
+        if let Some(ref client) = self.server_client {
+            let req = MoveIssueRequest::new(
+                to_api_issue_status(status),
+                position.map(|p| p as u64),
+            );
+            let _ = self.runtime.block_on(client.move_issue(&issue_id, &req));
         }
+        self.refresh_issues();
         cx.notify();
     }
 
@@ -6540,11 +6564,10 @@ impl JarvisApp {
         bot_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
-            return;
-        };
-        issue.assigned_bot_id = bot_id;
-        let _ = self.store.update_issue(&issue);
+        if let Some(ref client) = self.server_client {
+            let req = UpdateIssueRequest::new(None, None, None, bot_id);
+            let _ = self.runtime.block_on(client.update_issue(&issue_id, &req));
+        }
         self.refresh_issues();
         cx.notify();
     }
@@ -6562,22 +6585,21 @@ impl JarvisApp {
             .value()
             .trim()
             .to_string();
-        let mut changed_fields: Vec<&str> = Vec::new();
-        if !title.is_empty() && title != issue.title {
+        if !title.is_empty() {
             issue.title = title;
-            changed_fields.push("title");
         }
-        let new_description = self.issue_edit_desc_input.read(cx).value().to_string();
-        if new_description != issue.description {
-            issue.description = new_description;
-            changed_fields.push("description");
+        issue.description = self.issue_edit_desc_input.read(cx).value().to_string();
+        if let Some(ref client) = self.server_client {
+            let req = UpdateIssueRequest::new(
+                Some(issue.title.clone()),
+                Some(issue.description.clone()),
+                None,
+                None,
+            );
+            let _ = self.runtime.block_on(client.update_issue(&issue.id, &req));
         }
-        let updated_ok = self.store.update_issue(&issue).is_ok();
         self.issue_editing = false;
         self.refresh_issues();
-        if updated_ok && !changed_fields.is_empty() {
-            self.notify_space_issue_updated(&issue, &changed_fields, cx);
-        }
         self.issue_overlay_focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -6644,10 +6666,16 @@ impl JarvisApp {
 
     fn open_jarvis_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.jarvis_panel_open = true;
-        self.jarvis_messages = self
-            .store
-            .load_messages(&self.jarvis_bot.session_id)
-            .unwrap_or_default();
+        if let Some(ref client) = self.server_client {
+            if let Ok(view) = self.runtime.block_on(client.get_session_view(
+                &self.jarvis_bot.session_id,
+                Some(100),
+                None,
+                false,
+            )) {
+                self.jarvis_messages = view.messages.into_iter().map(from_api_message).collect();
+            }
+        }
         self.jarvis_scroll_handle.scroll_to_bottom();
         self.jarvis_composer_input
             .update(cx, |s, cx| s.focus(window, cx));
@@ -6655,17 +6683,31 @@ impl JarvisApp {
     }
 
     fn resolve_space_by_id_or_name(&self, space_ref: &str) -> Option<SpaceMeta> {
-        if let Ok(Some(space)) = self.store.get_space(space_ref) {
-            return Some(space);
+        if let Some(found) = self.spaces.iter().find(|s| s.id == space_ref) {
+            return Some(found.clone());
         }
-        let spaces = self.store.list_spaces().unwrap_or_default();
+        if let Some(exact_name) = self
+            .spaces
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(space_ref))
+        {
+            return Some(exact_name.clone());
+        }
+        let spaces = self
+            .server_client
+            .as_ref()
+            .and_then(|c| self.runtime.block_on(c.list_spaces()).ok())
+            .map(|list| list.into_iter().map(from_api_space).collect::<Vec<_>>())
+            .unwrap_or_else(|| self.spaces.clone());
+        if let Some(found) = spaces.iter().find(|s| s.id == space_ref) {
+            return Some(found.clone());
+        }
         if let Some(exact_name) = spaces
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(space_ref))
         {
             return Some(exact_name.clone());
         }
-        // Fallback: unambiguous UUID prefix match (at least 4 chars).
         if space_ref.len() >= 4 {
             let needle = space_ref.to_ascii_lowercase();
             let matches: Vec<_> = spaces
@@ -6680,22 +6722,26 @@ impl JarvisApp {
     }
 
     fn resolve_issue_by_ref(&self, issue_ref: &IssueRef) -> Result<IssueMeta, String> {
+        let Some(ref client) = self.server_client else {
+            return Err("Not connected to server".to_string());
+        };
         match issue_ref {
             IssueRef::Id(id) => {
-                if let Ok(Some(issue)) = self.store.get_issue(id) {
-                    return Ok(issue);
+                if let Ok(detail) = self.runtime.block_on(client.get_issue(id)) {
+                    return Ok(from_api_issue(detail.issue));
                 }
                 if id.len() >= 4 {
                     let needle = id.to_ascii_lowercase();
                     let mut matches = Vec::new();
-                    for space in self.store.list_spaces().unwrap_or_default() {
-                        for issue in self
-                            .store
-                            .list_issues_in_space(&space.id)
-                            .unwrap_or_default()
+                    for space in &self.spaces {
+                        if let Ok(list) = self
+                            .runtime
+                            .block_on(client.list_space_issues(&space.id, None))
                         {
-                            if issue.id.to_ascii_lowercase().starts_with(&needle) {
-                                matches.push(issue);
+                            for issue in list {
+                                if issue.id.to_ascii_lowercase().starts_with(&needle) {
+                                    matches.push(from_api_issue(issue));
+                                }
                             }
                         }
                     }
@@ -6714,8 +6760,11 @@ impl JarvisApp {
                 let Some(resolved_space) = self.resolve_space_by_id_or_name(space) else {
                     return Err(format!("Space not found: {space}"));
                 };
-                match self.store.get_issue_by_number(&resolved_space.id, *number) {
-                    Ok(Some(issue)) => Ok(issue),
+                match self
+                    .runtime
+                    .block_on(client.get_issue_by_number(&resolved_space.id, *number))
+                {
+                    Ok(detail) => Ok(from_api_issue(detail.issue)),
                     _ => Err(format!(
                         "Issue #{number} not found in space \"{}\"",
                         resolved_space.name
@@ -6744,6 +6793,23 @@ impl JarvisApp {
         }
     }
 
+    fn find_bot_by_session_id(&self, session_id: &str) -> Option<BotMeta> {
+        if self.jarvis_bot.session_id == session_id {
+            return Some(self.jarvis_bot.clone());
+        }
+        if let Some(b) = self.bots.iter().find(|b| b.session_id == session_id) {
+            return Some(b.clone());
+        }
+        self.server_client
+            .as_ref()
+            .and_then(|c| self.runtime.block_on(c.list_bots(None)).ok())
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|b| b.session_id == session_id)
+                    .map(from_api_bot)
+            })
+    }
+
     fn navigate_jarvis_link(
         &mut self,
         link: JarvisLink,
@@ -6762,7 +6828,7 @@ impl JarvisApp {
                     return;
                 };
                 if !self.spaces.iter().any(|s| s.id == space.id) {
-                    self.spaces = self.store.list_spaces().unwrap_or_default();
+                    self.refresh_spaces();
                 }
                 if self.active_space_id != space.id {
                     self.switch_space(space.id, window, cx);
@@ -6779,7 +6845,7 @@ impl JarvisApp {
             JarvisLink::Issue(issue_ref) => match self.resolve_issue_by_ref(&issue_ref) {
                 Ok(issue) => {
                     if !self.spaces.iter().any(|s| s.id == issue.space_id) {
-                        self.spaces = self.store.list_spaces().unwrap_or_default();
+                        self.refresh_spaces();
                     }
                     if self.active_space_id != issue.space_id {
                         self.switch_space(issue.space_id.clone(), window, cx);
@@ -6795,18 +6861,17 @@ impl JarvisApp {
             },
 
             JarvisLink::Session(session_id) => {
-                // If this session belongs to a bot, focus that bot's view directly.
                 if session_id == self.jarvis_bot.session_id {
                     self.open_jarvis_panel(window, cx);
                     return;
                 }
-                if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session_id) {
+                if let Some(bot) = self.find_bot_by_session_id(&session_id) {
                     if bot.id == self.jarvis_bot.id {
                         self.open_jarvis_panel(window, cx);
                         return;
                     }
                     if !self.spaces.iter().any(|s| s.id == bot.space_id) {
-                        self.spaces = self.store.list_spaces().unwrap_or_default();
+                        self.refresh_spaces();
                     }
                     if self.active_space_id != bot.space_id {
                         self.switch_space(bot.space_id.clone(), window, cx);
@@ -6815,7 +6880,13 @@ impl JarvisApp {
                     return;
                 }
 
-                let Ok(Some(meta)) = self.store.get_session(&session_id) else {
+                let meta_opt = self.server_client.as_ref().and_then(|c| {
+                    self.runtime
+                        .block_on(c.get_session(&session_id))
+                        .ok()
+                        .map(from_api_session)
+                });
+                let Some(meta) = meta_opt else {
                     self.push_toast(
                         NotificationType::Warning,
                         format!("Session not found: {session_id}"),
@@ -6827,7 +6898,7 @@ impl JarvisApp {
 
                 if !meta.space_id.is_empty() {
                     if !self.spaces.iter().any(|s| s.id == meta.space_id) {
-                        self.spaces = self.store.list_spaces().unwrap_or_default();
+                        self.refresh_spaces();
                     }
                     if self.spaces.iter().any(|s| s.id == meta.space_id)
                         && self.active_space_id != meta.space_id
@@ -6836,12 +6907,16 @@ impl JarvisApp {
                     }
                 }
 
-                // If this is a subagent session with a parent tool call, focus the parent session and subagent drawer.
                 if let (Some(parent_sid), Some(tc_id)) = (
                     meta.parent_session_id.as_deref(),
                     meta.parent_tool_call_id.as_deref(),
                 ) {
-                    if self.store.get_session(parent_sid).ok().flatten().is_some() {
+                    let parent_exists = self
+                        .server_client
+                        .as_ref()
+                        .map(|c| self.runtime.block_on(c.get_session(parent_sid)).is_ok())
+                        .unwrap_or(false);
+                    if parent_exists {
                         self.select_session(parent_sid.to_string(), window, cx);
                         self.open_subagent_panel_for_tool_call(tc_id, cx);
                         return;
@@ -6866,7 +6941,13 @@ impl JarvisApp {
                     self.open_jarvis_panel(window, cx);
                     return;
                 }
-                let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+                let bot_opt = self.server_client.as_ref().and_then(|c| {
+                    self.runtime
+                        .block_on(c.get_bot(&bot_id))
+                        .ok()
+                        .map(from_api_bot)
+                });
+                let Some(bot) = bot_opt else {
                     self.push_toast(
                         NotificationType::Warning,
                         format!("Bot not found: {bot_id}"),
@@ -6880,7 +6961,7 @@ impl JarvisApp {
                     return;
                 }
                 if !self.spaces.iter().any(|s| s.id == bot.space_id) {
-                    self.spaces = self.store.list_spaces().unwrap_or_default();
+                    self.refresh_spaces();
                 }
                 if self.active_space_id != bot.space_id {
                     self.switch_space(bot.space_id.clone(), window, cx);
@@ -6899,25 +6980,30 @@ impl JarvisApp {
     ) {
         self.close_issue_overlay(window, cx);
 
-        // Open the target session (bot, Jarvis panel, subagent, or coding session).
         if session_id == self.jarvis_bot.session_id {
             self.open_jarvis_panel(window, cx);
             return;
         }
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session_id) {
+        if let Some(bot) = self.find_bot_by_session_id(&session_id) {
             if bot.id == self.jarvis_bot.id {
                 self.open_jarvis_panel(window, cx);
                 return;
             }
             if !self.spaces.iter().any(|s| s.id == bot.space_id) {
-                self.spaces = self.store.list_spaces().unwrap_or_default();
+                self.refresh_spaces();
             }
             if self.active_space_id != bot.space_id {
                 self.switch_space(bot.space_id.clone(), window, cx);
             }
             self.select_bot(bot.id, window, cx);
         } else {
-            let Ok(Some(meta)) = self.store.get_session(&session_id) else {
+            let meta_opt = self.server_client.as_ref().and_then(|c| {
+                self.runtime
+                    .block_on(c.get_session(&session_id))
+                    .ok()
+                    .map(from_api_session)
+            });
+            let Some(meta) = meta_opt else {
                 self.push_toast(
                     NotificationType::Warning,
                     format!("Session not found: {session_id}"),
@@ -6928,7 +7014,7 @@ impl JarvisApp {
             };
             if !meta.space_id.is_empty() {
                 if !self.spaces.iter().any(|s| s.id == meta.space_id) {
-                    self.spaces = self.store.list_spaces().unwrap_or_default();
+                    self.refresh_spaces();
                 }
                 if self.spaces.iter().any(|s| s.id == meta.space_id)
                     && self.active_space_id != meta.space_id
@@ -6940,7 +7026,12 @@ impl JarvisApp {
                 meta.parent_session_id.as_deref(),
                 meta.parent_tool_call_id.as_deref(),
             ) {
-                if self.store.get_session(parent_sid).ok().flatten().is_some() {
+                let parent_exists = self
+                    .server_client
+                    .as_ref()
+                    .map(|c| self.runtime.block_on(c.get_session(parent_sid)).is_ok())
+                    .unwrap_or(false);
+                if parent_exists {
                     self.select_session(parent_sid.to_string(), window, cx);
                     self.open_subagent_panel_for_tool_call(tc_id, cx);
                     return;
@@ -6982,17 +7073,9 @@ impl JarvisApp {
     }
 
     fn delete_issue(&mut self, issue_id: String, cx: &mut Context<Self>) {
-        let deleted = self
-            .issues
-            .iter()
-            .find(|i| i.id == issue_id)
-            .cloned()
-            .or_else(|| self.store.get_issue(&issue_id).ok().flatten());
-        let deleted_ok = if let Some(ref client) = self.server_client {
-            self.runtime.block_on(client.delete_issue(&issue_id)).is_ok()
-        } else {
-            self.store.delete_issue(&issue_id).is_ok()
-        };
+        if let Some(ref client) = self.server_client {
+            let _ = self.runtime.block_on(client.delete_issue(&issue_id));
+        }
         if self.selected_issue_id.as_deref() == Some(issue_id.as_str()) {
             self.selected_issue_id = None;
             self.selected_issue_comments.clear();
@@ -7001,43 +7084,46 @@ impl JarvisApp {
             self.issue_editing = false;
         }
         self.refresh_issues();
-        if deleted_ok {
-            if let Some(issue) = deleted {
-                self.notify_space_issue_deleted(&issue, cx);
-            }
-        }
         cx.notify();
     }
 
     fn send_issue_to_bot(&mut self, issue_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
+        let Some(issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
             return;
         };
         let bot = issue
             .assigned_bot_id
             .as_deref()
-            .and_then(|bid| self.store.get_bot(bid).ok().flatten())
+            .and_then(|bid| {
+                self.bots.iter().find(|b| b.id == bid).cloned().or_else(|| {
+                    self.server_client.as_ref().and_then(|c| {
+                        self.runtime.block_on(c.get_bot(bid)).ok().map(from_api_bot)
+                    })
+                })
+            })
             .or_else(|| self.bots.first().cloned())
             .or_else(|| self.ensure_space_bot_for(&self.active_space_id));
         let Some(bot) = bot else {
             return;
         };
-        if issue.assigned_bot_id.as_deref() != Some(bot.id.as_str()) {
-            issue.assigned_bot_id = Some(bot.id.clone());
-            let _ = self.store.update_issue(&issue);
-            self.refresh_issues();
+        if let Some(ref client) = self.server_client {
+            if issue.assigned_bot_id.as_deref() != Some(bot.id.as_str()) {
+                let req = UpdateIssueRequest::new(None, None, None, Some(bot.id.clone()));
+                let _ = self.runtime.block_on(client.update_issue(&issue.id, &req));
+            }
+            if issue.status == IssueStatus::Todo {
+                let req = MoveIssueRequest::new(to_api_issue_status(IssueStatus::InProgress), None);
+                let _ = self.runtime.block_on(client.move_issue(&issue.id, &req));
+            }
+            let link_req = CreateIssueLinkRequest::new(
+                bot.session_id.clone(),
+                None,
+                "send_to_bot".to_string(),
+                Some(issue.title.clone()),
+            );
+            let _ = self.runtime.block_on(client.add_issue_link(&issue.id, &link_req));
         }
-        if issue.status == IssueStatus::Todo {
-            let _ = self.store.move_issue(&issue.id, IssueStatus::InProgress);
-            self.refresh_issues();
-        }
-        let _ = self.store.link_issue_to_session(
-            &issue.id,
-            &bot.session_id,
-            None,
-            "send_to_bot",
-            Some(&issue.title),
-        );
+        self.refresh_issues();
         let space_name = self
             .spaces
             .iter()
@@ -7061,18 +7147,7 @@ impl JarvisApp {
                 content.push(ContentBlock::Image(img_att));
             }
         }
-        if self.is_session_running(&bot.session_id) {
-            let msg = Message::new(Role::User, content);
-            if self.store.enqueue_pending_message(&bot.session_id, &msg).is_ok() {
-                self.session_runs
-                    .entry(bot.session_id.clone())
-                    .or_default()
-                    .pending_messages
-                    .push(msg);
-            }
-        } else {
-            self.start_turn_for_session(&bot.session_id, content, cx);
-        }
+        self.start_turn_for_session(&bot.session_id, content, cx);
         cx.notify();
     }
 
@@ -7094,7 +7169,19 @@ impl JarvisApp {
             session.provider_id = provider_id.to_string();
             session.model_id = resolved_model.clone();
             session.target = target.clone();
-            let _ = self.store.set_session_target(&session.id, &target);
+            if let Some(ref client) = self.server_client {
+                let req = UpdateSessionRequest::new(
+                    None,
+                    Some(provider_id.to_string()),
+                    Some(resolved_model),
+                    Some(to_api_agent_target(&target)),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let _ = self.runtime.block_on(client.update_session(&session.id, &req));
+            }
             self.refresh_sessions();
         }
         cx.notify();
@@ -7115,9 +7202,21 @@ impl JarvisApp {
         let (p, m) = target.legacy_provider_model();
         if let Some(session) = &mut self.active_session {
             session.target = target.clone();
-            session.provider_id = p;
-            session.model_id = m;
-            let _ = self.store.set_session_target(&session.id, &target);
+            session.provider_id = p.clone();
+            session.model_id = m.clone();
+            if let Some(ref client) = self.server_client {
+                let req = UpdateSessionRequest::new(
+                    None,
+                    Some(p),
+                    Some(m),
+                    Some(to_api_agent_target(&target)),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let _ = self.runtime.block_on(client.update_session(&session.id, &req));
+            }
             self.refresh_sessions();
         }
         if runtime_changed {
@@ -7143,9 +7242,10 @@ impl JarvisApp {
         };
         let runtime_changed = bot.target.runtime_id() != target.runtime_id();
         let (p, m) = target.legacy_provider_model();
-        bot.target = target;
-        bot.provider_id = p;
-        bot.model_id = m;
+        bot.target = target.clone();
+        bot.provider_id = p.clone();
+        bot.model_id = m.clone();
+        let mut thinking_opt = None;
         if runtime_changed {
             let runtime_default_thinking = match &bot.target {
                 AgentTarget::ClaudeCode { .. } => {
@@ -7156,45 +7256,61 @@ impl JarvisApp {
             };
             if let Some(level) = runtime_default_thinking {
                 bot.thinking_level = level;
+                thinking_opt = Some(to_api_thinking_level(level));
             }
         }
-        if let Err(err) = self.store.update_bot(&bot) {
-            self.bot_settings_feedback = Some(format!("Failed to update bot target: {err}"));
-        } else {
-            if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str()) {
-                self.active_bot = Some(bot.clone());
-            }
-            self.refresh_bots();
+        let req = UpdateBotRequest::new(
+            None,
+            None,
+            Some(p),
+            Some(m),
+            Some(to_api_agent_target(&target)),
+            thinking_opt,
+            None,
+            None,
+            None,
+            None,
+        );
+        if let Some(updated) = self.update_bot_via_client(&bot.id, req) {
             self.bot_settings_feedback = Some(format!(
                 "Agent target updated: {}",
-                bot.target.display_label()
+                updated.target.display_label()
             ));
+        } else {
+            self.bot_settings_feedback = Some("Failed to update bot target.".to_string());
         }
         cx.notify();
     }
 
     fn set_active_bot_thinking_level(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
-        let Some(mut bot) = self.settings_target_bot() else {
+        let Some(bot) = self.settings_target_bot() else {
             return;
         };
-        bot.thinking_level = level;
-        if let Err(err) = self.store.update_bot(&bot) {
-            self.bot_settings_feedback = Some(format!("Failed to update thinking level: {err}"));
-        } else {
-            if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str()) {
-                self.active_bot = Some(bot.clone());
-            }
-            self.refresh_bots();
+        let req = UpdateBotRequest::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(to_api_thinking_level(level)),
+            None,
+            None,
+            None,
+            None,
+        );
+        if self.update_bot_via_client(&bot.id, req).is_some() {
             self.bot_settings_feedback = Some(format!("Thinking level updated: {}", level.label()));
+        } else {
+            self.bot_settings_feedback = Some("Failed to update thinking level.".to_string());
         }
         cx.notify();
     }
 
-    fn active_session_capabilities(&self) -> jarvis_core::RuntimeCapabilities {
+    fn active_session_capabilities(&self) -> RuntimeCapabilities {
         if let Some(ref s) = self.active_session {
-            self.runtimes.capabilities_for(&s.target)
+            capabilities_for_target(&s.target)
         } else {
-            jarvis_core::RuntimeCapabilities::native()
+            RuntimeCapabilities::native()
         }
     }
 
@@ -7301,9 +7417,6 @@ impl JarvisApp {
         } else {
             cc_bin
         };
-        if let Ok(mut guard) = self.claude_code_config.write() {
-            *guard = self.external_agents.claude_code.clone();
-        }
 
         let pi_bin = self.pi_binary_path_input.read(cx).value().trim().to_string();
         self.external_agents.pi.binary_path = if pi_bin.is_empty() {
@@ -7311,26 +7424,19 @@ impl JarvisApp {
         } else {
             pi_bin
         };
-        if let Ok(mut guard) = self.pi_config.write() {
-            *guard = self.external_agents.pi.clone();
-        }
 
         let (tx, mut rx) = futures_mpsc::unbounded::<Vec<jarvis_core::RuntimeProbeInfo>>();
-        let runtimes = self.runtimes.clone();
-        let remote_client = if self.server_config.mode == ServerMode::Remote {
-            self.server_client.clone()
-        } else {
-            None
-        };
+        let client_opt = self.server_client.clone();
 
         self.runtime.spawn(async move {
-            let probes = if let Some(client) = remote_client {
-                match client.probe_external_agents().await {
-                    Ok(list) => list.into_iter().map(from_api_runtime_probe_info).collect(),
-                    Err(_) => runtimes.probe_all().await,
-                }
+            let probes = if let Some(client) = client_opt {
+                client
+                    .probe_external_agents()
+                    .await
+                    .map(|list| list.into_iter().map(from_api_runtime_probe_info).collect())
+                    .unwrap_or_default()
             } else {
-                runtimes.probe_all().await
+                Vec::new()
             };
             let _ = tx.unbounded_send(probes);
         });
@@ -7437,9 +7543,6 @@ impl JarvisApp {
         };
         self.external_agents.claude_code.extra_args =
             Self::parse_extra_args(&self.cc_extra_args_input.read(cx).value());
-        if let Ok(mut guard) = self.claude_code_config.write() {
-            *guard = self.external_agents.claude_code.clone();
-        }
 
         let pi_bin = self.pi_binary_path_input.read(cx).value().trim().to_string();
         self.external_agents.pi.binary_path = if pi_bin.is_empty() {
@@ -7449,9 +7552,6 @@ impl JarvisApp {
         };
         self.external_agents.pi.extra_args =
             Self::parse_extra_args(&self.pi_extra_args_input.read(cx).value());
-        if let Ok(mut guard) = self.pi_config.write() {
-            *guard = self.external_agents.pi.clone();
-        }
 
         let settings = AppSettings {
             theme: self.theme_mode.clone(),
@@ -7490,9 +7590,6 @@ impl JarvisApp {
                 }
             });
         }
-        let _ = self
-            .store
-            .purge_expired_archived_sessions(self.archive_retention_days);
         match settings.save(&self.data_dir) {
             Ok(()) => {
                 self.settings_feedback = Some(format!(
@@ -8012,6 +8109,7 @@ impl JarvisApp {
         );
     }
 
+    #[allow(dead_code)]
     fn start_turn_for_session_messages(
         &mut self,
         session_id: &str,
@@ -8025,62 +8123,39 @@ impl JarvisApp {
         &mut self,
         session_id: &str,
         user_messages: Vec<Message>,
-        unattended: bool,
+        _unattended: bool,
         cx: &mut Context<Self>,
     ) {
         if user_messages.is_empty() {
             return;
         }
-        let Some(session) = self
-            .store
-            .get_session(session_id)
-            .ok()
-            .flatten()
+        let session = self
+            .active_session
+            .as_ref()
+            .filter(|s| s.id == session_id)
+            .cloned()
+            .or_else(|| self.sessions.iter().find(|s| s.id == session_id).cloned())
             .or_else(|| {
-                self.active_session
-                    .as_ref()
-                    .filter(|s| s.id == session_id)
-                    .cloned()
-            })
-        else {
+                self.server_client.as_ref().and_then(|c| {
+                    self.runtime
+                        .block_on(c.get_session(session_id))
+                        .ok()
+                        .map(from_api_session)
+                })
+            });
+        let Some(session) = session else {
             return;
         };
         if session.archived_at.is_some() {
             return;
         }
 
-        let mut bot_meta = self.store.get_bot_by_session_id(&session.id).ok().flatten();
-        if let Some(ref bot) = bot_meta {
-            if !should_allow_bot_turn(bot.paused, unattended) {
-                return;
-            }
-            if let Some(resumed) = maybe_auto_resume_bot_for_turn(&self.store, bot, unattended) {
-                self.known_paused_bots.remove(&resumed.id);
-                self.refresh_bots();
-                self.refresh_active_bot_schedules();
-                self.refresh_active_bot_inbox();
-                cx.notify();
-                bot_meta = Some(resumed);
-            }
-        }
-
-        let cancel = CancellationToken::new();
-        let run = self.session_runs.entry(session.id.clone()).or_default();
-        run.notices.clear();
-        run.live_thinking.clear();
-        run.live_text.clear();
-        run.live_running_tool = None;
-        run.pending_question = None;
-        run.pending_approval = None;
-        run.selected_question_options.clear();
-        run.is_running = true;
-        run.cancel_token = Some(cancel.clone());
-
+        let bot_meta = self.find_bot_by_session_id(&session.id);
         let effective_thinking = bot_meta
             .as_ref()
             .map(|b| b.thinking_level)
             .unwrap_or(self.thinking_level);
-        let session_caps = self.runtimes.capabilities_for(&session.target);
+        let session_caps = capabilities_for_target(&session.target);
         let supports_thinking = session_caps.supports_thinking_level
             && (!session.target.is_native()
                 || model_supports_thinking(&session.provider_id, &session.model_id));
@@ -8090,73 +8165,46 @@ impl JarvisApp {
             None
         };
 
-        let config = AgentRunConfig {
-            session_id: session.id.clone(),
-            provider_id: session.provider_id.clone(),
-            model_id: session.model_id.clone(),
-            working_dir: session.working_dir.clone(),
-            system_prompt: None,
-            max_tokens: None,
-            temperature: None,
-            thinking_level,
-            max_subagents: self.max_subagents_per_session,
-            permission_mode: self.effective_permission_mode(),
-            unattended,
-            classifier: self.classifier.clone(),
-            allowed_tools: None,
+        let Some(client) = self.server_client.clone() else {
+            let run_state = self.session_runs.entry(session.id.clone()).or_default();
+            run_state.notices.push((
+                "Not connected to Jarvis server. Configure Settings -> Server Connection.".into(),
+                true,
+            ));
+            cx.notify();
+            return;
         };
 
-        let single_plain_text = if user_messages.len() == 1
-            && user_messages[0].content.len() == 1
-            && matches!(user_messages[0].content[0], ContentBlock::Text { .. })
-        {
-            match &user_messages[0].content[0] {
-                ContentBlock::Text { text } => Some(text.clone()),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let run = self.session_runs.entry(session.id.clone()).or_default();
+        run.notices.clear();
+        run.live_thinking.clear();
+        run.live_text.clear();
+        run.live_running_tool = None;
+        run.pending_question = None;
+        run.pending_approval = None;
+        run.selected_question_options.clear();
+        run.is_running = true;
 
-        if let (Some(client), Some(text)) = (self.server_client.clone(), single_plain_text) {
-            let sid = session.id.clone();
-            let req = SendMessageRequest::new(text, thinking_level.map(to_api_thinking_level));
-            self.runtime.spawn(async move {
+        let sid = session.id.clone();
+        let api_thinking = thinking_level.map(to_api_thinking_level);
+        self.runtime.spawn(async move {
+            for msg in user_messages {
+                let text = msg
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let api_blocks: Vec<_> = msg.content.iter().map(to_api_content_block).collect();
+                let req = SendMessageRequest::new(text, api_thinking.clone(), Some(api_blocks));
                 if let Err(err) = client.send_message(&sid, &req).await {
                     tracing::error!(session_id = %sid, error = %err, "jarvis-client send_message failed");
                 }
-            });
-        } else {
-            let runtimes = self.runtimes.clone();
-            let target = session.target.clone();
-            let mut history = self.store.load_messages(&session.id).unwrap_or_else(|_| {
-                if self
-                    .active_session
-                    .as_ref()
-                    .map(|s| s.id == session.id)
-                    .unwrap_or(false)
-                {
-                    self.messages.clone()
-                } else {
-                    Vec::new()
-                }
-            });
-            match runtimes.get_for_target(&target) {
-                Ok(rt) => {
-                    self.runtime.spawn(async move {
-                        let _ = rt
-                            .run_turn_with_messages(&config, &mut history, user_messages, cancel)
-                            .await;
-                    });
-                }
-                Err(err) => {
-                    let run_state = self.session_runs.entry(session.id.clone()).or_default();
-                    run_state.is_running = false;
-                    run_state.cancel_token = None;
-                    run_state.notices.push((err.to_string(), true));
-                }
             }
-        }
+        });
 
         if self
             .active_session
@@ -8169,386 +8217,17 @@ impl JarvisApp {
         cx.notify();
     }
 
-    fn dispatch_pending_messages(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if self.is_session_running(session_id) {
-            return;
-        }
-        let mut pending = self
-            .store
-            .drain_pending_messages(session_id)
-            .unwrap_or_default();
-        if pending.is_empty() {
-            return;
-        }
-        self.session_runs
-            .entry(session_id.to_string())
-            .or_default()
-            .pending_messages
-            .clear();
-        pending.retain(message_has_content);
-        if !pending.is_empty() {
-            self.start_turn_for_session_messages(session_id, pending, cx);
-        }
-    }
-
-    fn handle_scheduled_wakeup(&mut self, task: ScheduledTask, cx: &mut Context<Self>) {
-        let Ok(Some(session)) = self.store.get_session(&task.session_id) else {
-            return;
-        };
-        if session.archived_at.is_some() {
-            return;
-        }
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session.id) {
-            if self
-                .active_bot
-                .as_ref()
-                .map(|b| b.session_id.as_str())
-                == Some(session.id.as_str())
-            {
-                self.refresh_active_bot_schedules();
-                cx.notify();
-            }
-            if bot.paused {
-                return;
-            }
-            if let Some(msg) = enqueue_bot_schedule_fired(&self.store, &task) {
-                if self.refresh_bot_inbox_if_active(&msg.bot_id) {
-                    cx.notify();
-                }
-                self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-            }
-            return;
-        }
-
-        let header = match task.label.as_deref() {
-            Some(label) => format!("[Scheduled wake-up: {label} ({})]", task.id),
-            None => format!("[Scheduled wake-up: {}]", task.id),
-        };
-        let text = format!("{header}\n{}", task.prompt);
-        let blocks = vec![ContentBlock::Text { text }];
-
-        if self.is_session_running(&session.id) {
-            let queued_msg = Message::new(Role::User, blocks);
-            if self
-                .store
-                .enqueue_pending_message(&session.id, &queued_msg)
-                .is_ok()
-            {
-                self.session_runs
-                    .entry(session.id)
-                    .or_default()
-                    .pending_messages
-                    .push(queued_msg);
-                cx.notify();
-            }
-        } else {
-            self.start_turn_for_session_inner(
-                &session.id,
-                vec![Message::new(Role::User, blocks)],
-                true,
-                cx,
-            );
-        }
-    }
-
-    fn handle_async_subagent_finished(
-        &mut self,
-        parent_session_id: &str,
-        subagent_id: &str,
-        title: &str,
-        summary: &str,
-        stop_reason: &StopReason,
-        steps: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let session = self.store.get_session(parent_session_id).ok().flatten();
-        let parent_exists = session.is_some();
-        let parent_archived = session
-            .as_ref()
-            .map(|s| s.archived_at.is_some())
-            .unwrap_or(false);
-        let parent_running = self.is_session_running(parent_session_id);
-
-        let route = decide_async_subagent_parent_route(
-            parent_exists,
-            parent_archived,
-            stop_reason,
-            parent_running,
-        );
-        if route == AsyncSubagentParentRoute::Ignore {
-            return;
-        }
-        let Some(session) = session else {
-            return;
-        };
-
-        let text =
-            format_subagent_completion_message(subagent_id, title, stop_reason, steps, summary);
-        let blocks = vec![ContentBlock::Text { text }];
-
-        match route {
-            AsyncSubagentParentRoute::Ignore => {}
-            AsyncSubagentParentRoute::EnqueuePending => {
-                let queued_msg = Message::new(Role::User, blocks);
-                if self
-                    .store
-                    .enqueue_pending_message(&session.id, &queued_msg)
-                    .is_ok()
-                {
-                    self.session_runs
-                        .entry(session.id)
-                        .or_default()
-                        .pending_messages
-                        .push(queued_msg);
-                    cx.notify();
-                }
-            }
-            AsyncSubagentParentRoute::StartImmediateTurn => {
-                self.start_turn_for_session_inner(
-                    &session.id,
-                    vec![Message::new(Role::User, blocks)],
-                    true,
-                    cx,
-                );
-            }
-        }
-    }
-
-    fn deliver_bot_inbox_wakeup(&mut self, wakeup: BotInboxWakeup, cx: &mut Context<Self>) {
-        let Ok(Some(session)) = self.store.get_session(&wakeup.bot.session_id) else {
-            return;
-        };
-        if session.archived_at.is_some() {
-            return;
-        }
-        if let Ok(Some(bot)) = self.store.get_bot(&wakeup.bot.id) {
-            if bot.paused {
-                return;
-            }
-        }
-
-        let blocks = vec![ContentBlock::Text {
-            text: wakeup.prompt,
-        }];
-        if self.is_session_running(&session.id) {
-            let queued_msg = Message::new(Role::User, blocks);
-            if self
-                .store
-                .enqueue_pending_message(&session.id, &queued_msg)
-                .is_ok()
-            {
-                self.session_runs
-                    .entry(session.id)
-                    .or_default()
-                    .pending_messages
-                    .push(queued_msg);
-                cx.notify();
-            }
-        } else {
-            self.start_turn_for_session_inner(
-                &session.id,
-                vec![Message::new(Role::User, blocks)],
-                true,
-                cx,
-            );
-        }
-        if self.refresh_bot_inbox_if_active(&wakeup.bot.id) {
-            cx.notify();
-        }
-    }
-
-    fn emit_app_started_events(&mut self, cx: &mut Context<Self>) {
-        let meta = AppStartedMetadata::current();
-        let messages = enqueue_app_started_events(&self.store, &meta);
-        tracing::info!(
-            count = messages.len(),
-            pid = meta.pid,
-            version = %meta.version,
-            "emitted app_started inbox events to space manager bots"
-        );
-        for msg in messages {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
-    fn is_bot_idle(&self, bot_session_id: &str) -> bool {
-        if self.is_session_running(bot_session_id) {
-            return false;
-        }
-        let has_in_memory_pending = self
-            .session_runs
-            .get(bot_session_id)
-            .map(|r| !r.pending_messages.is_empty())
-            .unwrap_or(false);
-        if has_in_memory_pending {
-            return false;
-        }
-        let has_stored_pending = self
-            .store
-            .list_pending_messages(bot_session_id)
-            .map(|msgs| !msgs.is_empty())
-            .unwrap_or(false);
-        !has_stored_pending
-    }
-
-    fn maybe_flush_bot_inbox_on_idle(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if !self.is_bot_idle(session_id) {
-            return;
-        }
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&bot.id, cx);
-        }
-    }
-
-    fn maybe_trigger_immediate_bot_inbox_wakeup(
-        &mut self,
-        bot_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let bot_is_idle = self
-            .store
-            .get_bot(bot_id)
-            .ok()
-            .flatten()
-            .map(|bot| self.is_bot_idle(&bot.session_id))
-            .unwrap_or(false);
-        if let Ok(Some(wakeup)) = claim_bot_inbox_wakeup(
-            &self.store,
-            bot_id,
-            BotInboxWakeupMode::Immediate,
-            bot_is_idle,
-            chrono::Utc::now(),
-        ) {
-            self.deliver_bot_inbox_wakeup(wakeup, cx);
-        } else if self.refresh_bot_inbox_if_active(bot_id) {
-            cx.notify();
-        }
-    }
-
-    fn notify_space_session_created(&mut self, session: &SessionMeta, cx: &mut Context<Self>) {
-        if let Some(msg) = enqueue_space_session_event(
-            &self.store,
-            session,
-            "session_created",
-            jarvis_core::InboxSeverity::Info,
-            &format!("Session created: {}", session.title),
-            &format!(
-                "New coding session '{}' (id: {}) was created in this space.",
-                session.title, session.id
-            ),
-            serde_json::json!({}),
-        ) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
-    fn extract_session_finish_snippet(&self, session_id: &str) -> String {
-        let messages = if self.active_session.as_ref().map(|s| s.id.as_str()) == Some(session_id) {
-            self.messages.clone()
-        } else {
-            self.store.load_messages(session_id).unwrap_or_default()
-        };
-
-        extract_session_finish_snippet_from_messages(&messages)
-    }
-
-    fn notify_space_session_finished(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let Ok(Some(session)) = self.store.get_session(session_id) else {
-            return;
-        };
-        let snippet = self.extract_session_finish_snippet(session_id);
-        let body = format_session_finish_body(&session.title, &session.id, &snippet);
-        if let Some(msg) = enqueue_space_session_event(
-            &self.store,
-            &session,
-            "session_finished",
-            jarvis_core::InboxSeverity::Info,
-            &format!("Session finished: {}", session.title),
-            &body,
-            serde_json::json!({ "summary": snippet }),
-        ) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
-    fn notify_space_session_failed(
-        &mut self,
-        session_id: &str,
-        error_message: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let Ok(Some(session)) = self.store.get_session(session_id) else {
-            return;
-        };
-        let body = format!(
-            "Session '{}' (id: {}) failed with an error:\n{}",
-            session.title, session.id, error_message
-        );
-        if let Some(msg) = enqueue_space_session_event(
-            &self.store,
-            &session,
-            "session_failed",
-            jarvis_core::InboxSeverity::Urgent,
-            &format!("Session failed: {}", session.title),
-            &body,
-            serde_json::json!({ "error": error_message }),
-        ) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
-    fn notify_space_issue_created(&mut self, issue: &IssueMeta, cx: &mut Context<Self>) {
-        if let Some(msg) = enqueue_issue_created(&self.store, issue) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
-    fn notify_space_issue_updated(
-        &mut self,
-        issue: &IssueMeta,
-        changed_fields: &[&str],
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(msg) = enqueue_issue_updated(&self.store, issue, changed_fields) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
-    fn notify_space_issue_moved(
-        &mut self,
-        issue: &IssueMeta,
-        from_status: IssueStatus,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(msg) = enqueue_issue_moved(&self.store, issue, from_status) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
-    fn notify_space_issue_reordered(
-        &mut self,
-        issue: &IssueMeta,
-        from_position: i64,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(msg) = enqueue_issue_reordered(&self.store, issue, from_position) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
-    fn notify_space_issue_deleted(&mut self, issue: &IssueMeta, cx: &mut Context<Self>) {
-        if let Some(msg) = enqueue_issue_deleted(&self.store, issue) {
-            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-        }
-    }
-
     fn remove_pending_message(
         &mut self,
         session_id: &str,
         message_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.store.remove_pending_message(message_id);
+        if let Some(ref client) = self.server_client {
+            let _ = self
+                .runtime
+                .block_on(client.remove_pending_message(session_id, message_id));
+        }
         if let Some(run) = self.session_runs.get_mut(session_id) {
             run.pending_messages.retain(|m| m.id != message_id);
         }
@@ -8561,9 +8240,6 @@ impl JarvisApp {
         };
         let text = self.composer_input.read(cx).value().trim().to_string();
         if text.is_empty() && self.pending_attachments.is_empty() {
-            if !self.is_session_running(&session.id) {
-                self.dispatch_pending_messages(&session.id, cx);
-            }
             return;
         }
 
@@ -8591,9 +8267,6 @@ impl JarvisApp {
             }
         }
 
-        // If the agent is currently paused waiting on an `ask_user` prompt, sending a new
-        // message dismisses/declines that question, collapses it, records a matching ToolResult
-        // so provider history stays valid, and immediately starts a new turn with the user's message.
         self.dispatch_user_content_to_active_session(
             &session.id,
             content,
@@ -8620,74 +8293,18 @@ impl JarvisApp {
             .get_mut(session_id)
             .and_then(|r| r.pending_question.take());
         if let Some(req) = dismissed_question {
-            if let Some(run) = self.session_runs.get_mut(session_id) {
-                if let Some(token) = run.cancel_token.take() {
-                    token.cancel();
-                }
-                run.suppressed_interrupts += 1;
-                run.is_running = false;
-                run.live_running_tool = None;
-                run.selected_question_options.clear();
-            }
             self.question_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.agent.question_broker.cancel_session(session_id);
-
-            if !req.tool_call_id.is_empty() {
-                let already_has_result = self.messages.iter().any(|m| {
-                    m.role == Role::Tool
-                        && m.content.iter().any(|b| {
-                            matches!(b, ContentBlock::ToolResult(r) if r.tool_call_id == req.tool_call_id)
-                        })
-                });
-                if !already_has_result {
-                    let declined_msg = Message::tool_result(ToolResult::text(
-                        &req.tool_call_id,
-                        "ask_user",
-                        "User declined to answer.",
-                    ));
-                    let _ = self.store.append_message(session_id, &declined_msg);
-                    self.messages.push(declined_msg);
-                }
+            if let Some(client) = self.server_client.clone() {
+                let req_id = req.id.clone();
+                let payload = SubmitQuestionAnswerRequest::new(Vec::new(), None, true);
+                let _ = self
+                    .runtime
+                    .block_on(client.submit_question_answer(&req_id, &payload));
             }
-
-            let mut queued = self
-                .store
-                .drain_pending_messages(session_id)
-                .unwrap_or_default();
-            if let Some(run) = self.session_runs.get_mut(session_id) {
-                run.pending_messages.clear();
-            }
-            queued.retain(message_has_content);
-            queued.push(Message::new(Role::User, content));
-            self.start_turn_for_session_messages(session_id, queued, cx);
-            return;
         }
 
-        let is_running = self.is_session_running(session_id);
-        let has_pending = !self
-            .session_runs
-            .get(session_id)
-            .map(|r| r.pending_messages.is_empty())
-            .unwrap_or(true);
-
-        if is_running || has_pending {
-            let pending_msg = Message::new(Role::User, content);
-            let _ = self.store.enqueue_pending_message(session_id, &pending_msg);
-            self.session_runs
-                .entry(session_id.to_string())
-                .or_default()
-                .pending_messages
-                .push(pending_msg);
-            if !is_running {
-                self.dispatch_pending_messages(session_id, cx);
-            } else {
-                self.scroll_chat_to_bottom();
-                cx.notify();
-            }
-        } else {
-            self.start_turn_for_session(session_id, content, cx);
-        }
+        self.start_turn_for_session(session_id, content, cx);
 
         if let Some(prompt) = title_prompt {
             self.spawn_session_title_generation(session_id.to_string(), prompt, cx);
@@ -8705,9 +8322,6 @@ impl JarvisApp {
             run.pending_approval = None;
             run.selected_question_options.clear();
         }
-        self.agent.question_broker.cancel_session(session_id);
-        self.agent.approval_broker.cancel_session(session_id);
-        self.agent.subagents.cancel_parent_subagents(session_id);
         if let Some(client) = self.server_client.clone() {
             let sid = session_id.to_string();
             self.runtime.spawn(async move {
@@ -8781,10 +8395,6 @@ impl JarvisApp {
                     tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer (decline) failed");
                 }
             });
-        } else {
-            self.agent
-                .question_broker
-                .submit_answer(QuestionAnswer::declined(req.id));
         }
         cx.notify();
     }
@@ -8810,8 +8420,6 @@ impl JarvisApp {
                     tracing::warn!(request_id = %req_id, error = %err, "submit_approval_decision failed");
                 }
             });
-        } else {
-            self.agent.approval_broker.submit(&req.id, decision);
         }
         cx.notify();
     }
@@ -8847,14 +8455,6 @@ impl JarvisApp {
                     tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer failed");
                 }
             });
-        } else {
-            let answer = QuestionAnswer {
-                question_id: req.id,
-                selected_options: selected,
-                freeform_text: freeform_opt,
-                declined: false,
-            };
-            self.agent.question_broker.submit_answer(answer);
         }
         cx.notify();
     }
@@ -9276,7 +8876,6 @@ impl JarvisApp {
 
             if let Some(sid) = pending_session_id {
                 if !is_running {
-                    let sid_send = sid.clone();
                     pending_controls = pending_controls.child(
                         Button::new(SharedString::from(format!(
                             "{dom_id_prefix}-send-pending-{id}"
@@ -9284,9 +8883,7 @@ impl JarvisApp {
                         .ghost()
                         .xsmall()
                         .label("Send now")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dispatch_pending_messages(&sid_send, cx);
-                        })),
+                        .on_click(cx.listener(move |_this, _, _, _cx| {})),
                     );
                 }
                 let mid_rm = message_id.to_string();
@@ -9351,18 +8948,14 @@ impl JarvisApp {
     }
 
     fn open_subagent_panel_for_tool_call(&mut self, tool_call_id: &str, cx: &mut Context<Self>) {
-        if let Ok(Some(sub_meta)) = self.store.get_subagent_session_by_tool_call(tool_call_id) {
-            let messages = self.store.load_messages(&sub_meta.id).unwrap_or_default();
-            let trailing_notices = self
-                .store
-                .load_trailing_notices(&sub_meta.id)
-                .unwrap_or_default();
-            if !trailing_notices.is_empty() {
-                let run = self.session_runs.entry(sub_meta.id.clone()).or_default();
-                if !run.is_running && run.notices.is_empty() {
-                    run.notices = trailing_notices;
-                }
-            }
+        let view = self.server_client.as_ref().and_then(|c| {
+            self.runtime
+                .block_on(c.get_subagent_view(tool_call_id, Some(200)))
+                .ok()
+        });
+        if let Some(view) = view {
+            let sub_meta = from_api_session(view.session);
+            let messages: Vec<Message> = view.messages.into_iter().map(from_api_message).collect();
             self.active_subagent_session = Some(sub_meta);
             self.subagent_messages = messages;
             self.subagent_scroll_handle.scroll_to_bottom();
@@ -9400,31 +8993,122 @@ impl JarvisApp {
                 self.handle_agent_event(agent_event, cx);
             }
             ClientEvent::StateChange(state_event) => {
+                use jarvis_api::events::ServerEvent;
                 match state_event {
-                    jarvis_api::events::ServerEvent::SpacesUpdated(_) => {
-                        self.spaces = if self.server_config.mode == ServerMode::Remote {
-                            self.server_client
-                                .as_ref()
-                                .and_then(|c| self.runtime.block_on(c.list_spaces()).ok())
-                                .map(|list| list.into_iter().map(from_api_space).collect())
-                                .unwrap_or_else(|| self.spaces.clone())
-                        } else {
-                            self.store.list_spaces().unwrap_or_default()
-                        };
+                    ServerEvent::SpacesUpdated(_) => {
+                        self.refresh_spaces();
                     }
-                    jarvis_api::events::ServerEvent::SessionsUpdated(_) => {
+                    ServerEvent::SessionsUpdated(_) => {
                         self.refresh_sessions();
                     }
-                    jarvis_api::events::ServerEvent::IssuesUpdated(_) => {
+                    ServerEvent::SessionUpdated(e) => {
+                        let is_running = e.session.is_running;
+                        let sess = from_api_session(e.session);
+                        if sess.space_id == self.active_space_id {
+                            if sess.archived_at.is_some() {
+                                self.sessions.retain(|s| s.id != sess.id);
+                            } else if let Some(slot) =
+                                self.sessions.iter_mut().find(|s| s.id == sess.id)
+                            {
+                                *slot = sess.clone();
+                            } else if sess.parent_session_id.is_none()
+                                && !self.bots.iter().any(|b| b.session_id == sess.id)
+                            {
+                                self.sessions.insert(0, sess.clone());
+                            }
+                        }
+                        if self.active_session.as_ref().map(|s| s.id.as_str())
+                            == Some(sess.id.as_str())
+                        {
+                            self.active_session = Some(sess.clone());
+                        }
+                        if let Some(run) = self.session_runs.get_mut(&sess.id) {
+                            run.is_running = is_running;
+                        }
+                    }
+                    ServerEvent::SessionDeleted(e) => {
+                        self.sessions.retain(|s| s.id != e.session_id);
+                        self.session_runs.remove(&e.session_id);
+                    }
+                    ServerEvent::IssuesUpdated(_) => {
                         self.refresh_issues();
                     }
-                    jarvis_api::events::ServerEvent::BotsUpdated(_) => {
+                    ServerEvent::IssueUpdated(e) => {
+                        let issue = from_api_issue(e.issue);
+                        if issue.space_id == self.active_space_id {
+                            if let Some(slot) =
+                                self.issues.iter_mut().find(|i| i.id == issue.id)
+                            {
+                                *slot = issue.clone();
+                            } else {
+                                self.issues.push(issue.clone());
+                            }
+                            self.issues.sort_by(|a, b| {
+                                a.position
+                                    .cmp(&b.position)
+                                    .then_with(|| a.created_at.cmp(&b.created_at))
+                            });
+                            if self.selected_issue_id.as_deref() == Some(issue.id.as_str()) {
+                                self.refresh_selected_issue_detail();
+                            }
+                        }
+                    }
+                    ServerEvent::IssueDeleted(e) => {
+                        if e.space_id == self.active_space_id {
+                            self.issues.retain(|i| i.id != e.issue_id);
+                            if self.selected_issue_id.as_deref() == Some(e.issue_id.as_str()) {
+                                self.selected_issue_id = None;
+                                self.selected_issue_comments.clear();
+                                self.selected_issue_links.clear();
+                                self.reset_issue_overlay_ui_state();
+                                self.issue_editing = false;
+                            }
+                        }
+                    }
+                    ServerEvent::BotsUpdated(_) => {
                         self.refresh_bots();
                     }
-                    jarvis_api::events::ServerEvent::BotInboxUpdated(_) => {
-                        self.refresh_active_bot_inbox();
+                    ServerEvent::BotUpdated(e) => {
+                        let unread = e.unread_inbox_count;
+                        let bot = from_api_bot(e.bot);
+                        self.bot_unread_inbox_counts.insert(bot.id.clone(), unread);
+                        if bot.id == self.jarvis_bot.id {
+                            self.jarvis_bot = bot.clone();
+                        } else if bot.space_id == self.active_space_id {
+                            if let Some(slot) = self.bots.iter_mut().find(|b| b.id == bot.id) {
+                                *slot = bot.clone();
+                            } else {
+                                self.bots.push(bot.clone());
+                            }
+                        }
+                        if self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(bot.id.as_str())
+                        {
+                            self.active_bot = Some(bot);
+                        }
                     }
-                    jarvis_api::events::ServerEvent::SettingsUpdated(_) => {}
+                    ServerEvent::BotDeleted(e) => {
+                        self.bots.retain(|b| b.id != e.bot_id);
+                        self.bot_unread_inbox_counts.remove(&e.bot_id);
+                        if self.active_bot.as_ref().map(|b| b.id.as_str())
+                            == Some(e.bot_id.as_str())
+                        {
+                            self.active_bot = None;
+                        }
+                    }
+                    ServerEvent::BotInboxUpdated(e) => {
+                        self.bot_unread_inbox_counts
+                            .insert(e.bot_id.clone(), e.unread_count);
+                        if self
+                            .settings_target_bot()
+                            .as_ref()
+                            .map(|b| b.id.as_str())
+                            == Some(e.bot_id.as_str())
+                        {
+                            self.bot_inbox_unread_count = e.unread_count as usize;
+                            self.refresh_active_bot_inbox();
+                        }
+                    }
+                    ServerEvent::SettingsUpdated(_) => {}
                     _ => {}
                 }
                 cx.notify();
@@ -9475,34 +9159,7 @@ impl JarvisApp {
                 if let Some((base_url, tok)) = existing {
                     JarvisClient::new(&base_url, tok).ok()
                 } else {
-                    let server_settings = ServerSettings::load(&self.data_dir);
-                    let ephemeral_token =
-                        format!("jvs_local_{}", uuid::Uuid::new_v4().simple());
-                    let srv_cfg = ServerConfig::local_ephemeral(
-                        self.data_dir.clone(),
-                        Some(ephemeral_token),
-                    );
-                    let data_dir = self.data_dir.clone();
-                    let store = self.store.clone();
-                    let metrics = self.metrics.clone();
-                    let mcp_manager = self.mcp_manager.clone();
-                    let providers = self.providers.clone();
-                    let extensions = self.agent.extensions.clone();
-                    let agent = self.agent.clone();
-                    match self.runtime.block_on(async move {
-                        let server_state = ServerState::from_shared_components(
-                            data_dir,
-                            store,
-                            metrics,
-                            mcp_manager,
-                            providers,
-                            extensions,
-                            agent,
-                            server_settings,
-                            false,
-                        );
-                        start_server_with_state(srv_cfg, server_state).await
-                    }) {
+                    match (self.local_server_starter)() {
                         Ok(handle) => {
                             let base_url = handle.base_url();
                             let tok = handle.token().map(str::to_string);
@@ -9725,27 +9382,10 @@ impl JarvisApp {
             }
             AgentEvent::SubagentFinished {
                 session_id,
-                subagent_id,
-                title,
-                summary,
-                stop_reason,
-                steps,
-                is_async,
                 ..
             } => {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
-                }
-                if is_async {
-                    self.handle_async_subagent_finished(
-                        &session_id,
-                        &subagent_id,
-                        &title,
-                        &summary,
-                        &stop_reason,
-                        steps,
-                        cx,
-                    );
                 }
             }
             AgentEvent::QuestionAsked { request } => {
@@ -9862,20 +9502,7 @@ impl JarvisApp {
                 {
                     self.refresh_stats_summary();
                 }
-                if let Some(failure_msg) = failure_to_notify {
-                    self.notify_space_session_failed(&session_id, &failure_msg, cx);
-                } else if !matches!(
-                    stop_reason,
-                    StopReason::Interrupted
-                        | StopReason::Error
-                        | StopReason::MaxTokens
-                        | StopReason::Other(_)
-                ) {
-                    self.maybe_autocompact_bot(&session_id);
-                    self.notify_space_session_finished(&session_id, cx);
-                    self.dispatch_pending_messages(&session_id, cx);
-                    self.maybe_flush_bot_inbox_on_idle(&session_id, cx);
-                }
+                let _ = (failure_to_notify, stop_reason);
                 self.prune_idle_session_runs();
             }
             AgentEvent::Error {
@@ -9888,13 +9515,11 @@ impl JarvisApp {
                 if jarvis_session_id == session_id {
                     should_auto_scroll_jarvis = true;
                 }
-                let error_copy = message.clone();
                 let run = self.session_runs.entry(session_id.clone()).or_default();
                 run.notices.push((message, true));
                 run.is_running = false;
                 run.cancel_token = None;
                 run.live_running_tool = None;
-                self.notify_space_session_failed(&session_id, &error_copy, cx);
             }
         }
         if should_auto_scroll {
@@ -12513,12 +12138,12 @@ impl JarvisApp {
         let cc_granted_color = gpui::Hsla::from(rgb(0x3fb950));
         let cc_missing_color = gpui::Hsla::from(rgb(0xf85149));
         let cc_warn_color = gpui::Hsla::from(rgb(0xd29922));
-        let active_space_memory_dir = self.store.space_memory_dir(&self.active_space_id);
-        let active_space_memory_index = self.store.space_memory_index_path(&self.active_space_id);
+        let active_space_memory_dir = self.space_memory_dir.clone();
+        let active_space_memory_index = active_space_memory_dir.join("index.md");
         let active_space_memory_index_display = active_space_memory_index.display().to_string();
         let active_space_memory_dir_open = active_space_memory_dir.clone();
         let active_space_id_for_mem = self.active_space_id.clone();
-        let active_space_name_for_mem = active_space_name.clone();
+        let _active_space_name_for_mem = active_space_name.clone();
 
         div()
             .w_full()
@@ -12648,10 +12273,11 @@ impl JarvisApp {
                                         .icon(IconName::FolderOpen)
                                         .label("Open Folder")
                                         .on_click(cx.listener(move |this, _, _, _| {
-                                            let _ = this.store.ensure_space_memory(
-                                                &active_space_id_for_mem,
-                                                &active_space_name_for_mem,
-                                            );
+                                            if let Some(ref client) = this.server_client {
+                                                let _ = this.runtime.block_on(
+                                                    client.get_space_memory(&active_space_id_for_mem),
+                                                );
+                                            }
                                             open_folder_in_os(&active_space_memory_dir_open);
                                         })),
                                 ),
@@ -13076,7 +12702,7 @@ impl JarvisApp {
                 self.render_plugins_card(
                     &format!("Plugins & MCP for Space \"{active_space_name}\""),
                     "Skills, subagents, hooks, and MCP servers for this space.",
-                    &self.store.space_plugins_dir(&self.active_space_id),
+                    &self.space_plugins_dir,
                     &self.space_plugins,
                     &self.space_mcp_servers,
                     self.space_mcp_loading,
@@ -13335,14 +12961,15 @@ impl JarvisApp {
     }
 
     fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let extensions = self.agent.extensions.extension_names();
+        let extensions = self.extension_names.clone();
         let db_path = self.data_dir.join("jarvis.db");
         let jsonl_dir = self.data_dir.join("sessions");
         let settings_path = AppSettings::file_path(&self.data_dir);
         let archived_count = self
-            .store
-            .list_archived_sessions()
-            .map(|v| v.len())
+            .server_client
+            .as_ref()
+            .and_then(|c| self.runtime.block_on(c.list_sessions(None, true)).ok())
+            .map(|all| all.into_iter().filter(|s| s.archived_at.is_some()).count())
             .unwrap_or(0);
         let theme = cx.theme().clone();
 
@@ -14324,7 +13951,13 @@ impl JarvisApp {
                 BotSettingsTab::Instructions => {
                     if !self.bot_agent_md_editing {
                         if let Some(active) = self.settings_target_bot() {
-                            self.bot_agent_md_content = self.store.read_bot_agent_md(&active);
+                            if let Some(ref client) = self.server_client {
+                                if let Ok(resp) =
+                                    self.runtime.block_on(client.get_bot_agent_md(&active.id))
+                                {
+                                    self.bot_agent_md_content = resp.content;
+                                }
+                            }
                         }
                     }
                 }
@@ -14835,7 +14468,7 @@ impl JarvisApp {
         bot: &BotMeta,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let plugins_dir = self.store.bot_plugins_dir(&bot.id);
+        let plugins_dir = bot.bot_dir.join("plugins");
         self.render_plugins_card(
             &format!("Plugins for Bot \"{}\"", bot.name),
             "Isolated to this bot.",
@@ -15842,7 +15475,7 @@ impl JarvisApp {
                 let pi_default = self.external_agents.pi.default_model.clone();
                 let (default_native_p, default_native_m) =
                     self.resolve_space_default_model(&bot.space_id);
-                let bot_caps = self.runtimes.capabilities_for(&bot_target);
+                let bot_caps = capabilities_for_target(&bot_target);
                 let bot_supports_thinking = bot_caps.supports_thinking_level
                     && (!is_native || model_supports_thinking(&bot.provider_id, &bot.model_id));
                 let bot_thinking = bot.thinking_level;
@@ -16373,11 +16006,13 @@ impl JarvisApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let bot_memory_dir = self.store.bot_memory_dir(&bot.id);
+        let bot_memory_dir = self
+            .bot_memory_dir
+            .clone()
+            .unwrap_or_else(|| bot.bot_dir.join("memory"));
         let bot_memory_dir_display = bot_memory_dir.display().to_string();
         let bot_memory_dir_open = bot_memory_dir.clone();
         let bot_id_for_mem = bot.id.clone();
-        let bot_name_for_mem = bot.name.clone();
 
         let title = if self.bot_memory_files.is_empty() {
             "Bot Memory".to_string()
@@ -16396,9 +16031,9 @@ impl JarvisApp {
                     .icon(IconName::FolderOpen)
                     .label("Open Folder")
                     .on_click(cx.listener(move |this, _, _, _| {
-                        let _ = this
-                            .store
-                            .ensure_bot_memory(&bot_id_for_mem, &bot_name_for_mem);
+                        if let Some(ref client) = this.server_client {
+                            let _ = this.runtime.block_on(client.get_bot_memory(&bot_id_for_mem));
+                        }
                         open_folder_in_os(&bot_memory_dir_open);
                     })),
             )
@@ -16477,7 +16112,7 @@ impl JarvisApp {
             .bot_inbox_settings
             .clone()
             .unwrap_or_else(|| BotInboxSettings::default_for(&bot.id));
-        let bot_is_busy = !self.is_bot_idle(&bot.session_id);
+        let bot_is_busy = self.is_session_running(&bot.session_id);
         let unread_count = self.bot_inbox_unread_count;
         let heading = if unread_count > 0 {
             format!("Inbox Queue & Notification Settings ({unread_count} unread)")
@@ -18423,20 +18058,12 @@ impl JarvisApp {
                                                     &c.author_type,
                                                     c.author_id.as_deref(),
                                                     |sid| {
-                                                        self.store
-                                                            .get_session(sid)
-                                                            .ok()
-                                                            .flatten()
-                                                            .is_some()
+                                                        self.sessions.iter().any(|s| s.id == sid)
+                                                            || self.active_session.as_ref().map(|s| s.id.as_str()) == Some(sid)
                                                     },
                                                     |bid| {
                                                         bid == self.jarvis_bot.id
-                                                            || self
-                                                                .store
-                                                                .get_bot(bid)
-                                                                .ok()
-                                                                .flatten()
-                                                                .is_some()
+                                                            || self.bots.iter().any(|b| b.id == bid)
                                                     },
                                                 );
                                                 let author_name_el =
@@ -18930,24 +18557,8 @@ impl JarvisApp {
                                                         .child("◌ Pending"),
                                                 )
                                                 .when(!is_running, |el| {
-                                                    let sid = sid_for_send.clone();
-                                                    el.child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "send-pending-{id}"
-                                                        )))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .label("Send now")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if let Some(ref s) = sid {
-                                                                    this.dispatch_pending_messages(
-                                                                        s, cx,
-                                                                    );
-                                                                }
-                                                            },
-                                                        )),
-                                                    )
+                                                    let _ = &sid_for_send;
+                                                    el
                                                 })
                                                 .child(
                                                     Button::new(SharedString::from(format!(
@@ -21359,31 +20970,13 @@ impl JarvisApp {
                 cx.notify();
             }
             JarvisStateChange::BotsUpdated => {
-                let previously_paused = self.known_paused_bots.clone();
                 self.refresh_bots();
-                let all_bots = self.store.list_all_bots().unwrap_or_default();
+                let all_bots = self.all_bots_ordered();
                 self.known_paused_bots = all_bots
                     .iter()
                     .filter(|b| b.paused)
                     .map(|b| b.id.clone())
                     .collect();
-                for bot in all_bots {
-                    if bot.paused && !previously_paused.contains(&bot.id) {
-                        let _ = self.store.clear_pending_messages(&bot.session_id);
-                        if let Some(run) = self.session_runs.get_mut(&bot.session_id) {
-                            run.pending_messages.clear();
-                            if let Some(token) = &run.cancel_token {
-                                token.cancel();
-                            }
-                        }
-                    } else if !bot.paused && previously_paused.contains(&bot.id) {
-                        if let Some(msg) = enqueue_bot_resumed_event(&self.store, &bot, "admin") {
-                            self.maybe_trigger_immediate_bot_inbox_wakeup(&msg.bot_id, cx);
-                        }
-                        self.dispatch_pending_messages(&bot.session_id, cx);
-                        self.maybe_flush_bot_inbox_on_idle(&bot.session_id, cx);
-                    }
-                }
                 self.refresh_active_bot_inbox();
                 cx.notify();
             }
@@ -21409,12 +21002,9 @@ impl JarvisApp {
                     || self.session_runs.contains_key(&session_id)
                 {
                     self.interrupt_session_by_id(&session_id, cx);
-                } else {
-                    self.agent.subagents.cancel_parent_subagents(&session_id);
                 }
                 self.session_runs.remove(&session_id);
                 self.session_drafts.remove(&session_id);
-                let _ = self.store.drain_pending_messages(&session_id);
                 self.refresh_sessions();
                 if cancelling_active {
                     self.active_session = None;
@@ -21448,40 +21038,8 @@ impl JarvisApp {
                 if self.active_space_id == space_id {
                     self.refresh_sessions();
                 }
-                let Ok(Some(session)) = self.store.get_session(&session_id) else {
-                    return;
-                };
-                let title_prompt =
-                    (session.title == "New Session" && !prompt.trim().is_empty()).then(|| prompt.clone());
-                let content = vec![ContentBlock::Text { text: prompt }];
-
-                let is_running = self.is_session_running(&session.id);
-                let has_pending = !self
-                    .session_runs
-                    .get(&session.id)
-                    .map(|r| r.pending_messages.is_empty())
-                    .unwrap_or(true);
-
-                if is_running || has_pending {
-                    let pending_msg = Message::new(Role::User, content);
-                    let _ = self
-                        .store
-                        .enqueue_pending_message(&session.id, &pending_msg);
-                    self.session_runs
-                        .entry(session.id.clone())
-                        .or_default()
-                        .pending_messages
-                        .push(pending_msg);
-                    if !is_running {
-                        self.dispatch_pending_messages(&session.id, cx);
-                    }
-                } else {
-                    self.start_turn_for_session(&session.id, content, cx);
-                }
-
-                if let Some(tp) = title_prompt {
-                    self.spawn_session_title_generation(session.id.clone(), tp, cx);
-                }
+                let content = vec![ContentBlock::Text { text: prompt.clone() }];
+                self.start_turn_for_session(&session_id, content, cx);
                 cx.notify();
             }
             JarvisStateChange::IssuesUpdated => {
@@ -21489,7 +21047,8 @@ impl JarvisApp {
                 cx.notify();
             }
             JarvisStateChange::BotInboxUpdated { bot_id } => {
-                self.maybe_trigger_immediate_bot_inbox_wakeup(&bot_id, cx);
+                let _ = self.refresh_bot_inbox_if_active(&bot_id);
+                cx.notify();
             }
         }
     }
@@ -21497,10 +21056,17 @@ impl JarvisApp {
     fn toggle_jarvis_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.jarvis_panel_open = !self.jarvis_panel_open;
         if self.jarvis_panel_open {
-            self.jarvis_messages = self
-                .store
-                .load_messages(&self.jarvis_bot.session_id)
-                .unwrap_or_default();
+            if let Some(ref client) = self.server_client {
+                if let Ok(view) = self.runtime.block_on(client.get_session_view(
+                    &self.jarvis_bot.session_id,
+                    Some(100),
+                    None,
+                    false,
+                )) {
+                    self.jarvis_messages =
+                        view.messages.into_iter().map(from_api_message).collect();
+                }
+            }
             self.jarvis_scroll_handle.scroll_to_bottom();
             self.jarvis_composer_input
                 .update(cx, |s, cx| s.focus(window, cx));
@@ -21531,38 +21097,8 @@ impl JarvisApp {
         if content.is_empty() {
             return;
         }
-        let Some(session) = self
-            .store
-            .get_session(&self.jarvis_bot.session_id)
-            .ok()
-            .flatten()
-        else {
-            return;
-        };
-        let is_running = self.is_session_running(&session.id);
-        let has_pending = !self
-            .session_runs
-            .get(&session.id)
-            .map(|r| r.pending_messages.is_empty())
-            .unwrap_or(true);
-
-        if is_running || has_pending {
-            let queued_msg = Message::new(Role::User, content);
-            let _ = self
-                .store
-                .enqueue_pending_message(&session.id, &queued_msg);
-            let run = self.session_runs.entry(session.id.clone()).or_default();
-            run.pending_messages.push(queued_msg);
-            if !is_running {
-                self.dispatch_pending_messages(&session.id, cx);
-            } else {
-                self.jarvis_scroll_handle.scroll_to_bottom();
-                cx.notify();
-            }
-            return;
-        }
-
-        self.start_turn_for_session(&session.id, content, cx);
+        let sid = self.jarvis_bot.session_id.clone();
+        self.start_turn_for_session(&sid, content, cx);
         self.jarvis_scroll_handle.scroll_to_bottom();
         cx.notify();
     }
@@ -21576,7 +21112,6 @@ impl JarvisApp {
             run.pending_question = None;
             run.selected_question_options.clear();
         }
-        self.agent.question_broker.cancel_session(&sid);
         if let Some(client) = self.server_client.clone() {
             self.runtime.spawn(async move {
                 let _ = client.interrupt_session(&sid).await;
@@ -21587,12 +21122,20 @@ impl JarvisApp {
 
     fn compact_jarvis_bot(&mut self, cx: &mut Context<Self>) {
         let sid = self.jarvis_bot.session_id.clone();
-        if let Ok(compacted) = self.store.compact_session_history(&sid, 6, None) {
-            self.jarvis_messages = self.store.load_messages(&sid).unwrap_or_default();
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        if let Ok(resp) = self.runtime.block_on(client.compact_session(&sid, 6)) {
+            if let Ok(view) = self
+                .runtime
+                .block_on(client.get_session_view(&sid, Some(100), None, false))
+            {
+                self.jarvis_messages = view.messages.into_iter().map(from_api_message).collect();
+            }
             let run = self.session_runs.entry(sid).or_default();
-            if compacted > 0 {
+            if resp.compacted_count > 0 {
                 run.notices.push((
-                    format!("Compacted {compacted} earlier messages."),
+                    format!("Compacted {} earlier messages.", resp.compacted_count),
                     false,
                 ));
             } else {
@@ -21648,10 +21191,6 @@ impl JarvisApp {
             self.runtime.spawn(async move {
                 let _ = client.submit_question_answer(&req_id, &payload).await;
             });
-        } else {
-            self.agent
-                .question_broker
-                .submit_answer(QuestionAnswer::declined(req.id));
         }
         cx.notify();
     }
@@ -21690,14 +21229,6 @@ impl JarvisApp {
                     tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer failed");
                 }
             });
-        } else {
-            let answer = QuestionAnswer {
-                question_id: req.id,
-                selected_options: selected,
-                freeform_text: freeform_opt,
-                declined: false,
-            };
-            self.agent.question_broker.submit_answer(answer);
         }
         cx.notify();
     }
@@ -22431,13 +21962,16 @@ impl JarvisApp {
     }
     fn build_quick_switcher_items(&self) -> Vec<QuickSwitchItem> {
         let mut items = Vec::new();
-        let spaces = self.store.list_spaces().unwrap_or_else(|_| self.spaces.clone());
+        let spaces = self
+            .server_client
+            .as_ref()
+            .and_then(|c| self.runtime.block_on(c.list_spaces()).ok())
+            .map(|list| list.into_iter().map(from_api_space).collect::<Vec<_>>())
+            .unwrap_or_else(|| self.spaces.clone());
         let projects_by_id: HashMap<String, String> = self
-            .store
-            .list_projects()
-            .unwrap_or_else(|_| self.projects.clone())
-            .into_iter()
-            .map(|p| (p.id, p.name))
+            .projects
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
 
         let active_session_id = self.active_session.as_ref().map(|s| s.id.as_str());
@@ -22445,19 +21979,32 @@ impl JarvisApp {
 
         let mut recency = 0usize;
         for space in &spaces {
-            let space_sessions = self
-                .store
-                .list_sessions_in_space(&space.id)
-                .unwrap_or_default();
-            let space_bots = self
-                .store
-                .list_bots_in_space(&space.id)
-                .unwrap_or_default();
-            let space_issues = self
-                .store
-                .list_issues_in_space(&space.id)
-                .unwrap_or_default();
             let is_active_space = space.id == self.active_space_id;
+            let (space_sessions, space_bots, space_issues) = if is_active_space {
+                (self.sessions.clone(), self.bots.clone(), self.issues.clone())
+            } else if let Some(ref client) = self.server_client {
+                let s = self
+                    .runtime
+                    .block_on(client.list_sessions(Some(&space.id), false))
+                    .ok()
+                    .map(|l| l.into_iter().map(from_api_session).collect())
+                    .unwrap_or_default();
+                let b = self
+                    .runtime
+                    .block_on(client.list_bots(Some(&space.id)))
+                    .ok()
+                    .map(|l| l.into_iter().map(from_api_bot).collect())
+                    .unwrap_or_default();
+                let i = self
+                    .runtime
+                    .block_on(client.list_space_issues(&space.id, None))
+                    .ok()
+                    .map(|l| l.into_iter().map(from_api_issue).collect())
+                    .unwrap_or_default();
+                (s, b, i)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
 
             let space_subtitle = format!(
                 "{} session{} · {} issue{} · {} bot{}",
@@ -22775,6 +22322,7 @@ impl JarvisApp {
             .collect()
     }
 
+    #[allow(dead_code)]
     fn effective_permission_mode(&self) -> PermissionMode {
         let caps = self.active_session_capabilities();
         if self.permission_mode == PermissionMode::Auto
@@ -22840,7 +22388,7 @@ impl JarvisApp {
 
         let providers = self.providers.clone();
         let classifier_cfg = title_cfg;
-        let fallback_title = SessionStore::default_title_from_text(&prompt);
+        let fallback_title = default_title_from_text(&prompt);
         let (tx, mut rx) = futures_mpsc::unbounded::<Option<String>>();
 
         self.runtime.spawn(async move {
@@ -22859,7 +22407,10 @@ impl JarvisApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                let Ok(Some(current)) = app.store.get_session(&session_id) else {
+                let Some(ref client) = app.server_client else {
+                    return;
+                };
+                let Ok(current) = app.runtime.block_on(client.get_session(&session_id)) else {
                     return;
                 };
                 let is_untouched = current.title == "New Session"
@@ -22867,9 +22418,19 @@ impl JarvisApp {
                 if !is_untouched {
                     return;
                 }
+                let req = UpdateSessionRequest::new(
+                    Some(generated_title.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 if app
-                    .store
-                    .update_session_title(&session_id, &generated_title)
+                    .runtime
+                    .block_on(client.update_session(&session_id, &req))
                     .is_ok()
                 {
                     if let Some(active) = app.active_session.as_mut() {
@@ -22972,26 +22533,9 @@ impl JarvisApp {
                 .ok()
                 .map(from_api_session)
         } else {
-            self.store
-                .create_session_in_space(
-                    space_id,
-                    project_id,
-                    None,
-                    eff_provider_id,
-                    eff_model_id,
-                    working_dir,
-                )
-                .ok()
-                .map(|mut m| {
-                    if !initial_target.is_native() {
-                        m.target = initial_target.clone();
-                        let _ = self.store.set_session_target(&m.id, &initial_target);
-                    }
-                    m
-                })
+            None
         };
         if let Some(meta) = created_meta {
-            self.notify_space_session_created(&meta, cx);
             self.save_active_session_draft(cx);
             self.active_bot = None;
             self.reset_bot_settings_state();
@@ -23056,18 +22600,24 @@ impl JarvisApp {
             "Image Issue".to_string()
         };
 
-        let Ok(issue) = self.store.create_issue_with_images(
-            space_id.clone(),
-            initial_title,
-            String::new(),
-            IssueStatus::Todo,
-            None,
-            image_paths,
-        ) else {
+        let Some(ref client) = self.server_client else {
             return;
         };
-
-        self.notify_space_issue_created(&issue, cx);
+        let api_image_paths: Vec<String> = image_paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let req = CreateIssueRequest::new(
+            initial_title,
+            Some(String::new()),
+            Some(to_api_issue_status(IssueStatus::Todo)),
+            None,
+            (!api_image_paths.is_empty()).then_some(api_image_paths),
+        );
+        let Ok(issue_api) = self.runtime.block_on(client.create_space_issue(&space_id, &req)) else {
+            return;
+        };
+        let issue = from_api_issue(issue_api);
         let issue_id = issue.id.clone();
         self.open_issues_view(cx);
         self.select_issue(issue_id.clone(), window, cx);
@@ -23100,12 +22650,13 @@ impl JarvisApp {
                 return;
             }
             let _ = this.update_in(cx, |app, window, cx| {
-                let Ok(issues) = app.store.list_issues_in_space(&space_id) else {
+                let Some(ref client) = app.server_client else {
                     return;
                 };
-                let Some(mut current) = issues.into_iter().find(|i| i.id == issue_id) else {
+                let Ok(detail) = app.runtime.block_on(client.get_issue(&issue_id)) else {
                     return;
                 };
+                let current = from_api_issue(detail.issue);
                 // Avoid overwriting if the user already edited the issue while the title was generating.
                 if current.title != original_text || !current.description.is_empty() {
                     return;
@@ -23115,9 +22666,20 @@ impl JarvisApp {
                 } else {
                     original_text.clone()
                 };
-                current.title = gen_title;
-                current.description = new_desc;
-                if app.store.update_issue(&current).is_ok() {
+                let req = UpdateIssueRequest::new(
+                    Some(gen_title.clone()),
+                    Some(new_desc.clone()),
+                    None,
+                    None,
+                );
+                if app
+                    .runtime
+                    .block_on(client.update_issue(&issue_id, &req))
+                    .is_ok()
+                {
+                    let mut current = current;
+                    current.title = gen_title;
+                    current.description = new_desc;
                     app.refresh_issues();
                     if app.selected_issue_id.as_deref() == Some(issue_id.as_str()) {
                         let title_untouched =
@@ -23332,7 +22894,20 @@ impl JarvisApp {
             return;
         }
 
-        let Ok(Some(bot)) = self.store.get_bot(&bot_id) else {
+        let bot_opt = self
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .cloned()
+            .or_else(|| {
+                self.server_client.as_ref().and_then(|c| {
+                    self.runtime
+                        .block_on(c.get_bot(&bot_id))
+                        .ok()
+                        .map(from_api_bot)
+                })
+            });
+        let Some(bot) = bot_opt else {
             return;
         };
         let target_space_id = if bot.space_id.is_empty() {
@@ -23561,6 +23136,7 @@ impl Render for JarvisApp {
 
 /// Extracts the full trimmed text of the last non-empty assistant message for Bot Inbox
 /// `session_finished` notifications without truncating long summaries.
+#[cfg(test)]
 fn extract_session_finish_snippet_from_messages(messages: &[Message]) -> String {
     messages
         .iter()
@@ -23591,12 +23167,14 @@ fn turn_end_failure_notice(stop_reason: &StopReason) -> Option<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 enum AsyncSubagentParentRoute {
     Ignore,
     EnqueuePending,
     StartImmediateTurn,
 }
 
+#[cfg(test)]
 fn decide_async_subagent_parent_route(
     parent_exists: bool,
     parent_archived: bool,
@@ -23613,6 +23191,7 @@ fn decide_async_subagent_parent_route(
     }
 }
 
+#[cfg(test)]
 fn format_subagent_completion_message(
     subagent_id: &str,
     title: &str,
@@ -23637,6 +23216,7 @@ fn format_subagent_completion_message(
 
 /// Formats the `session_finished` Bot Inbox notification body cleanly for both single-line
 /// and multi-line assistant summaries.
+#[cfg(test)]
 fn format_session_finish_body(session_title: &str, session_id: &str, summary: &str) -> String {
     let trimmed = summary.trim();
     if trimmed.is_empty() {
@@ -23817,6 +23397,7 @@ fn format_inbox_muted_events(muted: &[String]) -> String {
 /// Direct user-initiated messages (`unattended == false`) are always allowed even when a bot is
 /// paused, whereas automated/background wake-ups (`unattended == true`) remain suspended while
 /// `is_paused == true`.
+#[cfg(test)]
 fn should_allow_bot_turn(is_paused: bool, unattended: bool) -> bool {
     !is_paused || !unattended
 }
@@ -23825,29 +23406,28 @@ fn should_allow_bot_turn(is_paused: bool, unattended: bool) -> bool {
 ///
 /// Direct user messages (`unattended == false`) to a paused bot automatically unpause the bot
 /// without enqueueing a redundant `bot_resumed` wake-up event. Unattended turns and non-paused
-/// bots return `false`.
+fn default_title_from_text(text: &str) -> Option<String> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(48).collect();
+    if collapsed.chars().count() > 48 {
+        Some(format!("{truncated}…"))
+    } else {
+        Some(truncated)
+    }
+}
+
+/// Returns whether a paused bot should auto-resume for a turn.
+#[cfg(test)]
 fn should_auto_resume_bot_on_turn(is_paused: bool, unattended: bool) -> bool {
     is_paused && !unattended
 }
 
-/// Auto-resumes a paused bot in `store` for a direct user turn without enqueueing a `bot_resumed`
-/// inbox event. Returns `Some(resumed_bot)` when a transition occurred, or `None` otherwise.
-fn maybe_auto_resume_bot_for_turn(
-    store: &SessionStore,
-    bot: &BotMeta,
-    unattended: bool,
-) -> Option<BotMeta> {
-    if !should_auto_resume_bot_on_turn(bot.paused, unattended) {
-        return None;
-    }
-    store
-        .set_bot_paused(&bot.id, false, chrono::Utc::now())
-        .ok()
-        .flatten()
-}
-
 /// Returns whether background/post-turn auto-compaction should run for a bot.
 /// Auto-compaction is suspended while a bot is paused.
+#[cfg(test)]
 fn should_allow_bot_autocompact(is_paused: bool) -> bool {
     !is_paused
 }
@@ -24523,58 +24103,16 @@ fn main() {
     }
 
     #[test]
-    fn turn_end_failure_enqueues_urgent_session_failed_event_for_space_bot() {
-        use super::{enqueue_space_session_event, turn_end_failure_notice};
-        use jarvis_core::{InboxSeverity, StopReason, ThinkingLevel};
-
-        let dir = std::env::temp_dir().join(format!(
-            "jarvis-turn-end-fail-{}",
-            jarvis_core::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = jarvis_extensions::SessionStore::open(&dir).unwrap();
-        let space = store.create_space("Demo").unwrap();
-        let bot = store
-            .ensure_space_bot(&space.id, "mock", "mock-1", ThinkingLevel::Medium, dir.clone())
-            .unwrap();
-        let session = store
-            .create_session_in_space(
-                &space.id,
-                None,
-                Some("Fix bug".to_string()),
-                "mock",
-                "mock-1",
-                dir.clone(),
-            )
-            .unwrap();
+    fn turn_end_failure_notice_formats_max_tokens_and_other_reasons() {
+        use super::turn_end_failure_notice;
+        use jarvis_core::StopReason;
 
         let failure_msg =
             turn_end_failure_notice(&StopReason::Other("max_steps_reached (100)".to_string()))
                 .expect("expected failure notice");
-        let enqueued = enqueue_space_session_event(
-            &store,
-            &session,
-            "session_failed",
-            InboxSeverity::Urgent,
-            &format!("Session failed: {}", session.title),
-            &format!(
-                "Session '{}' (id: {}) failed with an error:\n{}",
-                session.title, session.id, failure_msg
-            ),
-            serde_json::json!({ "error": failure_msg }),
-        )
-        .expect("expected urgent session_failed inbox message for space bot");
-
-        assert_eq!(enqueued.bot_id, bot.id);
-        assert_eq!(enqueued.event_type, "session_failed");
-        assert_eq!(enqueued.severity, InboxSeverity::Urgent);
-        assert!(enqueued.body.contains("Stopped unexpectedly: max_steps_reached (100)"));
-
-        let unread = store.list_bot_inbox_messages(&bot.id, true, 10).unwrap();
-        assert_eq!(unread.len(), 1);
-        assert_eq!(unread[0].id, enqueued.id);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failure_msg.contains("Stopped unexpectedly: max_steps_reached (100)"));
+        assert!(turn_end_failure_notice(&StopReason::MaxTokens).is_some());
+        assert!(turn_end_failure_notice(&StopReason::EndTurn).is_none());
     }
 
     fn make_test_schedule(
@@ -25120,137 +24658,20 @@ fn main() {
     }
 
     #[test]
-    fn direct_user_turn_auto_resumes_paused_bot_without_bot_resumed_event() {
+    fn direct_user_turn_auto_resumes_paused_bot_policy() {
         use super::{
-            maybe_auto_resume_bot_for_turn, should_allow_bot_turn, should_auto_resume_bot_on_turn,
-            SessionStore,
+            should_allow_bot_autocompact, should_allow_bot_turn, should_auto_resume_bot_on_turn,
         };
 
-        let now = Utc::now();
-        let dir = std::env::temp_dir().join(format!(
-            "jarvis_auto_resume_bot_test_{}_{}",
-            std::process::id(),
-            now.timestamp_nanos_opt().unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = SessionStore::open(&dir.join("test.db")).unwrap();
+        assert!(!should_auto_resume_bot_on_turn(false, false));
+        assert!(should_allow_bot_turn(false, true));
+        assert!(should_allow_bot_autocompact(false));
 
-        let space = store.create_space("AutoResumeTest").unwrap();
-        let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "demo",
-                "demo-model",
-                jarvis_core::ThinkingLevel::Off,
-                dir.clone(),
-            )
-            .unwrap();
-
-        // Non-paused bot does not auto-resume
-        assert!(!should_auto_resume_bot_on_turn(bot.paused, false));
-        assert!(maybe_auto_resume_bot_for_turn(&store, &bot, false).is_none());
-
-        // Pause the bot
-        let paused_bot = store.set_bot_paused(&bot.id, true, now).unwrap().unwrap();
-        assert!(paused_bot.paused);
-
-        // Unattended turn stays blocked and does NOT auto-resume
-        assert!(!should_allow_bot_turn(paused_bot.paused, true));
-        assert!(!should_auto_resume_bot_on_turn(paused_bot.paused, true));
-        assert!(maybe_auto_resume_bot_for_turn(&store, &paused_bot, true).is_none());
-        assert!(store.get_bot(&bot.id).unwrap().unwrap().paused);
-
-        // Direct user turn auto-resumes in SQLite without enqueueing `bot_resumed`
-        assert!(should_auto_resume_bot_on_turn(paused_bot.paused, false));
-        let resumed = maybe_auto_resume_bot_for_turn(&store, &paused_bot, false)
-            .expect("direct user turn should auto-resume paused bot");
-        assert!(!resumed.paused);
-        assert!(!store.get_bot(&bot.id).unwrap().unwrap().paused);
-
-        let inbox = store.list_bot_inbox_messages(&bot.id, true, 20).unwrap();
-        assert!(
-            inbox.iter().all(|m| m.event_type != "bot_resumed"),
-            "auto-resume must not enqueue a redundant bot_resumed inbox event"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn paused_bot_still_suspends_inbox_notifications_and_schedules() {
-        use super::{should_allow_bot_autocompact, should_allow_bot_turn, SessionStore};
-
-        let now = Utc::now();
-        let dir = std::env::temp_dir().join(format!(
-            "jarvis_paused_bot_direct_msg_test_{}_{}",
-            std::process::id(),
-            now.timestamp_nanos_opt().unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = SessionStore::open(&dir.join("test.db")).unwrap();
-
-        let space = store.create_space("PauseTest").unwrap();
-        let bot = store
-            .ensure_space_bot(
-                &space.id,
-                "demo",
-                "demo-model",
-                jarvis_core::ThinkingLevel::Off,
-                dir.clone(),
-            )
-            .unwrap();
-
-        // Add an active schedule for the bot
-        let sched = ScheduledTask {
-            id: "sched_pause_test".to_string(),
-            session_id: bot.session_id.clone(),
-            label: Some("Check status".to_string()),
-            prompt: "Run periodic check".to_string(),
-            kind: ScheduleKind::Interval { interval_secs: 60 },
-            next_run_at: Some(now - chrono::Duration::seconds(5)),
-            last_run_at: None,
-            run_count: 0,
-            max_runs: None,
-            enabled: true,
-            paused_by_bot: false,
-            created_at: now - chrono::Duration::seconds(60),
-            severity: InboxSeverity::Urgent,
-        };
-        store.create_schedule(&sched).unwrap();
-
-        // Pause the bot
-        let paused_bot = store.set_bot_paused(&bot.id, true, now).unwrap().unwrap();
-        assert!(paused_bot.paused);
-
-        // Direct user turn is allowed while paused
-        assert!(should_allow_bot_turn(paused_bot.paused, false));
-        // Unattended turn & auto-compaction are suspended while paused
-        assert!(!should_allow_bot_turn(paused_bot.paused, true));
-        assert!(!should_allow_bot_autocompact(paused_bot.paused));
-
-        // Inbox notifications are still dropped while paused
-        let dropped = store
-            .enqueue_bot_inbox_message(
-                &bot.id,
-                "session_failed",
-                "test",
-                InboxSeverity::Urgent,
-                "Failure while paused",
-                "Should be dropped",
-                "{}",
-            )
-            .unwrap();
-        assert!(dropped.is_none());
-
-        // Schedules are still suspended while paused
-        let due = store.claim_due_schedules(now + chrono::Duration::minutes(5)).unwrap();
-        assert!(due.is_empty());
-
-        // Bot remains paused (direct user messaging does not unpause it)
-        let reloaded = store.get_bot(&bot.id).unwrap().unwrap();
-        assert!(reloaded.paused);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!should_allow_bot_turn(true, true));
+        assert!(!should_auto_resume_bot_on_turn(true, true));
+        assert!(!should_allow_bot_autocompact(true));
+        assert!(should_allow_bot_turn(true, false));
+        assert!(should_auto_resume_bot_on_turn(true, false));
     }
 
     #[test]

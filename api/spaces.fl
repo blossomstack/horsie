@@ -1,6 +1,10 @@
 package jarvis.spaces;
 
+use jarvis.bots.BotSummary;
 use jarvis.common.ThinkingLevel;
+use jarvis.sessions.Session;
+use jarvis.settings.ProviderInfo;
+use jarvis.settings.Settings;
 
 /// Workspace space metadata.
 struct Space {
@@ -38,6 +42,12 @@ struct UpdateSpaceRequest {
     default_thinking_level: Option<ThinkingLevel>,
     #[skip_if_none]
     default_project_id: Option<String>,
+    #[skip_if_none]
+    clear_default_model: Option<bool>,
+    #[skip_if_none]
+    clear_default_thinking: Option<bool>,
+    #[skip_if_none]
+    clear_default_project: Option<bool>,
 }
 
 struct SpacePermissions {
@@ -120,4 +130,28 @@ struct StatsSummary {
     by_model: Vec<ModelUsageBreakdown>,
     by_space: Vec<SpaceUsageBreakdown>,
     by_source: Vec<SourceUsageBreakdown>,
+}
+
+/// Issue numbers present in a space, used for cross-space `#SpaceName/N` auto-linking.
+struct SpaceIssueNumbers {
+    space_id: String,
+    space_name: String,
+    issue_numbers: Vec<i64>,
+}
+
+/// Composite single-round-trip workspace snapshot (`GET /api/v1/spaces/{id}/workspace`).
+struct WorkspaceResponse {
+    spaces: Vec<Space>,
+    active_space_id: String,
+    projects: Vec<Project>,
+    sessions: Vec<Session>,
+    bots: Vec<BotSummary>,
+    open_issue_count: u64,
+    settings: Settings,
+    providers: Vec<ProviderInfo>,
+    space_issue_numbers: Vec<SpaceIssueNumbers>,
+    #[skip_if_none]
+    root_bot: Option<BotSummary>,
+    space_memory_dir: String,
+    space_plugins_dir: String,
 }

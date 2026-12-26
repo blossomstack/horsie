@@ -1,6 +1,6 @@
 use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
-use crate::types::{QuestionAnswer, QuestionRequest, SessionId};
+use crate::types::{QuestionAnswer, QuestionRequest};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, oneshot};
@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 /// Coordinates interactive questions between tools (e.g. `ask_user`) and the UI.
 #[derive(Debug, Default)]
 pub struct QuestionBroker {
-    pending: Mutex<HashMap<String, (SessionId, oneshot::Sender<QuestionAnswer>)>>,
+    pending: Mutex<HashMap<String, (QuestionRequest, oneshot::Sender<QuestionAnswer>)>>,
 }
 
 impl QuestionBroker {
@@ -28,7 +28,7 @@ impl QuestionBroker {
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.pending.lock().expect("question broker mutex poisoned");
-            guard.insert(question_id.clone(), (session_id.clone(), tx));
+            guard.insert(question_id.clone(), (request.clone(), tx));
         }
 
         let _ = events.send(AgentEvent::QuestionAsked {
@@ -69,9 +69,17 @@ impl QuestionBroker {
         }
     }
 
+    pub fn pending_for_session(&self, session_id: &str) -> Option<QuestionRequest> {
+        let guard = self.pending.lock().expect("question broker mutex poisoned");
+        guard
+            .values()
+            .find(|(req, _)| req.session_id == session_id)
+            .map(|(req, _)| req.clone())
+    }
+
     pub fn cancel_session(&self, session_id: &str) {
         let mut guard = self.pending.lock().expect("question broker mutex poisoned");
-        guard.retain(|_, (sid, _)| sid != session_id);
+        guard.retain(|_, (req, _)| req.session_id != session_id);
     }
 
     pub fn cancel_all(&self) {

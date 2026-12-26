@@ -177,9 +177,13 @@ mod tests {
         assert!(out_dir.join("jarvis/common/AgentTarget.swift").exists());
         assert!(out_dir.join("jarvis/events/ServerEvent.swift").exists());
         assert!(out_dir.join("jarvis/spaces/Space.swift").exists());
+        assert!(out_dir.join("jarvis/spaces/WorkspaceResponse.swift").exists());
         assert!(out_dir.join("jarvis/sessions/Session.swift").exists());
+        assert!(out_dir.join("jarvis/sessions/SessionViewResponse.swift").exists());
         assert!(out_dir.join("jarvis/issues/Issue.swift").exists());
+        assert!(out_dir.join("jarvis/issues/SpaceBoardResponse.swift").exists());
         assert!(out_dir.join("jarvis/bots/Bot.swift").exists());
+        assert!(out_dir.join("jarvis/bots/BotSummary.swift").exists());
         assert!(out_dir.join("jarvis/settings/Settings.swift").exists());
         assert!(out_dir.join("jarvis/settings/RuntimeProbeInfo.swift").exists());
         assert!(
