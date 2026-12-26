@@ -179,7 +179,7 @@ impl ClaudeCodeRuntime {
         // Prepare space/bot-scoped system prompt & Ti Agent workspace/bot tools via ExtensionHost hooks.
         let prepared = prepare_bridge_context(
             &self.extensions,
-            &session_id,
+            session_id,
             config.system_prompt.clone(),
             config.allowed_tools.as_deref(),
         )
@@ -1414,9 +1414,9 @@ async fn watch_parked_cli(
 
 fn format_duration(d: Duration) -> String {
     let secs = d.as_secs();
-    if secs >= 3600 && secs % 3600 == 0 {
+    if secs >= 3600 && secs.is_multiple_of(3600) {
         format!("{}h", secs / 3600)
-    } else if secs >= 60 && secs % 60 == 0 {
+    } else if secs >= 60 && secs.is_multiple_of(60) {
         format!("{}m", secs / 60)
     } else {
         format!("{secs}s")

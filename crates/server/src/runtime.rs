@@ -136,6 +136,9 @@ pub struct ServerState {
     pub settings: Arc<SettingsService>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Sessions whose Claude Code CLI woke up (a background task finished) while a run was
+    /// active; that run takes one more turn before it exits. Locked after `active_runs`.
+    resume_requests: Arc<Mutex<HashSet<String>>>,
     pub session_thinking_levels: Arc<Mutex<HashMap<String, ThinkingLevel>>>,
     /// Running sessions cancelled by archiving or deleting them (by a user or a bot tool); their
     /// interrupted turn is not reported to the manager. See [`Self::cancel_without_report`].
@@ -324,7 +327,7 @@ impl ServerState {
         let shutdown = CancellationToken::new();
         let runtimes = RuntimeRegistry::new();
         runtimes.register(NativeAgentRuntime::new(agent.clone()));
-        {
+        let cc_runtime = {
             let cc_settings = settings.clone();
             let cc_runtime = ClaudeCodeRuntime::new(
                 store.clone(),
@@ -337,8 +340,9 @@ impl ServerState {
                     .drain_pending_messages(session_id)
                     .unwrap_or_default()
             }));
-            runtimes.register(cc_runtime);
-        }
+            runtimes.register(cc_runtime.clone());
+            cc_runtime
+        };
         {
             let pi_settings = settings.clone();
             let pi_runtime = PiAgentRuntime::new(
@@ -369,11 +373,19 @@ impl ServerState {
             settings,
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            resume_requests: Arc::new(Mutex::new(HashSet::new())),
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
             unreported_cancels: Arc::new(Mutex::new(HashSet::new())),
             claude_code_sign_in,
             shutdown,
         });
+
+        let weak_state = Arc::downgrade(&state);
+        cc_runtime.set_wakeup_handler(Arc::new(move |session_id| {
+            if let Some(state) = weak_state.upgrade() {
+                state.resume_external_turn(session_id);
+            }
+        }));
 
         state.spawn_agent_event_bridge();
         if spawn_background_loops {
@@ -766,7 +778,7 @@ impl ServerState {
         let sid = session_id.to_string();
         let space_id = sess.space_id.clone();
         tokio::spawn(async move {
-            state.run_session_loop(sid, space_id, user_msg, unattended, cancel_token).await;
+            state.run_session_loop(sid, space_id, vec![user_msg], unattended, cancel_token).await;
         });
 
         Ok((message_id, false))
@@ -795,19 +807,66 @@ impl ServerState {
             .map_err(|e| format!("failed to apply the default target: {e}"))
     }
 
+    /// Starts a turn with no new message for a session whose kept-alive Claude Code CLI started
+    /// work on its own (a background task finished), so its output is persisted and reported.
+    pub fn resume_external_turn(self: &Arc<Self>, session_id: &str) {
+        let Ok(Some(sess)) = self.store.get_session(session_id) else {
+            return;
+        };
+        let cancel = {
+            let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            if runs.contains_key(session_id) {
+                self.resume_requests
+                    .lock()
+                    .expect("resume_requests mutex poisoned")
+                    .insert(session_id.to_string());
+                return;
+            }
+            let tok = self.shutdown.child_token();
+            runs.insert(session_id.to_string(), tok.clone());
+            tok
+        };
+        self.emit_session_updated(&sess);
+        let unattended = matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
+        let state = self.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            state
+                .run_session_loop(sid, sess.space_id, Vec::new(), unattended, cancel)
+                .await;
+        });
+    }
+
+    /// True when the session's CLI asked for another turn; otherwise ends the run. Done under the
+    /// `active_runs` lock so a wake-up can't slip in as the run exits.
+    fn resume_or_finish_run(&self, session_id: &str, cancel: &CancellationToken) -> bool {
+        let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+        let resume = self
+            .resume_requests
+            .lock()
+            .expect("resume_requests mutex poisoned")
+            .remove(session_id);
+        if resume && !cancel.is_cancelled() {
+            return true;
+        }
+        runs.remove(session_id);
+        false
+    }
+
     async fn run_session_loop(
         self: Arc<Self>,
         session_id: String,
         space_id: String,
-        initial_message: Message,
+        initial_messages: Vec<Message>,
         unattended: bool,
         cancel: CancellationToken,
     ) {
-        let mut next_message = Some(initial_message);
+        let mut next_messages = Some(initial_messages);
+        let mut finished = false;
         // Inbox events for finished turns, delivered once the session shows as idle.
         let mut reports = Vec::new();
 
-        while let Some(msg) = next_message {
+        while let Some(msgs) = next_messages {
             if cancel.is_cancelled() {
                 break;
             }
@@ -829,11 +888,12 @@ impl ServerState {
                         Some(space_id.clone()),
                     );
                     let _ = self.event_tx.send(api_ev);
-                    next_message = self
+                    next_messages = self
                         .store
                         .pop_next_pending_message(&session_id)
                         .ok()
-                        .flatten();
+                        .flatten()
+                        .map(|m| vec![m]);
                     continue;
                 }
             }
@@ -902,7 +962,7 @@ impl ServerState {
             let outcome = match self.runtimes.get_for_target(&sess.target) {
                 Ok(runtime) => {
                     match runtime
-                        .run_turn_with_messages(&run_cfg, &mut history, vec![msg], cancel.clone())
+                        .run_turn_with_messages(&run_cfg, &mut history, msgs, cancel.clone())
                         .await
                     {
                         Ok(StopReason::Error) => SessionTurnOutcome::from_stop_reason(
@@ -942,14 +1002,22 @@ impl ServerState {
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
             // Drain next queued pending message if any arrived while running.
-            next_message = self
+            next_messages = self
                 .store
                 .pop_next_pending_message(&session_id)
                 .ok()
-                .flatten();
+                .flatten()
+                .map(|m| vec![m]);
+            if next_messages.is_none() {
+                if self.resume_or_finish_run(&session_id, &cancel) {
+                    next_messages = Some(Vec::new());
+                } else {
+                    finished = true;
+                }
+            }
         }
 
-        {
+        if !finished {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
         }
@@ -1340,6 +1408,7 @@ impl ServerState {
         for tok in active_tokens {
             tok.cancel();
         }
+        self.runtimes.shutdown_all().await;
         self.agent.question_broker.cancel_all();
         self.agent.approval_broker.cancel_all();
         self.mcp_manager.stop_all().await;
