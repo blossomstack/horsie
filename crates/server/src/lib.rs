@@ -50,8 +50,16 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// URL for an in-process client; a wildcard bind is reached over loopback.
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.local_addr)
+        let mut addr = self.local_addr;
+        if addr.ip().is_unspecified() {
+            addr.set_ip(match addr {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        format!("http://{addr}")
     }
 
     pub fn token(&self) -> Option<&str> {

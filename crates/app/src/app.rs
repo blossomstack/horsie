@@ -1708,11 +1708,12 @@ pub struct TiApp {
     server_config: ServerConnectionConfig,
     server_client: Option<TiClient>,
     local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
-    local_server_starter: Arc<dyn Fn() -> anyhow::Result<ServerHandle> + Send + Sync>,
+    local_server_starter: crate::LocalServerStarter,
     server_connection_state: ConnectionState,
     sse_cancel: Option<CancellationToken>,
     server_remote_url_input: Entity<InputState>,
     server_remote_token_input: Entity<InputState>,
+    server_local_addr_input: Entity<InputState>,
     server_test_status: Option<(String, bool)>,
 
     // Floating Quick Switcher (Global Hotkey / Menu Bar)
@@ -1821,8 +1822,9 @@ impl TiApp {
         initial_global_hotkey: GlobalHotkeyPreset,
         initial_server_config: ServerConnectionConfig,
         initial_client: Option<TiClient>,
+        initial_server_error: Option<String>,
         local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
-        local_server_starter: Arc<dyn Fn() -> anyhow::Result<ServerHandle> + Send + Sync>,
+        local_server_starter: crate::LocalServerStarter,
         mut tray_rx: futures_mpsc::UnboundedReceiver<TrayCommand>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2752,6 +2754,15 @@ impl TiApp {
             s
         });
 
+        let server_local_addr_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("127.0.0.1:7420 (empty = private random port)");
+            if let Some(addr) = initial_server_config.local_listen_addr() {
+                s.set_value(addr.to_string(), window, cx);
+            }
+            s
+        });
+
         let (initial_sse_cancel, initial_connection_state) =
             if let Some(ref client) = initial_client {
                 let (mut sse_rx, sse_cancel) =
@@ -3420,7 +3431,8 @@ impl TiApp {
             sse_cancel: initial_sse_cancel,
             server_remote_url_input,
             server_remote_token_input,
-            server_test_status: None,
+            server_local_addr_input,
+            server_test_status: initial_server_error.map(|err| (err, true)),
             floating_quick_switcher_window: None,
             quick_switcher_select_tx,
             last_tray_running_count: 0,
@@ -9537,6 +9549,7 @@ impl TiApp {
             mode: target_mode,
             remote_url: remote_url.clone(),
             remote_token: remote_token.clone(),
+            ..self.server_config.clone()
         };
 
         // Persist updated server config immediately
@@ -9555,7 +9568,7 @@ impl TiApp {
                 if let Some((base_url, tok)) = existing {
                     TiClient::new(&base_url, tok).ok()
                 } else {
-                    match (self.local_server_starter)() {
+                    match (self.local_server_starter)(&self.server_config) {
                         Ok(handle) => {
                             let base_url = handle.base_url();
                             let tok = handle.token().map(str::to_string);
@@ -9630,6 +9643,53 @@ impl TiApp {
             };
         }
         cx.notify();
+    }
+
+    /// Stops the embedded server and starts it again with the current Local settings.
+    fn restart_local_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.sse_cancel.take() {
+            cancel.cancel();
+        }
+        let running = self.local_server_handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = running {
+            // Wait for the old listener to close so a fixed port can be bound again.
+            let _ = self.runtime.block_on(handle.shutdown());
+        }
+        self.server_test_status = None;
+        self.reconnect_server(ServerMode::Local, cx);
+        let bound = self
+            .local_server_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h.local_addr));
+        if let (None, Some(addr)) = (&self.server_test_status, bound) {
+            self.server_test_status = Some((format!("Local server listening on {addr}"), false));
+        }
+    }
+
+    fn save_local_server_settings(&mut self, cx: &mut Context<Self>) {
+        let addr = self
+            .server_local_addr_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !addr.is_empty() && addr.parse::<std::net::SocketAddr>().is_err() {
+            self.server_test_status = Some((
+                format!("Invalid listen address '{addr}' (expected host:port, e.g. 127.0.0.1:7420)"),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.server_config.local_listen_addr = (!addr.is_empty()).then_some(addr);
+        self.server_config.ensure_local_token();
+        self.restart_local_server(cx);
+    }
+
+    fn regenerate_local_token(&mut self, cx: &mut Context<Self>) {
+        self.server_config.local_token = Some(crate::settings::generate_local_token());
+        self.restart_local_server(cx);
     }
 
     fn test_server_connection(&mut self, cx: &mut Context<Self>) {
@@ -13301,6 +13361,10 @@ impl TiApp {
                                     })),
                             ),
                     )
+                    .when(is_local_mode, |el| {
+                        el.child(settings_divider(&theme))
+                            .child(self.render_local_server_access(&theme, cx))
+                    })
                     .when(is_remote_mode, |el| {
                         el.child(settings_divider(&theme)).child(
                             div()
@@ -13352,6 +13416,136 @@ impl TiApp {
                     .into_any_element(),
                 &theme,
             ))
+    }
+
+    /// Listen address and token that let other devices (e.g. the phone via a tunnel) reach the
+    /// embedded server.
+    fn render_local_server_access(
+        &self,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let typed_addr = self
+            .server_local_addr_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let exposed = typed_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| !a.ip().is_loopback());
+        let addr_note = if typed_addr.is_empty() {
+            "Empty: only this app connects, on a random loopback port with a new token each launch."
+        } else if exposed {
+            "Not a loopback address: other devices on this network can reach this server. Every request needs the token below, and anyone holding it has full access."
+        } else {
+            "Loopback only: reachable from this Mac (e.g. through a tunnel) with the token below."
+        };
+        let token = self
+            .server_config
+            .local_listen_addr()
+            .and(self.server_config.local_token.clone());
+        let label = |text: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(text)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(label("Listen Address"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.server_local_addr_input).small()),
+                            )
+                            .child(
+                                Button::new("server-local-save")
+                                    .small()
+                                    .outline()
+                                    .label("Save & Restart")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_local_server_settings(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if exposed {
+                                gpui::Hsla::from(rgb(0xd29922))
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(addr_note),
+                    ),
+            )
+            .when_some(token, |el, token| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(label("Access Token"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("•".repeat(24)),
+                                )
+                                .child(
+                                    Button::new("server-local-token-copy")
+                                        .small()
+                                        .outline()
+                                        .label("Copy")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                token.clone(),
+                                            ));
+                                            this.server_test_status =
+                                                Some(("Token copied".to_string(), false));
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("server-local-token-regenerate")
+                                        .small()
+                                        .outline()
+                                        .label("Regenerate")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.regenerate_local_token(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Clients send it as their Bearer token. Regenerating restarts the server and disconnects them."),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {

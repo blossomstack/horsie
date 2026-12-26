@@ -26,8 +26,8 @@ use ti_extensions::{
 use ti_server::runtime::{ServerState, register_engine_extensions};
 use ti_server::settings::SettingsService;
 use ti_server::ti_tools::{TiAdminContext, TiStateChange};
-use ti_server::{ServerConfig, ServerHandle, start_server_with_state};
-use settings::{AppSettings, ServerMode};
+use ti_server::{ServerHandle, start_server_with_state};
+use settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -136,7 +136,14 @@ fn main() {
     let app_settings = AppSettings::load(&data_dir);
     let initial_theme = app_settings.theme.clone();
     let initial_global_hotkey = app_settings.global_hotkey;
-    let initial_server_config = app_settings.server.clone();
+    let mut initial_server_config = app_settings.server.clone();
+    if initial_server_config.ensure_local_token() {
+        let mut persisted = app_settings.clone();
+        persisted.server = initial_server_config.clone();
+        if let Err(err) = persisted.save(&data_dir) {
+            tracing::warn!(error = %err, "failed to save the generated local server token");
+        }
+    }
 
     let providers = ProviderRegistry::new();
 
@@ -150,10 +157,10 @@ fn main() {
     let local_engine: Arc<OnceLock<LocalEngine>> = Arc::new(OnceLock::new());
     let extension_names: Arc<OnceLock<Vec<String>>> = Arc::new(OnceLock::new());
 
-    // Closure owned by main.rs to start an embedded loopback ti-server on demand
+    // Closure owned by main.rs to start the embedded ti-server on demand
     // (on boot in Local Mode, or if the user switches back from Remote Mode to Local Mode).
     // TiApp itself holds ZERO SessionStore / MetricsStore / McpManager / Agent handles!
-    let local_server_starter: Arc<dyn Fn() -> anyhow::Result<ServerHandle> + Send + Sync> = {
+    let local_server_starter: LocalServerStarter = {
         let rt = runtime.clone();
         let data_dir = data_dir.clone();
         let store = store.clone();
@@ -163,7 +170,8 @@ fn main() {
         let extension_names = extension_names.clone();
         let state_changes_tx = state_changes_tx.clone();
         let server_settings = server_settings.clone();
-        Arc::new(move || {
+        Arc::new(move |server_config: &ServerConnectionConfig| {
+            let srv_cfg = server_config.embedded_server_config(&data_dir)?;
             let engine = local_engine.get_or_init(|| {
                 build_local_engine(
                     store.clone(),
@@ -175,8 +183,6 @@ fn main() {
             });
             let _ = extension_names.set(engine.extensions.extension_names());
             let server_settings = server_settings.clone();
-            let ephemeral_token = format!("ti_local_{}", uuid::Uuid::new_v4().simple());
-            let srv_cfg = ServerConfig::local_ephemeral(data_dir.clone(), Some(ephemeral_token));
             let data_dir = data_dir.clone();
             let store = store.clone();
             let metrics = metrics.clone();
@@ -206,8 +212,9 @@ fn main() {
     // Start local in-process loopback ti-server in Local mode (default),
     // or connect directly to remote_url in Remote mode.
     let local_server_handle: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
+    let mut initial_server_error: Option<String> = None;
     let initial_client: Option<TiClient> = match initial_server_config.mode {
-        ServerMode::Local => match (local_server_starter)() {
+        ServerMode::Local => match (local_server_starter)(&initial_server_config) {
             Ok(handle) => {
                 let base_url = handle.base_url();
                 let tok = handle.token().map(str::to_string);
@@ -217,6 +224,7 @@ fn main() {
             }
             Err(err) => {
                 tracing::error!(error = %err, "failed to start local embedded ti-server");
+                initial_server_error = Some(format!("Failed to start local server: {err}"));
                 None
             }
         },
@@ -296,6 +304,7 @@ fn main() {
         let initial_theme = initial_theme.clone();
         let initial_server_config = initial_server_config.clone();
         let initial_client = initial_client.clone();
+        let initial_server_error = initial_server_error.clone();
         let local_server_handle = local_server_handle.clone();
         let local_server_starter = local_server_starter.clone();
         let state_changes_tx = state_changes_tx.clone();
@@ -335,6 +344,7 @@ fn main() {
                         initial_global_hotkey,
                         initial_server_config,
                         initial_client,
+                        initial_server_error,
                         local_server_handle,
                         local_server_starter,
                         tray_rx,
@@ -355,6 +365,10 @@ fn main() {
         runtime_exit.block_on(engine.mcp_manager.stop_all());
     }
 }
+
+/// Starts Local mode's embedded server with the given connection settings.
+pub type LocalServerStarter =
+    Arc<dyn Fn(&ServerConnectionConfig) -> anyhow::Result<ServerHandle> + Send + Sync>;
 
 /// The in-process engine behind Local mode's embedded server.
 struct LocalEngine {
