@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ti_core::{
     BotMeta, Extension, ExtensionContext, Hook, HookAction, InboxMessage, InboxSeverity, IssueMeta,
-    IssueStatus, ModelRequest, Result, SessionMeta, Tool, ToolCall, ToolContext, ToolDefinition,
-    ToolResult, ToolRisk,
+    IssueStatus, Message, ModelRequest, Result, Role, SessionMeta, StopReason, Tool, ToolCall,
+    ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
 use ti_extensions::{ROOT_SPACE_ID, ScheduledTask, SessionStore};
 use serde_json::{Value, json};
@@ -19,6 +19,8 @@ pub const ISSUE_UPDATED_EVENT_TYPE: &str = "issue_updated";
 pub const ISSUE_MOVED_EVENT_TYPE: &str = "issue_moved";
 pub const ISSUE_REORDERED_EVENT_TYPE: &str = "issue_reordered";
 pub const ISSUE_DELETED_EVENT_TYPE: &str = "issue_deleted";
+pub const SESSION_FINISHED_EVENT_TYPE: &str = "session_finished";
+pub const SESSION_FAILED_EVENT_TYPE: &str = "session_failed";
 
 /// Controls whether wake-up evaluation checks for an immediate threshold breach or a periodic digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +234,133 @@ pub fn enqueue_space_session_event(
         )
         .ok()
         .flatten()
+}
+
+/// Longest final-message summary carried in a `session_finished` body; the manager can read the
+/// full session with `space_sessions` if it needs more.
+pub const SESSION_FINISH_SUMMARY_MAX_CHARS: usize = 2000;
+
+/// How a space session's turn ended, as reported to the Space Manager bot's inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTurnOutcome {
+    Finished,
+    Failed(String),
+    Interrupted,
+}
+
+impl SessionTurnOutcome {
+    /// Maps a runtime's stop reason to an outcome. `error` is the turn's error text, if any.
+    pub fn from_stop_reason(stop_reason: &StopReason, error: Option<String>) -> Self {
+        match stop_reason {
+            StopReason::EndTurn | StopReason::ToolUse => Self::Finished,
+            StopReason::Interrupted => Self::Interrupted,
+            StopReason::MaxTokens | StopReason::Other(_) => Self::Failed(
+                turn_end_failure_notice(stop_reason).unwrap_or_else(|| "Turn stopped.".to_string()),
+            ),
+            StopReason::Error => {
+                Self::Failed(error.unwrap_or_else(|| "The turn ended with an error.".to_string()))
+            }
+        }
+    }
+}
+
+/// The failure notice for non-error stop reasons that still count as a failed turn.
+///
+/// `StopReason::Error` returns `None`: the runtime reports its own error text.
+pub fn turn_end_failure_notice(stop_reason: &StopReason) -> Option<String> {
+    match stop_reason {
+        StopReason::MaxTokens => {
+            Some("Stopped: model reached maximum output token limit (MAX_TOKENS).".to_string())
+        }
+        StopReason::Other(reason) => Some(format!("Stopped unexpectedly: {reason}")),
+        StopReason::EndTurn
+        | StopReason::ToolUse
+        | StopReason::Interrupted
+        | StopReason::Error => None,
+    }
+}
+
+/// The trimmed text of the last non-empty assistant message, capped at
+/// [`SESSION_FINISH_SUMMARY_MAX_CHARS`].
+pub fn extract_session_finish_snippet(messages: &[Message]) -> String {
+    let text = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| m.plain_text().trim().to_string())
+        .find(|text| !text.is_empty())
+        .unwrap_or_default();
+    if text.chars().count() <= SESSION_FINISH_SUMMARY_MAX_CHARS {
+        return text;
+    }
+    let mut capped: String = text.chars().take(SESSION_FINISH_SUMMARY_MAX_CHARS).collect();
+    capped.push('…');
+    capped
+}
+
+/// Formats the `session_finished` body for empty, single-line, and multi-line summaries.
+pub fn format_session_finish_body(session_title: &str, session_id: &str, summary: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        format!("Session '{session_title}' (id: {session_id}) completed its turn.")
+    } else if trimmed.contains('\n') {
+        format!(
+            "Session '{session_title}' (id: {session_id}) completed its turn.\nSummary:\n{trimmed}"
+        )
+    } else {
+        format!(
+            "Session '{session_title}' (id: {session_id}) completed its turn.\nSummary: {trimmed}"
+        )
+    }
+}
+
+/// Enqueues `session_finished` (Info) or `session_failed` (Urgent) for a space session's turn
+/// into the Space Manager bot's inbox. Same skips as [`enqueue_space_session_event`].
+pub fn enqueue_session_turn_outcome(
+    store: &SessionStore,
+    session: &SessionMeta,
+    outcome: &SessionTurnOutcome,
+) -> Option<InboxMessage> {
+    match outcome {
+        SessionTurnOutcome::Finished => {
+            let messages = store.load_messages(&session.id).unwrap_or_default();
+            let snippet = extract_session_finish_snippet(&messages);
+            let body = format_session_finish_body(&session.title, &session.id, &snippet);
+            enqueue_space_session_event(
+                store,
+                session,
+                SESSION_FINISHED_EVENT_TYPE,
+                InboxSeverity::Info,
+                &format!("Session finished: {}", session.title),
+                &body,
+                json!({ "summary": snippet }),
+            )
+        }
+        SessionTurnOutcome::Failed(error) => enqueue_space_session_event(
+            store,
+            session,
+            SESSION_FAILED_EVENT_TYPE,
+            InboxSeverity::Urgent,
+            &format!("Session failed: {}", session.title),
+            &format!(
+                "Session '{}' (id: {}) failed with an error:\n{}",
+                session.title, session.id, error
+            ),
+            json!({ "error": error }),
+        ),
+        SessionTurnOutcome::Interrupted => enqueue_space_session_event(
+            store,
+            session,
+            SESSION_FAILED_EVENT_TYPE,
+            InboxSeverity::Urgent,
+            &format!("Session failed: {}", session.title),
+            &format!(
+                "Session '{}' (id: {}) was interrupted before it finished its turn.",
+                session.title, session.id
+            ),
+            json!({ "error": "interrupted", "interrupted": true }),
+        ),
+    }
 }
 
 /// Enqueues a fired schedule notification into a bot's persistent inbox.
@@ -2796,5 +2925,92 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_session_finish_snippet_uses_last_assistant_text_and_caps_it() {
+        use ti_core::ToolCall as Call;
+        let summary = "Detailed summary ".repeat(30);
+        let tool_only = Message::new(
+            Role::Assistant,
+            vec![ti_core::ContentBlock::ToolCall(Call {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: json!({ "path": "Cargo.toml" }),
+                provider_meta: Default::default(),
+            })],
+        );
+        let messages = vec![
+            Message::user_text("Run checks"),
+            Message::assistant(vec![ti_core::ContentBlock::Text {
+                text: format!("\n  {summary}  \n"),
+            }]),
+            tool_only,
+        ];
+        assert_eq!(extract_session_finish_snippet(&messages), summary.trim());
+
+        let blank = vec![Message::assistant(vec![ti_core::ContentBlock::Text {
+            text: "  \n\t ".to_string(),
+        }])];
+        assert!(extract_session_finish_snippet(&blank).is_empty());
+
+        let long = vec![Message::assistant(vec![ti_core::ContentBlock::Text {
+            text: "x".repeat(SESSION_FINISH_SUMMARY_MAX_CHARS + 50),
+        }])];
+        let capped = extract_session_finish_snippet(&long);
+        assert_eq!(capped.chars().count(), SESSION_FINISH_SUMMARY_MAX_CHARS + 1);
+        assert!(capped.ends_with('…'));
+    }
+
+    #[test]
+    fn format_session_finish_body_handles_empty_single_and_multiline_summaries() {
+        assert_eq!(
+            format_session_finish_body("Build", "sess-1", "   "),
+            "Session 'Build' (id: sess-1) completed its turn."
+        );
+        assert_eq!(
+            format_session_finish_body("Build", "sess-1", "  All tests pass.  "),
+            "Session 'Build' (id: sess-1) completed its turn.\nSummary: All tests pass."
+        );
+        assert_eq!(
+            format_session_finish_body("Build", "sess-1", "Line 1\n\nLine 2"),
+            "Session 'Build' (id: sess-1) completed its turn.\nSummary:\nLine 1\n\nLine 2"
+        );
+    }
+
+    #[test]
+    fn turn_outcome_maps_every_stop_reason() {
+        assert_eq!(
+            turn_end_failure_notice(&StopReason::MaxTokens).as_deref(),
+            Some("Stopped: model reached maximum output token limit (MAX_TOKENS).")
+        );
+        assert_eq!(
+            turn_end_failure_notice(&StopReason::Other("max_steps_reached (100)".into())).as_deref(),
+            Some("Stopped unexpectedly: max_steps_reached (100)")
+        );
+        for reason in [
+            StopReason::EndTurn,
+            StopReason::ToolUse,
+            StopReason::Interrupted,
+            StopReason::Error,
+        ] {
+            assert_eq!(turn_end_failure_notice(&reason), None);
+        }
+
+        use SessionTurnOutcome::*;
+        assert_eq!(SessionTurnOutcome::from_stop_reason(&StopReason::EndTurn, None), Finished);
+        assert_eq!(SessionTurnOutcome::from_stop_reason(&StopReason::ToolUse, None), Finished);
+        assert_eq!(
+            SessionTurnOutcome::from_stop_reason(&StopReason::Interrupted, None),
+            Interrupted
+        );
+        assert_eq!(
+            SessionTurnOutcome::from_stop_reason(&StopReason::Error, Some("boom".into())),
+            Failed("boom".into())
+        );
+        assert!(matches!(
+            SessionTurnOutcome::from_stop_reason(&StopReason::MaxTokens, None),
+            Failed(ref m) if m.contains("MAX_TOKENS")
+        ));
     }
 }

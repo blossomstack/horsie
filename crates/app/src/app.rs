@@ -2,6 +2,7 @@ use crate::issue_autocomplete::{
     IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
     detect_issue_autocomplete_trigger, filter_and_rank_issue_candidates, truncate_issue_title,
 };
+use ti_server::bot_inbox_tool::turn_end_failure_notice;
 use ti_server::ti_tools::TiStateChange;
 use crate::quick_switcher::{
     QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherWindow,
@@ -23366,38 +23367,6 @@ impl Render for TiApp {
     }
 }
 
-/// Extracts the full trimmed text of the last non-empty assistant message for Bot Inbox
-/// `session_finished` notifications without truncating long summaries.
-#[cfg(test)]
-fn extract_session_finish_snippet_from_messages(messages: &[Message]) -> String {
-    messages
-        .iter()
-        .rev()
-        .filter(|m| m.role == Role::Assistant)
-        .map(|m| m.plain_text())
-        .map(|text| text.trim().to_string())
-        .find(|text| !text.is_empty())
-        .unwrap_or_default()
-}
-
-/// Returns the user-visible failure notice for non-error `TurnEnd` stop reasons that should
-/// also notify the space bot with `session_failed`.
-///
-/// `StopReason::Error` returns `None` because `AgentEvent::Error` is always emitted before
-/// `TurnEnd` and already triggers `notify_space_session_failed`.
-fn turn_end_failure_notice(stop_reason: &StopReason) -> Option<String> {
-    match stop_reason {
-        StopReason::MaxTokens => {
-            Some("Stopped: model reached maximum output token limit (MAX_TOKENS).".to_string())
-        }
-        StopReason::Other(reason) => Some(format!("Stopped unexpectedly: {reason}")),
-        StopReason::EndTurn
-        | StopReason::ToolUse
-        | StopReason::Interrupted
-        | StopReason::Error => None,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(test)]
 enum AsyncSubagentParentRoute {
@@ -23444,24 +23413,6 @@ fn format_subagent_completion_message(
     format!(
         "[Subagent {status}: \"{title}\" ({subagent_id}) | stop_reason: {stop_reason:?} | steps: {steps}]\n{body}"
     )
-}
-
-/// Formats the `session_finished` Bot Inbox notification body cleanly for both single-line
-/// and multi-line assistant summaries.
-#[cfg(test)]
-fn format_session_finish_body(session_title: &str, session_id: &str, summary: &str) -> String {
-    let trimmed = summary.trim();
-    if trimmed.is_empty() {
-        format!("Session '{session_title}' (id: {session_id}) completed its turn.")
-    } else if trimmed.contains('\n') {
-        format!(
-            "Session '{session_title}' (id: {session_id}) completed its turn.\nSummary:\n{trimmed}"
-        )
-    } else {
-        format!(
-            "Session '{session_title}' (id: {session_id}) completed its turn.\nSummary: {trimmed}"
-        )
-    }
 }
 
 fn open_folder_in_os(path: &std::path::Path) {
@@ -24138,10 +24089,10 @@ mod tests {
         BotSettingsTab, INBOX_BODY_PREVIEW_MAX_CHARS, InboxWaitingReason,
         IssueOverlayEscapeOutcome, ScheduleDisplayStatus, SettingsTab, bot_agent_md_has_content,
         bot_settings_tab_label, classify_inbox_waiting_reason, escape_markdown_inline,
-        extract_session_finish_snippet_from_messages, format_inbox_digest_interval,
+        format_inbox_digest_interval,
         format_inbox_muted_events, format_interval_duration, format_issue_datetime,
         format_issue_timestamps, format_schedule_cadence, format_schedule_datetime,
-        format_schedule_run_count, format_session_finish_body, inbox_message_body_preview,
+        format_schedule_run_count, inbox_message_body_preview,
         issue_overlay_escape_outcome, markdown_to_plain_text, message_has_content,
         preview_one_line, resolve_comment_author_link, schedule_display_title, schedule_status,
         toggle_expanded_id,
@@ -24151,7 +24102,6 @@ mod tests {
     use ti_core::{
         BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, TiLink,
         Message, Role,
-        ToolCall,
     };
     use ti_extensions::{ScheduleKind, ScheduledTask};
 
@@ -24219,30 +24169,6 @@ fn main() {
         );
         assert_eq!(preview_one_line("## Analyzing Entity Deletions", 76), "Analyzing Entity Deletions");
         assert_eq!(preview_one_line("**Streaming thought", 76), "Streaming thought");
-    }
-
-    #[test]
-    fn extract_session_finish_snippet_preserves_full_content_over_300_chars() {
-        let long_summary = format!(
-            "### Changes Implemented\n\n- {}\n- {}\n\nVerification: `cargo test` passed.",
-            "a".repeat(220),
-            "b".repeat(260),
-        );
-        assert!(
-            long_summary.chars().count() > 500,
-            "test fixture should exceed 300 chars"
-        );
-
-        let messages = vec![
-            Message::user_text("Implement issue #29"),
-            Message::assistant(vec![ContentBlock::Text {
-                text: format!("\n  {long_summary}  \n\n"),
-            }]),
-        ];
-
-        let extracted = extract_session_finish_snippet_from_messages(&messages);
-        assert_eq!(extracted, long_summary);
-        assert!(!extracted.ends_with("..."));
     }
 
     #[test]
@@ -24390,91 +24316,6 @@ fn main() {
         }
         assert!(run.pending_messages.is_empty());
         assert_eq!(messages.iter().filter(|m| m.id == race_id).count(), 1);
-    }
-
-    #[test]
-    fn extract_session_finish_snippet_skips_trailing_tool_only_assistant_message() {
-        let earlier_summary = "Detailed summary ".repeat(30); // > 300 chars
-        let tool_only = Message::new(
-            Role::Assistant,
-            vec![ContentBlock::ToolCall(ToolCall {
-                id: "call_1".to_string(),
-                name: "read".to_string(),
-                arguments: serde_json::json!({ "path": "Cargo.toml" }),
-                provider_meta: Default::default(),
-            })],
-        );
-        let messages = vec![
-            Message::user_text("Run checks"),
-            Message::assistant(vec![ContentBlock::Text {
-                text: earlier_summary.clone(),
-            }]),
-            tool_only,
-        ];
-
-        let extracted = extract_session_finish_snippet_from_messages(&messages);
-        assert_eq!(extracted, earlier_summary.trim());
-    }
-
-    #[test]
-    fn extract_session_finish_snippet_returns_empty_when_no_assistant_text() {
-        let messages = vec![
-            Message::user_text("Hello"),
-            Message::assistant(vec![ContentBlock::Text {
-                text: "   \n\t  ".to_string(),
-            }]),
-        ];
-        assert!(extract_session_finish_snippet_from_messages(&messages).is_empty());
-    }
-
-    #[test]
-    fn format_session_finish_body_handles_empty_single_and_multiline_summaries() {
-        let empty = format_session_finish_body("Build", "sess-1", "   ");
-        assert_eq!(empty, "Session 'Build' (id: sess-1) completed its turn.");
-
-        let single = format_session_finish_body("Build", "sess-1", "  All tests pass.  ");
-        assert_eq!(
-            single,
-            "Session 'Build' (id: sess-1) completed its turn.\nSummary: All tests pass."
-        );
-
-        let multi = format_session_finish_body("Build", "sess-1", "Line 1\n\nLine 2");
-        assert_eq!(
-            multi,
-            "Session 'Build' (id: sess-1) completed its turn.\nSummary:\nLine 1\n\nLine 2"
-        );
-    }
-
-    #[test]
-    fn turn_end_failure_notice_covers_all_stop_reasons() {
-        use super::turn_end_failure_notice;
-        use ti_core::StopReason;
-
-        assert_eq!(
-            turn_end_failure_notice(&StopReason::MaxTokens),
-            Some("Stopped: model reached maximum output token limit (MAX_TOKENS).".to_string())
-        );
-        assert_eq!(
-            turn_end_failure_notice(&StopReason::Other("max_steps_reached (100)".to_string())),
-            Some("Stopped unexpectedly: max_steps_reached (100)".to_string())
-        );
-        assert_eq!(turn_end_failure_notice(&StopReason::EndTurn), None);
-        assert_eq!(turn_end_failure_notice(&StopReason::ToolUse), None);
-        assert_eq!(turn_end_failure_notice(&StopReason::Interrupted), None);
-        assert_eq!(turn_end_failure_notice(&StopReason::Error), None);
-    }
-
-    #[test]
-    fn turn_end_failure_notice_formats_max_tokens_and_other_reasons() {
-        use super::turn_end_failure_notice;
-        use ti_core::StopReason;
-
-        let failure_msg =
-            turn_end_failure_notice(&StopReason::Other("max_steps_reached (100)".to_string()))
-                .expect("expected failure notice");
-        assert!(failure_msg.contains("Stopped unexpectedly: max_steps_reached (100)"));
-        assert!(turn_end_failure_notice(&StopReason::MaxTokens).is_some());
-        assert!(turn_end_failure_notice(&StopReason::EndTurn).is_none());
     }
 
     fn make_test_schedule(

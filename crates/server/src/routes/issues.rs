@@ -1,3 +1,7 @@
+use crate::bot_inbox_tool::{
+    enqueue_issue_created, enqueue_issue_deleted, enqueue_issue_moved, enqueue_issue_reordered,
+    enqueue_issue_updated,
+};
 use crate::convert::{
     from_api_issue_status, to_api_issue, to_api_issue_comment, to_api_issue_link,
 };
@@ -70,6 +74,7 @@ pub async fn create_space_issue(
         )?
     };
     state.emit_issue_updated(&issue);
+    state.deliver_bot_inbox_event(enqueue_issue_created(&state.store, &issue));
     if req.generate_title == Some(true) && issue.description.is_empty() {
         state.spawn_issue_title(issue.id.clone(), issue.title.clone());
     }
@@ -102,6 +107,7 @@ pub async fn update_issue(
         .store
         .get_issue(&issue_id)?
         .ok_or_else(|| ServerError::not_found(format!("issue not found: {issue_id}")))?;
+    let prev = issue.clone();
 
     if let Some(title) = req.title {
         let trimmed = title.trim();
@@ -127,6 +133,15 @@ pub async fn update_issue(
         .get_issue(&issue_id)?
         .unwrap_or(issue);
     state.emit_issue_updated(&updated);
+    let mut changed_fields = Vec::new();
+    if updated.title != prev.title {
+        changed_fields.push("title");
+    }
+    if updated.description != prev.description {
+        changed_fields.push("description");
+    }
+    state.deliver_bot_inbox_event(enqueue_issue_updated(&state.store, &updated, &changed_fields));
+    state.deliver_bot_inbox_event(enqueue_issue_moved(&state.store, &updated, prev.status));
     Ok(Json(to_api_issue(&updated)))
 }
 
@@ -135,6 +150,10 @@ pub async fn move_issue(
     Path(issue_id): Path<String>,
     Json(req): Json<MoveIssueRequest>,
 ) -> ApiResult<Json<Issue>> {
+    let prev = state
+        .store
+        .get_issue(&issue_id)?
+        .ok_or_else(|| ServerError::not_found(format!("issue not found: {issue_id}")))?;
     let status = from_api_issue_status(req.status);
     let updated = state.store.move_issue_to_position(
         &issue_id,
@@ -142,6 +161,15 @@ pub async fn move_issue(
         req.position.map(|p| p as usize),
     )?;
     state.emit_issue_updated(&updated);
+    if updated.status != prev.status {
+        state.deliver_bot_inbox_event(enqueue_issue_moved(&state.store, &updated, prev.status));
+    } else {
+        state.deliver_bot_inbox_event(enqueue_issue_reordered(
+            &state.store,
+            &updated,
+            prev.position,
+        ));
+    }
     Ok(Json(to_api_issue(&updated)))
 }
 
@@ -150,8 +178,13 @@ pub async fn reorder_issue(
     Path(issue_id): Path<String>,
     Json(req): Json<ReorderIssueRequest>,
 ) -> ApiResult<Json<Issue>> {
+    let prev = state
+        .store
+        .get_issue(&issue_id)?
+        .ok_or_else(|| ServerError::not_found(format!("issue not found: {issue_id}")))?;
     let updated = state.store.reorder_issue(&issue_id, req.position as usize)?;
     state.emit_issue_updated(&updated);
+    state.deliver_bot_inbox_event(enqueue_issue_reordered(&state.store, &updated, prev.position));
     Ok(Json(to_api_issue(&updated)))
 }
 
@@ -164,6 +197,7 @@ pub async fn delete_issue(
         .get_issue(&issue_id)?
         .ok_or_else(|| ServerError::not_found(format!("issue not found: {issue_id}")))?;
     state.store.delete_issue(&issue_id)?;
+    state.deliver_bot_inbox_event(enqueue_issue_deleted(&state.store, &existing));
     state.emit_issue_deleted(existing.space_id, issue_id);
     Ok(Json(OkResponse::new(true)))
 }
