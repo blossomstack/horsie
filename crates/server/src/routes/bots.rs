@@ -174,13 +174,11 @@ pub async fn pause_bot(
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
     tracing::info!(bot_id = %bot_id, reason = "api", "pausing bot");
-    // Paused first, so no new wake-up goes out; then its in-flight wake-ups go back to
-    // undelivered before the interrupt, so the stopped turn doesn't count them as handled.
-    // They're delivered again on resume.
+    // Paused first, so no new wake-up goes out; then under `wake_lock`, queued wake-ups are
+    // requeued while any running turn's prompt stays in flight so its own settle decides
+    // (finished => handled, interrupted by this pause => requeued for resume).
     state.store.set_bot_paused(&bot_id, true, Utc::now())?;
-    state.reset_bot_wake_deliveries(&bot.id);
-    state.interrupt_session(&bot.session_id);
-    let _ = state.store.clear_pending_messages(&bot.session_id);
+    state.pause_bot_wakes_and_interrupt(&bot.id, &bot.session_id);
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
     state.emit_bot_updated(&updated);
     let status = state.session_status(&updated.session_id, updated.updated_at);
