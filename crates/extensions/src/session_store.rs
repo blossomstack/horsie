@@ -198,7 +198,12 @@ pub struct SessionStore {
     spaces_dir: PathBuf,
     workspaces_dir: PathBuf,
     metrics: RwLock<Option<Arc<dyn MetricsStore>>>,
+    /// Reports the ids of sessions with a turn running right now (in-memory, set by the server).
+    running_sessions: RwLock<Option<RunningSessionsProbe>>,
 }
+
+/// Returns the ids of the sessions whose turn is running right now.
+pub type RunningSessionsProbe = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
 
 impl SessionStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Arc<Self>> {
@@ -438,6 +443,11 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE schedules ADD COLUMN severity TEXT NOT NULL DEFAULT 'urgent'",
+            [],
+        );
+        // NULL = the default (`urgent`); `off` = no forwarding. Only read for the Ti bot.
+        let _ = conn.execute(
+            "ALTER TABLE bot_inbox_settings ADD COLUMN forward_min_severity TEXT",
             [],
         );
         // Upgrade existing bots still using the legacy 40-message default to the new 1000-message fallback default.
@@ -687,6 +697,7 @@ impl SessionStore {
             spaces_dir,
             workspaces_dir: data_dir.join("workspaces"),
             metrics: RwLock::new(None),
+            running_sessions: RwLock::new(None),
         });
 
         store.migrate_root_space_to_full_space();
@@ -947,6 +958,19 @@ impl SessionStore {
         if let Ok(mut guard) = self.metrics.write() {
             *guard = Some(metrics);
         }
+    }
+
+    /// Lets the server report which sessions are running (see [`Self::running_session_ids`]).
+    pub fn set_running_sessions_probe(&self, probe: RunningSessionsProbe) {
+        if let Ok(mut guard) = self.running_sessions.write() {
+            *guard = Some(probe);
+        }
+    }
+
+    /// The ids of the sessions with a turn running now; `None` when no server reports them.
+    pub fn running_session_ids(&self) -> Option<HashSet<String>> {
+        let probe = self.running_sessions.read().ok().and_then(|g| g.clone())?;
+        Some(probe())
     }
 
     fn emit_activity(&self, event: ActivityEvent) {
@@ -3938,6 +3962,73 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(format!("failed to update bot inbox settings: {e}")))?;
 
         Ok(settings)
+    }
+
+    /// The lowest severity of space events copied into `bot_id`'s inbox from every other space
+    /// (only read for the Ti bot): `urgent` by default, `None` when forwarding is off.
+    pub fn get_bot_inbox_forward_min_severity(&self, bot_id: &str) -> Result<Option<InboxSeverity>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT forward_min_severity FROM bot_inbox_settings WHERE bot_id = ?1",
+                params![bot_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(e.to_string()))?
+            .flatten();
+        Ok(match raw.as_deref() {
+            None => Some(InboxSeverity::Urgent),
+            Some("off") => None,
+            Some(s) => Some(InboxSeverity::from_str_lossy(s)),
+        })
+    }
+
+    /// Sets [`Self::get_bot_inbox_forward_min_severity`]; `None` turns forwarding off.
+    pub fn set_bot_inbox_forward_min_severity(
+        &self,
+        bot_id: &str,
+        min_severity: Option<InboxSeverity>,
+    ) -> Result<()> {
+        // Creates the settings row with the defaults if there is none yet.
+        self.update_bot_inbox_settings(bot_id, None, None, None, None)?;
+        let value = min_severity.map_or("off", |s| s.as_str());
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE bot_inbox_settings SET forward_min_severity = ?1 WHERE bot_id = ?2",
+            params![value, bot_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// The inbox messages of `bot_id` in flight in the wake-up prompts `prompt_ids`.
+    pub fn bot_inbox_messages_in_prompts(
+        &self,
+        bot_id: &str,
+        prompt_ids: &[String],
+    ) -> Result<Vec<InboxMessage>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.bot_id, m.source, m.event_type, m.severity, m.title, m.body,
+                        m.metadata_json, m.created_at, m.notified_at, m.acked_at
+                 FROM bot_inbox_messages m
+                 JOIN bot_inbox_deliveries d ON d.inbox_id = m.id
+                 WHERE d.bot_id = ?1 AND d.prompt_message_id = ?2
+                 ORDER BY m.created_at ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for prompt_id in prompt_ids {
+            let rows = stmt
+                .query_map(params![bot_id, prompt_id], Self::row_to_inbox_message)
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            for row in rows {
+                out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+            }
+        }
+        Ok(out)
     }
 
     /// Returns all unpaused bots that currently have at least one un-notified, un-acked inbox message.

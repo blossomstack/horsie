@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ti_core::{
-    BotMeta, Extension, ExtensionContext, Hook, HookAction, InboxMessage, InboxSeverity, IssueMeta,
+    BotInboxSettings, BotMeta, ROOT_SPACE_ID, Extension, ExtensionContext, Hook, HookAction, InboxMessage, InboxSeverity, IssueMeta,
     IssueStatus, Message, ModelRequest, Result, Role, SessionMeta, StopReason, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
@@ -136,7 +136,7 @@ pub fn claim_bot_inbox_wakeup(
 
     let has_immediate = deliverable
         .iter()
-        .any(|m| settings.should_wake_immediately(&m.event_type, m.severity));
+        .any(|m| crate::oversight::wakes_immediately(&settings, m));
 
     let is_digest = match mode {
         BotInboxWakeupMode::Immediate => {
@@ -194,10 +194,11 @@ pub fn claim_due_digest_wakeups(store: &SessionStore, now: DateTime<Utc>) -> Vec
     wakeups
 }
 
-/// Enqueues a space coding session lifecycle event into that space's Space Maintainer bot inbox.
+/// Enqueues a space coding session lifecycle event into that space's Space Maintainer bot inbox,
+/// and copies it to the Ti bot when it's severe enough ([`crate::oversight::forward_space_event`]).
 ///
 /// Skips bot sessions and subagent sessions (`parent_session_id.is_some()`). Root-space sessions
-/// go to the root space's maintainer, the built-in Ti bot.
+/// go to the root space's maintainer, the built-in Ti bot. Returns the maintainer's message.
 pub fn enqueue_space_session_event(
     store: &SessionStore,
     session: &SessionMeta,
@@ -216,11 +217,6 @@ pub fn enqueue_space_session_event(
     {
         return None;
     }
-    let bot = store.get_space_bot(&session.space_id).ok().flatten()?;
-    if bot.paused {
-        return None;
-    }
-
     let mut meta = match extra_metadata {
         Value::Object(map) => map,
         _ => serde_json::Map::new(),
@@ -228,6 +224,20 @@ pub fn enqueue_space_session_event(
     meta.insert("session_id".to_string(), json!(session.id));
     meta.insert("space_id".to_string(), json!(session.space_id));
     meta.insert("title".to_string(), json!(session.title));
+    crate::oversight::forward_space_event(
+        store,
+        &session.space_id,
+        event_type,
+        severity,
+        title,
+        body,
+        &meta,
+    );
+
+    let bot = store.get_space_bot(&session.space_id).ok().flatten()?;
+    if bot.paused {
+        return None;
+    }
     let metadata_json = Value::Object(meta).to_string();
 
     store
@@ -413,9 +423,10 @@ pub fn enqueue_bot_schedule_fired(
         .flatten()
 }
 
-/// Enqueues a user-initiated issue lifecycle event into that space's Space Maintainer bot inbox.
+/// Enqueues a user-initiated issue lifecycle event into that space's Space Maintainer bot inbox,
+/// and copies it to the Ti bot when it's severe enough ([`crate::oversight::forward_space_event`]).
 ///
-/// Skips root-space issues and returns `None` if the space has no maintainer bot or the bot is paused.
+/// Returns `None` if the space has no maintainer bot or the bot is paused.
 pub fn enqueue_space_issue_event(
     store: &SessionStore,
     issue: &IssueMeta,
@@ -425,11 +436,6 @@ pub fn enqueue_space_issue_event(
     body: &str,
     extra_metadata: Value,
 ) -> Option<InboxMessage> {
-    let bot = store.get_space_bot(&issue.space_id).ok().flatten()?;
-    if bot.paused {
-        return None;
-    }
-
     let mut meta = match extra_metadata {
         Value::Object(map) => map,
         _ => serde_json::Map::new(),
@@ -438,6 +444,20 @@ pub fn enqueue_space_issue_event(
     meta.insert("issue_number".to_string(), json!(issue.number));
     meta.insert("space_id".to_string(), json!(issue.space_id));
     meta.insert("title".to_string(), json!(issue.title));
+    crate::oversight::forward_space_event(
+        store,
+        &issue.space_id,
+        event_type,
+        severity,
+        title,
+        body,
+        &meta,
+    );
+
+    let bot = store.get_space_bot(&issue.space_id).ok().flatten()?;
+    if bot.paused {
+        return None;
+    }
     let metadata_json = Value::Object(meta).to_string();
 
     store
@@ -890,6 +910,23 @@ struct BotInboxTool {
     store: Arc<SessionStore>,
 }
 
+impl BotInboxTool {
+    /// The bot's settings as JSON; the Ti bot's include `forward_min_severity`.
+    fn settings_payload(&self, bot: &BotMeta, settings: &BotInboxSettings) -> Result<Value> {
+        let mut payload = serde_json::to_value(settings).unwrap_or(Value::Null);
+        if bot.space_id == ROOT_SPACE_ID {
+            let forward = self.store.get_bot_inbox_forward_min_severity(&bot.id)?;
+            if let Value::Object(map) = &mut payload {
+                map.insert(
+                    "forward_min_severity".to_string(),
+                    json!(forward.map_or("off", |s| s.as_str())),
+                );
+            }
+        }
+        Ok(payload)
+    }
+}
+
 #[async_trait]
 impl Tool for BotInboxTool {
     fn risk(&self) -> ToolRisk {
@@ -940,6 +977,11 @@ impl Tool for BotInboxTool {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "For `update_settings`: list of event types ignored for automatic wake-ups (e.g. [\"session_created\"])."
+                    },
+                    "forward_min_severity": {
+                        "type": "string",
+                        "enum": ["low", "info", "warning", "urgent", "off"],
+                        "description": crate::oversight::FORWARD_SETTING_HELP
                     }
                 },
                 "required": ["action"]
@@ -1041,11 +1083,11 @@ impl Tool for BotInboxTool {
             }
             "get_settings" => {
                 let settings = self.store.get_bot_inbox_settings(&bot.id)?;
+                let payload = self.settings_payload(&bot, &settings)?;
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
-                    serde_json::to_string_pretty(&settings)
-                        .unwrap_or_else(|_| format!("{settings:?}")),
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
                 ))
             }
             "update_settings" => {
@@ -1118,6 +1160,30 @@ impl Tool for BotInboxTool {
                     None => None,
                 };
 
+                let forward_min_severity = match args.get("forward_min_severity") {
+                    None => None,
+                    Some(_) if bot.space_id != ROOT_SPACE_ID => {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            "`forward_min_severity` is a setting of the Ti bot only.",
+                        ));
+                    }
+                    Some(v) => match v.as_str().map(str::trim) {
+                        Some(s) if s.eq_ignore_ascii_case("off") => Some(None),
+                        Some(s) if InboxSeverity::parse(s).is_some() => {
+                            Some(InboxSeverity::parse(s))
+                        }
+                        _ => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "`forward_min_severity` must be one of: low, info, warning, urgent, off.",
+                            ));
+                        }
+                    },
+                };
+
                 let updated = self.store.update_bot_inbox_settings(
                     &bot.id,
                     immediate_min_severity,
@@ -1125,11 +1191,14 @@ impl Tool for BotInboxTool {
                     muted_event_types,
                     None,
                 )?;
+                if let Some(min) = forward_min_severity {
+                    self.store.set_bot_inbox_forward_min_severity(&bot.id, min)?;
+                }
+                let payload = self.settings_payload(&bot, &updated)?;
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
-                    serde_json::to_string_pretty(&updated)
-                        .unwrap_or_else(|_| format!("{updated:?}")),
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
                 ))
             }
             other => Ok(ToolResult::error(

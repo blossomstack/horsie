@@ -5,6 +5,7 @@ use crate::convert::{
 use crate::bot_inbox_tool::{BotInboxExtension, SessionTurnOutcome, enqueue_session_turn_outcome};
 use crate::pricing::estimate_turn_cost_usd;
 use crate::settings::SettingsService;
+use crate::oversight::{DelegationTurnOutcome, OversightExtension, report_delegations};
 use crate::space_bot_tools::SpaceBotExtension;
 use crate::ti_tools::{TiAdminContext, TiAdminExtension, TiStateChange};
 use chrono::{DateTime, Local, Utc};
@@ -194,7 +195,8 @@ pub fn register_engine_extensions(
     extensions.register_extension(Arc::new(CoreToolsExtension))?;
     extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
     extensions.register_extension(Arc::new(TiAdminExtension::new(admin_ctx.clone())))?;
-    extensions.register_extension(Arc::new(SpaceBotExtension::new(admin_ctx)))?;
+    extensions.register_extension(Arc::new(SpaceBotExtension::new(admin_ctx.clone())))?;
+    extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx)))?;
     extensions.register_extension(Arc::new(BotInboxExtension::new(store.clone())))?;
     for ext in embedder_extensions {
         extensions.register_extension(ext)?;
@@ -1254,6 +1256,12 @@ impl ServerState {
             .flatten()
             .map(|b| b.space_id)
             .unwrap_or_default();
+        // The event may also have been forwarded to the Ti bot (`oversight::forward_space_event`).
+        if space_id != ti_core::ROOT_SPACE_ID {
+            if let Ok(Some(ti)) = self.store.get_space_bot(ti_core::ROOT_SPACE_ID) {
+                self.emit_bot_inbox_updated(ti.space_id, ti.id);
+            }
+        }
         self.emit_bot_inbox_updated(space_id, msg.bot_id);
         self.process_bot_inbox_wakeups(Utc::now());
     }
@@ -1549,7 +1557,7 @@ impl ServerState {
 
             let has_immediate = triggers
                 .iter()
-                .any(|m| inbox_settings.should_wake_immediately(&m.event_type, m.severity));
+                .any(|m| crate::oversight::wakes_immediately(&inbox_settings, m));
             let oldest = triggers.iter().map(|m| m.created_at).min().unwrap_or(now);
             let digest_due = inbox_settings.is_digest_due(oldest, now);
 
@@ -1701,12 +1709,26 @@ impl ServerState {
             .into_iter()
             .filter(|id| !queued.contains(id))
             .collect();
+        let consumed_events = if consumed.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .bot_inbox_messages_in_prompts(&bot.id, &consumed)
+                .unwrap_or_default()
+        };
         match settle {
             WakeSettle::Delivered { finished } => {
                 // A finished turn shows the runtime works again; a Stop doesn't touch it.
                 if finished {
                     let _ = self.store.clear_bot_wake_backoff(&bot.id);
                 }
+                self.report_delegations(
+                    &bot,
+                    &consumed_events,
+                    DelegationTurnOutcome::Finished {
+                        stopped_by_user: !finished,
+                    },
+                );
                 if !consumed.is_empty() {
                     let _ = self.store.finish_bot_inbox_delivery(&bot.id, &consumed, true);
                     tracing::info!(
@@ -1721,7 +1743,22 @@ impl ServerState {
                     return;
                 }
                 // Back off first, so a wake-up tick can't resend before the backoff is in place.
+                let first_failure = !matches!(
+                    self.store.get_bot_wake_backoff(&bot.id),
+                    Ok(Some((_, at))) if at > Utc::now()
+                );
                 let retry_at = self.record_wake_failure(&bot.id, Utc::now());
+                // Once per outage: the task is retried with the rest of the events.
+                if first_failure {
+                    self.report_delegations(
+                        &bot,
+                        &consumed_events,
+                        DelegationTurnOutcome::Failed {
+                            error: error.clone(),
+                            retry_at,
+                        },
+                    );
+                }
                 let requeued = self
                     .store
                     .finish_bot_inbox_delivery(&bot.id, &consumed, false)
@@ -1749,6 +1786,30 @@ impl ServerState {
                     "bot wake-up didn't run or was cut off by shutdown; its events will be delivered again"
                 );
             }
+        }
+    }
+
+    /// Tells the Ti bot how a maintainer's turn on its delegated tasks ended.
+    fn report_delegations(
+        &self,
+        bot: &BotMeta,
+        consumed: &[ti_core::InboxMessage],
+        outcome: DelegationTurnOutcome,
+    ) {
+        for msg in report_delegations(&self.store, bot, consumed, &outcome) {
+            tracing::info!(
+                bot_id = %bot.id,
+                event = %msg.event_type,
+                "delegated task outcome sent to the Ti bot"
+            );
+            let space_id = self
+                .store
+                .get_bot(&msg.bot_id)
+                .ok()
+                .flatten()
+                .map(|b| b.space_id)
+                .unwrap_or_default();
+            self.emit_bot_inbox_updated(space_id, msg.bot_id);
         }
     }
 
