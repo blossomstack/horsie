@@ -72,106 +72,87 @@ fn find_first_in_dir(dir: &Path) -> Option<(PathBuf, String)> {
 fn build_space_memory_prompt(
     space_id: &str,
     space_name: &str,
-    memory_dir: &Path,
-    index_path: &Path,
     index_content: &str,
 ) -> String {
     let trimmed = index_content.trim();
     let (rendered_index, truncated_note) = if trimmed.len() > MAX_INLINE_SPACE_INDEX_BYTES {
         (
             truncate_utf8(trimmed, MAX_INLINE_SPACE_INDEX_BYTES),
-            format!(
-                "\n... [truncated; use `read` on `{}` to view the full root index]",
-                index_path.display()
-            ),
+            "\n... [truncated; use `ti_memory` (`action: \"read\"`, `scope: \"space\"`, `path: \"index.md\"`) to view the full root index]".to_string(),
         )
     } else {
         (trimmed, String::new())
     };
 
     format!(
-        "<space_memory space_id=\"{space_id}\" space_name=\"{space_name}\" memory_dir=\"{}\" index_path=\"{}\">\n\
+        "<space_memory space_id=\"{space_id}\" space_name=\"{space_name}\">\n\
          This session belongs to space \"{space_name}\", which has persistent hierarchical markdown memory shared across sessions in this space.\n\
-         - Memory directory: `{}`\n\
-         - Root index file: `{}`\n\n\
+         - Access and manage space memory exclusively via the `ti_memory` tool (`scope: \"space\"`, actions: `list`, `read`, `write`, `edit`, `delete`).\n\
+         - Paths are relative forward-slash paths such as `index.md`, `preferences.md`, or `projects/index.md`.\n\n\
          How space memory is organized:\n\
-         - Memory files are Markdown (`.md`) files stored under the memory directory.\n\
+         - Memory files are Markdown (`.md`) files stored in Ti Agent's database.\n\
          - The root `index.md` lists relative paths to memory files (or sub-folder `index.md` files for hierarchical topics) along with concise summaries, e.g.:\n\
            `- [preferences.md](preferences.md) — User preferences and recurring conventions.`\n\
            `- [projects/index.md](projects/index.md) — Sub-index for project architecture notes.`\n\
          - Sub-folder `index.md` files follow the same format, indexing files or deeper sub-folders relative to their own folder.\n\n\
          How to use and maintain space memory:\n\
-         1. Consult the root index below first; use `read` to load relevant memory files or sub-indexes on demand when prior space context may help.\n\
-         2. When you learn durable, reusable space-level knowledge (user preferences, recurring conventions, key architectural decisions, or long-lived project/domain facts), write or update a focused `.md` file under `{}`.\n\
+         1. Consult the root index below first; use `ti_memory` (`action: \"read\"`, `scope: \"space\"`, `path: \"...\"`) to load relevant memory files or sub-indexes on demand when prior space context may help.\n\
+         2. When you learn durable, reusable space-level knowledge (user preferences, recurring conventions, key architectural decisions, or long-lived project/domain facts), use `ti_memory` (`action: \"write\"` or `\"edit\"`, `scope: \"space\"`) to create or update a focused `.md` file.\n\
          3. Do not store ephemeral task logs, transient debugging output, or easily re-derivable code details.\n\
-         4. Whenever you create, rename, reorganize, or delete a memory file or sub-folder, update its parent `index.md` (and the root `index.md` if needed) so every entry has an accurate relative path and concise summary.\n\
-         5. When a topic grows beyond a few notes, group it into a sub-folder with its own `index.md` and link that sub-index from the parent `index.md`.\n\
+         4. Whenever you create, rename, reorganize, or delete a memory file, update its parent `index.md` (and the root `index.md` if needed) so every entry has an accurate relative path and concise summary.\n\
+         5. When a topic grows beyond a few notes, group it under a path prefix with its own `<topic>/index.md` and link that sub-index from the parent `index.md`.\n\
          6. Keep entries concise and up to date—update or prune stale notes rather than duplicating information.\n\n\
-         <root_index path=\"{}\">\n\
-         {}{}\n\
+         <root_index path=\"index.md\">\n\
+         {rendered_index}{truncated_note}\n\
          </root_index>\n\
-         </space_memory>",
-        memory_dir.display(),
-        index_path.display(),
-        memory_dir.display(),
-        index_path.display(),
-        memory_dir.display(),
-        index_path.display(),
-        rendered_index,
-        truncated_note,
+         </space_memory>"
     )
 }
 
 fn build_bot_memory_prompt(
     bot_id: &str,
     bot_name: &str,
-    memory_dir: &Path,
-    index_path: &Path,
+    is_maintainer: bool,
     index_content: &str,
 ) -> String {
     let trimmed = index_content.trim();
     let (rendered_index, truncated_note) = if trimmed.len() > MAX_INLINE_SPACE_INDEX_BYTES {
         (
             truncate_utf8(trimmed, MAX_INLINE_SPACE_INDEX_BYTES),
-            format!(
-                "\n... [truncated; use `read` on `{}` to view the full root index]",
-                index_path.display()
-            ),
+            "\n... [truncated; use `ti_memory` (`action: \"read\"`, `scope: \"bot\"`, `path: \"index.md\"`) to view the full root index]".to_string(),
         )
     } else {
         (trimmed, String::new())
     };
+    let space_memory_note = if is_maintainer {
+        "- You can also inspect this space's shared memory (read-only) via `ti_memory` with `scope: \"space\"` (`list`/`read`).\n"
+    } else {
+        ""
+    };
 
     format!(
-        "<bot_memory bot_id=\"{bot_id}\" bot_name=\"{bot_name}\" memory_dir=\"{}\" index_path=\"{}\">\n\
+        "<bot_memory bot_id=\"{bot_id}\" bot_name=\"{bot_name}\">\n\
          You have persistent hierarchical markdown memory for bot \"{bot_name}\".\n\
-         - Memory directory: `{}`\n\
-         - Root index file: `{}`\n\n\
+         - Access and manage your personal bot memory exclusively via the `ti_memory` tool (`scope: \"bot\"`, actions: `list`, `read`, `write`, `edit`, `delete`).\n\
+         {space_memory_note}\
+         - Paths are relative forward-slash paths such as `index.md`, `notes.md`, or `plans/index.md`.\n\n\
          How bot memory is organized:\n\
-         - Memory files are Markdown (`.md`) files stored under the memory directory.\n\
+         - Memory files are Markdown (`.md`) files stored in Ti Agent's database.\n\
          - The root `index.md` lists relative paths to memory files (or sub-folder `index.md` files for hierarchical topics) along with concise summaries, e.g.:\n\
            `- [notes.md](notes.md) — Ongoing working notes and learned preferences.`\n\
            `- [plans/index.md](plans/index.md) — Sub-index for multi-step plans and tracking notes.`\n\
          - Sub-folder `index.md` files follow the same format, indexing files or deeper sub-folders relative to their own folder.\n\n\
          How to use and maintain bot memory:\n\
-         1. Consult the root index below first; use `read` to load relevant memory files or sub-indexes on demand when prior context may help.\n\
-         2. When you learn durable, reusable knowledge (ongoing plans, preferences, recurring conventions, or long-term notes), write or update a focused `.md` file under `{}`.\n\
+         1. Consult the root index below first; use `ti_memory` (`action: \"read\"`, `scope: \"bot\"`, `path: \"...\"`) to load relevant memory files or sub-indexes on demand when prior context may help.\n\
+         2. When you learn durable, reusable knowledge (ongoing plans, preferences, recurring conventions, or long-term notes), use `ti_memory` (`action: \"write\"` or `\"edit\"`, `scope: \"bot\"`) to create or update a focused `.md` file.\n\
          3. Do not store ephemeral task logs, raw compaction dumps, or easily re-derivable details.\n\
-         4. Whenever you create, rename, reorganize, or delete a memory file or sub-folder, update its parent `index.md` (and the root `index.md` if needed) so every entry has an accurate relative path and concise summary.\n\
-         5. When a topic grows beyond a few notes, group it into a sub-folder with its own `index.md` and link that sub-index from the parent `index.md`.\n\
+         4. Whenever you create, rename, reorganize, or delete a memory file, update its parent `index.md` (and the root `index.md` if needed) so every entry has an accurate relative path and concise summary.\n\
+         5. When a topic grows beyond a few notes, group it under a path prefix with its own `<topic>/index.md` and link that sub-index from the parent `index.md`.\n\
          6. Keep entries concise and up to date—update or prune stale notes rather than duplicating information.\n\n\
-         <root_index path=\"{}\">\n\
-         {}{}\n\
+         <root_index path=\"index.md\">\n\
+         {rendered_index}{truncated_note}\n\
          </root_index>\n\
-         </bot_memory>",
-        memory_dir.display(),
-        index_path.display(),
-        memory_dir.display(),
-        index_path.display(),
-        memory_dir.display(),
-        index_path.display(),
-        rendered_index,
-        truncated_note,
+         </bot_memory>"
     )
 }
 
@@ -255,11 +236,7 @@ impl Hook for SessionContextHook {
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
             is_bot_session = true;
             let agent_md = self.store.read_bot_agent_md(&bot);
-            let memory_dir = self.store.bot_memory_dir(&bot.id);
-            let index_path = self
-                .store
-                .ensure_bot_memory(&bot.id, &bot.name)
-                .unwrap_or_else(|_| self.store.bot_memory_index_path(&bot.id));
+            let _ = self.store.ensure_bot_memory(&bot.id, &bot.name);
             let index_content = self.store.read_bot_memory_index(&bot.id);
 
             if !prompt.is_empty() {
@@ -281,7 +258,6 @@ impl Hook for SessionContextHook {
                     .flatten()
                     .map(|s| s.name)
                     .unwrap_or_else(|| bot.space_id.clone());
-                let space_memory_dir = self.store.space_memory_dir(&bot.space_id);
                 let sample_issue_uri = TiLink::issue_number(&space_name, 50).to_uri();
                 let scope_line = if bot.space_id == ROOT_SPACE_ID {
                     format!(
@@ -296,10 +272,10 @@ impl Hook for SessionContextHook {
                     )
                 };
                 prompt.push_str(&format!(
-                    "<bot_identity role=\"space_maintainer\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\" bot_dir=\"{}\" space_memory_dir=\"{}\">\n\
+                    "<bot_identity role=\"space_maintainer\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\">\n\
                      You are the dedicated Space Maintainer Bot (\"{}\") for space \"{}\" (`{}`).\n\
-                     - Your personal persistent files live in `{}` (`agent.md` for instructions and `memory/` for your own long-term hierarchical memory).\n\
-                     - Shared space memory lives in `{}` (read-only for you): read it on demand when helpful, and delegate any updates to coding sessions via `space_sessions`.\n\
+                     - Manage your personal hierarchical memory via `ti_memory` (`scope: \"bot\"`).\n\
+                     - Inspect shared space memory (read-only) via `ti_memory` (`scope: \"space\"`, `action: \"list\"`/`\"read\"`), and delegate any updates to coding sessions via `space_sessions`.\n\
                      - You manage this space's issues via `space_issues` and delegate implementation work to coding sessions via `space_sessions`.\n\
                      - Always refer to Kanban issues in this space using `#{}/N` (e.g. `#{}/50` or `[#{}/50]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
                      - You have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`) for session lifecycle notifications and messages.\n\
@@ -310,13 +286,9 @@ impl Hook for SessionContextHook {
                     bot.icon,
                     bot.space_id,
                     space_name,
-                    bot.bot_dir.display(),
-                    space_memory_dir.display(),
                     bot.name,
                     space_name,
                     bot.space_id,
-                    bot.bot_dir.display(),
-                    space_memory_dir.display(),
                     space_name,
                     space_name,
                     space_name,
@@ -325,16 +297,14 @@ impl Hook for SessionContextHook {
                 ));
             } else {
                 prompt.push_str(&format!(
-                    "<bot_identity name=\"{}\" icon=\"{}\" bot_dir=\"{}\">\n\
+                    "<bot_identity name=\"{}\" icon=\"{}\">\n\
                      You are a persistent background bot named \"{}\". \
-                     Your persistent files live in `{}` (`agent.md` for your instructions and `memory/` for hierarchical long-term memory). \
+                     Manage your personal hierarchical long-term memory via `ti_memory` (`scope: \"bot\"`). \
                      You also have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`).\n\
                      </bot_identity>",
                     bot.name,
                     bot.icon,
-                    bot.bot_dir.display(),
                     bot.name,
-                    bot.bot_dir.display()
                 ));
             }
 
@@ -344,13 +314,8 @@ impl Hook for SessionContextHook {
                     agent_md.trim()
                 ));
             }
-            let bot_memory_section = build_bot_memory_prompt(
-                &bot.id,
-                &bot.name,
-                &memory_dir,
-                &index_path,
-                &index_content,
-            );
+            let bot_memory_section =
+                build_bot_memory_prompt(&bot.id, &bot.name, is_maintainer, &index_content);
             prompt.push_str("\n\n");
             prompt.push_str(&bot_memory_section);
 
@@ -389,14 +354,11 @@ impl Hook for SessionContextHook {
             if let Some(ref session) = session_meta {
                 space_plugins_dir = Some(self.store.space_plugins_dir(&session.space_id));
                 if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
-                    if let Ok(index_path) = self.store.ensure_space_memory(&space.id, &space.name) {
-                        let memory_dir = self.store.space_memory_dir(&space.id);
+                    if self.store.ensure_space_memory(&space.id, &space.name).is_ok() {
                         let index_content = self.store.read_space_memory_index(&space.id);
                         let section = build_space_memory_prompt(
                             &space.id,
                             &space.name,
-                            &memory_dir,
-                            &index_path,
                             &index_content,
                         );
                         if !prompt.is_empty() {

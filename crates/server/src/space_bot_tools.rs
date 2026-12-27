@@ -153,7 +153,7 @@ fn summarize_tool_result(tr: &ToolResult) -> String {
 /// The space maintainer bot behind `session_id`, if it is one. Every space has exactly one,
 /// the root space included (the built-in Ti bot); legacy extra bots in the root space are not
 /// maintainers and get no space tools.
-fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
+pub(crate) fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
     let bot = store.get_bot_by_session_id(session_id).ok().flatten()?;
     let maintainer = store.get_space_bot(&bot.space_id).ok().flatten()?;
     (maintainer.id == bot.id).then_some(bot)
@@ -374,7 +374,16 @@ impl Hook for SpaceBotGateHook {
             request.tools.retain(|t| t.name != "space_sessions");
         } else {
             // Non-maintainer bots and sessions outside any space do not get space tools.
-            request.tools.retain(|t| !is_space_tool_name(&t.name));
+            let is_any_bot = self
+                .store
+                .get_bot_by_session_id(session_id)
+                .ok()
+                .flatten()
+                .is_some();
+            request.tools.retain(|t| {
+                !is_space_tool_name(&t.name)
+                    && (is_any_bot || t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME)
+            });
         }
         Ok(HookAction::Continue)
     }
@@ -384,6 +393,25 @@ impl Hook for SpaceBotGateHook {
         session_id: &str,
         call: &mut ToolCall,
     ) -> Result<HookAction> {
+        if call.name == crate::ti_memory_tool::TI_MEMORY_TOOL_NAME {
+            let scope_arg = call.arguments.get("scope").and_then(|v| v.as_str());
+            let action = call
+                .arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let is_write = crate::ti_memory_tool::is_ti_memory_write_action(action);
+            if let Err(reason) = crate::ti_memory_tool::resolve_ti_memory_access(
+                &self.store,
+                session_id,
+                scope_arg,
+                is_write,
+            ) {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
         let Some(bot) = resolve_space_bot(&self.store, session_id) else {
             if call.name == "space_sessions" {
                 return Ok(HookAction::Block(

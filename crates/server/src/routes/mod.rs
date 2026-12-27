@@ -34,6 +34,12 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         .route("/spaces/{space_id}/view", get(spaces::get_space_view))
         .route("/spaces/{space_id}/memory", get(spaces::get_space_memory))
         .route(
+            "/spaces/{space_id}/memory/file",
+            get(spaces::get_space_memory_file)
+                .put(spaces::put_space_memory_file)
+                .delete(spaces::delete_space_memory_file),
+        )
+        .route(
             "/spaces/{space_id}/permissions",
             get(spaces::get_space_permissions).put(spaces::update_space_permissions),
         )
@@ -153,6 +159,12 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             get(bots::get_bot_agent_md).put(bots::update_bot_agent_md),
         )
         .route("/bots/{bot_id}/memory", get(bots::get_bot_memory))
+        .route(
+            "/bots/{bot_id}/memory/file",
+            get(bots::get_bot_memory_file)
+                .put(bots::put_bot_memory_file)
+                .delete(bots::delete_bot_memory_file),
+        )
         .route("/bots/{bot_id}/inbox", get(bots::list_bot_inbox))
         .route("/bots/{bot_id}/inbox/ack", post(bots::ack_bot_inbox))
         .route(

@@ -10,6 +10,7 @@ pub mod runtime;
 pub mod server_control;
 pub mod settings;
 pub mod space_bot_tools;
+pub mod ti_memory_tool;
 pub mod ti_tools;
 pub mod titles;
 

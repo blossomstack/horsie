@@ -4,6 +4,7 @@ use crate::convert::{
     to_api_inbox_message, to_api_schedule,
 };
 use crate::error::{ApiResult, ServerError};
+use crate::routes::spaces::{MemoryFileContentResponse, MemoryFileQuery, PutMemoryFileRequest};
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -17,7 +18,7 @@ use ti_api::bots::{
 use ti_api::common::{MemoryFilesResponse, OkResponse};
 use ti_core::{InboxSeverity, ThinkingLevel, new_id};
 use ti_extensions::scheduler::{CronExpr, MIN_INTERVAL_SECS};
-use ti_extensions::{ScheduleKind, ScheduledTask as DomainScheduledTask};
+use ti_extensions::{ScheduleKind, ScheduledTask as DomainScheduledTask, SessionStore, normalize_memory_path};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -238,22 +239,90 @@ pub async fn get_bot_memory(
     let _ = state.store.ensure_bot_memory(&bot.id, &bot.name);
     let memory_dir = state.store.bot_memory_dir(&bot.id);
     let index_path = state.store.bot_memory_index_path(&bot.id);
+    let profile_id = SessionStore::bot_profile_id(&bot.id);
     let files = state
         .store
-        .list_bot_memory_files(&bot.id)
+        .list_memory_files(&profile_id)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|p| {
-            p.strip_prefix(&memory_dir)
-                .ok()
-                .map(|rel| rel.to_string_lossy().into_owned())
-        })
+        .map(|m| m.path)
         .collect();
     Ok(Json(MemoryFilesResponse::new(
         memory_dir.to_string_lossy().into_owned(),
         index_path.to_string_lossy().into_owned(),
         files,
     )))
+}
+
+pub async fn get_bot_memory_file(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+    Query(query): Query<MemoryFileQuery>,
+) -> ApiResult<Json<MemoryFileContentResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let path = normalize_memory_path(&query.path)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    let _ = state.store.ensure_bot_memory(&bot.id, &bot.name);
+    let profile_id = SessionStore::bot_profile_id(&bot.id);
+    let (content, updated_at) = state
+        .store
+        .read_memory_file_with_meta(&profile_id, &path)?
+        .ok_or_else(|| ServerError::not_found(format!("memory file not found: {path}")))?;
+    Ok(Json(MemoryFileContentResponse {
+        path,
+        content,
+        updated_at: updated_at.to_rfc3339(),
+    }))
+}
+
+pub async fn put_bot_memory_file(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+    Json(req): Json<PutMemoryFileRequest>,
+) -> ApiResult<Json<MemoryFileContentResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let path = normalize_memory_path(&req.path)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    let profile_id = SessionStore::bot_profile_id(&bot.id);
+    state
+        .store
+        .write_memory_file(&profile_id, &path, &req.content)?;
+    let (content, updated_at) = state
+        .store
+        .read_memory_file_with_meta(&profile_id, &path)?
+        .ok_or_else(|| ServerError::internal("written memory file missing"))?;
+    Ok(Json(MemoryFileContentResponse {
+        path,
+        content,
+        updated_at: updated_at.to_rfc3339(),
+    }))
+}
+
+pub async fn delete_bot_memory_file(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+    Query(query): Query<MemoryFileQuery>,
+) -> ApiResult<Json<OkResponse>> {
+    let bot = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let path = normalize_memory_path(&query.path)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    let profile_id = SessionStore::bot_profile_id(&bot.id);
+    let deleted = state.store.delete_memory_file(&profile_id, &path)?;
+    if !deleted {
+        return Err(ServerError::not_found(format!(
+            "memory file not found: {path}"
+        )));
+    }
+    Ok(Json(OkResponse::new(true)))
 }
 
 pub async fn list_bot_inbox(
