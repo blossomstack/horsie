@@ -8,7 +8,7 @@ use ti_core::{
     MetricsStore, Result, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta,
     SpacePolicyContext, StopReason, ThinkingLevel, new_id,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -162,6 +162,12 @@ impl std::fmt::Debug for NotificationDeviceRecord {
     }
 }
 
+/// Starts an `IMMEDIATE` SQLite write transaction so concurrent writers wait on `busy_timeout`
+/// instead of failing immediately with `SQLITE_BUSY` when upgrading a `DEFERRED` read lock in WAL mode.
+pub(crate) fn write_tx(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
 /// Runs `sql` once per database: in one transaction with its row in the `migrations` table,
 /// so it is either fully applied and recorded, or not at all.
 fn run_schema_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<()> {
@@ -171,8 +177,7 @@ fn run_schema_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<
     if applied {
         return Ok(());
     }
-    let tx = conn
-        .transaction()
+    let tx = write_tx(conn)
         .map_err(|e| AgentError::Storage(format!("migration {name}: {e}")))?;
     tx.execute_batch(sql)
         .map_err(|e| AgentError::Storage(format!("migration {name}: {e}")))?;
@@ -2723,8 +2728,7 @@ impl SessionStore {
         unattended: bool,
     ) -> Result<Vec<Message>> {
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
 
         if unattended {
@@ -4094,8 +4098,7 @@ impl SessionStore {
     ) -> Result<u32> {
         let ts = format_utc_sortable(now);
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut earlier = 0u32;
         for id in inbox_ids {
@@ -4156,8 +4159,7 @@ impl SessionStore {
         delivered: bool,
     ) -> Result<usize> {
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut reset = 0usize;
         for prompt_id in prompt_ids {
@@ -5114,7 +5116,7 @@ impl SessionStore {
         label_id: &str,
     ) -> std::result::Result<Vec<String>, IssueLabelError> {
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
+        let tx = write_tx(&mut conn).map_err(|e| AgentError::Storage(e.to_string()))?;
         if Self::get_issue_label_tx(&tx, label_id)?.is_none() {
             return Err(IssueLabelError::NotFound(format!("label not found: {label_id}")));
         }
@@ -5165,7 +5167,7 @@ impl SessionStore {
         }
         {
             let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-            let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
+            let tx = write_tx(&mut conn).map_err(|e| AgentError::Storage(e.to_string()))?;
             let space_id: String = match tx.query_row(
                 "SELECT space_id FROM issues WHERE id = ?1",
                 params![issue_id],
@@ -5279,8 +5281,7 @@ impl SessionStore {
         let image_paths_json =
             serde_json::to_string(&image_paths).unwrap_or_else(|_| "[]".to_string());
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(format!("failed to start issue transaction: {e}")))?;
         let next_from_space: Option<i64> = tx
             .query_row(
@@ -5379,8 +5380,7 @@ impl SessionStore {
         let completed_activity: Option<ActivityEvent>;
         {
             let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            let tx = write_tx(&mut conn)
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
 
             let prev: Option<(String, String, String)> = tx
@@ -5471,8 +5471,7 @@ impl SessionStore {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(format!("failed to start reorder transaction: {e}")))?;
 
         let mut current: IssueMeta = tx
@@ -5588,8 +5587,7 @@ impl SessionStore {
 
     pub fn delete_issue(&self, issue_id: &str) -> Result<()> {
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let existing: Option<(String, String)> = tx
             .query_row(
@@ -6036,8 +6034,7 @@ impl SessionStore {
                 return Ok(0);
             }
             let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            let tx = write_tx(&mut conn)
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             let mut inserted = 0usize;
             for item in batch.drain(..) {

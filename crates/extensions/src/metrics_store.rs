@@ -168,8 +168,7 @@ impl MetricsStore for SqliteMetricsStore {
             return Ok(());
         }
         let mut conn = self.db.lock().expect("metrics sqlite mutex poisoned");
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = crate::session_store::write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         {
             let mut stmt = tx
@@ -194,8 +193,7 @@ impl MetricsStore for SqliteMetricsStore {
             return Ok(());
         }
         let mut conn = self.db.lock().expect("metrics sqlite mutex poisoned");
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let tx = crate::session_store::write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         {
             let mut stmt = tx
