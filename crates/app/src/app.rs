@@ -17783,7 +17783,6 @@ impl TiApp {
         let theme = cx.theme().clone();
         let is_editing = self.bot_agent_md_editing;
         let has_content = bot_agent_md_has_content(&self.bot_agent_md_content);
-        let agent_md_path = bot.bot_dir.join("agent.md").display().to_string();
 
         let actions = div()
             .flex()
@@ -17888,7 +17887,7 @@ impl TiApp {
 
         settings_section_card(
             "Instructions (agent.md)",
-            Some(agent_md_path.into()),
+            None,
             Some(actions),
             body,
             &theme,

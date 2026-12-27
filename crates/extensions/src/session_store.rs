@@ -141,6 +141,20 @@ const SERVER_SETTINGS_SCHEMA: &str = "
 ";
 const SERVER_SETTINGS_IMPORT_MIGRATION: &str = "server_settings_v1";
 
+const AGENT_PROFILES_MIGRATION: &str = "agent_profiles_v1";
+
+/// Unified agent profile stored in SQLite (`agent_profiles`), shared by both Spaces
+/// (`space:<space_id>`) and Bots (`bot:<bot_id>`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentProfile {
+    pub id: String,
+    pub instructions_md: String,
+    pub default_target: Option<AgentTarget>,
+    pub default_thinking_level: Option<ThinkingLevel>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// A registered push-notification device (iOS / macOS) stored in SQLite.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NotificationDeviceRecord {
@@ -527,7 +541,15 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(format!("failed to configure sqlite pragmas: {e}")))?;
 
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS spaces (
+            "CREATE TABLE IF NOT EXISTS agent_profiles (
+                id TEXT PRIMARY KEY,
+                instructions_md TEXT NOT NULL DEFAULT '',
+                default_target_json TEXT,
+                default_thinking_level TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS spaces (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -537,7 +559,8 @@ impl SessionStore {
                 computer_control_enabled INTEGER NOT NULL DEFAULT 0,
                 computer_control_allowed_apps TEXT NOT NULL DEFAULT '[]',
                 tags_json TEXT NOT NULL DEFAULT '[]',
-                next_issue_number INTEGER NOT NULL DEFAULT 1
+                next_issue_number INTEGER NOT NULL DEFAULT 1,
+                agent_profile_id TEXT
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -580,7 +603,8 @@ impl SessionStore {
                 working_hours_json TEXT NOT NULL DEFAULT '',
                 target_json TEXT,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                agent_profile_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_bots_space ON bots(space_id, created_at ASC);
             CREATE TABLE IF NOT EXISTS issues (
@@ -700,6 +724,7 @@ impl SessionStore {
         )?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
+        let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_target_json TEXT", []);
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_thinking_level TEXT", []);
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute(
@@ -718,6 +743,7 @@ impl SessionStore {
             "ALTER TABLE spaces ADD COLUMN next_issue_number INTEGER NOT NULL DEFAULT 1",
             [],
         );
+        let _ = conn.execute("ALTER TABLE spaces ADD COLUMN agent_profile_id TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived_at TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0",
@@ -758,6 +784,7 @@ impl SessionStore {
             [],
         );
         let _ = conn.execute("ALTER TABLE bots ADD COLUMN target_json TEXT", []);
+        let _ = conn.execute("ALTER TABLE bots ADD COLUMN agent_profile_id TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE schedules ADD COLUMN paused_by_bot INTEGER NOT NULL DEFAULT 0",
             [],
@@ -982,9 +1009,16 @@ impl SessionStore {
         // keeps the legacy `hidden = 1` flag so an older build that is rolled back to still
         // hides it; this build identifies the root space by id and never reads `hidden`.
         let now_str = Utc::now().to_rfc3339();
+        let root_profile_id = Self::space_profile_id(ROOT_SPACE_ID);
         conn.execute(
-            "INSERT OR IGNORE INTO spaces (id, name, created_at, hidden) VALUES (?1, ?2, ?3, 1)",
-            params![ROOT_SPACE_ID, ROOT_SPACE_NAME, now_str],
+            "INSERT OR IGNORE INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+             VALUES (?1, '', NULL, NULL, ?2, ?2)",
+            params![root_profile_id, now_str],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to ensure root space profile: {e}")))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO spaces (id, name, created_at, hidden, agent_profile_id) VALUES (?1, ?2, ?3, 1, ?4)",
+            params![ROOT_SPACE_ID, ROOT_SPACE_NAME, now_str, root_profile_id],
         )
         .map_err(|e| AgentError::Storage(format!("failed to ensure root space: {e}")))?;
         let _ = conn.execute(
@@ -1003,9 +1037,16 @@ impl SessionStore {
         if user_space_count == 0 {
             let id = unused_space_id(&conn)?;
             let now = Utc::now().to_rfc3339();
+            let first_profile_id = Self::space_profile_id(&id);
             conn.execute(
-                "INSERT INTO spaces (id, name, created_at, hidden) VALUES (?1, ?2, ?3, 0)",
-                params![id, FIRST_SPACE_NAME, now],
+                "INSERT OR IGNORE INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, '', NULL, NULL, ?2, ?2)",
+                params![first_profile_id, now],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create first space profile: {e}")))?;
+            conn.execute(
+                "INSERT INTO spaces (id, name, created_at, hidden, agent_profile_id) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![id, FIRST_SPACE_NAME, now, first_profile_id],
             )
             .map_err(|e| AgentError::Storage(format!("failed to create first space: {e}")))?;
         }
@@ -1021,6 +1062,7 @@ impl SessionStore {
             running_sessions: RwLock::new(None),
         });
 
+        store.migrate_agent_profiles_v1()?;
         store.migrate_root_space_to_full_space();
         store.warn_on_reserved_space_name_clash();
 
@@ -1036,6 +1078,343 @@ impl SessionStore {
         store.migrate_server_settings_from_json();
 
         Ok(store)
+    }
+
+    /// Deterministic `agent_profiles.id` for a space.
+    pub fn space_profile_id(space_id: &str) -> String {
+        format!("space:{space_id}")
+    }
+
+    /// Deterministic `agent_profiles.id` for a bot.
+    pub fn bot_profile_id(bot_id: &str) -> String {
+        format!("bot:{bot_id}")
+    }
+
+    fn parse_optional_thinking(raw: Option<&str>) -> Option<ThinkingLevel> {
+        raw.and_then(|s| match s {
+            "off" => Some(ThinkingLevel::Off),
+            "low" => Some(ThinkingLevel::Low),
+            "medium" => Some(ThinkingLevel::Medium),
+            "high" => Some(ThinkingLevel::High),
+            _ => None,
+        })
+    }
+
+    fn row_to_agent_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentProfile> {
+        let target_json: Option<String> = row.get(2)?;
+        let thinking_str: Option<String> = row.get(3)?;
+        let created_str: String = row.get(4)?;
+        let updated_str: String = row.get(5)?;
+        Ok(AgentProfile {
+            id: row.get(0)?,
+            instructions_md: row.get(1)?,
+            default_target: target_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .and_then(|raw| serde_json::from_str::<AgentTarget>(raw).ok()),
+            default_thinking_level: Self::parse_optional_thinking(thinking_str.as_deref()),
+            created_at: DateTime::parse_from_rfc3339(&created_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            updated_at: DateTime::parse_from_rfc3339(&updated_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+        })
+    }
+
+    /// One-time idempotent migration (#TiAgent/73) that backfills `agent_profiles` for every
+    /// existing space and bot, importing existing `~/.ti/bots/<bot_id>/agent.md` files into
+    /// `agent_profiles.instructions_md` (leaving disk files untouched as backup).
+    fn migrate_agent_profiles_v1(&self) -> Result<()> {
+        if self.migration_applied(AGENT_PROFILES_MIGRATION) {
+            return Ok(());
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("migration {AGENT_PROFILES_MIGRATION}: {e}")))?;
+
+        // Re-check inside the write transaction for safety.
+        let already_applied = tx
+            .query_row(
+                "SELECT 1 FROM migrations WHERE name = ?1",
+                params![AGENT_PROFILES_MIGRATION],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if already_applied {
+            return Ok(());
+        }
+
+        // 1. Backfill space profiles.
+        let spaces: Vec<(String, String, String, Option<String>, Option<String>)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, name, created_at, default_target_json, default_thinking_level
+                     FROM spaces",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PROFILES_MIGRATION}: query spaces: {e}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PROFILES_MIGRATION}: read spaces: {e}"
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+            }
+            out
+        };
+
+        let mut space_names: HashMap<String, String> = HashMap::with_capacity(spaces.len());
+        for (space_id, space_name, created_at, default_target_json, default_thinking_level) in spaces {
+            space_names.insert(space_id.clone(), space_name);
+            let profile_id = Self::space_profile_id(&space_id);
+            let created = if created_at.trim().is_empty() {
+                now_str.clone()
+            } else {
+                created_at
+            };
+            tx.execute(
+                "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, '', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    default_target_json = excluded.default_target_json,
+                    default_thinking_level = excluded.default_thinking_level,
+                    updated_at = excluded.updated_at",
+                params![
+                    profile_id,
+                    default_target_json,
+                    default_thinking_level,
+                    created,
+                    now_str,
+                ],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PROFILES_MIGRATION}: upsert space profile: {e}"
+                ))
+            })?;
+            tx.execute(
+                "UPDATE spaces SET agent_profile_id = ?1 WHERE id = ?2",
+                params![profile_id, space_id],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PROFILES_MIGRATION}: link space profile: {e}"
+                ))
+            })?;
+        }
+
+        // 2. Check if legacy `bots.provider_id` / `bots.model_id` columns exist.
+        let (has_legacy_provider, has_legacy_model) = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(bots)")
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PROFILES_MIGRATION}: pragma table_info(bots): {e}"
+                    ))
+                })?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| AgentError::Storage(e.to_string()))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            (
+                cols.iter().any(|c| c == "provider_id"),
+                cols.iter().any(|c| c == "model_id"),
+            )
+        };
+
+        struct LegacyBotRow {
+            id: String,
+            space_id: String,
+            name: String,
+            thinking_level: String,
+            bot_dir: String,
+            target_json: Option<String>,
+            provider_id: Option<String>,
+            model_id: Option<String>,
+            created_at: String,
+            updated_at: String,
+        }
+
+        let bots: Vec<LegacyBotRow> = if has_legacy_provider && has_legacy_model {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, space_id, name, thinking_level, bot_dir, target_json, provider_id, model_id, created_at, updated_at
+                     FROM bots",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PROFILES_MIGRATION}: query legacy bots: {e}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(LegacyBotRow {
+                        id: row.get(0)?,
+                        space_id: row.get(1)?,
+                        name: row.get(2)?,
+                        thinking_level: row.get(3)?,
+                        bot_dir: row.get(4)?,
+                        target_json: row.get(5)?,
+                        provider_id: row.get(6)?,
+                        model_id: row.get(7)?,
+                        created_at: row.get(8)?,
+                        updated_at: row.get(9)?,
+                    })
+                })
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+            }
+            out
+        } else {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, space_id, name, thinking_level, bot_dir, target_json, created_at, updated_at
+                     FROM bots",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PROFILES_MIGRATION}: query bots: {e}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(LegacyBotRow {
+                        id: row.get(0)?,
+                        space_id: row.get(1)?,
+                        name: row.get(2)?,
+                        thinking_level: row.get(3)?,
+                        bot_dir: row.get(4)?,
+                        target_json: row.get(5)?,
+                        provider_id: None,
+                        model_id: None,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                })
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+            }
+            out
+        };
+
+        for bot in bots {
+            let profile_id = Self::bot_profile_id(&bot.id);
+            let default_target_json = match bot.target_json.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => Some(raw.to_string()),
+                _ => match (
+                    bot.provider_id.as_deref().map(str::trim),
+                    bot.model_id.as_deref().map(str::trim),
+                ) {
+                    (Some(pid), Some(mid)) if !pid.is_empty() && !mid.is_empty() => {
+                        serde_json::to_string(&AgentTarget::native(pid, mid)).ok()
+                    }
+                    _ => None,
+                },
+            };
+            let default_thinking_level = if bot.thinking_level.trim().is_empty() {
+                Some("medium".to_string())
+            } else {
+                Some(bot.thinking_level.trim().to_string())
+            };
+
+            let agent_md_path = PathBuf::from(&bot.bot_dir).join("agent.md");
+            let instructions_md = match read_for_migration(&agent_md_path, AGENT_PROFILES_MIGRATION)
+            {
+                Some(disk_md) => disk_md,
+                None => {
+                    if bot.id == BUILTIN_TI_BOT_ID {
+                        Self::default_ti_agent_md().to_string()
+                    } else if bot.id == space_bot_id(&bot.space_id) {
+                        let space_name = space_names
+                            .get(&bot.space_id)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        Self::default_space_bot_agent_md(space_name)
+                    } else {
+                        Self::default_custom_bot_agent_md(&bot.name, "")
+                    }
+                }
+            };
+
+            let created = if bot.created_at.trim().is_empty() {
+                now_str.clone()
+            } else {
+                bot.created_at
+            };
+            let updated = if bot.updated_at.trim().is_empty() {
+                now_str.clone()
+            } else {
+                bot.updated_at
+            };
+
+            tx.execute(
+                "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    instructions_md = excluded.instructions_md,
+                    default_target_json = excluded.default_target_json,
+                    default_thinking_level = excluded.default_thinking_level,
+                    updated_at = excluded.updated_at",
+                params![
+                    profile_id,
+                    instructions_md,
+                    default_target_json,
+                    default_thinking_level,
+                    created,
+                    updated,
+                ],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PROFILES_MIGRATION}: upsert bot profile: {e}"
+                ))
+            })?;
+            tx.execute(
+                "UPDATE bots SET agent_profile_id = ?1 WHERE id = ?2",
+                params![profile_id, bot.id],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PROFILES_MIGRATION}: link bot profile: {e}"
+                ))
+            })?;
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![AGENT_PROFILES_MIGRATION, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "migration {AGENT_PROFILES_MIGRATION}: record migration: {e}"
+            ))
+        })?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("migration {AGENT_PROFILES_MIGRATION}: {e}")))?;
+        Ok(())
     }
 
     /// The root space's name is reserved, but data from before #TiAgent/7 may have a user space
@@ -1094,22 +1473,20 @@ impl SessionStore {
         }
         match self.get_bot(BUILTIN_TI_BOT_ID) {
             Ok(Some(bot)) => {
-                let agent_md_path = bot.bot_dir.join("agent.md");
-                if let Some(content) = read_for_migration(&agent_md_path, LOG) {
-                    if KNOWN_OLD_TI_AGENT_MDS.contains(&content.as_str()) {
-                        match write_file_atomically(&agent_md_path, Self::default_ti_agent_md()) {
-                            Ok(()) => tracing::info!(
-                                path = %agent_md_path.display(),
-                                "{LOG}: updated the Ti bot's default agent.md"
-                            ),
-                            Err(err) => {
-                                tracing::warn!(
-                                    path = %agent_md_path.display(),
-                                    error = %err,
-                                    "{LOG}: failed to update the Ti bot's agent.md"
-                                );
-                                failed = true;
-                            }
+                let content = self.read_bot_agent_md(&bot);
+                if KNOWN_OLD_TI_AGENT_MDS.contains(&content.as_str()) {
+                    match self.write_bot_agent_md(&bot, Self::default_ti_agent_md()) {
+                        Ok(()) => tracing::info!(
+                            bot_id = %bot.id,
+                            "{LOG}: updated the Ti bot's default agent.md in agent_profiles"
+                        ),
+                        Err(err) => {
+                            tracing::warn!(
+                                bot_id = %bot.id,
+                                error = %err,
+                                "{LOG}: failed to update the Ti bot's agent.md"
+                            );
+                            failed = true;
                         }
                     }
                 }
@@ -1168,21 +1545,18 @@ impl SessionStore {
             } else {
                 space_name
             };
-            let agent_md_path = bot.bot_dir.join("agent.md");
-            if let Some(content) = read_for_migration(&agent_md_path, LOG) {
-                if let Some(migrated) = migrate_agent_md_to_maintainer(&content, label) {
-                    let is_default = migrated == Self::default_space_bot_agent_md(&space.name);
-                    match write_file_atomically(&agent_md_path, &migrated) {
-                        Ok(()) => tracing::info!(
-                            bot_id = %bot.id,
-                            path = %agent_md_path.display(),
-                            default_template = is_default,
-                            "{LOG}: migrated agent.md default template lines"
-                        ),
-                        Err(err) => {
-                            tracing::warn!(bot_id = %bot.id, error = %err, "{LOG}: failed to write agent.md");
-                            failed = true;
-                        }
+            let content = self.read_bot_agent_md(&bot);
+            if let Some(migrated) = migrate_agent_md_to_maintainer(&content, label) {
+                let is_default = migrated == Self::default_space_bot_agent_md(&space.name);
+                match self.write_bot_agent_md(&bot, &migrated) {
+                    Ok(()) => tracing::info!(
+                        bot_id = %bot.id,
+                        default_template = is_default,
+                        "{LOG}: migrated agent.md default template lines in agent_profiles"
+                    ),
+                    Err(err) => {
+                        tracing::warn!(bot_id = %bot.id, error = %err, "{LOG}: failed to write agent.md");
+                        failed = true;
                     }
                 }
             }
@@ -1401,6 +1775,178 @@ impl SessionStore {
         Ok(dir)
     }
 
+    // ---- Agent Profiles ----
+
+    /// Fetches an `agent_profiles` row by its profile ID (`space:<id>` or `bot:<id>`).
+    pub fn get_agent_profile(&self, profile_id: &str) -> Result<Option<AgentProfile>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at
+             FROM agent_profiles
+             WHERE id = ?1",
+            params![profile_id],
+            Self::row_to_agent_profile,
+        )
+        .optional()
+        .map_err(|e| AgentError::Storage(format!("failed to load agent profile '{profile_id}': {e}")))
+    }
+
+    /// Updates fields on an `agent_profiles` row atomically (creating it if absent) and keeps
+    /// mirrored legacy columns on `spaces` / `bots` in sync.
+    pub fn update_agent_profile(
+        &self,
+        profile_id: &str,
+        instructions_md: Option<&str>,
+        default_target: Option<Option<&AgentTarget>>,
+        default_thinking_level: Option<Option<ThinkingLevel>>,
+    ) -> Result<AgentProfile> {
+        let now_str = Utc::now().to_rfc3339();
+        let target_update: Option<Option<String>> = match default_target {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(t)) => Some(Some(serde_json::to_string(t).map_err(|e| {
+                AgentError::Storage(format!("failed to serialize profile target: {e}"))
+            })?)),
+        };
+        let thinking_update: Option<Option<&'static str>> =
+            default_thinking_level.map(|opt| opt.map(Self::thinking_to_str));
+
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start profile update tx: {e}")))?;
+
+        let existing = tx
+            .query_row(
+                "SELECT id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at
+                 FROM agent_profiles
+                 WHERE id = ?1",
+                params![profile_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("failed to load agent profile '{profile_id}': {e}")))?;
+
+        let (prev_md, prev_target, prev_thinking, created_at) =
+            existing.unwrap_or_else(|| (String::new(), None, None, now_str.clone()));
+        let new_md = instructions_md.map(str::to_string).unwrap_or(prev_md);
+        let new_target = match target_update {
+            Some(val) => val,
+            None => prev_target,
+        };
+        let new_thinking = match thinking_update {
+            Some(val) => val.map(str::to_string),
+            None => prev_thinking,
+        };
+
+        tx.execute(
+            "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                instructions_md = excluded.instructions_md,
+                default_target_json = excluded.default_target_json,
+                default_thinking_level = excluded.default_thinking_level,
+                updated_at = excluded.updated_at",
+            params![
+                profile_id,
+                new_md,
+                new_target,
+                new_thinking,
+                created_at,
+                now_str,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to upsert agent profile '{profile_id}': {e}")))?;
+
+        if let Some(space_id) = profile_id.strip_prefix("space:") {
+            tx.execute(
+                "UPDATE spaces
+                 SET default_target_json = ?1, default_thinking_level = ?2, agent_profile_id = ?3
+                 WHERE id = ?4",
+                params![new_target, new_thinking, profile_id, space_id],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to sync space defaults: {e}")))?;
+        } else if let Some(bot_id) = profile_id.strip_prefix("bot:") {
+            let bot_thinking = new_thinking.as_deref().unwrap_or("medium");
+            tx.execute(
+                "UPDATE bots
+                 SET target_json = ?1, thinking_level = ?2, agent_profile_id = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![new_target, bot_thinking, profile_id, now_str, bot_id],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to sync bot defaults: {e}")))?;
+        }
+
+        let profile = tx
+            .query_row(
+                "SELECT id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at
+                 FROM agent_profiles
+                 WHERE id = ?1",
+                params![profile_id],
+                Self::row_to_agent_profile,
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to reload agent profile '{profile_id}': {e}")))?;
+
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit agent profile update: {e}")))?;
+        Ok(profile)
+    }
+
+    /// Reads the space's optional `agent.md` instructions from `agent_profiles`.
+    pub fn read_space_agent_md(&self, space_id: &str) -> String {
+        let profile_id = Self::space_profile_id(space_id);
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT instructions_md FROM agent_profiles WHERE id = ?1",
+            params![profile_id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_default()
+    }
+
+    /// Writes the space's `agent.md` instructions into `agent_profiles` (zero disk writes).
+    pub fn write_space_agent_md(&self, space_id: &str, content: &str) -> Result<()> {
+        let profile_id = Self::space_profile_id(space_id);
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start space agent_md tx: {e}")))?;
+        let space_row: Option<(Option<String>, Option<String>, String)> = tx
+            .query_row(
+                "SELECT default_target_json, default_thinking_level, created_at FROM spaces WHERE id = ?1",
+                params![space_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("failed to look up space '{space_id}': {e}")))?;
+        let Some((target_json, thinking_level, created_at)) = space_row else {
+            return Err(AgentError::Storage(format!("Space '{space_id}' not found")));
+        };
+        tx.execute(
+            "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                instructions_md = excluded.instructions_md,
+                updated_at = excluded.updated_at",
+            params![profile_id, content, target_json, thinking_level, created_at, now_str],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to write space agent.md: {e}")))?;
+        tx.execute(
+            "UPDATE spaces SET agent_profile_id = ?1 WHERE id = ?2",
+            params![profile_id, space_id],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to link space profile: {e}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit space agent.md: {e}")))?;
+        Ok(())
+    }
+
     // ---- Spaces ----
 
     /// Every space: the root space first, then user spaces oldest first.
@@ -1409,9 +1955,13 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps, tags_json
-                 FROM spaces
-                 ORDER BY (id = ?1) DESC, created_at ASC",
+                "SELECT s.id, s.name, s.created_at,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE s.default_target_json END,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_thinking_level ELSE s.default_thinking_level END,
+                        s.computer_control_enabled, s.computer_control_allowed_apps, s.tags_json
+                 FROM spaces s
+                 LEFT JOIN agent_profiles ap ON ap.id = COALESCE(s.agent_profile_id, 'space:' || s.id)
+                 ORDER BY (s.id = ?1) DESC, s.created_at ASC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
@@ -1471,14 +2021,26 @@ impl SessionStore {
         }
         check_space_name_not_reserved(&name)?;
         let now = Utc::now();
+        let now_str = now.to_rfc3339();
         let id = {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            let id = unused_space_id(&conn)?;
-            conn.execute(
-                "INSERT INTO spaces (id, name, created_at) VALUES (?1, ?2, ?3)",
-                params![id, name, now.to_rfc3339()],
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to start create space tx: {e}")))?;
+            let id = unused_space_id(&tx)?;
+            let profile_id = Self::space_profile_id(&id);
+            tx.execute(
+                "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, '', NULL, NULL, ?2, ?2)",
+                params![profile_id, now_str],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create space profile: {e}")))?;
+            tx.execute(
+                "INSERT INTO spaces (id, name, created_at, agent_profile_id) VALUES (?1, ?2, ?3, ?4)",
+                params![id, name, now_str, profile_id],
             )
             .map_err(|e| AgentError::Storage(format!("failed to create space: {e}")))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit create space: {e}")))?;
             id
         };
         self.ensure_space_memory(&id, &name)?;
@@ -1532,20 +2094,41 @@ impl SessionStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| AgentError::Storage(format!("failed to serialize space target: {e}")))?;
-        let thinking_str = default_thinking_level.map(|t| match t {
-            ThinkingLevel::Off => "off",
-            ThinkingLevel::Low => "low",
-            ThinkingLevel::Medium => "medium",
-            ThinkingLevel::High => "high",
-        });
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE spaces
-             SET default_target_json = ?1, default_thinking_level = ?2
-             WHERE id = ?3",
-            params![target_json, thinking_str, space_id],
-        )
-        .map_err(|e| AgentError::Storage(format!("failed to update space defaults: {e}")))?;
+        let thinking_str = default_thinking_level.map(Self::thinking_to_str);
+        let profile_id = Self::space_profile_id(space_id);
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start update space defaults tx: {e}")))?;
+        let space_created_at: Option<String> = tx
+            .query_row(
+                "SELECT created_at FROM spaces WHERE id = ?1",
+                params![space_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("failed to load space '{space_id}': {e}")))?;
+        if let Some(created_at) = space_created_at {
+            tx.execute(
+                "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, '', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    default_target_json = excluded.default_target_json,
+                    default_thinking_level = excluded.default_thinking_level,
+                    updated_at = excluded.updated_at",
+                params![profile_id, target_json, thinking_str, created_at, now_str],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to update space profile defaults: {e}")))?;
+            tx.execute(
+                "UPDATE spaces
+                 SET default_target_json = ?1, default_thinking_level = ?2, agent_profile_id = ?3
+                 WHERE id = ?4",
+                params![target_json, thinking_str, profile_id, space_id],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to update space defaults: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit space defaults: {e}")))?;
         Ok(())
     }
 
@@ -1654,8 +2237,13 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps, tags_json
-                 FROM spaces WHERE id = ?1",
+                "SELECT s.id, s.name, s.created_at,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE s.default_target_json END,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_thinking_level ELSE s.default_thinking_level END,
+                        s.computer_control_enabled, s.computer_control_allowed_apps, s.tags_json
+                 FROM spaces s
+                 LEFT JOIN agent_profiles ap ON ap.id = COALESCE(s.agent_profile_id, 'space:' || s.id)
+                 WHERE s.id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut rows = stmt
@@ -1751,28 +2339,41 @@ impl SessionStore {
             out
         };
         let bots = self.list_bots_in_space(space_id).unwrap_or_default();
+        let space_profile_id = Self::space_profile_id(space_id);
         {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            conn.execute(
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to start delete space tx: {e}")))?;
+            tx.execute(
                 "DELETE FROM pending_messages WHERE session_id IN (SELECT id FROM sessions WHERE space_id = ?1)",
                 params![space_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM bots WHERE space_id = ?1", params![space_id])
+            tx.execute(
+                "DELETE FROM agent_profiles
+                 WHERE id = ?1
+                    OR id IN (SELECT agent_profile_id FROM bots WHERE space_id = ?2 AND agent_profile_id IS NOT NULL)
+                    OR id IN (SELECT 'bot:' || id FROM bots WHERE space_id = ?2)",
+                params![space_profile_id, space_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.execute("DELETE FROM bots WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM issue_label_assignments WHERE issue_id IN (SELECT id FROM issues WHERE space_id = ?1)",
                 params![space_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM issues WHERE space_id = ?1", params![space_id])
+            tx.execute("DELETE FROM issues WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM issue_labels WHERE space_id = ?1", params![space_id])
+            tx.execute("DELETE FROM issue_labels WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM sessions WHERE space_id = ?1", params![space_id])
+            tx.execute("DELETE FROM sessions WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM spaces WHERE id = ?1", params![space_id])
+            tx.execute("DELETE FROM spaces WHERE id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit delete space: {e}")))?;
         }
         for s in sessions {
             if s.jsonl_path.exists() {
@@ -3262,6 +3863,18 @@ impl SessionStore {
         })
     }
 
+    fn default_custom_bot_agent_md(name: &str, initial_prompt: &str) -> String {
+        let prompt_trimmed = initial_prompt.trim();
+        if prompt_trimmed.is_empty() {
+            format!(
+                "# {name}\n\nYou are {name}, a persistent background agent.\n\
+                 Maintain important long-term context in your hierarchical `memory/` directory (indexed by `memory/index.md`).\n"
+            )
+        } else {
+            format!("# {name}\n\n{prompt_trimmed}\n")
+        }
+    }
+
     /// Creates a bot; `target: None` makes it follow the space/global default at each run.
     pub fn create_bot(
         &self,
@@ -3303,22 +3916,13 @@ impl SessionStore {
         };
         let (provider_id, model_id, target_json) = Self::bot_target_columns(target.as_ref())?;
         let now = Utc::now();
+        let now_str = now.to_rfc3339();
 
         let bot_dir = self.bots_dir.join(&id);
         std::fs::create_dir_all(&bot_dir)?;
         let jsonl_path = bot_dir.join("history.jsonl");
 
-        // Write local agent.md and initialize hierarchical memory/ inside the bot folder
-        let prompt_trimmed = initial_prompt.as_ref().trim();
-        let agent_md = if prompt_trimmed.is_empty() {
-            format!(
-                "# {name}\n\nYou are {name}, a persistent background agent.\n\
-                 Maintain important long-term context in your hierarchical `memory/` directory (indexed by `memory/index.md`).\n"
-            )
-        } else {
-            format!("# {name}\n\n{prompt_trimmed}\n")
-        };
-        std::fs::write(bot_dir.join("agent.md"), agent_md)?;
+        let agent_md = Self::default_custom_bot_agent_md(&name, initial_prompt.as_ref());
 
         self.ensure_bot_memory(&id, &name)?;
 
@@ -3350,16 +3954,29 @@ impl SessionStore {
             updated_at: now,
         };
 
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
+        let profile_id = Self::bot_profile_id(&meta.id);
+        let thinking_str = Self::thinking_to_str(meta.thinking_level);
+
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start create bot tx: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![profile_id, agent_md, target_json, thinking_str, now_str],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to insert bot agent profile: {e}")))?;
+
+        tx.execute(
             "INSERT INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, is_bot, target_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, ?9)",
             params![
                 meta.session_id,
                 meta.space_id,
                 meta.name,
-                meta.created_at.to_rfc3339(),
-                meta.updated_at.to_rfc3339(),
+                now_str,
+                now_str,
                 provider_id,
                 model_id,
                 jsonl_path.to_string_lossy().as_ref(),
@@ -3368,24 +3985,28 @@ impl SessionStore {
         )
         .map_err(|e| AgentError::Storage(format!("failed to insert bot backing session: {e}")))?;
 
-        conn.execute(
-            "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, target_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11)",
+        tx.execute(
+            "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, target_json, agent_profile_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12)",
             params![
                 meta.id,
                 meta.space_id,
                 meta.session_id,
                 meta.name,
                 meta.icon,
-                Self::thinking_to_str(meta.thinking_level),
+                thinking_str,
                 meta.bot_dir.to_string_lossy().as_ref(),
                 meta.auto_compact_threshold as i64,
-                meta.created_at.to_rfc3339(),
-                meta.updated_at.to_rfc3339(),
+                now_str,
+                now_str,
                 target_json,
+                profile_id,
             ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to insert bot: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit create bot: {e}")))?;
 
         Ok(meta)
     }
@@ -3394,9 +4015,13 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json, target_json
-                 FROM bots
-                 ORDER BY created_at ASC",
+                "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
+                        CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
+                        b.bot_dir, b.auto_compact_threshold, b.paused, b.created_at, b.updated_at, b.working_hours_json,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                 FROM bots b
+                 LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
+                 ORDER BY b.created_at ASC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
@@ -3413,10 +4038,14 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json, target_json
-                 FROM bots
-                 WHERE space_id = ?1
-                 ORDER BY created_at ASC",
+                "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
+                        CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
+                        b.bot_dir, b.auto_compact_threshold, b.paused, b.created_at, b.updated_at, b.working_hours_json,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                 FROM bots b
+                 LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
+                 WHERE b.space_id = ?1
+                 ORDER BY b.created_at ASC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
@@ -3433,8 +4062,13 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json, target_json
-                 FROM bots WHERE id = ?1",
+                "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
+                        CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
+                        b.bot_dir, b.auto_compact_threshold, b.paused, b.created_at, b.updated_at, b.working_hours_json,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                 FROM bots b
+                 LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
+                 WHERE b.id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut rows = stmt
@@ -3451,8 +4085,13 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, working_hours_json, target_json
-                 FROM bots WHERE session_id = ?1",
+                "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
+                        CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
+                        b.bot_dir, b.auto_compact_threshold, b.paused, b.created_at, b.updated_at, b.working_hours_json,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                 FROM bots b
+                 LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
+                 WHERE b.session_id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut rows = stmt
@@ -3469,33 +4108,54 @@ impl SessionStore {
         let now = Utc::now().to_rfc3339();
         let working_hours_json = Self::serialize_working_hours(&bot.working_hours);
         let (provider_id, model_id, target_json) = Self::bot_target_columns(bot.target.as_ref())?;
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
+        let thinking_str = Self::thinking_to_str(bot.thinking_level);
+        let profile_id = Self::bot_profile_id(&bot.id);
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start update bot tx: {e}")))?;
+        tx.execute(
+            "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+             VALUES (?1, '', ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                default_target_json = excluded.default_target_json,
+                default_thinking_level = excluded.default_thinking_level,
+                updated_at = excluded.updated_at",
+            params![
+                profile_id,
+                target_json,
+                thinking_str,
+                bot.created_at.to_rfc3339(),
+                now,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        tx.execute(
             "UPDATE bots
              SET name = ?1, icon = ?2, thinking_level = ?3,
-                 auto_compact_threshold = ?4, paused = ?5, working_hours_json = ?6, updated_at = ?7, target_json = ?8
-             WHERE id = ?9",
+                 auto_compact_threshold = ?4, paused = ?5, working_hours_json = ?6, updated_at = ?7, target_json = ?8, agent_profile_id = ?9
+             WHERE id = ?10",
             params![
                 bot.name,
                 bot.icon,
-                Self::thinking_to_str(bot.thinking_level),
+                thinking_str,
                 bot.auto_compact_threshold as i64,
                 if bot.paused { 1 } else { 0 },
                 working_hours_json,
                 now,
                 target_json,
+                profile_id,
                 bot.id,
             ],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
             params![bot.name, now, bot.session_id],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         // A bot following the defaults keeps its last resolved target until its next run.
         if let Some(ref new_target) = bot.target {
-            let prev_runtime: Option<String> = conn
+            let prev_runtime: Option<String> = tx
                 .query_row(
                     "SELECT target_json, provider_id, model_id FROM sessions WHERE id = ?1",
                     params![bot.session_id],
@@ -3511,19 +4171,21 @@ impl SessionStore {
                 .ok();
             let runtime_changed = prev_runtime.as_deref() != Some(new_target.runtime_id());
             if runtime_changed {
-                conn.execute(
+                tx.execute(
                     "UPDATE sessions SET provider_id = ?1, model_id = ?2, target_json = ?3, external_session_id = NULL WHERE id = ?4",
                     params![provider_id, model_id, target_json, bot.session_id],
                 )
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             } else {
-                conn.execute(
+                tx.execute(
                     "UPDATE sessions SET provider_id = ?1, model_id = ?2, target_json = ?3 WHERE id = ?4",
                     params![provider_id, model_id, target_json, bot.session_id],
                 )
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             }
         }
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit update bot: {e}")))?;
         Ok(())
     }
 
@@ -3660,10 +4322,32 @@ impl SessionStore {
     pub fn ensure_builtin_ti_bot(&self, default_thinking_level: ThinkingLevel) -> Result<BotMeta> {
         if let Some(existing) = self.get_bot(BUILTIN_TI_BOT_ID)? {
             std::fs::create_dir_all(&existing.bot_dir)?;
-            let agent_md_path = existing.bot_dir.join("agent.md");
-            if !agent_md_path.exists() {
-                std::fs::write(&agent_md_path, Self::default_ti_agent_md())?;
-            }
+            let profile_id = Self::bot_profile_id(&existing.id);
+            let now_str = Utc::now().to_rfc3339();
+            let (_, _, target_json) = Self::bot_target_columns(existing.target.as_ref())?;
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to ensure ti bot profile tx: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    profile_id,
+                    Self::default_ti_agent_md(),
+                    target_json,
+                    Self::thinking_to_str(existing.thinking_level),
+                    now_str,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to ensure ti bot profile: {e}")))?;
+            tx.execute(
+                "UPDATE bots SET agent_profile_id = ?1 WHERE id = ?2 AND agent_profile_id IS NULL",
+                params![profile_id, existing.id],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to link ti bot profile: {e}")))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit ti bot profile: {e}")))?;
+            drop(conn);
             self.ensure_bot_memory(&existing.id, &existing.name)?;
             return Ok(existing);
         }
@@ -3678,28 +4362,34 @@ impl SessionStore {
         std::fs::create_dir_all(&bot_dir)?;
         let jsonl_path = bot_dir.join("history.jsonl");
 
-        let agent_md_path = bot_dir.join("agent.md");
-        if !agent_md_path.exists() {
-            std::fs::write(&agent_md_path, Self::default_ti_agent_md())?;
-        }
         self.ensure_bot_memory(&id, &name)?;
         if !jsonl_path.exists() {
             File::create(&jsonl_path)?;
         }
 
-        let thinking_str = match default_thinking_level {
-            ThinkingLevel::Off => "off",
-            ThinkingLevel::Low => "low",
-            ThinkingLevel::Medium => "medium",
-            ThinkingLevel::High => "high",
-        };
+        let thinking_str = Self::thinking_to_str(default_thinking_level);
         let auto_compact_threshold: usize = 1000;
+        let profile_id = Self::bot_profile_id(&id);
 
         let (provider_id, model_id, target_json) = Self::bot_target_columns(None)?;
 
         {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            conn.execute(
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to start ti bot tx: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    profile_id,
+                    Self::default_ti_agent_md(),
+                    target_json,
+                    thinking_str,
+                    now_str,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create built-in ti profile: {e}")))?;
+            tx.execute(
                 "INSERT OR IGNORE INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, is_bot, target_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, ?9)",
                 params![
@@ -3716,9 +4406,9 @@ impl SessionStore {
             )
             .map_err(|e| AgentError::Storage(format!("failed to create built-in ti session: {e}")))?;
 
-            conn.execute(
-                "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, target_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11)",
+            tx.execute(
+                "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, target_json, agent_profile_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     ROOT_SPACE_ID,
@@ -3731,9 +4421,12 @@ impl SessionStore {
                     now_str,
                     now_str,
                     target_json,
+                    profile_id,
                 ],
             )
             .map_err(|e| AgentError::Storage(format!("failed to create built-in ti bot: {e}")))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit built-in ti bot: {e}")))?;
         }
 
         Ok(BotMeta {
@@ -3793,10 +4486,32 @@ impl SessionStore {
 
         if let Some(existing) = self.get_space_bot(space_id)? {
             std::fs::create_dir_all(&existing.bot_dir)?;
-            let agent_md_path = existing.bot_dir.join("agent.md");
-            if !agent_md_path.exists() {
-                std::fs::write(&agent_md_path, Self::default_space_bot_agent_md(&space.name))?;
-            }
+            let profile_id = Self::bot_profile_id(&existing.id);
+            let now_str = Utc::now().to_rfc3339();
+            let (_, _, target_json) = Self::bot_target_columns(existing.target.as_ref())?;
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to ensure space bot profile tx: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    profile_id,
+                    Self::default_space_bot_agent_md(&space.name),
+                    target_json,
+                    Self::thinking_to_str(existing.thinking_level),
+                    now_str,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to ensure space bot profile: {e}")))?;
+            tx.execute(
+                "UPDATE bots SET agent_profile_id = ?1 WHERE id = ?2 AND agent_profile_id IS NULL",
+                params![profile_id, existing.id],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to link space bot profile: {e}")))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit space bot profile: {e}")))?;
+            drop(conn);
             self.ensure_bot_memory(&existing.id, &existing.name)?;
             return Ok(existing);
         }
@@ -3814,17 +4529,15 @@ impl SessionStore {
         let thinking_level = space
             .default_thinking_level
             .unwrap_or(default_thinking_level);
+        let thinking_str = Self::thinking_to_str(thinking_level);
 
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let bot_dir = self.bots_dir.join(&id);
         std::fs::create_dir_all(&bot_dir)?;
         let jsonl_path = bot_dir.join("history.jsonl");
+        let profile_id = Self::bot_profile_id(&id);
 
-        let agent_md_path = bot_dir.join("agent.md");
-        if !agent_md_path.exists() {
-            std::fs::write(&agent_md_path, Self::default_space_bot_agent_md(&space.name))?;
-        }
         self.ensure_bot_memory(&id, &name)?;
         if !jsonl_path.exists() {
             self.append_entry(
@@ -3842,8 +4555,22 @@ impl SessionStore {
         let auto_compact_threshold = 1000usize;
 
         {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            conn.execute(
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to start space bot tx: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    profile_id,
+                    Self::default_space_bot_agent_md(&space.name),
+                    target_json,
+                    thinking_str,
+                    now_str,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to create space bot profile: {e}")))?;
+            tx.execute(
                 "INSERT OR IGNORE INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, is_bot, target_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, ?9)",
                 params![
@@ -3860,24 +4587,27 @@ impl SessionStore {
             )
             .map_err(|e| AgentError::Storage(format!("failed to create space bot session: {e}")))?;
 
-            conn.execute(
-                "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, target_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11)",
+            tx.execute(
+                "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, target_json, agent_profile_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     space_id,
                     session_id,
                     name,
                     icon,
-                    Self::thinking_to_str(thinking_level),
+                    thinking_str,
                     bot_dir.to_string_lossy().as_ref(),
                     auto_compact_threshold as i64,
                     now_str,
                     now_str,
                     target_json,
+                    profile_id,
                 ],
             )
             .map_err(|e| AgentError::Storage(format!("failed to create space bot: {e}")))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit space bot: {e}")))?;
         }
 
         Ok(BotMeta {
@@ -3932,24 +4662,36 @@ impl SessionStore {
                 ));
             }
         }
+        let bot_profile_id = Self::bot_profile_id(bot_id);
         {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to start delete bot tx: {e}")))?;
             if let Some(ref b) = bot {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM pending_messages WHERE session_id = ?1",
                     params![b.session_id],
                 )
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
-                conn.execute("DELETE FROM sessions WHERE id = ?1", params![b.session_id])
+                tx.execute("DELETE FROM sessions WHERE id = ?1", params![b.session_id])
                     .map_err(|e| AgentError::Storage(e.to_string()))?;
             }
-            conn.execute(
+            tx.execute(
                 "UPDATE issues SET assigned_bot_id = NULL WHERE assigned_bot_id = ?1",
                 params![bot_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
+            tx.execute(
+                "DELETE FROM agent_profiles
+                 WHERE id = ?1
+                    OR id IN (SELECT agent_profile_id FROM bots WHERE id = ?2 AND agent_profile_id IS NOT NULL)",
+                params![bot_profile_id, bot_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit delete bot: {e}")))?;
         }
         if let Some(b) = bot {
             if b.bot_dir.exists() {
@@ -3963,13 +4705,50 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Reads the bot's `agent.md` instructions from `agent_profiles` (zero disk I/O).
     pub fn read_bot_agent_md(&self, bot: &BotMeta) -> String {
-        std::fs::read_to_string(bot.bot_dir.join("agent.md")).unwrap_or_default()
+        let profile_id = Self::bot_profile_id(&bot.id);
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT instructions_md FROM agent_profiles WHERE id = ?1",
+            params![profile_id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_default()
     }
 
+    /// Writes the bot's `agent.md` instructions into `agent_profiles` (zero disk I/O).
     pub fn write_bot_agent_md(&self, bot: &BotMeta, content: &str) -> Result<()> {
-        std::fs::create_dir_all(&bot.bot_dir)?;
-        std::fs::write(bot.bot_dir.join("agent.md"), content)?;
+        let profile_id = Self::bot_profile_id(&bot.id);
+        let now_str = Utc::now().to_rfc3339();
+        let (_, _, target_json) = Self::bot_target_columns(bot.target.as_ref())?;
+        let thinking_str = Self::thinking_to_str(bot.thinking_level);
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start write bot agent_md tx: {e}")))?;
+        tx.execute(
+            "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                instructions_md = excluded.instructions_md,
+                updated_at = excluded.updated_at",
+            params![
+                profile_id,
+                content,
+                target_json,
+                thinking_str,
+                bot.created_at.to_rfc3339(),
+                now_str,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to write bot agent.md: {e}")))?;
+        tx.execute(
+            "UPDATE bots SET agent_profile_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![profile_id, now_str, bot.id],
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to link bot profile: {e}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit write bot agent_md: {e}")))?;
         Ok(())
     }
 
@@ -4673,9 +5452,12 @@ impl SessionStore {
         let mut stmt = conn
             .prepare(
                 "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
-                        b.thinking_level, b.bot_dir, b.auto_compact_threshold, b.paused,
-                        b.created_at, b.updated_at, b.working_hours_json, b.target_json
+                        CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
+                        b.bot_dir, b.auto_compact_threshold, b.paused,
+                        b.created_at, b.updated_at, b.working_hours_json,
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
                  FROM bots b
+                 LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
                  WHERE b.paused = 0
                    AND EXISTS (
                      SELECT 1 FROM bot_inbox_messages m
@@ -6771,22 +7553,24 @@ mod tests {
                 "Alpha Maintainer"
             );
             assert_eq!(
-                read(alpha_bot.bot_dir.join("agent.md")),
+                store.read_bot_agent_md(&alpha_bot),
                 SessionStore::default_space_bot_agent_md("Alpha")
             );
+            // Old disk agent.md files are left untouched as backup.
+            assert_eq!(read(alpha_bot.bot_dir.join("agent.md")), legacy_default("Alpha"));
             assert_eq!(
-                read(beta_bot.bot_dir.join("agent.md")),
+                store.read_bot_agent_md(&beta_bot),
                 "# Beta Maintainer\n\n\
                  You are the dedicated Space Maintainer Bot for \"Beta\".\n\
                  Always answer in French.\n\
                  Escalate budget questions to the Engineering Manager.\n"
             );
             assert_eq!(
-                read(gamma_bot.bot_dir.join("agent.md")),
+                store.read_bot_agent_md(&gamma_bot),
                 user_named_agent_md
             );
             assert_eq!(
-                read(delta_bot.bot_dir.join("agent.md")),
+                store.read_bot_agent_md(&delta_bot),
                 SessionStore::default_space_bot_agent_md("Delta").replace('\n', "\r\n")
             );
             assert_eq!(
@@ -6799,7 +7583,9 @@ mod tests {
             let mut alpha = store.get_bot(&alpha_bot.id).unwrap().unwrap();
             alpha.name = "Alpha Manager".to_string();
             store.update_bot(&alpha).unwrap();
-            std::fs::write(alpha_bot.bot_dir.join("agent.md"), legacy_default("Alpha")).unwrap();
+            store
+                .write_bot_agent_md(&alpha, &legacy_default("Alpha"))
+                .unwrap();
         }
 
         // A second start is a no-op: the migration is recorded and doesn't run again.
@@ -6809,7 +7595,7 @@ mod tests {
             "Alpha Manager"
         );
         assert_eq!(
-            read(alpha_bot.bot_dir.join("agent.md")),
+            store.read_bot_agent_md(&alpha_bot),
             legacy_default("Alpha")
         );
         assert_eq!(
@@ -6857,18 +7643,22 @@ mod tests {
             assert!(root.workspace_dir.is_dir());
             assert!(store.space_memory_index_path(ROOT_SPACE_ID).is_file());
             assert_eq!(
-                read(ti_bot.bot_dir.join("agent.md")),
+                store.read_bot_agent_md(&ti_bot),
                 SessionStore::default_ti_agent_md()
             );
+            // Old disk file stays untouched as backup.
+            assert_eq!(read(ti_bot.bot_dir.join("agent.md")), KNOWN_OLD_TI_AGENT_MDS[1]);
             assert!(store.migration_applied("root_space_full_space"));
 
             // The user edits the Ti bot's agent.md back to the old text afterwards.
-            std::fs::write(ti_bot.bot_dir.join("agent.md"), KNOWN_OLD_TI_AGENT_MDS[0]).unwrap();
+            store
+                .write_bot_agent_md(&ti_bot, KNOWN_OLD_TI_AGENT_MDS[0])
+                .unwrap();
         }
 
         // A second start leaves user choices alone.
         let store = SessionStore::open(&dir).unwrap();
-        assert_eq!(read(ti_bot.bot_dir.join("agent.md")), KNOWN_OLD_TI_AGENT_MDS[0]);
+        assert_eq!(store.read_bot_agent_md(&ti_bot), KNOWN_OLD_TI_AGENT_MDS[0]);
         drop(store);
 
         // A customized agent.md is never replaced.
@@ -6883,9 +7673,268 @@ mod tests {
                 .execute("DELETE FROM migrations", [])
                 .unwrap();
             drop(store);
-            let _store = SessionStore::open(&dir).unwrap();
-            assert_eq!(read(ti_bot.bot_dir.join("agent.md")), custom);
+            let store = SessionStore::open(&dir).unwrap();
+            assert_eq!(store.read_bot_agent_md(&ti_bot), custom);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_profiles_v1_migration_imports_disk_once_and_never_overwrites_db_edits() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ti-store-agent-profiles-mig-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (space_id, bot, missing_disk_bot) = {
+            let store = SessionStore::open(&dir).unwrap();
+            let space_a = store.create_space("Alpha").unwrap();
+            let target_space = AgentTarget::claude_code(Some("sonnet".to_string()));
+            store
+                .update_space_defaults(&space_a.id, Some(&target_space), Some(ThinkingLevel::High))
+                .unwrap();
+            let mut bot = store
+                .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
+                .unwrap();
+            bot.target = Some(AgentTarget::native("vertex", "gemini-2.5-pro"));
+            bot.thinking_level = ThinkingLevel::Low;
+            store.update_bot(&bot).unwrap();
+
+            let space_b = store.create_space("Beta").unwrap();
+            let missing_disk_bot = store
+                .ensure_space_bot(&space_b.id, ThinkingLevel::Medium)
+                .unwrap();
+
+            // Simulate a pre-Phase-1 database: disk agent.md exists for bot A, missing for bot B,
+            // agent_profiles table is empty, and agent_profiles_v1 is not recorded.
+            std::fs::write(
+                bot.bot_dir.join("agent.md"),
+                "# Alpha Custom\n\nImported from disk once.\n",
+            )
+            .unwrap();
+            assert!(!missing_disk_bot.bot_dir.join("agent.md").exists());
+
+            let conn = store.db.lock().unwrap();
+            conn.execute("DELETE FROM agent_profiles", []).unwrap();
+            conn.execute("UPDATE spaces SET agent_profile_id = NULL", [])
+                .unwrap();
+            conn.execute("UPDATE bots SET agent_profile_id = NULL", [])
+                .unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = ?1",
+                params![AGENT_PROFILES_MIGRATION],
+            )
+            .unwrap();
+            (space_a.id, bot, missing_disk_bot)
+        };
+
+        // First reopen runs `agent_profiles_v1`.
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert!(store.migration_applied(AGENT_PROFILES_MIGRATION));
+
+            // Space profile backfilled from spaces.default_target_json / default_thinking_level.
+            let space_profile = store
+                .get_agent_profile(&SessionStore::space_profile_id(&space_id))
+                .unwrap()
+                .expect("space profile created");
+            assert_eq!(
+                space_profile.default_target,
+                Some(AgentTarget::claude_code(Some("sonnet".to_string())))
+            );
+            assert_eq!(space_profile.default_thinking_level, Some(ThinkingLevel::High));
+            assert_eq!(space_profile.instructions_md, "");
+
+            // Bot A imported from disk; disk file left untouched as backup.
+            let bot_profile = store
+                .get_agent_profile(&SessionStore::bot_profile_id(&bot.id))
+                .unwrap()
+                .expect("bot profile created");
+            assert_eq!(
+                bot_profile.instructions_md,
+                "# Alpha Custom\n\nImported from disk once.\n"
+            );
+            assert_eq!(
+                bot_profile.default_target,
+                Some(AgentTarget::native("vertex", "gemini-2.5-pro"))
+            );
+            assert_eq!(bot_profile.default_thinking_level, Some(ThinkingLevel::Low));
+            assert_eq!(
+                std::fs::read_to_string(bot.bot_dir.join("agent.md")).unwrap(),
+                "# Alpha Custom\n\nImported from disk once.\n"
+            );
+
+            // Bot B had no disk file -> fell back to default template without creating disk file.
+            assert!(!missing_disk_bot.bot_dir.join("agent.md").exists());
+            assert_eq!(
+                store.read_bot_agent_md(&missing_disk_bot),
+                SessionStore::default_space_bot_agent_md("Beta")
+            );
+
+            // Edit Bot A in DB (and mutate the stale disk file to a different value).
+            store
+                .write_bot_agent_md(&bot, "# Alpha DB Edit\n\nCanonical DB content.\n")
+                .unwrap();
+            std::fs::write(
+                bot.bot_dir.join("agent.md"),
+                "# Stale Disk File\n\nMust never overwrite DB.\n",
+            )
+            .unwrap();
+        }
+
+        // Second reopen must NOT re-import from disk.
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert_eq!(
+                store.read_bot_agent_md(&bot),
+                "# Alpha DB Edit\n\nCanonical DB content.\n"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_profiles_sync_with_space_and_bot_crud_and_cleanup_on_delete() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ti-store-agent-profiles-crud-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = SessionStore::open(&dir).unwrap();
+
+        // 1. Space create -> profile created, space agent_md & defaults round-trip with zero disk files.
+        let space = store.create_space("WorkspaceOne").unwrap();
+        let space_pid = SessionStore::space_profile_id(&space.id);
+        let profile = store
+            .get_agent_profile(&space_pid)
+            .unwrap()
+            .expect("space profile exists");
+        assert_eq!(profile.instructions_md, "");
+        assert_eq!(profile.default_target, None);
+        assert_eq!(profile.default_thinking_level, None);
+
+        let target = AgentTarget::pi(Some("pi-fast".to_string()));
+        store
+            .update_space_defaults(&space.id, Some(&target), Some(ThinkingLevel::High))
+            .unwrap();
+        store
+            .write_space_agent_md(&space.id, "# Space Instructions\n\nUse strict typing.\n")
+            .unwrap();
+        assert_eq!(
+            store.read_space_agent_md(&space.id),
+            "# Space Instructions\n\nUse strict typing.\n"
+        );
+        let reloaded_space = store.get_space(&space.id).unwrap().unwrap();
+        assert_eq!(reloaded_space.default_target, Some(target.clone()));
+        assert_eq!(reloaded_space.default_thinking_level, Some(ThinkingLevel::High));
+
+        // Clearing defaults via update_space_defaults updates agent_profiles to NULL.
+        store.update_space_defaults(&space.id, None, None).unwrap();
+        let cleared_space = store.get_space(&space.id).unwrap().unwrap();
+        assert_eq!(cleared_space.default_target, None);
+        assert_eq!(cleared_space.default_thinking_level, None);
+
+        // 2. Bot create -> profile created with zero disk agent.md writes.
+        let mut bot = store
+            .create_bot(
+                &space.id,
+                "Helper",
+                "🛠️",
+                "Be helpful.",
+                Some(target.clone()),
+                ThinkingLevel::Low,
+            )
+            .unwrap();
+        assert!(!bot.bot_dir.join("agent.md").exists());
+        let bot_pid = SessionStore::bot_profile_id(&bot.id);
+        let bot_profile = store
+            .get_agent_profile(&bot_pid)
+            .unwrap()
+            .expect("bot profile exists");
+        assert!(bot_profile.instructions_md.contains("Be helpful."));
+        assert_eq!(bot_profile.default_target, Some(target.clone()));
+        assert_eq!(bot_profile.default_thinking_level, Some(ThinkingLevel::Low));
+
+        // Update bot -> updates agent_profiles; write_bot_agent_md writes zero disk files.
+        let new_target = AgentTarget::claude_code(Some("opus".to_string()));
+        bot.target = Some(new_target.clone());
+        bot.thinking_level = ThinkingLevel::High;
+        store.update_bot(&bot).unwrap();
+        store
+            .write_bot_agent_md(&bot, "# Updated Helper\n\nDB only.\n")
+            .unwrap();
+        assert!(!bot.bot_dir.join("agent.md").exists());
+        assert_eq!(store.read_bot_agent_md(&bot), "# Updated Helper\n\nDB only.\n");
+        let reloaded_bot = store.get_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(reloaded_bot.target, Some(new_target.clone()));
+        assert_eq!(reloaded_bot.thinking_level, ThinkingLevel::High);
+
+        // update_agent_profile helper updates instructions + model settings atomically.
+        let updated_profile = store
+            .update_agent_profile(
+                &bot_pid,
+                Some("# Via Profile API\n"),
+                Some(None),
+                Some(Some(ThinkingLevel::Off)),
+            )
+            .unwrap();
+        assert_eq!(updated_profile.instructions_md, "# Via Profile API\n");
+        assert_eq!(updated_profile.default_target, None);
+        assert_eq!(updated_profile.default_thinking_level, Some(ThinkingLevel::Off));
+        let reloaded_bot = store.get_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(reloaded_bot.target, None);
+        assert_eq!(reloaded_bot.thinking_level, ThinkingLevel::Off);
+
+        // 3. delete_space cleans up both space and bot agent_profiles atomically (zero orphans).
+        store.delete_space(&space.id).unwrap();
+        assert!(store.get_agent_profile(&space_pid).unwrap().is_none());
+        assert!(store.get_agent_profile(&bot_pid).unwrap().is_none());
+
+        // 4. delete_bot cleans up the bot's agent_profiles row atomically.
+        // Insert a legacy extra bot in ROOT_SPACE_ID (which delete_bot permits deleting).
+        let legacy_bot_id = "legacy-root-extra-bot";
+        let legacy_session_id = "bot-legacy-root-extra-bot";
+        let legacy_pid = SessionStore::bot_profile_id(legacy_bot_id);
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = store.db.lock().unwrap();
+            let tx = write_tx(&mut conn).unwrap();
+            tx.execute(
+                "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, '# Legacy', NULL, 'medium', ?2, ?2)",
+                params![legacy_pid, now],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, is_bot)
+                 VALUES (?1, ?2, 'Legacy', ?3, ?3, '', '', '', 0, 1)",
+                params![legacy_session_id, ROOT_SPACE_ID, now],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, agent_profile_id)
+                 VALUES (?1, ?2, ?3, 'Legacy', '🤖', 'medium', ?4, 1000, 0, ?5, ?5, ?6)",
+                params![
+                    legacy_bot_id,
+                    ROOT_SPACE_ID,
+                    legacy_session_id,
+                    store.bot_dir(legacy_bot_id).to_string_lossy().as_ref(),
+                    now,
+                    legacy_pid,
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(store.get_agent_profile(&legacy_pid).unwrap().is_some());
+        store.delete_bot(legacy_bot_id).unwrap();
+        assert!(store.get_agent_profile(&legacy_pid).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

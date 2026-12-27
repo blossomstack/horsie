@@ -1015,7 +1015,12 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
     assert!(saw_bot_inbox, "expected BotInboxUpdated rich delta with unread_count=1");
     assert!(saw_issue_updated, "expected IssueUpdated rich delta");
 
-    // 5. Verify bot agent.md & memory endpoints
+    // 5. Verify bot agent.md & memory endpoints (agent.md is DB-backed with zero disk writes)
+    let bot_meta = handle.state.store.get_bot(&bot.id).unwrap().unwrap();
+    assert!(
+        !bot_meta.bot_dir.join("agent.md").exists(),
+        "creating a bot must not write agent.md on disk"
+    );
     let md: bots::AgentMdResponse = client
         .get(format!("{base}/api/v1/bots/{}/agent-md", bot.id))
         .bearer_auth(&token)
@@ -1026,6 +1031,40 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
         .await
         .unwrap();
     assert!(md.content.contains("Composite Bot Instructions"));
+
+    let updated_md: bots::AgentMdResponse = client
+        .put(format!("{base}/api/v1/bots/{}/agent-md", bot.id))
+        .bearer_auth(&token)
+        .json(&bots::UpdateAgentMdRequest {
+            content: "# Updated via HTTP\n\nStored in SQLite only.\n".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        updated_md.content,
+        "# Updated via HTTP\n\nStored in SQLite only.\n"
+    );
+    assert!(
+        !bot_meta.bot_dir.join("agent.md").exists(),
+        "PUT /bots/{{id}}/agent-md must not write agent.md on disk"
+    );
+    let md_after: bots::AgentMdResponse = client
+        .get(format!("{base}/api/v1/bots/{}/agent-md", bot.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        md_after.content,
+        "# Updated via HTTP\n\nStored in SQLite only.\n"
+    );
 
     let mem: common::MemoryFilesResponse = client
         .get(format!("{base}/api/v1/bots/{}/memory", bot.id))
