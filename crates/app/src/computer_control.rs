@@ -1112,9 +1112,6 @@ pub fn enabled_for_session(store: &SessionStore, session_id: &str) -> bool {
     let Ok(Some(session)) = store.get_session(session_id) else {
         return false;
     };
-    if session.space_id == ti_extensions::ROOT_SPACE_ID {
-        return false;
-    }
     store
         .get_space(&session.space_id)
         .ok()
@@ -1126,9 +1123,6 @@ pub fn allowed_apps_for_session(store: &SessionStore, session_id: &str) -> Vec<S
     let Ok(Some(session)) = store.get_session(session_id) else {
         return Vec::new();
     };
-    if session.space_id == ti_extensions::ROOT_SPACE_ID {
-        return Vec::new();
-    }
     store
         .get_space(&session.space_id)
         .ok()
