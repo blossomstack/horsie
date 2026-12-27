@@ -245,6 +245,7 @@ impl ClaudeCodeRuntime {
         config: &AgentRunConfig,
         ext_cfg: &ExternalAgentConfig,
         session_id: &str,
+        prior_history: &[Message],
         turn_cancel: &CancellationToken,
     ) -> Result<LiveCli> {
         // Prepare space/bot-scoped system prompt & Ti Agent workspace/bot tools via ExtensionHost hooks.
@@ -330,7 +331,16 @@ impl ClaudeCodeRuntime {
         if let Some(ref ext_id) = existing_external_id {
             cmd.arg("--resume").arg(ext_id);
         }
-        if let Some(ref sp) = prepared.system_prompt
+        let mut system_prompt = prepared.system_prompt.clone();
+        if existing_external_id.is_none()
+            && let Some(handoff) = crate::agy::format_prior_history_handoff(prior_history)
+        {
+            system_prompt = Some(match system_prompt.filter(|s| !s.trim().is_empty()) {
+                Some(sp) => format!("{sp}\n\n{handoff}"),
+                None => handoff,
+            });
+        }
+        if let Some(ref sp) = system_prompt
             && !sp.trim().is_empty()
         {
             cmd.arg("--append-system-prompt").arg(sp);
@@ -681,6 +691,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
         })
         .await;
 
+        let prior_history_len = history.len();
         // Persist and emit incoming user messages.
         for user_msg in &user_messages {
             self.append_and_persist_message(&session_id, history, user_msg.clone())
@@ -696,7 +707,13 @@ impl AgentRuntime for ClaudeCodeRuntime {
                 cli
             }
             None => match self
-                .spawn_cli(config, &ext_cfg, &session_id, &turn_cancel)
+                .spawn_cli(
+                    config,
+                    &ext_cfg,
+                    &session_id,
+                    &history[..prior_history_len],
+                    &turn_cancel,
+                )
                 .await
             {
                 Ok(cli) => cli,

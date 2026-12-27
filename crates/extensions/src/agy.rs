@@ -52,6 +52,9 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout for `agy models` during probe (may cold-start the CLI auth/model check).
 const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum size of prior Ti session history handed off when starting a fresh agy conversation
+/// (e.g. after switching a session or bot from Claude Code / Native / Pi to Antigravity).
+const MAX_HANDOFF_HISTORY_BYTES: usize = 24 * 1024;
 
 type Conn = AcpConnection<ChildStdin>;
 
@@ -446,13 +449,22 @@ impl AgyRuntime {
     }
 
     /// Creates or reattaches the agy conversation; returns its session id.
+    ///
+    /// If `session/resume` fails because agy cannot read/find the stored conversation (e.g. a
+    /// stale ID or an ID from another runtime), tries `session/load` (draining any replayed
+    /// notifications so Ti's transcript isn't duplicated) and falls back to `session/new` with
+    /// prior Ti conversation history handed off seamlessly in the system prompt.
+    #[allow(clippy::too_many_arguments)]
     async fn open_session(
         &self,
         conn: &Conn,
+        inbound: &mut mpsc::UnboundedReceiver<Inbound>,
         session_id: &str,
         cwd: &str,
         mcp_servers: Value,
-        meta: Value,
+        mut meta: Value,
+        system_prompt: Option<&str>,
+        prior_history: &[Message],
         additional_dirs: Vec<String>,
     ) -> std::result::Result<String, RpcError> {
         let existing = self
@@ -462,22 +474,60 @@ impl AgyRuntime {
             .flatten()
             .and_then(|s| s.external_session_id)
             .filter(|s| !s.trim().is_empty());
-        let mut params = json!({"cwd": cwd, "mcpServers": mcp_servers, "_meta": meta});
-        if !additional_dirs.is_empty() {
-            params["additionalDirectories"] = json!(additional_dirs);
+
+        if let Some(sp) = system_prompt.filter(|s| !s.trim().is_empty()) {
+            meta["antigravity"]["systemPrompt"] = json!({"append": sp});
         }
+
+        let mut base_params = json!({"cwd": cwd, "mcpServers": mcp_servers, "_meta": meta.clone()});
+        if !additional_dirs.is_empty() {
+            base_params["additionalDirectories"] = json!(additional_dirs);
+        }
+
         if let Some(ext_id) = existing {
-            let mut resume = params.clone();
+            let mut resume = base_params.clone();
             resume["sessionId"] = json!(ext_id);
             match with_timeout(conn.request("session/resume", resume)).await {
                 Ok(_) => return Ok(ext_id),
-                Err(err) if err.code == RPC_RESOURCE_NOT_FOUND => {
-                    tracing::warn!(session_id, external = %ext_id, "agy conversation not found; starting a new one");
+                Err(err) if is_recoverable_resume_error(&err) => {
+                    tracing::warn!(
+                        session_id,
+                        external = %ext_id,
+                        error = %err,
+                        "agy session/resume failed; trying session/load before starting a fresh conversation"
+                    );
+                    let mut load = base_params.clone();
+                    load["sessionId"] = json!(ext_id);
+                    match load_session_draining_replay(conn, inbound, load).await {
+                        Ok(_) => return Ok(ext_id),
+                        Err(load_err) if is_recoverable_resume_error(&load_err) => {
+                            tracing::warn!(
+                                session_id,
+                                external = %ext_id,
+                                error = %load_err,
+                                "agy conversation not found; starting a new conversation with Ti history handoff"
+                            );
+                        }
+                        Err(load_err) => return Err(load_err),
+                    }
                 }
                 Err(err) => return Err(err),
             }
         }
-        let res = with_timeout(conn.request("session/new", params)).await?;
+
+        // Fresh agy conversation: if this Ti session already has prior turns (e.g. switched
+        // from Claude Code / Native / Pi, or recovered from a missing agy session), hand off
+        // recent conversation context so switching runtimes is seamless.
+        if let Some(handoff) = format_prior_history_handoff(prior_history) {
+            let combined = match system_prompt.filter(|s| !s.trim().is_empty()) {
+                Some(sp) => format!("{sp}\n\n{handoff}"),
+                None => handoff,
+            };
+            meta["antigravity"]["systemPrompt"] = json!({"append": combined});
+            base_params["_meta"] = meta;
+        }
+
+        let res = with_timeout(conn.request("session/new", base_params)).await?;
         let ext_id = res
             .get("sessionId")
             .and_then(Value::as_str)
@@ -586,6 +636,176 @@ async fn with_timeout<F: std::future::Future<Output = std::result::Result<Value,
                 message: format!("agy did not answer within {}s", SETUP_TIMEOUT.as_secs()),
             })
         })
+}
+
+/// True when a `session/resume` or `session/load` error indicates the stored conversation ID
+/// does not exist or cannot be read by agy (e.g. a stale ID or another runtime's UUID).
+pub fn is_recoverable_resume_error(err: &RpcError) -> bool {
+    if err.code == RPC_RESOURCE_NOT_FOUND {
+        return true;
+    }
+    let msg = err.message.to_ascii_lowercase();
+    msg.contains("failed to read session")
+        || msg.contains("session not found")
+        || msg.contains("no such session")
+        || msg.contains("session/load")
+}
+
+/// Calls `session/load` while discarding any replayed `session/update` notifications so old
+/// history already stored in Ti isn't duplicated into the transcript.
+async fn load_session_draining_replay(
+    conn: &Conn,
+    inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+    params: Value,
+) -> std::result::Result<Value, RpcError> {
+    let mut response = conn.send_request("session/load", params).await;
+    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(RpcError {
+                    code: -32000,
+                    message: format!("agy did not answer within {}s", SETUP_TIMEOUT.as_secs()),
+                });
+            }
+            msg = inbound.recv() => {
+                if let Some(m) = msg && let Some(id) = m.id {
+                    let _ = conn.respond_error(id, -32601, "method not supported during session/load").await;
+                }
+            }
+            res = &mut response => {
+                while inbound.try_recv().is_ok() {}
+                return res.unwrap_or_else(|_| {
+                    Err(RpcError {
+                        code: -32000,
+                        message: "agent process closed the connection".into(),
+                    })
+                });
+            }
+        }
+    }
+}
+
+/// Formats prior Ti session messages into a bounded handoff block when starting a fresh agy
+/// conversation for an existing session (e.g. after switching from Claude Code or Native).
+pub fn format_prior_history_handoff(prior_history: &[Message]) -> Option<String> {
+    use ti_core::{ContentBlock, Role};
+
+    let mut entries: Vec<String> = Vec::new();
+    for msg in prior_history {
+        let mut parts: Vec<String> = Vec::new();
+        for block in &msg.content {
+            match block {
+                ContentBlock::Text { text } => {
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        parts.push(t.to_string());
+                    }
+                }
+                ContentBlock::ToolCall(tc) => {
+                    parts.push(format!("[Called tool `{}`]", tc.name));
+                }
+                ContentBlock::ToolResult(tr) => {
+                    let status = if tr.is_error { "error" } else { "ok" };
+                    let snippet: String = tr
+                        .content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let snippet = snippet.trim();
+                    if snippet.is_empty() {
+                        parts.push(format!("[Tool `{}` result: {status}]", tr.tool_name));
+                    } else {
+                        let clipped = truncate_utf8(snippet, 300);
+                        let ellipsis = if clipped.len() < snippet.len() { "…" } else { "" };
+                        parts.push(format!(
+                            "[Tool `{}` result ({status}): {clipped}{ellipsis}]",
+                            tr.tool_name
+                        ));
+                    }
+                }
+                ContentBlock::File(f) => {
+                    parts.push(format!("[Attached file: {}]", f.filename));
+                }
+                ContentBlock::Image(_) => {
+                    parts.push("[Attached image]".to_string());
+                }
+                ContentBlock::Question(q) => {
+                    parts.push(format!("[Asked user: {}]", q.prompt));
+                }
+                ContentBlock::QuestionAnswer(a) => {
+                    let ans = a
+                        .freeform_text
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| a.selected_options.join(", "));
+                    if !ans.is_empty() {
+                        parts.push(format!("[User answered: {ans}]"));
+                    }
+                }
+                ContentBlock::Thinking { .. } => {}
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let role = match msg.role {
+            Role::User => "User",
+            Role::Assistant => "Assistant",
+            Role::Tool => "Tool",
+            Role::System => "System",
+        };
+        let body = parts.join("\n");
+        let clipped = truncate_utf8(&body, 3000);
+        let ellipsis = if clipped.len() < body.len() { "…" } else { "" };
+        entries.push(format!("[{role}]: {clipped}{ellipsis}"));
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    // Keep the most recent entries within the handoff byte budget.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    for entry in entries.iter().rev() {
+        let needed = entry.len() + 2;
+        if total_bytes + needed > MAX_HANDOFF_HISTORY_BYTES && !kept.is_empty() {
+            truncated = true;
+            break;
+        }
+        total_bytes += needed;
+        kept.push(entry.as_str());
+    }
+    kept.reverse();
+
+    let prefix = if truncated {
+        "... [earlier turns omitted] ...\n\n"
+    } else {
+        ""
+    };
+    Some(format!(
+        "<prior_conversation_history note=\"This Ti session previously ran on another runtime or conversation and was seamlessly handed off. Continue naturally with full awareness of the prior conversation.\">\n{prefix}{}\n</prior_conversation_history>",
+        kept.join("\n\n")
+    ))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn map_stop_reason(raw: Option<&str>) -> StopReason {
@@ -713,6 +933,7 @@ impl AgentRuntime for AgyRuntime {
             session_id: session_id.clone(),
         })
         .await;
+        let prior_history_len = history.len();
         for msg in &user_messages {
             self.append_and_persist_message(&session_id, history, msg.clone())
                 .await;
@@ -802,6 +1023,7 @@ impl AgentRuntime for AgyRuntime {
                 &conn,
                 &mut inbound,
                 history,
+                prior_history_len,
                 config,
                 &ext_cfg,
                 bridge.as_ref(),
@@ -867,6 +1089,7 @@ impl AgyRuntime {
         conn: &Conn,
         inbound: &mut mpsc::UnboundedReceiver<Inbound>,
         history: &mut Vec<Message>,
+        prior_history_len: usize,
         config: &AgentRunConfig,
         ext_cfg: &ExternalAgentConfig,
         bridge: Option<&LocalMcpBridge>,
@@ -892,17 +1115,25 @@ impl AgyRuntime {
             // Load Ti's tools eagerly, so they're named `mcp_ti_<tool>` and always visible.
             meta["antigravity"]["eagerMcpServers"] = json!([TI_MCP_SERVER]);
         }
-        if let Some(sp) = system_prompt.filter(|s| !s.trim().is_empty()) {
-            meta["antigravity"]["systemPrompt"] = json!({"append": sp});
-        }
         let dirs = self
             .additional_dirs(session_id)
             .into_iter()
             .map(|d| d.to_string_lossy().into_owned())
             .collect();
         let cwd = config.working_dir.to_string_lossy().into_owned();
+        let prior_snapshot = history[..prior_history_len].to_vec();
         let agy_session = self
-            .open_session(conn, session_id, &cwd, json!(mcp_servers), meta, dirs)
+            .open_session(
+                conn,
+                inbound,
+                session_id,
+                &cwd,
+                json!(mcp_servers),
+                meta,
+                system_prompt.as_deref(),
+                &prior_snapshot,
+                dirs,
+            )
             .await?;
 
         with_timeout(conn.request(
@@ -1096,7 +1327,8 @@ while IFS= read -r line; do
   id=$(id_of "$line")
   case "$line" in
     *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
-    *'"method":"session/resume"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32002,\"message\":\"Session not found\"}}" ;;
+    *'"method":"session/resume"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"Failed to read session stale-id; retry, or load it with session/load\"}}" ;;
+    *'"method":"session/load"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32002,\"message\":\"Session not found: stale-id\"}}" ;;
     *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-sess-1\"}}" ;;
     *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
     *'"method":"session/cancel"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$PROMPT_ID,\"result\":{\"stopReason\":\"cancelled\"}}" ;;
@@ -1336,6 +1568,47 @@ done
         // Strict bot isolation: no space skill or space MCP server.
         assert!(!log.contains("space-only-skill"), "space skill leaked into bot: {log}");
         assert!(!log.contains("space_only_mcp"), "space MCP leaked into bot: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_switch_recovers_from_failed_resume_and_hands_off_prior_history() {
+        let dir = temp_dir("ti-agy-handoff");
+        let script = write_script(&dir, FAKE_AGY);
+        let (store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        // Simulate a session that previously ran on Claude Code with a Claude Code UUID.
+        store
+            .set_session_external_id(&session_id, Some("855d086f-4554-4918-a43a-cfef11b0fe94"))
+            .unwrap();
+        let mut history = vec![
+            Message::user_text("We decided to use SQLite WAL mode."),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "Got it — I will keep SQLite WAL mode enabled.".into(),
+            }]),
+        ];
+
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("Continue from where we left off.")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        // New agy conversation ID replaced the foreign Claude Code UUID.
+        let meta = store.get_session(&session_id).unwrap().unwrap();
+        assert_eq!(meta.external_session_id.as_deref(), Some("agy-sess-1"));
+        let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
+        assert!(log.contains(r#""method":"session/resume""#), "{log}");
+        assert!(log.contains(r#""method":"session/load""#), "{log}");
+        assert!(log.contains(r#""method":"session/new""#), "{log}");
+        assert!(log.contains("prior_conversation_history"), "missing handoff: {log}");
+        assert!(log.contains("We decided to use SQLite WAL mode."), "missing user history: {log}");
+        assert!(log.contains("Got it — I will keep SQLite WAL mode enabled."), "missing assistant history: {log}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
