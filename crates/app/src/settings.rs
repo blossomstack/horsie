@@ -8,6 +8,10 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerMode {
@@ -108,6 +112,8 @@ pub struct AppSettings {
     pub theme: String,
     #[serde(default)]
     pub global_hotkey: GlobalHotkeyPreset,
+    #[serde(default = "default_true")]
+    pub desktop_notifications_enabled: bool,
     #[serde(default)]
     pub server: ServerConnectionConfig,
 }
@@ -117,6 +123,7 @@ impl Default for AppSettings {
         Self {
             theme: default_theme(),
             global_hotkey: GlobalHotkeyPreset::default(),
+            desktop_notifications_enabled: true,
             server: ServerConnectionConfig::default(),
         }
     }
@@ -160,6 +167,7 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(r#"{"theme":"light"}"#).expect("parse");
         assert_eq!(parsed.theme, "light");
         assert_eq!(parsed.global_hotkey, GlobalHotkeyPreset::CmdShiftJ);
+        assert!(parsed.desktop_notifications_enabled);
         assert_eq!(parsed.server, ServerConnectionConfig::default());
         assert_eq!(parsed.server.mode, ServerMode::Local);
     }

@@ -228,6 +228,8 @@ pub struct NotificationPayload {
     pub space_id: Option<String>,
     pub space_name: Option<String>,
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub title: String,
     pub body: String,
     pub timestamp: String,
@@ -241,6 +243,7 @@ pub struct NotificationEvent {
     pub space_id: Option<String>,
     pub space_name: Option<String>,
     pub session_id: Option<String>,
+    pub request_id: Option<String>,
     pub title: String,
     pub body: String,
 }
@@ -253,6 +256,7 @@ impl NotificationEvent {
             space_id: self.space_id.clone(),
             space_name: self.space_name.clone(),
             session_id: self.session_id.clone(),
+            request_id: self.request_id.clone(),
             title: truncate_chars(&self.title, MAX_PAYLOAD_TITLE_CHARS),
             body: truncate_chars(&self.body, MAX_PAYLOAD_BODY_CHARS),
             timestamp: Utc::now().to_rfc3339(),
@@ -268,13 +272,10 @@ pub struct ChannelDeliveryOutcome {
     pub error: Option<String>,
 }
 
-/// Evaluates whether `event` should be dispatched under `config`.
-pub fn should_notify(config: &NotificationsConfig, event: &NotificationEvent) -> bool {
+/// Evaluates the shared event/severity/per-space rules independent of channel config.
+pub fn evaluate_event_rules(config: &NotificationsConfig, event: &NotificationEvent) -> bool {
     if matches!(event.kind, NotificationEventKind::Test) {
-        return config.has_enabled_channel();
-    }
-    if !config.enabled || !config.has_enabled_channel() {
-        return false;
+        return true;
     }
 
     let mut effective_min_severity = config.min_severity;
@@ -306,6 +307,30 @@ pub fn should_notify(config: &NotificationsConfig, event: &NotificationEvent) ->
     }
 }
 
+/// Evaluates whether `event` should be dispatched to remote channels under `config`.
+pub fn should_notify(config: &NotificationsConfig, event: &NotificationEvent) -> bool {
+    if matches!(event.kind, NotificationEventKind::Test) {
+        return config.has_enabled_channel();
+    }
+    if !config.enabled || !config.has_enabled_channel() {
+        return false;
+    }
+    evaluate_event_rules(config, event)
+}
+
+/// Evaluates whether `event` should be dispatched to a local in-process channel (such as
+/// desktop macOS notifications) using the exact same server rules and per-space overrides.
+pub fn should_notify_local(
+    config: &NotificationsConfig,
+    event: &NotificationEvent,
+    local_channel_enabled: bool,
+) -> bool {
+    if !local_channel_enabled {
+        return false;
+    }
+    evaluate_event_rules(config, event)
+}
+
 /// Redacts a device token for safe display in `GET /api/v1/notifications/devices`.
 pub fn redact_device_token(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
@@ -335,12 +360,21 @@ fn sanitize_header_value(s: &str) -> String {
         .to_string()
 }
 
+/// Local in-process notification sink (e.g. macOS desktop `UNUserNotificationCenter`).
+#[derive(Clone)]
+struct LocalNotificationHook {
+    name: String,
+    is_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    deliver: Arc<dyn Fn(NotificationPayload, InboxSeverity) -> Result<(), String> + Send + Sync>,
+}
+
 /// Asynchronous, bounded notification dispatcher owned by `ServerState`.
 pub struct NotificationDispatcher {
     settings: Arc<SettingsService>,
     store: Arc<SessionStore>,
     client: reqwest::Client,
     in_flight: Arc<Semaphore>,
+    local_hook: std::sync::RwLock<Option<LocalNotificationHook>>,
 }
 
 impl NotificationDispatcher {
@@ -354,7 +388,40 @@ impl NotificationDispatcher {
             store,
             client,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_DISPATCHES)),
+            local_hook: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Registers a local in-process delivery hook (e.g. desktop native notifications) that
+    /// receives events passing the server's notification rules.
+    pub fn set_local_hook(
+        &self,
+        name: impl Into<String>,
+        is_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+        deliver: Arc<dyn Fn(NotificationPayload, InboxSeverity) -> Result<(), String> + Send + Sync>,
+    ) {
+        if let Ok(mut guard) = self.local_hook.write() {
+            *guard = Some(LocalNotificationHook {
+                name: name.into(),
+                is_enabled,
+                deliver,
+            });
+        }
+    }
+
+    /// Unregisters any local in-process delivery hook.
+    pub fn clear_local_hook(&self) {
+        if let Ok(mut guard) = self.local_hook.write() {
+            *guard = None;
+        }
+    }
+
+    fn active_local_hook(&self) -> Option<LocalNotificationHook> {
+        self.local_hook
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|h| (h.is_enabled)())
     }
 
     fn space_name(&self, space_id: &str) -> Option<String> {
@@ -420,6 +487,7 @@ impl NotificationDispatcher {
             space_id: Some(session.space_id.clone()),
             space_name: self.space_name(&session.space_id),
             session_id: Some(session.id.clone()),
+            request_id: None,
             title,
             body,
         };
@@ -436,12 +504,12 @@ impl NotificationDispatcher {
             return;
         }
 
-        let (title, body) = match kind {
+        let (request_id, title, body) = match kind {
             WaitingForInputKind::Approval {
+                request_id,
                 tool_name,
                 reason,
                 brief,
-                ..
             } => {
                 let trimmed = brief.trim();
                 let body = if trimmed.is_empty() || trimmed == tool_name {
@@ -450,11 +518,13 @@ impl NotificationDispatcher {
                     format!("Waiting for approval: `{tool_name}` ({reason})\n{trimmed}")
                 };
                 (
+                    request_id.clone(),
                     format!("Approval needed: {}", session.title),
                     body,
                 )
             }
-            WaitingForInputKind::Question { prompt, .. } => (
+            WaitingForInputKind::Question { request_id, prompt } => (
+                request_id.clone(),
                 format!("Question waiting: {}", session.title),
                 prompt.clone(),
             ),
@@ -466,6 +536,7 @@ impl NotificationDispatcher {
             space_id: Some(session.space_id.clone()),
             space_name: self.space_name(&session.space_id),
             session_id: Some(session.id.clone()),
+            request_id: Some(request_id),
             title,
             body,
         };
@@ -497,6 +568,7 @@ impl NotificationDispatcher {
             space_id: space_opt,
             space_name,
             session_id: None,
+            request_id: None,
             title: msg.title.clone(),
             body: msg.body.clone(),
         };
@@ -506,7 +578,10 @@ impl NotificationDispatcher {
     /// Evaluates rules and spawns a bounded, non-blocking background delivery task.
     pub fn dispatch(self: &Arc<Self>, event: NotificationEvent) {
         let config = self.settings.read(|s| s.notifications.clone());
-        if !should_notify(&config, &event) {
+        let send_remote = should_notify(&config, &event);
+        let local_hook = self.active_local_hook();
+        let send_local = should_notify_local(&config, &event, local_hook.is_some());
+        if !send_remote && !send_local {
             return;
         }
 
@@ -524,15 +599,29 @@ impl NotificationDispatcher {
         let store = self.store.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let results = deliver_to_channels(&client, &store, &config, &payload, severity).await;
-            for res in results {
-                if !res.ok {
-                    tracing::warn!(
-                        channel = %res.channel,
-                        event_type = %payload.event_type,
-                        error = %res.error.as_deref().unwrap_or("unknown error"),
-                        "notification channel delivery failed"
-                    );
+            if send_local {
+                if let Some(hook) = local_hook {
+                    if let Err(err) = (hook.deliver)(payload.clone(), severity) {
+                        tracing::warn!(
+                            channel = %hook.name,
+                            event_type = %payload.event_type,
+                            error = %err,
+                            "local notification channel delivery failed"
+                        );
+                    }
+                }
+            }
+            if send_remote {
+                let results = deliver_to_channels(&client, &store, &config, &payload, severity).await;
+                for res in results {
+                    if !res.ok {
+                        tracing::warn!(
+                            channel = %res.channel,
+                            event_type = %payload.event_type,
+                            error = %res.error.as_deref().unwrap_or("unknown error"),
+                            "notification channel delivery failed"
+                        );
+                    }
                 }
             }
         });
@@ -551,6 +640,7 @@ impl NotificationDispatcher {
             space_id: None,
             space_name: None,
             session_id: None,
+            request_id: None,
             title: title
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| "Ti Agent Test Notification".to_string()),
@@ -559,7 +649,24 @@ impl NotificationDispatcher {
                 .unwrap_or_else(|| "This is a test notification from Ti Agent.".to_string()),
         };
         let payload = event.to_payload();
-        deliver_to_channels(&self.client, &self.store, &config, &payload, event.severity).await
+        let mut outcomes =
+            deliver_to_channels(&self.client, &self.store, &config, &payload, event.severity).await;
+        if let Some(hook) = self.active_local_hook() {
+            let res = (hook.deliver)(payload, event.severity);
+            outcomes.push(match res {
+                Ok(()) => ChannelDeliveryOutcome {
+                    channel: hook.name,
+                    ok: true,
+                    error: None,
+                },
+                Err(err) => ChannelDeliveryOutcome {
+                    channel: hook.name,
+                    ok: false,
+                    error: Some(err),
+                },
+            });
+        }
+        outcomes
     }
 }
 
@@ -939,6 +1046,7 @@ mod tests {
             space_id: space_id.map(str::to_string),
             space_name: Some("Alpha".to_string()),
             session_id: Some("sess-1".to_string()),
+            request_id: None,
             title: "Title".to_string(),
             body: "Body".to_string(),
         }
@@ -1117,5 +1225,78 @@ mod tests {
         };
         let err = load_apns_private_key_pem(&cfg).unwrap_err();
         assert!(err.contains("failed to read APNs key_path"));
+    }
+
+    #[test]
+    fn local_channel_reuses_server_rules_without_remote_channels() {
+        let mut cfg = NotificationsConfig::default();
+        // Default config has no remote channels and enabled == false,
+        // yet local channel evaluates the exact same server rules.
+        assert!(!should_notify_local(
+            &cfg,
+            &make_event(
+                NotificationEventKind::SessionFailed,
+                InboxSeverity::Urgent,
+                Some("sp-1"),
+            ),
+            false,
+        ));
+        assert!(should_notify_local(
+            &cfg,
+            &make_event(
+                NotificationEventKind::SessionFailed,
+                InboxSeverity::Urgent,
+                Some("sp-1"),
+            ),
+            true,
+        ));
+        assert!(!should_notify_local(
+            &cfg,
+            &make_event(
+                NotificationEventKind::SessionFinished {
+                    is_delegated: false,
+                },
+                InboxSeverity::Info,
+                Some("sp-1"),
+            ),
+            true,
+        ));
+        assert!(should_notify_local(
+            &cfg,
+            &make_event(
+                NotificationEventKind::SessionFinished { is_delegated: true },
+                InboxSeverity::Info,
+                Some("sp-1"),
+            ),
+            true,
+        ));
+
+        // Space mute suppresses local channel too.
+        cfg.space_overrides.push(SpaceNotificationOverride {
+            space_id: "sp-muted".to_string(),
+            muted: true,
+            min_severity: None,
+        });
+        assert!(!should_notify_local(
+            &cfg,
+            &make_event(
+                NotificationEventKind::SessionFailed,
+                InboxSeverity::Urgent,
+                Some("sp-muted"),
+            ),
+            true,
+        ));
+
+        // Disabling a rule suppresses local channel too.
+        cfg.rules.session_waiting_for_input = false;
+        assert!(!should_notify_local(
+            &cfg,
+            &make_event(
+                NotificationEventKind::SessionWaitingForInput,
+                InboxSeverity::Urgent,
+                Some("sp-1"),
+            ),
+            true,
+        ));
     }
 }

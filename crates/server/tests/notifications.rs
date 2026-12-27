@@ -659,3 +659,132 @@ async fn unreachable_channel_fails_cleanly_without_blocking_session_turn() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn local_desktop_hook_receives_matching_events_and_respects_rules() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ti_server::bot_inbox_tool::{SessionTurnOutcome, WaitingForInputKind};
+    use ti_server::notifications::NotificationPayload;
+
+    let data = TempDir::new("ti-notif-local-hook");
+    let handle = start(&data).await;
+    let base = handle.base_url();
+    let client = reqwest::Client::new();
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<NotificationPayload>();
+
+    {
+        let enabled_flag = enabled.clone();
+        handle.state.notifications.set_local_hook(
+            "desktop",
+            Arc::new(move || enabled_flag.load(Ordering::Relaxed)),
+            Arc::new(move |payload, _severity| {
+                tx.send(payload)
+                    .map_err(|_| "local hook channel closed".to_string())
+            }),
+        );
+    }
+
+    let space = handle.state.store.create_space("DesktopSpace").unwrap();
+    let muted_space = handle.state.store.create_space("MutedDesktopSpace").unwrap();
+    let sess = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Build task".to_string()), "demo", "demo-1")
+        .unwrap();
+    let muted_sess = handle
+        .state
+        .store
+        .create_session_in_space(
+            &muted_space.id,
+            Some("Muted task".to_string()),
+            "demo",
+            "demo-1",
+        )
+        .unwrap();
+
+    // Mute `muted_space` in server settings, while keeping remote notifications disabled.
+    let cfg = NotificationsConfig::new(
+        false,
+        ApiInboxSeverity::Info,
+        NotificationEventRules::new(true, true, true, true, false, true),
+        vec![SpaceNotificationOverride::new(
+            muted_space.id.clone(),
+            true,
+            None,
+        )],
+        None,
+        None,
+        None,
+    );
+    patch_notifications(&client, &base, cfg).await;
+
+    // 1. Waiting-for-input approval fires on local hook with request_id populated.
+    handle.state.notifications.dispatch_waiting_for_input(
+        &sess,
+        &WaitingForInputKind::Approval {
+            request_id: "req-desktop-1".to_string(),
+            tool_name: "bash".to_string(),
+            reason: "needs user approval".to_string(),
+            brief: "cargo test".to_string(),
+        },
+    );
+    let approval = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out waiting for local approval notification")
+        .expect("channel open");
+    assert_eq!(approval.event_type, "session_waiting_for_input");
+    assert_eq!(approval.space_id.as_deref(), Some(space.id.as_str()));
+    assert_eq!(approval.space_name.as_deref(), Some("DesktopSpace"));
+    assert_eq!(approval.session_id.as_deref(), Some(sess.id.as_str()));
+    assert_eq!(approval.request_id.as_deref(), Some("req-desktop-1"));
+
+    // 2. Muted space is suppressed on local hook too.
+    handle.state.notifications.dispatch_session_turn_outcome(
+        &muted_sess,
+        &SessionTurnOutcome::Failed("should be muted".to_string()),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err(),
+        "muted space must not fire on local hook"
+    );
+
+    // 3. Disabling local hook suppresses events.
+    enabled.store(false, Ordering::Relaxed);
+    handle.state.notifications.dispatch_session_turn_outcome(
+        &sess,
+        &SessionTurnOutcome::Failed("hook disabled".to_string()),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err(),
+        "disabled local hook must not fire"
+    );
+
+    // 4. Re-enabling local hook receives `POST /api/v1/notifications/test`.
+    enabled.store(true, Ordering::Relaxed);
+    let test_resp: TestNotificationResponse = client
+        .post(format!("{base}/api/v1/notifications/test"))
+        .bearer_auth(TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_resp.results.len(), 1);
+    assert_eq!(test_resp.results[0].channel, "desktop");
+    assert!(test_resp.results[0].ok);
+    let test_payload = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out waiting for local test notification")
+        .expect("channel open");
+    assert_eq!(test_payload.event_type, "test");
+
+    handle.shutdown().await.unwrap();
+}

@@ -3,7 +3,11 @@ use crate::issue_autocomplete::{
     IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
     detect_issue_autocomplete_trigger, filter_and_rank_issue_candidates, truncate_issue_title,
 };
+use crate::notifications::{
+    self, ActiveDesktopContext, DesktopNotificationEvent, NotificationClickTarget,
+};
 use ti_server::bot_inbox_tool::turn_end_failure_notice;
+use ti_server::notifications::NotificationPayload;
 use ti_server::ti_tools::TiStateChange;
 use crate::quick_switcher::{
     QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherWindow,
@@ -1710,6 +1714,8 @@ pub struct TiApp {
     theme_select: Entity<SelectState<Vec<ThemeOption>>>,
     global_hotkey: GlobalHotkeyPreset,
     global_hotkey_select: Entity<SelectState<Vec<HotkeyOption>>>,
+    desktop_notifications_enabled: Arc<std::sync::atomic::AtomicBool>,
+    desktop_notification_status: Option<String>,
     vertex_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     openai_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     anthropic_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
@@ -1848,12 +1854,15 @@ impl TiApp {
         state_changes_tx: tokio::sync::broadcast::Sender<TiStateChange>,
         initial_theme: String,
         initial_global_hotkey: GlobalHotkeyPreset,
+        desktop_notifications_enabled: Arc<std::sync::atomic::AtomicBool>,
         initial_server_config: ServerConnectionConfig,
         initial_client: Option<TiClient>,
         initial_server_error: Option<String>,
         local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
         local_server_starter: crate::LocalServerStarter,
         mut tray_rx: futures_mpsc::UnboundedReceiver<TrayCommand>,
+        mut desktop_notif_rx: futures_mpsc::UnboundedReceiver<DesktopNotificationEvent>,
+        mut notif_click_rx: futures_mpsc::UnboundedReceiver<NotificationClickTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -3035,6 +3044,26 @@ impl TiApp {
         })
         .detach();
 
+        // Native desktop notifications forwarded from the local server hook
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(ev) = desktop_notif_rx.next().await {
+                let _ = this.update_in(cx, |app, window, _cx| {
+                    app.handle_desktop_notification(ev, window);
+                });
+            }
+        })
+        .detach();
+
+        // Click-to-open handler for native macOS notifications
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(target) = notif_click_rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.handle_notification_click(target, window, cx);
+                });
+            }
+        })
+        .detach();
+
         // Graceful shutdown file watcher (`<data_dir>/ti.shutdown`).
         // All background scheduler / working-hours / inbox digest / idle autocompact loops
         // run strictly inside `ti-server` (`ServerState::spawn_background_loops`).
@@ -3555,6 +3584,8 @@ impl TiApp {
             theme_select,
             global_hotkey: initial_global_hotkey,
             global_hotkey_select,
+            desktop_notifications_enabled,
+            desktop_notification_status: None,
             vertex_model_select,
             openai_model_select,
             anthropic_model_select,
@@ -8505,6 +8536,9 @@ impl TiApp {
         let settings = AppSettings {
             theme: self.theme_mode.clone(),
             global_hotkey: self.global_hotkey,
+            desktop_notifications_enabled: self
+                .desktop_notifications_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
             server: self.server_config.clone(),
         };
         match settings.save(&self.data_dir) {
@@ -14681,6 +14715,199 @@ impl TiApp {
             .into_any_element()
     }
 
+    fn render_desktop_notifications_card(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let enabled = self
+            .desktop_notifications_enabled
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let native_supported = notifications::is_native_supported();
+        let status_text = self.desktop_notification_status.clone().or_else(|| {
+            if cfg!(target_os = "macos") && !native_supported {
+                Some(
+                    "Running unbundled — native macOS notifications activate when launched from Ti.app."
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+
+        settings_section_card(
+            "Desktop Notifications",
+            None,
+            None,
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(settings_row(
+                    "Native macOS Notifications",
+                    Some(
+                        "Deliver local notifications for failed sessions, pending approvals or \
+                         questions, and finished delegated sessions using your server notification rules."
+                            .into(),
+                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let btn = Button::new("toggle-desktop-notifications-btn")
+                                .small()
+                                .label(if enabled { "Enabled" } else { "Disabled" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_desktop_notifications(!enabled, cx);
+                                }));
+                            if enabled { btn.primary() } else { btn.outline() }
+                        })
+                        .child(
+                            Button::new("send-test-desktop-notification-btn")
+                                .small()
+                                .outline()
+                                .label("Send Test Notification")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send_test_desktop_notification(cx);
+                                })),
+                        )
+                        .into_any_element(),
+                    theme,
+                ))
+                .when_some(status_text, |el, msg| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(msg),
+                    )
+                })
+                .into_any_element(),
+            theme,
+        )
+    }
+
+    fn handle_desktop_notification(&self, ev: DesktopNotificationEvent, window: &Window) {
+        if ev.payload.event_type != "test"
+            && !self
+                .desktop_notifications_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+
+        let app_is_frontmost = if cfg!(target_os = "macos") {
+            notifications::is_app_active() && window.is_window_active()
+        } else {
+            window.is_window_active()
+        };
+        let active_session_id = self
+            .active_bot
+            .as_ref()
+            .map(|b| b.session_id.as_str())
+            .or_else(|| self.active_session.as_ref().map(|s| s.id.as_str()));
+        let ctx = ActiveDesktopContext {
+            app_is_frontmost,
+            viewing_chat: self.active_view == ActiveView::Chat,
+            active_space_id: &self.active_space_id,
+            active_session_id,
+        };
+        if notifications::should_suppress_notification(&ev.payload, &ctx) {
+            return;
+        }
+
+        let formatted = notifications::format_notification(&ev.payload);
+        if let Err(err) = notifications::deliver_native_notification(&formatted) {
+            tracing::warn!(error = %err, "failed to deliver native desktop notification");
+        }
+    }
+
+    fn handle_notification_click(
+        &mut self,
+        target: NotificationClickTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        show_main_windows();
+        if !target.has_navigation_target() {
+            return;
+        }
+        if let Some(space_id) = target.space_id {
+            if self.active_space_id != space_id {
+                self.switch_space(space_id, window, cx);
+            }
+        }
+        if let Some(session_id) = target.session_id {
+            if let Some(bot_id) = self
+                .bots
+                .iter()
+                .find(|b| b.session_id == session_id)
+                .map(|b| b.id.clone())
+            {
+                self.select_bot(bot_id, window, cx);
+            } else {
+                self.select_session(session_id, window, cx);
+            }
+            self.composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else if self.active_view == ActiveView::Settings {
+            self.active_view = ActiveView::Chat;
+        }
+        cx.notify();
+    }
+
+    fn toggle_desktop_notifications(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.desktop_notifications_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        let mut persisted = AppSettings::load(&self.data_dir);
+        persisted.desktop_notifications_enabled = enabled;
+        if let Err(err) = persisted.save(&self.data_dir) {
+            self.desktop_notification_status =
+                Some(format!("Failed to save notification setting: {err}"));
+        } else {
+            self.desktop_notification_status = None;
+        }
+        if enabled {
+            notifications::request_notification_authorization();
+        }
+        cx.notify();
+    }
+
+    fn send_test_desktop_notification(&mut self, cx: &mut Context<Self>) {
+        if notifications::is_native_supported() {
+            notifications::request_notification_authorization();
+        }
+        let payload = NotificationPayload {
+            event_type: "test".to_string(),
+            severity: "info".to_string(),
+            space_id: Some(self.active_space_id.clone()),
+            space_name: self.active_space().map(|s| s.name.clone()),
+            session_id: self.active_session.as_ref().map(|s| s.id.clone()),
+            request_id: None,
+            title: "Ti Agent Test Notification".to_string(),
+            body: "Desktop notifications are working.".to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        };
+        let formatted = notifications::format_notification(&payload);
+        match notifications::deliver_native_notification(&formatted) {
+            Ok(true) => {
+                self.desktop_notification_status = Some("Test notification sent.".to_string());
+            }
+            Ok(false) => {
+                self.desktop_notification_status = Some(
+                    "Native macOS notifications require running Ti as a .app bundle.".to_string(),
+                );
+            }
+            Err(err) => {
+                self.desktop_notification_status =
+                    Some(format!("Failed to send test notification: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let extensions = self.extension_names.get().cloned().unwrap_or_default();
         let db_path = self.data_dir.join("ti.db");
@@ -14779,6 +15006,7 @@ impl TiApp {
                     .into_any_element(),
                 &theme,
             ))
+            .child(self.render_desktop_notifications_card(&theme, cx))
             .child(settings_section_card(
                 "Session Archive & Subagents",
                 None,
