@@ -1,15 +1,154 @@
-use crate::ti_tools::{TiAdminContext, TiStateChange};
+use crate::ti_tools::{TiAdminContext, TiStateChange, classify_message_delivery};
 use async_trait::async_trait;
 use ti_core::policy::{is_read_only_bash_command, resolve_path};
 use ti_core::{
-    BotMeta, Extension, ExtensionContext, Hook, HookAction,
-    IssueComment, IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, SessionMeta, Tool,
-    ToolCall, ToolContext, ToolDefinition, ToolResult,
+    BotMeta, ContentBlock, Extension, ExtensionContext, Hook, HookAction, IssueComment,
+    IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, SessionMeta, Tool, ToolCall,
+    ToolContext, ToolDefinition, ToolResult,
 };
 use ti_extensions::SessionStore;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const DEFAULT_MESSAGE_TEXT_CAP: usize = 1_500;
+const FULL_MESSAGE_TEXT_CAP: usize = 32_768;
+const TOOL_BRIEF_MAX_CHARS: usize = 100;
+
+fn compact_preview(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn summarize_tool_call(name: &str, arguments: &serde_json::Value) -> String {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "bash" | "run_command") {
+        if let Some(cmd) = arguments
+            .get("command")
+            .or_else(|| arguments.get("CommandLine"))
+            .and_then(|v| v.as_str())
+        {
+            let is_bg = arguments
+                .get("background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let text = if is_bg {
+                format!("[bg] {cmd}")
+            } else {
+                cmd.to_string()
+            };
+            return compact_preview(&text, TOOL_BRIEF_MAX_CHARS);
+        }
+    }
+    if lower == "bash_output" {
+        return match arguments
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => compact_preview(id, TOOL_BRIEF_MAX_CHARS),
+            None => "list jobs".to_string(),
+        };
+    }
+    if lower == "bash_stop" {
+        if let Some(id) = arguments.get("job_id").and_then(|v| v.as_str()) {
+            return compact_preview(id, TOOL_BRIEF_MAX_CHARS);
+        }
+    }
+    if matches!(
+        lower.as_str(),
+        "read" | "write" | "edit" | "read_file" | "write_file" | "edit_file"
+    ) {
+        if let Some(path) = arguments
+            .get("path")
+            .or_else(|| arguments.get("file_path"))
+            .or_else(|| arguments.get("Path"))
+            .and_then(|v| v.as_str())
+        {
+            return compact_preview(path, TOOL_BRIEF_MAX_CHARS);
+        }
+    }
+    if matches!(lower.as_str(), "glob" | "grep") {
+        if let Some(pat) = arguments.get("pattern").and_then(|v| v.as_str()) {
+            let summary = match arguments.get("path").and_then(|v| v.as_str()) {
+                Some(p) if !p.is_empty() => format!("{pat} in {p}"),
+                _ => pat.to_string(),
+            };
+            return compact_preview(&summary, TOOL_BRIEF_MAX_CHARS);
+        }
+    }
+    if lower.ends_with("ask_user") {
+        if let Some(prompt) = arguments.get("prompt").and_then(|v| v.as_str()) {
+            return compact_preview(prompt, TOOL_BRIEF_MAX_CHARS);
+        }
+    }
+    if lower == "subagent" {
+        let action = arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("spawn");
+        let text = match action {
+            "status" | "cancel" => match arguments.get("subagent_id").and_then(|v| v.as_str()) {
+                Some(id) if !id.trim().is_empty() => format!("{action}: {id}"),
+                _ => action.to_string(),
+            },
+            _ => arguments
+                .get("task")
+                .and_then(|v| v.as_str())
+                .unwrap_or(action)
+                .to_string(),
+        };
+        return compact_preview(&text, TOOL_BRIEF_MAX_CHARS);
+    }
+    if let Some(action) = arguments.get("action").and_then(|v| v.as_str()) {
+        let detail = arguments
+            .get("session_id")
+            .or_else(|| arguments.get("issue_id"))
+            .or_else(|| arguments.get("title"))
+            .or_else(|| arguments.get("label"))
+            .or_else(|| arguments.get("schedule_id"))
+            .or_else(|| arguments.get("app_name"))
+            .or_else(|| arguments.get("window_title"))
+            .or_else(|| arguments.get("message_id"))
+            .or_else(|| arguments.get("status"))
+            .or_else(|| arguments.get("prompt"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let summary = match detail {
+            Some(d) => format!("{action} {d}"),
+            None => action.to_string(),
+        };
+        return compact_preview(&summary, TOOL_BRIEF_MAX_CHARS);
+    }
+    let raw = arguments.to_string();
+    if raw == "{}" || raw == "null" {
+        String::new()
+    } else {
+        compact_preview(&raw, TOOL_BRIEF_MAX_CHARS)
+    }
+}
+
+fn summarize_tool_result(tr: &ToolResult) -> String {
+    let text = tr
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    compact_preview(&text, TOOL_BRIEF_MAX_CHARS)
+}
 
 /// The space maintainer bot behind `session_id`, if it is one. Every space has exactly one,
 /// the root space included (the built-in Ti bot); legacy extra bots in the root space are not
@@ -306,17 +445,17 @@ impl Tool for SpaceSessionsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "space_sessions".to_string(),
-            description: "Manage coding sessions within THIS space only: list sessions, inspect a session's recent messages, create a new session (optionally with an initial prompt to start immediately), send/delegate a task prompt to an existing session, rename, open in UI, archive, or delete.".to_string(),
+            description: "Manage coding sessions within THIS space only: list sessions (with live running/idle/waiting state), inspect a session's recent messages and tool activity (with optional full_text), create a new session (optionally with an initial prompt to start immediately), send/delegate a task prompt to an existing session (reporting started/steered/queued delivery), stop a running turn, rename, open in UI, archive, or delete.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "get", "create", "send_message", "rename", "open", "archive", "delete"]
+                        "enum": ["list", "get", "create", "send_message", "stop", "rename", "open", "archive", "delete"]
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Target session ID in this space (required for get, send_message, rename, open, archive, delete)."
+                        "description": "Target session ID in this space (required for get, send_message, stop, rename, open, archive, delete)."
                     },
                     "title": {
                         "type": "string",
@@ -351,6 +490,10 @@ impl Tool for SpaceSessionsTool {
                         "minimum": 1,
                         "maximum": 50,
                         "description": "For 'get': number of recent messages to return (default 10)."
+                    },
+                    "full_text": {
+                        "type": "boolean",
+                        "description": "For 'get': when true, return full message text up to 32k chars instead of truncating at ~1.5k chars (default false)."
                     }
                 },
                 "required": ["action"]
@@ -400,6 +543,7 @@ impl Tool for SpaceSessionsTool {
                 let items: Vec<_> = sessions
                     .into_iter()
                     .map(|s| {
+                        let status = self.admin.session_status(&s.id, s.updated_at);
                         json!({
                             "id": s.id,
                             "title": s.title,
@@ -408,6 +552,10 @@ impl Tool for SpaceSessionsTool {
                             "target": s.target,
                             "message_count": s.message_count,
                             "archived": s.archived_at.is_some(),
+                            "state": status.state.as_str(),
+                            "is_running": status.is_running,
+                            "current_turn_started_at": status.current_turn_started_at.map(|dt| dt.to_rfc3339()),
+                            "last_activity_at": status.last_activity_at.to_rfc3339(),
                             "created_at": s.created_at.to_rfc3339(),
                             "updated_at": s.updated_at.to_rfc3339(),
                         })
@@ -464,20 +612,99 @@ impl Tool for SpaceSessionsTool {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(10)
                     .clamp(1, 50) as usize;
+                let full_text = call
+                    .arguments
+                    .get("full_text")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let text_cap = if full_text {
+                    FULL_MESSAGE_TEXT_CAP
+                } else {
+                    DEFAULT_MESSAGE_TEXT_CAP
+                };
                 let messages = self.admin.store.load_messages(&sess.id).unwrap_or_default();
+                let mut tool_calls_by_id: HashMap<&str, &ToolCall> = HashMap::new();
+                let mut tool_results_by_id: HashMap<&str, &ToolResult> = HashMap::new();
+                for msg in &messages {
+                    for block in &msg.content {
+                        match block {
+                            ContentBlock::ToolCall(tc) => {
+                                tool_calls_by_id.insert(tc.id.as_str(), tc);
+                            }
+                            ContentBlock::ToolResult(tr) => {
+                                tool_results_by_id.insert(tr.tool_call_id.as_str(), tr);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let start = messages.len().saturating_sub(last_n);
                 let recent: Vec<_> = messages[start..]
                     .iter()
                     .map(|m| {
-                        let text = m.plain_text();
-                        let preview: String = text.chars().take(1200).collect();
-                        json!({
-                            "role": format!("{:?}", m.role).to_ascii_lowercase(),
-                            "created_at": m.created_at.to_rfc3339(),
-                            "text": preview,
-                        })
+                        let mut tool_summaries: Vec<serde_json::Value> = Vec::new();
+                        let mut question_fallback: Option<String> = None;
+                        for block in &m.content {
+                            match block {
+                                ContentBlock::ToolCall(tc) => {
+                                    let is_error = tool_results_by_id
+                                        .get(tc.id.as_str())
+                                        .map(|r| r.is_error)
+                                        .unwrap_or(false);
+                                    tool_summaries.push(json!({
+                                        "name": tc.name,
+                                        "brief": summarize_tool_call(&tc.name, &tc.arguments),
+                                        "is_error": is_error,
+                                    }));
+                                }
+                                ContentBlock::ToolResult(tr) => {
+                                    let brief = tool_calls_by_id
+                                        .get(tr.tool_call_id.as_str())
+                                        .map(|tc| summarize_tool_call(&tc.name, &tc.arguments))
+                                        .filter(|b| !b.is_empty())
+                                        .unwrap_or_else(|| summarize_tool_result(tr));
+                                    tool_summaries.push(json!({
+                                        "name": tr.tool_name,
+                                        "brief": brief,
+                                        "is_error": tr.is_error,
+                                    }));
+                                }
+                                ContentBlock::Question(q) if question_fallback.is_none() => {
+                                    question_fallback = Some(format!("[question] {}", q.prompt));
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        let raw_text = m.plain_text();
+                        let effective_text = if !raw_text.is_empty() {
+                            raw_text
+                        } else {
+                            question_fallback.unwrap_or_default()
+                        };
+                        let mut chars = effective_text.chars();
+                        let preview: String = chars.by_ref().take(text_cap).collect();
+                        let truncated = chars.next().is_some();
+
+                        let mut obj = serde_json::Map::new();
+                        obj.insert(
+                            "role".to_string(),
+                            json!(format!("{:?}", m.role).to_ascii_lowercase()),
+                        );
+                        obj.insert("created_at".to_string(), json!(m.created_at.to_rfc3339()));
+                        if !preview.is_empty() || tool_summaries.is_empty() {
+                            obj.insert("text".to_string(), json!(preview));
+                        }
+                        if truncated {
+                            obj.insert("truncated".to_string(), json!(true));
+                        }
+                        if !tool_summaries.is_empty() {
+                            obj.insert("tool_calls".to_string(), json!(tool_summaries));
+                        }
+                        serde_json::Value::Object(obj)
                     })
                     .collect();
+                let status = self.admin.session_status(&sess.id, sess.updated_at);
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
@@ -490,6 +717,10 @@ impl Tool for SpaceSessionsTool {
                             "target": sess.target,
                             "message_count": sess.message_count,
                             "archived": sess.archived_at.is_some(),
+                            "state": status.state.as_str(),
+                            "is_running": status.is_running,
+                            "current_turn_started_at": status.current_turn_started_at.map(|dt| dt.to_rfc3339()),
+                            "last_activity_at": status.last_activity_at.to_rfc3339(),
                             "updated_at": sess.updated_at.to_rfc3339(),
                         },
                         "total_messages": messages.len(),
@@ -630,6 +861,8 @@ impl Tool for SpaceSessionsTool {
                         format!("Session '{sid}' does not belong to this space."),
                     ));
                 }
+                let status = self.admin.session_status(&sess.id, sess.updated_at);
+                let delivery = classify_message_delivery(&status, &sess.target);
                 self.admin.emit(TiStateChange::SendSessionMessage {
                     space_id: space_id.clone(),
                     session_id: sess.id.clone(),
@@ -653,11 +886,12 @@ impl Tool for SpaceSessionsTool {
                         "ok": true,
                         "dispatched_to_session_id": sess.id,
                         "title": sess.title,
+                        "delivery": delivery.as_str(),
                     }))
                     .unwrap_or_default(),
                 ))
             }
-            "rename" | "open" | "archive" | "delete" => {
+            "stop" | "rename" | "open" | "archive" | "delete" => {
                 let sid = call
                     .arguments
                     .get("session_id")
@@ -694,6 +928,19 @@ impl Tool for SpaceSessionsTool {
                 }
 
                 match action {
+                    "stop" => {
+                        let was_running = self.admin.stop_session(&sess.id).await;
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "session_id": sess.id,
+                                "was_running": was_running,
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
                     "rename" => {
                         let title = call
                             .arguments

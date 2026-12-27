@@ -1,6 +1,6 @@
 use crate::convert::{
     from_api_agent_target, from_api_content_block, from_api_thinking_level, to_api_message,
-    to_api_session,
+    to_api_session, to_api_session_with_status,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
@@ -29,6 +29,8 @@ pub struct ListSessionsQuery {
     pub space_id: Option<String>,
     #[serde(default)]
     pub include_archived: bool,
+    #[serde(default)]
+    pub include_bots: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -62,9 +64,31 @@ pub async fn list_sessions(
         }
     }
 
+    if query.include_bots {
+        let bots = if let Some(ref space_id) = query.space_id {
+            state.store.list_bots_in_space(space_id)?
+        } else {
+            state.store.list_all_bots()?
+        };
+        let mut seen: std::collections::HashSet<String> =
+            sessions.iter().map(|s| s.id.clone()).collect();
+        for bot in bots {
+            if seen.insert(bot.session_id.clone()) {
+                if let Some(sess) = state.store.get_session(&bot.session_id)? {
+                    if query.include_archived || sess.archived_at.is_none() {
+                        sessions.push(sess);
+                    }
+                }
+            }
+        }
+    }
+
     let items = sessions
         .iter()
-        .map(|s| to_api_session(s, state.is_session_running(&s.id)))
+        .map(|s| {
+            let status = state.session_status(&s.id, s.updated_at);
+            to_api_session_with_status(s, &status)
+        })
         .collect();
     Ok(Json(SessionListResponse::new(items)))
 }
@@ -77,10 +101,8 @@ pub async fn get_session(
         .store
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
-    Ok(Json(to_api_session(
-        &sess,
-        state.is_session_running(&sess.id),
-    )))
+    let status = state.session_status(&sess.id, sess.updated_at);
+    Ok(Json(to_api_session_with_status(&sess, &status)))
 }
 
 pub async fn create_session(
@@ -160,10 +182,8 @@ pub async fn update_session(
     }
 
     state.emit_session_updated(&updated);
-    Ok(Json(to_api_session(
-        &updated,
-        state.is_session_running(&updated.id),
-    )))
+    let status = state.session_status(&updated.id, updated.updated_at);
+    Ok(Json(to_api_session_with_status(&updated, &status)))
 }
 
 pub async fn archive_session(
@@ -284,10 +304,11 @@ pub async fn send_message(
         .message_id
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty());
-    let (message_id, queued) = if let Some(blocks) = req.content.filter(|c| !c.is_empty()) {
+    let (message_id, queued, delivery) = if let Some(blocks) = req.content.filter(|c| !c.is_empty())
+    {
         let domain_blocks = blocks.into_iter().map(from_api_content_block).collect();
         state
-            .send_or_queue_content_message_with_id(
+            .send_or_queue_content_message_with_delivery(
                 &session_id,
                 domain_blocks,
                 thinking,
@@ -297,7 +318,7 @@ pub async fn send_message(
             .map_err(|e| ServerError::internal(e.to_string()))?
     } else {
         state
-            .send_or_queue_content_message_with_id(
+            .send_or_queue_content_message_with_delivery(
                 &session_id,
                 vec![ti_core::ContentBlock::Text { text: req.text }],
                 thinking,
@@ -313,7 +334,12 @@ pub async fn send_message(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(SendMessageResponse::new(session_id, message_id, queued)),
+        Json(SendMessageResponse::new(
+            session_id,
+            message_id,
+            queued,
+            Some(delivery.as_str().to_string()),
+        )),
     ))
 }
 
@@ -400,9 +426,10 @@ pub async fn compact_session(
         .compact_session_history(&session_id, req.keep_recent as usize, None)?;
     let updated = state.store.get_session(&session_id)?.unwrap_or(sess);
     state.emit_session_updated(&updated);
+    let status = state.session_status(&updated.id, updated.updated_at);
     Ok(Json(CompactSessionResponse::new(
         compacted as u64,
-        to_api_session(&updated, state.is_session_running(&updated.id)),
+        to_api_session_with_status(&updated, &status),
     )))
 }
 

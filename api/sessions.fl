@@ -26,6 +26,12 @@ struct Session {
     #[skip_if_none]
     archived_at: Option<String>,
     is_running: bool,
+    #[skip_if_none]
+    state: Option<String>,
+    #[skip_if_none]
+    current_turn_started_at: Option<String>,
+    #[skip_if_none]
+    last_activity_at: Option<String>,
 }
 
 struct SessionListResponse {
@@ -174,6 +180,8 @@ struct SendMessageResponse {
     session_id: String,
     message_id: String,
     queued: bool,
+    #[skip_if_none]
+    delivery: Option<String>,
 }
 
 struct SessionUsageSummary {

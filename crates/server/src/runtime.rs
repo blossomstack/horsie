@@ -1,6 +1,7 @@
 use crate::convert::{
-    to_api_approval_request, to_api_bot, to_api_issue, to_api_message, to_api_question_request,
-    to_api_server_event, to_api_session, to_api_thinking_level,
+    to_api_approval_request, to_api_bot_with_status, to_api_issue, to_api_message,
+    to_api_question_request, to_api_server_event, to_api_session_with_status,
+    to_api_thinking_level,
 };
 use crate::bot_inbox_tool::{
     BotInboxExtension, SessionTurnOutcome, enqueue_session_turn_outcome_with_forwarded,
@@ -9,7 +10,10 @@ use crate::pricing::estimate_turn_cost_usd;
 use crate::settings::SettingsService;
 use crate::oversight::{DelegationTurnOutcome, OversightExtension, report_delegations};
 use crate::space_bot_tools::SpaceBotExtension;
-use crate::ti_tools::{TiAdminContext, TiAdminExtension, TiStateChange};
+use crate::ti_tools::{
+    MessageDeliveryMode, SessionRunState, SessionStatusSnapshot, TiAdminContext, TiAdminExtension,
+    TiStateChange, classify_message_delivery,
+};
 use chrono::{DateTime, Local, Utc};
 use ti_api::bots::BotSummary;
 use ti_api::events::{
@@ -227,6 +231,10 @@ pub struct ServerState {
     pub settings: Arc<SettingsService>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// When the current active turn for a session started.
+    turn_started_at: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
+    /// Most recent live activity timestamp (turn start/end or agent event) per session.
+    last_activity_at: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     /// Notified whenever a session is removed from `active_runs` so delete/archive waits wake up
     /// immediately as soon as the cancelled turn exits.
     run_finished_notify: Arc<tokio::sync::Notify>,
@@ -493,6 +501,8 @@ impl ServerState {
             settings,
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            turn_started_at: Arc::new(Mutex::new(HashMap::new())),
+            last_activity_at: Arc::new(Mutex::new(HashMap::new())),
             run_finished_notify: Arc::new(tokio::sync::Notify::new()),
             resume_requests: Arc::new(Mutex::new(HashSet::new())),
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
@@ -549,7 +559,8 @@ impl ServerState {
     }
 
     pub fn emit_session_updated(&self, session: &SessionMeta) {
-        let api_session = to_api_session(session, self.is_session_running(&session.id));
+        let status = self.session_status(&session.id, session.updated_at);
+        let api_session = to_api_session_with_status(session, &status);
         self.emit_state_change(ServerEvent::SessionUpdated(SessionUpdatedEvent::new(
             api_session,
         )));
@@ -595,18 +606,21 @@ impl ServerState {
     }
 
     pub fn build_bot_summary(&self, bot: &BotMeta) -> BotSummary {
+        let status = self.session_status(&bot.session_id, bot.updated_at);
         BotSummary::new(
-            to_api_bot(bot),
+            to_api_bot_with_status(bot, &status),
             self.unread_bot_inbox_count(&bot.id),
-            self.is_session_running(&bot.session_id),
+            status.is_running,
+            Some(status.state.as_str().to_string()),
         )
     }
 
     pub fn emit_bot_updated(&self, bot: &BotMeta) {
+        let status = self.session_status(&bot.session_id, bot.updated_at);
         self.emit_state_change(ServerEvent::BotUpdated(BotUpdatedEvent::new(
-            to_api_bot(bot),
+            to_api_bot_with_status(bot, &status),
             self.unread_bot_inbox_count(&bot.id),
-            self.is_session_running(&bot.session_id),
+            status.is_running,
         )));
     }
 
@@ -748,8 +762,9 @@ impl ServerState {
             .map(|m| to_api_message(m, text_only))
             .collect();
 
+        let status = self.session_status(&sess.id, sess.updated_at);
         Ok(SessionViewResponse::new(
-            to_api_session(sess, self.is_session_running(&sess.id)),
+            to_api_session_with_status(sess, &status),
             api_messages,
             has_more,
             oldest_message_id,
@@ -768,8 +783,90 @@ impl ServerState {
             .contains_key(session_id)
     }
 
+    /// Computes live runtime status (`state`, `is_running`, `current_turn_started_at`,
+    /// `last_activity_at`) for `session_id` using `active_runs`, question/approval brokers, and
+    /// parked external CLIs.
+    pub fn session_status(
+        &self,
+        session_id: &str,
+        updated_at: DateTime<Utc>,
+    ) -> SessionStatusSnapshot {
+        let is_running = self.is_session_running(session_id);
+        let waiting_for_input = self
+            .agent
+            .question_broker
+            .pending_for_session(session_id)
+            .is_some()
+            || self
+                .agent
+                .approval_broker
+                .pending_for_session(session_id)
+                .is_some();
+
+        let state = if waiting_for_input {
+            SessionRunState::WaitingForInput
+        } else if is_running {
+            SessionRunState::Running
+        } else if self.claude_code.is_parked(session_id) {
+            SessionRunState::WaitingOnBackgroundTasks
+        } else {
+            SessionRunState::Idle
+        };
+
+        let current_turn_started_at = if is_running {
+            self.turn_started_at
+                .lock()
+                .expect("turn_started_at mutex poisoned")
+                .get(session_id)
+                .copied()
+        } else {
+            None
+        };
+
+        let live_activity = self
+            .last_activity_at
+            .lock()
+            .expect("last_activity_at mutex poisoned")
+            .get(session_id)
+            .copied();
+        let last_activity_at = match live_activity {
+            Some(ts) if ts > updated_at => ts,
+            _ => updated_at,
+        };
+
+        SessionStatusSnapshot {
+            state,
+            is_running,
+            current_turn_started_at,
+            last_activity_at,
+        }
+    }
+
+    /// Interrupts a running turn (or parked background-task CLI) on `session_id`, awaits runtime
+    /// resource teardown, and keeps the session unarchived. Returns `true` if the session was
+    /// running or waiting on background tasks; safe and idempotent when already idle.
+    pub async fn stop_session(&self, session_id: &str) -> bool {
+        let token = self
+            .active_runs
+            .lock()
+            .expect("active_runs mutex poisoned")
+            .get(session_id)
+            .cloned();
+        let was_parked = self.claude_code.is_parked(session_id);
+        self.agent.question_broker.cancel_session(session_id);
+        self.agent.approval_broker.cancel_session(session_id);
+        let was_running = if let Some(tok) = token {
+            tok.cancel();
+            true
+        } else {
+            was_parked
+        };
+        self.runtimes.cancel_session_resources(session_id).await;
+        was_running
+    }
+
     /// Wires `admin_ctx` so management tools (`space_sessions`, `ti_sessions`, `ti_spaces`,
-    /// `ti_bots`) cancel and await active session turns directly before deleting or archiving.
+    /// `ti_bots`) can cancel/stop active session turns and inspect live session state directly.
     pub fn bind_admin_context(self: &Arc<Self>, admin_ctx: &TiAdminContext) {
         let weak = Arc::downgrade(self);
         admin_ctx.set_session_canceller(Arc::new(move |session_ids| {
@@ -777,6 +874,32 @@ impl ServerState {
             Box::pin(async move {
                 if let Some(state) = weak.upgrade() {
                     state.cancel_sessions_and_wait(&session_ids).await;
+                }
+            })
+        }));
+
+        let weak = Arc::downgrade(self);
+        admin_ctx.set_session_status_probe(Arc::new(move |session_id, updated_at| {
+            if let Some(state) = weak.upgrade() {
+                state.session_status(session_id, updated_at)
+            } else {
+                SessionStatusSnapshot {
+                    state: SessionRunState::Idle,
+                    is_running: false,
+                    current_turn_started_at: None,
+                    last_activity_at: updated_at,
+                }
+            }
+        }));
+
+        let weak = Arc::downgrade(self);
+        admin_ctx.set_session_stopper(Arc::new(move |session_id| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(state) = weak.upgrade() {
+                    state.stop_session(&session_id).await
+                } else {
+                    false
                 }
             })
         }));
@@ -988,6 +1111,26 @@ impl ServerState {
         unattended: bool,
         message_id: Option<String>,
     ) -> anyhow::Result<(String, bool)> {
+        let (msg_id, queued, _delivery) = self.send_or_queue_content_message_with_delivery(
+            session_id,
+            content,
+            thinking_override,
+            unattended,
+            message_id,
+        )?;
+        Ok((msg_id, queued))
+    }
+
+    /// Same as [`Self::send_or_queue_content_message_with_id`], also returning how the message was
+    /// delivered (`started`, `steered`, or `queued`).
+    pub fn send_or_queue_content_message_with_delivery(
+        self: &Arc<Self>,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        thinking_override: Option<ThinkingLevel>,
+        unattended: bool,
+        message_id: Option<String>,
+    ) -> anyhow::Result<(String, bool, MessageDeliveryMode)> {
         let sess = self
             .store
             .get_session(session_id)?
@@ -1024,14 +1167,44 @@ impl ServerState {
         }
 
         // Check if session already has an active turn; if so, enqueue as pending.
+        let now = Utc::now();
         let cancel_token = {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             if runs.contains_key(session_id) {
                 self.store.enqueue_pending_message(session_id, &user_msg)?;
-                return Ok((message_id, true));
+                let waiting_for_input = self
+                    .agent
+                    .question_broker
+                    .pending_for_session(session_id)
+                    .is_some()
+                    || self
+                        .agent
+                        .approval_broker
+                        .pending_for_session(session_id)
+                        .is_some();
+                let status = SessionStatusSnapshot {
+                    state: if waiting_for_input {
+                        SessionRunState::WaitingForInput
+                    } else {
+                        SessionRunState::Running
+                    },
+                    is_running: true,
+                    current_turn_started_at: None,
+                    last_activity_at: now,
+                };
+                let delivery = classify_message_delivery(&status, &sess.target);
+                return Ok((message_id, true, delivery));
             }
             let tok = self.shutdown.child_token();
             runs.insert(session_id.to_string(), tok.clone());
+            self.turn_started_at
+                .lock()
+                .expect("turn_started_at mutex poisoned")
+                .insert(session_id.to_string(), now);
+            self.last_activity_at
+                .lock()
+                .expect("last_activity_at mutex poisoned")
+                .insert(session_id.to_string(), now);
             tok
         };
 
@@ -1046,7 +1219,7 @@ impl ServerState {
                 .await;
         });
 
-        Ok((message_id, false))
+        Ok((message_id, false, MessageDeliveryMode::Started))
     }
 
     /// Points a defaults-following bot's backing session at the current space/global default.
@@ -1125,6 +1298,15 @@ impl ServerState {
             }
             let tok = self.shutdown.child_token();
             runs.insert(session_id.to_string(), tok.clone());
+            let now = Utc::now();
+            self.turn_started_at
+                .lock()
+                .expect("turn_started_at mutex poisoned")
+                .insert(session_id.to_string(), now);
+            self.last_activity_at
+                .lock()
+                .expect("last_activity_at mutex poisoned")
+                .insert(session_id.to_string(), now);
             tok
         };
         self.emit_session_updated(&sess);
@@ -1176,6 +1358,14 @@ impl ServerState {
         }
         runs.remove(session_id);
         drop(runs);
+        self.turn_started_at
+            .lock()
+            .expect("turn_started_at mutex poisoned")
+            .remove(session_id);
+        self.last_activity_at
+            .lock()
+            .expect("last_activity_at mutex poisoned")
+            .insert(session_id.to_string(), Utc::now());
         self.run_finished_notify.notify_waiters();
         false
     }
@@ -1355,6 +1545,14 @@ impl ServerState {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
             drop(runs);
+            self.turn_started_at
+                .lock()
+                .expect("turn_started_at mutex poisoned")
+                .remove(&session_id);
+            self.last_activity_at
+                .lock()
+                .expect("last_activity_at mutex poisoned")
+                .insert(session_id.clone(), Utc::now());
             self.run_finished_notify.notify_waiters();
         }
         self.unreported_cancels
@@ -1437,6 +1635,7 @@ impl ServerState {
         let mut rx = self.runtimes.subscribe();
         let event_tx = self.event_tx.clone();
         let store = self.store.clone();
+        let last_activity_at = self.last_activity_at.clone();
         let shutdown = self.shutdown.clone();
 
         tokio::spawn(async move {
@@ -1447,6 +1646,9 @@ impl ServerState {
                         match res {
                             Ok(ev) => {
                                 let sid = agent_event_session_id(&ev);
+                                if let Ok(mut map) = last_activity_at.lock() {
+                                    map.insert(sid.to_string(), Utc::now());
+                                }
                                 let space_id = store
                                     .get_session(sid)
                                     .ok()
