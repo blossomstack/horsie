@@ -14568,9 +14568,10 @@ impl TiApp {
             .iter()
             .map(|bot| {
                 let is_selected = selected_bot_id.as_deref() == Some(bot.id.as_str());
-                let space_name = space_names.get(bot.space_id.as_str()).copied().unwrap_or(
-                    "Space",
-                );
+                let space_name = space_names
+                    .get(bot.space_id.as_str())
+                    .copied()
+                    .unwrap_or("Space");
                 let bot_id_click = bot.id.clone();
                 let icon_text = if bot.icon.trim().is_empty() {
                     "🤖".to_string()
@@ -14717,9 +14718,10 @@ impl TiApp {
             .into_any_element();
 
         let detail = if let Some(bot) = self.settings_target_bot() {
-            let space_name = space_names.get(bot.space_id.as_str()).copied().unwrap_or(
-                "Space",
-            );
+            let space_name = space_names
+                .get(bot.space_id.as_str())
+                .copied()
+                .unwrap_or("Space");
             let is_running = self
                 .session_runs
                 .get(&bot.session_id)

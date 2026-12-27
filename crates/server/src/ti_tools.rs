@@ -2,8 +2,8 @@ use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
 use ti_core::{
     AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest,
-    PermissionMode, Result, SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext,
-    ToolDefinition, ToolResult, policy::RuleOutcome,
+    PermissionMode, Result, SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition,
+    ToolResult, policy::RuleOutcome,
 };
 use ti_extensions::{
     BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, SessionStore,
@@ -1660,10 +1660,7 @@ impl Tool for TiSessionsTool {
                         .list_sessions_in_space(&sid)
                         .unwrap_or_default()
                 } else {
-                    self.admin
-                        .store
-                        .list_sessions()
-                        .unwrap_or_default()
+                    self.admin.store.list_sessions().unwrap_or_default()
                 };
 
                 let items: Vec<Value> = sessions
@@ -1931,10 +1928,22 @@ mod tests {
         let destructive = [
             ti_call("ti_spaces", json!({ "action": "delete", "space_id": "x" })),
             ti_call("ti_bots", json!({ "action": "delete", "bot_id": "x" })),
-            ti_call("ti_sessions", json!({ "action": "delete", "session_id": "x" })),
-            ti_call("ti_models", json!({ "action": "remove", "provider_id": "openai" })),
-            ti_call("ti_providers", json!({ "action": "update", "provider_id": "openai", "api_key": "k" })),
-            ti_call("ti_settings", json!({ "action": "update", "theme": "dark" })),
+            ti_call(
+                "ti_sessions",
+                json!({ "action": "delete", "session_id": "x" }),
+            ),
+            ti_call(
+                "ti_models",
+                json!({ "action": "remove", "provider_id": "openai" }),
+            ),
+            ti_call(
+                "ti_providers",
+                json!({ "action": "update", "provider_id": "openai", "api_key": "k" }),
+            ),
+            ti_call(
+                "ti_settings",
+                json!({ "action": "update", "theme": "dark" }),
+            ),
         ];
         for call in &destructive {
             for mode in [PermissionMode::Ask, PermissionMode::Auto, PermissionMode::FullAuto] {

@@ -5361,6 +5361,74 @@ mod tests {
     }
 
     #[test]
+    fn root_space_migration_upgrades_old_data_once() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ti-root-space-migration-{nanos}"));
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+
+        // Data as the pre-#TiAgent/7 build left it: root space named "Root", no root workspace
+        // or space memory, and the Ti bot's old default agent.md.
+        let ti_bot = {
+            let store = SessionStore::open(&dir).unwrap();
+            let ti_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+            std::fs::write(ti_bot.bot_dir.join("agent.md"), LEGACY_TI_AGENT_MD).unwrap();
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "UPDATE spaces SET name = 'Root' WHERE id = ?1",
+                params![ROOT_SPACE_ID],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM migrations", []).unwrap();
+            drop(conn);
+            std::fs::remove_dir_all(store.workspace_dir(ROOT_SPACE_ID)).unwrap();
+            std::fs::remove_dir_all(store.space_dir(ROOT_SPACE_ID)).unwrap();
+            ti_bot
+        };
+
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            let root = store.get_space(ROOT_SPACE_ID).unwrap().unwrap();
+            assert_eq!(root.name, ROOT_SPACE_NAME);
+            assert!(root.workspace_dir.is_dir());
+            assert!(store.space_memory_index_path(ROOT_SPACE_ID).is_file());
+            assert_eq!(
+                read(ti_bot.bot_dir.join("agent.md")),
+                SessionStore::default_ti_agent_md()
+            );
+            assert!(store.migration_applied("root_space_full_space"));
+
+            // The user edits the Ti bot's agent.md back to the old text afterwards.
+            std::fs::write(ti_bot.bot_dir.join("agent.md"), LEGACY_TI_AGENT_MD).unwrap();
+        }
+
+        // A second start leaves user choices alone.
+        let store = SessionStore::open(&dir).unwrap();
+        assert_eq!(read(ti_bot.bot_dir.join("agent.md")), LEGACY_TI_AGENT_MD);
+        drop(store);
+
+        // A customized agent.md is never replaced.
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            let custom = format!("{LEGACY_TI_AGENT_MD}Always answer in French.\n");
+            std::fs::write(ti_bot.bot_dir.join("agent.md"), &custom).unwrap();
+            store
+                .db
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM migrations", [])
+                .unwrap();
+            drop(store);
+            let store = SessionStore::open(&dir).unwrap();
+            assert_eq!(read(ti_bot.bot_dir.join("agent.md")), custom);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn update_session_title_persists_new_title() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

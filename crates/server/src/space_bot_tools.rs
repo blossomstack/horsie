@@ -61,7 +61,12 @@ fn resolve_space_caller(store: &SessionStore, session_id: &str) -> Option<SpaceI
     if let Some(bot) = resolve_space_bot(store, session_id) {
         return Some(SpaceIssueCaller::Bot(bot));
     }
-    if store.get_bot_by_session_id(session_id).ok().flatten().is_some() {
+    if store
+        .get_bot_by_session_id(session_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
         // A bot that is not its space's maintainer.
         return None;
     }
@@ -1530,7 +1535,9 @@ mod tests {
             provider_options: Default::default(),
         };
         // A session outside any space (unknown to the store) gets no space tools.
-        hook.before_model_request("orphan-session", &mut req_root).await.unwrap();
+        hook.before_model_request("orphan-session", &mut req_root)
+            .await
+            .unwrap();
         assert!(req_root.tools.iter().all(|t| !is_space_tool_name(&t.name)));
 
         let mut req_bot = ModelRequest {
@@ -1682,7 +1689,9 @@ mod tests {
         assert_eq!(names, ["space_sessions", "space_issues", "read"]);
         let mut call = mk_call("g1", "space_issues", json!({ "action": "list" }));
         assert_eq!(
-            hook.before_tool_call(BUILTIN_TI_SESSION_ID, &mut call).await.unwrap(),
+            hook.before_tool_call(BUILTIN_TI_SESSION_ID, &mut call)
+                .await
+                .unwrap(),
             HookAction::Continue
         );
         let mut write = mk_call(
@@ -1691,7 +1700,9 @@ mod tests {
             json!({ "path": store.workspace_dir(ROOT_SPACE_ID).join("x.txt").to_string_lossy(), "content": "x" }),
         );
         assert!(matches!(
-            hook.before_tool_call(BUILTIN_TI_SESSION_ID, &mut write).await.unwrap(),
+            hook.before_tool_call(BUILTIN_TI_SESSION_ID, &mut write)
+                .await
+                .unwrap(),
             HookAction::Block(_)
         ));
 
@@ -1754,7 +1765,9 @@ mod tests {
         // Root-space coding sessions get `space_issues` for the root space.
         let mut call = mk_call("g3", "space_issues", json!({ "action": "list" }));
         assert_eq!(
-            hook.before_tool_call(&root_sessions[0].id, &mut call).await.unwrap(),
+            hook.before_tool_call(&root_sessions[0].id, &mut call)
+                .await
+                .unwrap(),
             HookAction::Continue
         );
 

@@ -10,11 +10,11 @@
 //! - **stdio**: `{ "command": "...", "args": [...], "env": {...} }`
 //! - **Streamable HTTP**: `{ "url": "https://...", "headers": {...} }`
 
+use crate::SessionStore;
 use crate::plugins::{
     CUSTOM_PLUGIN_ID, DIRECT_PLUGIN_ID, is_reserved_plugin_entry, load_plugin_state,
 };
 use crate::skills::sorted_subdirs;
-use crate::SessionStore;
 use async_trait::async_trait;
 use ti_core::{
     AgentError, ContentBlock, ImageAttachment, Result, SessionToolProvider, Tool, ToolCall,

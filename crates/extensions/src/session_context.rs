@@ -391,9 +391,7 @@ impl Hook for SessionContextHook {
             if let Some(ref session) = session_meta {
                 space_plugins_dir = Some(self.store.space_plugins_dir(&session.space_id));
                 if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
-                    if let Ok(index_path) =
-                        self.store.ensure_space_memory(&space.id, &space.name)
-                    {
+                    if let Ok(index_path) = self.store.ensure_space_memory(&space.id, &space.name) {
                         let memory_dir = self.store.space_memory_dir(&space.id);
                         let index_content = self.store.read_space_memory_index(&space.id);
                         let section = build_space_memory_prompt(

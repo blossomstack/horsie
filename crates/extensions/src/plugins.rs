@@ -15,12 +15,12 @@
 //! - Enable/disable state:
 //!   - `<plugins_dir>/plugins_state.json`
 
+use crate::SessionStore;
 use crate::skills::{
     SkillSource, consume_block_scalar, consume_indented_block, extract_frontmatter_and_body,
     leading_indent, parse_block_scalar_header, parse_inline_scalar, parse_sequence_block,
     scan_skills_in_dir, sorted_subdirs, split_flow_items, split_key_value, unquote_key,
 };
-use crate::SessionStore;
 use async_trait::async_trait;
 use ti_core::{
     AgentEvent, Extension, ExtensionContext, Hook, HookAction, Message, Result, Role, SessionMeta,
