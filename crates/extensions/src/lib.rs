@@ -4,6 +4,7 @@ pub mod agy_auth;
 pub mod background_jobs;
 pub mod claude_code;
 pub mod claude_code_auth;
+pub mod claude_code_gate;
 pub mod cli_probe;
 pub mod core_tools;
 pub mod mcp;
@@ -29,6 +30,10 @@ pub use claude_code::{
     ClaudeCodeRuntime, ExternalAgentConfigResolver, ParkedCliEvent, ParkedCliHandler,
     map_permission_mode,
 };
+pub use claude_code_gate::{
+    CLAUDE_CODE_GATE_TOOL_MATCHER, ClaudeCodeGatePluginDir, ClaudeCodePreToolUseGate,
+    resolve_space_bot,
+};
 pub use claude_code_auth::{
     CLAUDE_CODE_OAUTH_TOKEN_ENV, CLAUDE_CODE_TOKEN_FILENAME, ClaudeCodeSignIn, ClaudeCodeTokenStatus,
     SignInError, SignInStarted, SignInTimings, delete_token as delete_claude_code_token,
@@ -51,7 +56,8 @@ pub use mcp::{
     sanitize_mcp_identifier,
 };
 pub use mcp_bridge::{
-    CORE_NATIVE_TOOLS, LocalMcpBridge, PreparedBridgeContext, prepare_bridge_context,
+    CORE_NATIVE_TOOLS, LocalMcpBridge, PreToolUseGate, PreparedBridgeContext,
+    prepare_bridge_context,
 };
 pub use metrics_store::{
     BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
