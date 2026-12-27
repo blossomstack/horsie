@@ -441,6 +441,20 @@ const KNOWN_OLD_TI_AGENT_MDS: &[&str] = &[
      - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
      - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
      Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n",
+    // #TiAgent/7 to #TiAgent/79 (before `ti_mcp_servers` was added).
+    "# Ti Agent (Built-in Root Assistant)\n\n\
+     You are Ti Agent, the built-in assistant that runs this Ti Agent server. You maintain the root space \"Ti\" \
+     like any space maintainer (its issues board, coding sessions, space memory, and inbox), and you also have \
+     server-wide management tools no other bot has:\n\
+     - `ti_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
+     - `ti_spaces`: list, create, update defaults, switch, or delete spaces.\n\
+     - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
+     - `ti_models`: list, add, or remove candidate models on any provider.\n\
+     - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
+     - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
+     Each space's own maintainer bot owns that space: work in other spaces goes through them. \
+     Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings) \
+     always ask the user for confirmation first.\n",
 ];
 
 /// The root space's name ([`ROOT_SPACE_NAME`], "Ti") is reserved, case-insensitively: a user
@@ -3257,6 +3271,57 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Atomically reads, transforms, and writes a single plugin file in SQLite
+    /// (`agent_plugin_files`) inside a single `BEGIN IMMEDIATE` (`write_tx`) transaction.
+    pub fn update_plugin_file<F, T>(
+        &self,
+        profile_id: &str,
+        kind: &str,
+        path: &str,
+        f: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Option<&str>) -> std::result::Result<(String, T), String>,
+    {
+        let normalized_kind = normalize_plugin_kind(kind)?;
+        let normalized_path = normalize_plugin_path(path)?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start update_plugin_file tx: {e}"))
+        })?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT content FROM agent_plugin_files WHERE profile_id = ?1 AND kind = ?2 AND path = ?3",
+                params![profile_id, normalized_kind, normalized_path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "failed to read plugin file '{profile_id}/{normalized_kind}/{normalized_path}': {e}"
+                ))
+            })?;
+        let (new_content, out) = f(existing.as_deref()).map_err(AgentError::Storage)?;
+        tx.execute(
+            "INSERT INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(profile_id, kind, path) DO UPDATE SET
+                 content = excluded.content,
+                 updated_at = excluded.updated_at",
+            params![profile_id, normalized_kind, normalized_path, new_content, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to write plugin file '{profile_id}/{normalized_kind}/{normalized_path}': {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit update_plugin_file: {e}"))
+        })?;
+        Ok(out)
+    }
+
     /// Atomically upserts a batch of `(path, content)` plugin files for `(profile_id, kind)`.
     pub fn write_plugin_files_batch(
         &self,
@@ -5436,10 +5501,11 @@ impl SessionStore {
          - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
          - `ti_models`: list, add, or remove candidate models on any provider.\n\
          - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
-         - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
+         - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\
+         - `ti_mcp_servers`: list, add/update, enable/disable, remove, or reload MCP servers for any space or bot.\n\n\
          Each space's own maintainer bot owns that space: work in other spaces goes through them. \
-         Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings) \
-         always ask the user for confirmation first.\n"
+         Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings; \
+         modifying MCP servers) always ask the user for confirmation first.\n"
     }
 
     /// The maintainer bot of `space_id`: the built-in Ti bot for the root space.

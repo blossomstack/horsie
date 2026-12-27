@@ -48,12 +48,14 @@ pub use cli_probe::{
 };
 pub use core_tools::CoreToolsExtension;
 pub use mcp::{
-    DEFAULT_MCP_CALL_TIMEOUT, DEFAULT_MCP_REQUEST_TIMEOUT, DiscoveredMcpServer,
-    MCP_CONFIG_FILENAME, MCP_PROTOCOL_VERSION, McpCallToolResult, McpClient, McpManager,
-    McpRemoteTool, McpServerSnapshot, McpServerStatus, McpTransportConfig,
-    discover_mcp_servers_from_store, discover_mcp_servers_in_plugins_dir, format_mcp_tool_name,
-    load_mcp_servers_from_file, mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json,
-    parse_sse_jsonrpc_response, sanitize_mcp_identifier,
+    CustomMcpServerConfig, DEFAULT_MCP_CALL_TIMEOUT, DEFAULT_MCP_REQUEST_TIMEOUT,
+    DiscoveredMcpServer, MCP_CONFIG_FILENAME, MCP_PROTOCOL_VERSION, McpCallToolResult, McpClient,
+    McpConfigMutationOutcome, McpManager, McpRemoteTool, McpServerSnapshot, McpServerStatus,
+    McpTransportConfig, discover_mcp_servers_from_store, discover_mcp_servers_in_plugins_dir,
+    format_mcp_tool_name, is_mcp_server_shadowed_by_direct, load_mcp_servers_from_file,
+    mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json, parse_sse_jsonrpc_response,
+    read_custom_mcp_servers, remove_custom_mcp_server, sanitize_mcp_identifier,
+    set_custom_mcp_server_enabled, upsert_custom_mcp_server, validate_mcp_http_url,
 };
 pub use mcp_bridge::{
     CORE_NATIVE_TOOLS, LocalMcpBridge, PreToolUseGate, PreparedBridgeContext,
