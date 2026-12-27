@@ -273,8 +273,12 @@ impl LiveAgyProcess {
             ..
         } = self;
         drop(conn);
-        if let Some(task) = stderr_task {
-            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        if let Some(mut task) = stderr_task
+            && tokio::time::timeout(Duration::from_millis(200), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
         }
         if let Some(b) = bridge {
             b.shutdown().await;
@@ -293,8 +297,12 @@ impl LiveAgyProcess {
         drop(conn);
         let _ = child.kill().await;
         let _ = child.wait().await;
-        if let Some(task) = stderr_task {
-            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        if let Some(mut task) = stderr_task
+            && tokio::time::timeout(Duration::from_millis(200), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
         }
         if let Some(b) = bridge {
             b.shutdown().await;
@@ -1332,13 +1340,20 @@ impl AgentRuntime for AgyRuntime {
                 // Run all Ti `before_model_request` hooks: injects AGENT.md, bot agent.md,
                 // space/bot memories, skills, subagents, custom plugin guidance, and collects
                 // Ti bridge tools.
-                let prepared = prepare_bridge_context(
+                let prepared = match prepare_bridge_context(
                     &self.extensions,
                     &session_id,
                     config.system_prompt.clone(),
                     config.allowed_tools.as_deref(),
                 )
-                .await?;
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(_) if turn_cancel.is_cancelled() => {
+                        return self.finish_interrupted(&session_id).await;
+                    }
+                    Err(err) => return self.fail_turn(&session_id, err.to_string()).await,
+                };
                 let extra_args: Vec<String> = ext_cfg
                     .extra_args
                     .iter()
@@ -1718,14 +1733,24 @@ impl AgyRuntime {
             .await?;
         }
         if let Some(level) = config.thinking_level.or(ext_cfg.default_thinking_level) {
-            let _ = with_timeout(
+            if let Err(err) = with_timeout(
                 conn.request(
                     "session/set_config_option",
                     json!({"sessionId": agy_session, "configId": "thought_level", "value": map_agy_thought_level(level)}),
                 ),
                 cancel,
             )
-            .await;
+            .await
+            {
+                if cancel.is_cancelled() || err.code == -32800 || is_connection_closed_error(&err) {
+                    return Err(err);
+                }
+                tracing::debug!(
+                    session_id = %agy_session,
+                    error = %err,
+                    "ignoring non-fatal session/set_config_option error"
+                );
+            }
         }
         Ok(())
     }

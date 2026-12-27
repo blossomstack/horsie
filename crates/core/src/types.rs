@@ -255,8 +255,8 @@ pub const AGY_STANDARD_MODELS: &[&str] = &[
     "gemini-4-neon-high",
     "gemini-4-neon-medium",
     "gemini-4-neon-low",
-    "gemini-4-helium-high",
-    "gemini-4-helium-medium",
+    "gemini-helium-high",
+    "gemini-helium-medium",
     "gemini-4-carbon-high",
     "gemini-4-carbon-medium",
     "gemini-4-hydrogen-high",
@@ -1903,5 +1903,13 @@ mod inbox_tests {
             ExternalAgentConfig::filter_discovered_models(&discovered, "claude"),
             vec!["anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-6"]
         );
+    }
+
+    #[test]
+    fn agy_standard_models_use_expected_helium_ids() {
+        assert!(AGY_STANDARD_MODELS.contains(&"gemini-helium-high"));
+        assert!(AGY_STANDARD_MODELS.contains(&"gemini-helium-medium"));
+        assert!(!AGY_STANDARD_MODELS.contains(&"gemini-4-helium-high"));
+        assert!(!AGY_STANDARD_MODELS.contains(&"gemini-4-helium-medium"));
     }
 }

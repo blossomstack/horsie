@@ -131,10 +131,12 @@ pub struct BridgePolicy {
     history: Vec<Message>,
     confirmations_only: bool,
     // Held across a decision so calls are judged one at a time, as in a native turn.
-    denials: tokio::sync::Mutex<PolicyDenials>,
+    // Paired with the `BridgeTurn::id` it belongs to so `set_turn` resets denials on the next call.
+    denials: tokio::sync::Mutex<(u64, PolicyDenials)>,
 }
 
 struct BridgeTurn {
+    id: u64,
     config: AgentRunConfig,
     /// `None`: the bridge's own `ToolContext` cancel token (the spawning turn's).
     cancel: Option<CancellationToken>,
@@ -143,6 +145,7 @@ struct BridgeTurn {
 impl BridgePolicy {
     fn turn(config: AgentRunConfig) -> Arc<std::sync::RwLock<BridgeTurn>> {
         Arc::new(std::sync::RwLock::new(BridgeTurn {
+            id: 0,
             config,
             cancel: None,
         }))
@@ -154,7 +157,7 @@ impl BridgePolicy {
             turn: Self::turn(config),
             history,
             confirmations_only: false,
-            denials: tokio::sync::Mutex::new(PolicyDenials::default()),
+            denials: tokio::sync::Mutex::new((0, PolicyDenials::default())),
         }
     }
 
@@ -166,7 +169,7 @@ impl BridgePolicy {
             turn: Self::turn(config),
             history: Vec::new(),
             confirmations_only: true,
-            denials: tokio::sync::Mutex::new(PolicyDenials::default()),
+            denials: tokio::sync::Mutex::new((0, PolicyDenials::default())),
         }
     }
 
@@ -181,14 +184,22 @@ impl BridgePolicy {
         if self.confirmations_only && tool.confirmation_required(call).is_none() {
             return None;
         }
-        let (config, cancel) = {
+        let (turn_id, config, cancel) = {
             let turn = self.turn.read().expect("bridge turn lock poisoned");
-            (turn.config.clone(), turn.cancel.clone().unwrap_or(cancel))
+            (
+                turn.id,
+                turn.config.clone(),
+                turn.cancel.clone().unwrap_or(cancel),
+            )
         };
-        let mut denials = self.denials.lock().await;
+        let mut denials_guard = self.denials.lock().await;
+        if denials_guard.0 != turn_id {
+            *denials_guard = (turn_id, PolicyDenials::default());
+        }
+        let denials = &mut denials_guard.1;
         let verdict = if self.confirmations_only {
             self.agent
-                .confirm_external_tool_call(&config, call, tool, &mut denials, cancel)
+                .confirm_external_tool_call(&config, call, tool, denials, cancel)
                 .await
         } else {
             self.agent
@@ -197,7 +208,7 @@ impl BridgePolicy {
                     &self.history,
                     call,
                     tool,
-                    &mut denials,
+                    denials,
                     cancel,
                 )
                 .await
@@ -291,6 +302,7 @@ impl LocalMcpBridge {
     pub fn set_turn(&self, config: &AgentRunConfig, cancel: &CancellationToken) {
         if let Some(turn) = &self.policy_turn {
             let mut turn = turn.write().expect("bridge turn lock poisoned");
+            turn.id = turn.id.wrapping_add(1);
             turn.config = config.clone();
             turn.cancel = Some(cancel.clone());
         }
@@ -1522,6 +1534,58 @@ mod tests {
             resp["result"]["content"][0]["text"],
             "User answered: staging"
         );
+
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_turn_resets_policy_denials_circuit_breaker() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (_agent, policy) = claude_code_policy("sess-denial-reset", PermissionMode::FullAuto, true);
+        let bridge = LocalMcpBridge::start(
+            vec![always_ask_tool(&runs)],
+            make_tool_ctx("sess-denial-reset"),
+            Some(policy),
+        )
+        .await
+        .expect("bridge starts");
+
+        // Trigger the per-turn circuit breaker in turn 1.
+        let mut hit_breaker = false;
+        for _ in 0..10 {
+            let resp = call_tool(
+                &bridge,
+                "ti_spaces",
+                json!({ "action": "delete", "space_id": "x" }),
+            )
+            .await;
+            assert_eq!(resp["result"]["isError"], true);
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            if text.starts_with("Safety circuit breaker triggered") {
+                hit_breaker = true;
+                break;
+            }
+        }
+        assert!(hit_breaker, "expected circuit breaker to trip in turn 1");
+
+        // Advance to turn 2: denial counters must reset so the first call is NOT circuit-broken.
+        let next_cfg = make_run_config("sess-denial-reset", PermissionMode::FullAuto, true);
+        let next_cancel = CancellationToken::new();
+        bridge.set_turn(&next_cfg, &next_cancel);
+
+        let resp = call_tool(
+            &bridge,
+            "ti_spaces",
+            json!({ "action": "delete", "space_id": "x" }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.starts_with("Blocked in unattended/subagent mode"),
+            "expected fresh denial counter after set_turn, got: {text}"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
 
         bridge.shutdown().await;
     }
