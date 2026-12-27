@@ -3603,7 +3603,7 @@ impl SessionStore {
         let ts = format_utc_sortable(now);
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut earlier = 0u32;
         for id in inbox_ids {
@@ -3665,7 +3665,7 @@ impl SessionStore {
     ) -> Result<usize> {
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let mut reset = 0usize;
         for prompt_id in prompt_ids {
@@ -4343,7 +4343,7 @@ impl SessionStore {
             serde_json::to_string(&image_paths).unwrap_or_else(|_| "[]".to_string());
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| AgentError::Storage(format!("failed to start issue transaction: {e}")))?;
         let next_from_space: Option<i64> = tx
             .query_row(
@@ -4442,7 +4442,7 @@ impl SessionStore {
         {
             let mut conn = self.db.lock().expect("sqlite mutex poisoned");
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
 
             let prev: Option<(String, String, String)> = tx
@@ -4534,7 +4534,7 @@ impl SessionStore {
         let now_str = now.to_rfc3339();
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| AgentError::Storage(format!("failed to start reorder transaction: {e}")))?;
 
         let mut current: IssueMeta = tx
@@ -4651,7 +4651,7 @@ impl SessionStore {
     pub fn delete_issue(&self, issue_id: &str) -> Result<()> {
         let mut conn = self.db.lock().expect("sqlite mutex poisoned");
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let existing: Option<(String, String)> = tx
             .query_row(
@@ -5094,7 +5094,7 @@ impl SessionStore {
             }
             let mut conn = self.db.lock().expect("sqlite mutex poisoned");
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             let mut inserted = 0usize;
             for item in batch.drain(..) {
@@ -5523,6 +5523,58 @@ impl Extension for SessionStoreExtension {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn concurrent_writers_on_separate_connections_do_not_fail_with_locked() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ti-store-concurrent-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Separate connections (as the live app has: session store + metrics store, and
+        // other processes) writing the same db file. Open sequentially so schema setup
+        // doesn't race.
+        let stores: Vec<_> = (0..4).map(|_| SessionStore::open(&dir).unwrap()).collect();
+        let space = stores[0].create_space("busy").unwrap();
+        {
+            let conn = stores[0].db.lock().unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_lowercase(), "wal");
+            let timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert!(timeout > 0, "busy_timeout must be set");
+        }
+
+        let handles: Vec<_> = stores
+            .into_iter()
+            .enumerate()
+            .map(|(t, store)| {
+                let space_id = space.id.clone();
+                std::thread::spawn(move || {
+                    for i in 0..40 {
+                        store
+                            .create_issue(
+                                space_id.clone(),
+                                format!("t{t}-{i}"),
+                                "",
+                                IssueStatus::Todo,
+                                None,
+                            )
+                            .unwrap_or_else(|e| panic!("writer {t} op {i} failed: {e}"));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reopening_migrates_default_manager_bots_once_and_keeps_user_choices() {
