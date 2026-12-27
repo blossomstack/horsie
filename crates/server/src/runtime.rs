@@ -5,6 +5,7 @@ use crate::convert::{
 use crate::bot_inbox_tool::{BotInboxExtension, SessionTurnOutcome, enqueue_session_turn_outcome};
 use crate::pricing::estimate_turn_cost_usd;
 use crate::settings::SettingsService;
+use crate::oversight::{DelegationTurnOutcome, OversightExtension, report_delegations};
 use crate::space_bot_tools::SpaceBotExtension;
 use crate::ti_tools::{TiAdminContext, TiAdminExtension, TiStateChange};
 use chrono::{DateTime, Local, Utc};
@@ -194,7 +195,8 @@ pub fn register_engine_extensions(
     extensions.register_extension(Arc::new(CoreToolsExtension))?;
     extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
     extensions.register_extension(Arc::new(TiAdminExtension::new(admin_ctx.clone())))?;
-    extensions.register_extension(Arc::new(SpaceBotExtension::new(admin_ctx)))?;
+    extensions.register_extension(Arc::new(SpaceBotExtension::new(admin_ctx.clone())))?;
+    extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx)))?;
     extensions.register_extension(Arc::new(BotInboxExtension::new(store.clone())))?;
     for ext in embedder_extensions {
         extensions.register_extension(ext)?;
@@ -378,6 +380,7 @@ impl ServerState {
                                     .map(|b| b.space_id)
                                     .unwrap_or_default();
                                 bridge_state.emit_bot_inbox_updated(space_id, bot_id);
+                                bridge_state.process_bot_inbox_wakeups(Utc::now());
                             }
                             Ok(TiStateChange::SendSessionMessage { session_id, prompt, .. })
                                 if drive_sessions =>
@@ -501,12 +504,30 @@ impl ServerState {
             shutdown,
         });
 
+        let weak_runs = Arc::downgrade(&state.active_runs);
+        state.store.set_running_sessions_probe(Arc::new(move || {
+            weak_runs
+                .upgrade()
+                .and_then(|runs| runs.lock().ok().map(|r| r.keys().cloned().collect()))
+                .unwrap_or_default()
+        }));
+
         let weak_state = Arc::downgrade(&state);
         cc_runtime.set_parked_cli_handler(Arc::new(move |session_id, event| {
             if let Some(state) = weak_state.upgrade() {
                 state.on_parked_cli_event(session_id, event);
             }
         }));
+
+        let active_runs_for_probe = state.active_runs.clone();
+        state
+            .store
+            .set_running_sessions_probe(Arc::new(move || {
+                active_runs_for_probe
+                    .lock()
+                    .map(|runs| runs.keys().cloned().collect())
+                    .unwrap_or_default()
+            }));
 
         state.spawn_agent_event_bridge();
         if spawn_background_loops {
@@ -1067,7 +1088,9 @@ impl ServerState {
                 Ok(None) => {}
                 Err(message) => {
                     tracing::warn!(session_id = %session_id, error = %message, "bot turn skipped");
-                    self.settle_session_wakes(&session_id, WakeSettle::Failed(message.clone()));
+                    reports.extend(
+                        self.settle_session_wakes(&session_id, WakeSettle::Failed(message.clone())),
+                    );
                     let api_ev = to_api_server_event(
                         &AgentEvent::Error {
                             session_id: session_id.clone(),
@@ -1124,7 +1147,9 @@ impl ServerState {
                     let outcome = SessionTurnOutcome::Failed(format!(
                         "failed to prepare the space workspace: {err}"
                     ));
-                    self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome));
+                    reports.extend(
+                        self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome)),
+                    );
                     reports.extend(self.record_session_turn_outcome(&session_id, outcome));
                     break;
                 }
@@ -1198,7 +1223,7 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
-            self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome));
+            reports.extend(self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome)));
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
@@ -1272,6 +1297,12 @@ impl ServerState {
             .flatten()
             .map(|b| b.space_id)
             .unwrap_or_default();
+        // The event may also have been forwarded to the Ti bot (`oversight::forward_space_event`).
+        if space_id != ti_core::ROOT_SPACE_ID {
+            if let Ok(Some(ti)) = self.store.get_space_bot(ti_core::ROOT_SPACE_ID) {
+                self.emit_bot_inbox_updated(ti.space_id, ti.id);
+            }
+        }
         self.emit_bot_inbox_updated(space_id, msg.bot_id);
         self.process_bot_inbox_wakeups(Utc::now());
     }
@@ -1515,7 +1546,7 @@ impl ServerState {
         }
     }
 
-    fn process_bot_inbox_wakeups(self: &Arc<Self>, now: DateTime<Utc>) {
+    pub fn process_bot_inbox_wakeups(self: &Arc<Self>, now: DateTime<Utc>) {
         let Ok(bots) = self.store.list_bots_with_unnotified_inbox() else {
             return;
         };
@@ -1567,7 +1598,7 @@ impl ServerState {
 
             let has_immediate = triggers
                 .iter()
-                .any(|m| inbox_settings.should_wake_immediately(&m.event_type, m.severity));
+                .any(|m| crate::oversight::wakes_immediately(&inbox_settings, m));
             let oldest = triggers.iter().map(|m| m.created_at).min().unwrap_or(now);
             let digest_due = inbox_settings.is_digest_due(oldest, now);
 
@@ -1704,10 +1735,11 @@ impl ServerState {
 
     /// Settles a bot's wake-ups once one of its turns ended (or a popped message didn't run).
     /// Every in-flight wake-up prompt that is no longer queued was consumed by this turn,
-    /// whether it started the turn or was steered into it.
-    fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) {
+    /// whether it started the turn or was steered into it. Returns any delegation-outcome
+    /// messages queued for the Ti bot so the caller can deliver them once this run is idle.
+    fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) -> Vec<ti_core::InboxMessage> {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
-            return;
+            return Vec::new();
         };
         let _guard = self.wake_lock.lock().expect("wake_lock mutex poisoned");
         let in_flight = self
@@ -1719,12 +1751,27 @@ impl ServerState {
             .into_iter()
             .filter(|id| !queued.contains(id))
             .collect();
+        let consumed_events = if consumed.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .bot_inbox_messages_in_prompts(&bot.id, &consumed)
+                .unwrap_or_default()
+        };
+        let mut reported = Vec::new();
         match settle {
             WakeSettle::Delivered { finished } => {
                 // A finished turn shows the runtime works again; a Stop doesn't touch it.
                 if finished {
                     let _ = self.store.clear_bot_wake_backoff(&bot.id);
                 }
+                reported = self.report_delegations(
+                    &bot,
+                    &consumed_events,
+                    DelegationTurnOutcome::Finished {
+                        stopped_by_user: !finished,
+                    },
+                );
                 if !consumed.is_empty() {
                     let _ = self.store.finish_bot_inbox_delivery(&bot.id, &consumed, true);
                     tracing::info!(
@@ -1736,10 +1783,27 @@ impl ServerState {
             }
             WakeSettle::Failed(error) => {
                 if consumed.is_empty() {
-                    return;
+                    return Vec::new();
                 }
                 // Back off first, so a wake-up tick can't resend before the backoff is in place.
+                let first_failure = self
+                    .store
+                    .get_bot_wake_backoff(&bot.id)
+                    .ok()
+                    .flatten()
+                    .is_none();
                 let retry_at = self.record_wake_failure(&bot.id, Utc::now());
+                // Once per outage: the task is retried with the rest of the events.
+                if first_failure {
+                    reported = self.report_delegations(
+                        &bot,
+                        &consumed_events,
+                        DelegationTurnOutcome::Failed {
+                            error: error.clone(),
+                            retry_at,
+                        },
+                    );
+                }
                 let requeued = self
                     .store
                     .finish_bot_inbox_delivery(&bot.id, &consumed, false)
@@ -1754,7 +1818,7 @@ impl ServerState {
             }
             WakeSettle::Requeue => {
                 if consumed.is_empty() {
-                    return;
+                    return Vec::new();
                 }
                 let requeued = self
                     .store
@@ -1768,6 +1832,25 @@ impl ServerState {
                 );
             }
         }
+        reported
+    }
+
+    /// Tells the Ti bot how a maintainer's turn on its delegated tasks ended.
+    fn report_delegations(
+        &self,
+        bot: &BotMeta,
+        consumed: &[ti_core::InboxMessage],
+        outcome: DelegationTurnOutcome,
+    ) -> Vec<ti_core::InboxMessage> {
+        let msgs = report_delegations(&self.store, bot, consumed, &outcome);
+        for msg in &msgs {
+            tracing::info!(
+                bot_id = %bot.id,
+                event = %msg.event_type,
+                "delegated task outcome sent to the Ti bot"
+            );
+        }
+        msgs
     }
 
     /// A user removed a queued wake-up prompt: like Stop, its events count as handled.
