@@ -873,3 +873,833 @@ impl Extension for OversightExtension {
 pub const FORWARD_SETTING_HELP: &str = "For `update_settings` (Ti bot only): lowest severity of \
     other spaces' events copied into your inbox (default urgent; `off` stops forwarding). They \
     go out with your digests.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot_inbox_tool::{
+        BotInboxExtension, BotInboxWakeupMode, claim_bot_inbox_wakeup, claim_due_digest_wakeups,
+        enqueue_space_session_event,
+    };
+    use crate::settings::SettingsService;
+    use crate::ti_tools::TiAdminExtension;
+    use chrono::Duration;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use ti_core::{
+        ContentBlock, ExtensionHost, Message, ProviderRegistry, QuestionBroker, Role,
+        ThinkingLevel, ToolRegistry,
+    };
+    use ti_extensions::BUILTIN_TI_SESSION_ID;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Harness {
+        _dir: TempDir,
+        store: Arc<SessionStore>,
+        admin: Arc<TiAdminContext>,
+        changes_rx: broadcast::Receiver<TiStateChange>,
+        host: Arc<ExtensionHost>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let dir = TempDir::new("ti-oversight-test");
+            let store = SessionStore::open(&dir.0).expect("open store");
+            store
+                .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Medium)
+                .expect("ensure root Ti bot");
+            let (changes_tx, changes_rx) = broadcast::channel(64);
+            let providers = ProviderRegistry::new();
+            let settings = SettingsService::load(dir.0.clone(), providers.clone(), changes_tx.clone());
+            let admin = TiAdminContext::new(store.clone(), settings, changes_tx);
+            let tools = ToolRegistry::new();
+            let host = ExtensionHost::new(tools, providers);
+            host.register_extension(Arc::new(TiAdminExtension::new(admin.clone())))
+                .expect("register ti admin");
+            host.register_extension(Arc::new(OversightExtension::new(admin.clone())))
+                .expect("register oversight");
+            host.register_extension(Arc::new(BotInboxExtension::new(store.clone())))
+                .expect("register bot inbox");
+            Self {
+                _dir: dir,
+                store,
+                admin,
+                changes_rx,
+                host,
+            }
+        }
+
+        fn ti_bot(&self) -> BotMeta {
+            self.store
+                .get_space_bot(ROOT_SPACE_ID)
+                .unwrap()
+                .expect("root Ti bot")
+        }
+
+        fn create_space_with_maintainer(&self, name: &str) -> (SpaceMeta, BotMeta) {
+            let space = self.store.create_space(name).expect("create space");
+            let bot = self
+                .store
+                .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+                .expect("create maintainer");
+            (space, bot)
+        }
+
+        async fn call_tool(
+            &self,
+            session_id: &str,
+            tool_name: &str,
+            arguments: Value,
+        ) -> ToolResult {
+            let tool = self.host.tools.get(tool_name).expect("tool registered");
+            let call = ToolCall {
+                id: format!("call-{}", ti_core::new_id()),
+                name: tool_name.to_string(),
+                arguments,
+                provider_meta: Default::default(),
+            };
+            let (events, _) = broadcast::channel(8);
+            let ctx = ToolContext {
+                session_id: session_id.to_string(),
+                working_dir: self.admin.data_dir.clone(),
+                cancel: CancellationToken::new(),
+                question_broker: QuestionBroker::new(),
+                events,
+                subagent_executor: None,
+            };
+            tool.execute(&call, &ctx).await.expect("tool execute")
+        }
+
+        async fn run_before_model_request(&self, session_id: &str, req: &mut ModelRequest) {
+            for hook in self.host.hooks() {
+                hook.before_model_request(session_id, req).await.unwrap();
+            }
+        }
+
+        async fn run_before_tool_call(&self, session_id: &str, call: &mut ToolCall) -> HookAction {
+            for hook in self.host.hooks() {
+                let action = hook.before_tool_call(session_id, call).await.unwrap();
+                if matches!(action, HookAction::Block(_)) {
+                    return action;
+                }
+            }
+            HookAction::Continue
+        }
+    }
+
+    fn result_text(res: &ToolResult) -> String {
+        res.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn parse_json(res: &ToolResult) -> Value {
+        let text = result_text(res);
+        assert!(!res.is_error, "expected ok tool result, got error: {text}");
+        serde_json::from_str(&text).expect("valid json result")
+    }
+
+    #[tokio::test]
+    async fn overview_lists_spaces_issues_running_sessions_and_maintainer() {
+        let h = Harness::new();
+        let (alpha, alpha_bot) = h.create_space_with_maintainer("Alpha");
+        let (beta, beta_bot) = h.create_space_with_maintainer("Beta");
+
+        // Issues in Alpha across all 4 columns.
+        h.store
+            .create_issue(&alpha.id, "Todo 1", "", IssueStatus::Todo, None)
+            .unwrap();
+        h.store
+            .create_issue(&alpha.id, "In progress 1", "", IssueStatus::InProgress, None)
+            .unwrap();
+        h.store
+            .create_issue(&alpha.id, "Review 1", "", IssueStatus::Review, None)
+            .unwrap();
+        h.store
+            .create_issue(&alpha.id, "Done 1", "", IssueStatus::Done, None)
+            .unwrap();
+
+        // Coding session + assistant reply on Alpha's maintainer.
+        let coding = h
+            .store
+            .create_session_in_space(&alpha.id, Some("Fix login".into()), "demo", "demo-1")
+            .unwrap();
+        h.store
+            .append_message(
+                &alpha_bot.session_id,
+                &Message::new(
+                    Role::Assistant,
+                    vec![ContentBlock::Text {
+                        text: "Opened PR #12 for login.".into(),
+                    }],
+                ),
+            )
+            .unwrap();
+        h.store
+            .enqueue_bot_inbox_message(
+                &alpha_bot.id,
+                "system",
+                "session_finished",
+                InboxSeverity::Info,
+                "Done",
+                "body",
+                "{}",
+            )
+            .unwrap();
+        h.store.set_bot_paused(&beta_bot.id, true, Utc::now()).unwrap();
+
+        // Without running sessions probe, `running` is null.
+        let no_probe = parse_json(
+            &h.call_tool(
+                BUILTIN_TI_SESSION_ID,
+                TI_SPACES_OVERVIEW_TOOL_NAME,
+                json!({ "space": "alpha" }),
+            )
+            .await,
+        );
+        let alpha_view = &no_probe["spaces"][0];
+        assert!(alpha_view["sessions"]["running"].is_null());
+        assert!(alpha_view["maintainer"]["running"].is_null());
+
+        // Wire probe reporting `coding` and `alpha_bot.session_id` as running.
+        let running_ids: HashSet<String> =
+            [coding.id.clone(), alpha_bot.session_id.clone()].into_iter().collect();
+        h.store
+            .set_running_sessions_probe(Arc::new(move || running_ids.clone()));
+
+        let all = parse_json(
+            &h.call_tool(
+                BUILTIN_TI_SESSION_ID,
+                TI_SPACES_OVERVIEW_TOOL_NAME,
+                json!({ "issue_limit": 2 }),
+            )
+            .await,
+        );
+        let spaces = all["spaces"].as_array().unwrap();
+        assert_eq!(spaces[0]["space_id"], ROOT_SPACE_ID);
+        assert_eq!(spaces[0]["is_root"], true);
+
+        let a = spaces.iter().find(|s| s["space_id"] == alpha.id).unwrap();
+        assert_eq!(a["issues"]["todo"], 1);
+        assert_eq!(a["issues"]["in_progress"], 1);
+        assert_eq!(a["issues"]["review"], 1);
+        assert_eq!(a["issues"]["done"], 1);
+        assert_eq!(a["issues"]["open_not_shown"], 1);
+        let open = a["issues"]["open"].as_array().unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[0]["status"], "in_progress");
+        assert_eq!(open[1]["status"], "review");
+        assert_eq!(a["sessions"]["running"].as_array().unwrap().len(), 1);
+        assert_eq!(a["sessions"]["running"][0]["id"], coding.id);
+        assert_eq!(a["maintainer"]["paused"], false);
+        assert_eq!(a["maintainer"]["running"], true);
+        assert_eq!(a["maintainer"]["unread_inbox"], 1);
+        assert_eq!(a["maintainer"]["last_reply"], "Opened PR #12 for login.");
+
+        let b = spaces.iter().find(|s| s["space_id"] == beta.id).unwrap();
+        assert_eq!(b["maintainer"]["paused"], true);
+        assert_eq!(b["maintainer"]["running"], false);
+
+        // Unknown space returns tool error.
+        let missing = h
+            .call_tool(
+                BUILTIN_TI_SESSION_ID,
+                TI_SPACES_OVERVIEW_TOOL_NAME,
+                json!({ "space": "does-not-exist" }),
+            )
+            .await;
+        assert!(missing.is_error);
+        assert!(result_text(&missing).contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn delegate_queues_task_in_maintainer_inbox_and_validates_target() {
+        let mut h = Harness::new();
+        let (alpha, alpha_bot) = h.create_space_with_maintainer("Alpha");
+        let (paused_space, paused_bot) = h.create_space_with_maintainer("PausedSpace");
+        h.store.set_bot_paused(&paused_bot.id, true, Utc::now()).unwrap();
+
+        let res = parse_json(
+            &h.call_tool(
+                BUILTIN_TI_SESSION_ID,
+                TI_DELEGATE_TOOL_NAME,
+                json!({
+                    "space": "alpha",
+                    "title": "Fix flaky test",
+                    "task": "Investigate and fix the flaky test in auth.",
+                    "severity": "warning"
+                }),
+            )
+            .await,
+        );
+        let delegation_id = res["delegation_id"].as_str().unwrap();
+        assert!(!delegation_id.is_empty());
+        assert_eq!(res["space_id"], alpha.id);
+        assert_eq!(res["maintainer"]["bot_id"], alpha_bot.id);
+        assert_eq!(res["severity"], "warning");
+
+        // Broadcast notification fired for Alpha's maintainer.
+        match h.changes_rx.try_recv().expect("inbox update event") {
+            TiStateChange::BotInboxUpdated { bot_id } => assert_eq!(bot_id, alpha_bot.id),
+            other => panic!("unexpected change: {other:?}"),
+        }
+
+        let msgs = h.store.list_bot_inbox_messages(&alpha_bot.id, true, 10).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].source, DELEGATION_SOURCE);
+        assert_eq!(msgs[0].event_type, DELEGATED_TASK_EVENT_TYPE);
+        assert_eq!(msgs[0].severity, InboxSeverity::Warning);
+        assert!(msgs[0].title.contains("Fix flaky test"));
+        assert!(msgs[0].body.contains(delegation_id));
+        let meta: Value = serde_json::from_str(&msgs[0].metadata_json).unwrap();
+        assert_eq!(meta["delegation_id"], delegation_id);
+        assert_eq!(meta["space_id"], alpha.id);
+
+        // Reject root space by name or id.
+        for root_ref in ["Ti", ROOT_SPACE_ID] {
+            let err = h
+                .call_tool(
+                    BUILTIN_TI_SESSION_ID,
+                    TI_DELEGATE_TOOL_NAME,
+                    json!({ "space": root_ref, "task": "Do it" }),
+                )
+                .await;
+            assert!(err.is_error, "root space '{root_ref}' must be rejected");
+        }
+
+        // Reject paused maintainer, unknown space, empty task, invalid severity.
+        let paused_err = h
+            .call_tool(
+                BUILTIN_TI_SESSION_ID,
+                TI_DELEGATE_TOOL_NAME,
+                json!({ "space": paused_space.id, "task": "Work" }),
+            )
+            .await;
+        assert!(paused_err.is_error);
+        assert!(result_text(&paused_err).contains("paused"));
+
+        let empty_err = h
+            .call_tool(
+                BUILTIN_TI_SESSION_ID,
+                TI_DELEGATE_TOOL_NAME,
+                json!({ "space": "alpha", "task": "   " }),
+            )
+            .await;
+        assert!(empty_err.is_error);
+
+        let sev_err = h
+            .call_tool(
+                BUILTIN_TI_SESSION_ID,
+                TI_DELEGATE_TOOL_NAME,
+                json!({ "space": "alpha", "task": "Work", "severity": "critical" }),
+            )
+            .await;
+        assert!(sev_err.is_error);
+    }
+
+    #[test]
+    fn report_delegations_sends_finished_stopped_and_failed_outcomes() {
+        let h = Harness::new();
+        let ti = h.ti_bot();
+        let (_alpha, alpha_bot) = h.create_space_with_maintainer("Alpha");
+
+        let d = delegate_task(
+            &h.store,
+            "Alpha",
+            Some("Audit deps"),
+            "Run cargo audit.",
+            InboxSeverity::Urgent,
+        )
+        .unwrap();
+        let non_delegation = h
+            .store
+            .enqueue_bot_inbox_message(
+                &alpha_bot.id,
+                "system",
+                "session_finished",
+                InboxSeverity::Info,
+                "Other",
+                "body",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+
+        h.store
+            .append_message(
+                &alpha_bot.session_id,
+                &Message::new(
+                    Role::Assistant,
+                    vec![ContentBlock::Text {
+                        text: "No advisories found.".into(),
+                    }],
+                ),
+            )
+            .unwrap();
+
+        let consumed = vec![d.message.clone(), non_delegation];
+
+        // 1. Finished normally -> Info with reply snippet.
+        let finished = report_delegations(
+            &h.store,
+            &alpha_bot,
+            &consumed,
+            &DelegationTurnOutcome::Finished {
+                stopped_by_user: false,
+            },
+        );
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].bot_id, ti.id);
+        assert_eq!(finished[0].source, MAINTAINER_SOURCE);
+        assert_eq!(finished[0].event_type, DELEGATION_FINISHED_EVENT_TYPE);
+        assert_eq!(finished[0].severity, InboxSeverity::Info);
+        assert!(finished[0].title.contains("[Alpha]"));
+        assert!(finished[0].body.contains(&d.delegation_id));
+        assert!(finished[0].body.contains("No advisories found."));
+
+        // 2. Stopped by user -> Info noting user stop.
+        let stopped = report_delegations(
+            &h.store,
+            &alpha_bot,
+            &consumed,
+            &DelegationTurnOutcome::Finished {
+                stopped_by_user: true,
+            },
+        );
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].event_type, DELEGATION_FINISHED_EVENT_TYPE);
+        assert!(stopped[0].body.contains("stopped by the user"));
+
+        // 3. Failed -> Urgent with error and retry timestamp.
+        let retry_at = Utc::now() + Duration::seconds(60);
+        let failed = report_delegations(
+            &h.store,
+            &alpha_bot,
+            &consumed,
+            &DelegationTurnOutcome::Failed {
+                error: "rate limited".into(),
+                retry_at,
+            },
+        );
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].event_type, DELEGATION_FAILED_EVENT_TYPE);
+        assert_eq!(failed[0].severity, InboxSeverity::Urgent);
+        assert!(failed[0].body.contains("rate limited"));
+
+        // 4. Root bot never reports delegations to itself.
+        let root_none = report_delegations(
+            &h.store,
+            &ti,
+            &consumed,
+            &DelegationTurnOutcome::Finished {
+                stopped_by_user: false,
+            },
+        );
+        assert!(root_none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn escalate_to_ti_routes_from_maintainers_and_rejects_others() {
+        let mut h = Harness::new();
+        let ti = h.ti_bot();
+        let (alpha, alpha_bot) = h.create_space_with_maintainer("Alpha");
+        let regular = h
+            .store
+            .create_session_in_space(&alpha.id, Some("Regular".into()), "demo", "demo-1")
+            .unwrap();
+
+        // Maintainer escalates needs_user_decision -> urgent `escalation`.
+        let esc = parse_json(
+            &h.call_tool(
+                &alpha_bot.session_id,
+                ESCALATE_TOOL_NAME,
+                json!({
+                    "kind": "needs_user_decision",
+                    "summary": "Should we drop SQLite 3.35 support?",
+                    "details": "Option A: keep compat. Option B: drop it."
+                }),
+            )
+            .await,
+        );
+        assert_eq!(esc["sent"], true);
+        assert_eq!(esc["event_type"], ESCALATION_EVENT_TYPE);
+        assert_eq!(esc["severity"], "urgent");
+
+        match h.changes_rx.try_recv().expect("ti inbox event") {
+            TiStateChange::BotInboxUpdated { bot_id } => assert_eq!(bot_id, ti.id),
+            other => panic!("unexpected change: {other:?}"),
+        }
+
+        // Maintainer sends report with delegation_id -> info `maintainer_report`.
+        let rep = parse_json(
+            &h.call_tool(
+                &alpha_bot.session_id,
+                ESCALATE_TOOL_NAME,
+                json!({
+                    "kind": "report",
+                    "summary": "PR #55 merged and verified.",
+                    "delegation_id": "del-123"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(rep["event_type"], MAINTAINER_REPORT_EVENT_TYPE);
+        assert_eq!(rep["severity"], "info");
+
+        let ti_msgs = h.store.list_bot_inbox_messages(&ti.id, true, 10).unwrap();
+        assert_eq!(ti_msgs.len(), 2);
+        assert!(ti_msgs.iter().any(|m| {
+            m.event_type == ESCALATION_EVENT_TYPE
+                && m.source == MAINTAINER_SOURCE
+                && m.title.contains("[Alpha]")
+                && m.body.contains("Option A")
+        }));
+        assert!(ti_msgs.iter().any(|m| {
+            m.event_type == MAINTAINER_REPORT_EVENT_TYPE
+                && m.body.contains("del-123")
+        }));
+
+        // Ti bot itself and regular sessions are rejected.
+        let ti_err = h
+            .call_tool(
+                BUILTIN_TI_SESSION_ID,
+                ESCALATE_TOOL_NAME,
+                json!({ "kind": "blocked", "summary": "self" }),
+            )
+            .await;
+        assert!(ti_err.is_error);
+
+        let reg_err = h
+            .call_tool(
+                &regular.id,
+                ESCALATE_TOOL_NAME,
+                json!({ "kind": "blocked", "summary": "regular" }),
+            )
+            .await;
+        assert!(reg_err.is_error);
+
+        // Paused Ti bot drops escalation with an error.
+        h.store.set_bot_paused(&ti.id, true, Utc::now()).unwrap();
+        let paused_err = h
+            .call_tool(
+                &alpha_bot.session_id,
+                ESCALATE_TOOL_NAME,
+                json!({ "kind": "blocked", "summary": "waiting" }),
+            )
+            .await;
+        assert!(paused_err.is_error);
+        assert!(result_text(&paused_err).contains("paused"));
+    }
+
+    #[tokio::test]
+    async fn gates_isolate_oversight_tools_by_role() {
+        let h = Harness::new();
+        let (alpha, alpha_bot) = h.create_space_with_maintainer("Alpha");
+        let regular = h
+            .store
+            .create_session_in_space(&alpha.id, Some("Regular".into()), "demo", "demo-1")
+            .unwrap();
+
+        let make_req = || ModelRequest {
+            model: "demo-1".into(),
+            system_prompt: None,
+            messages: vec![],
+            tools: h.host.tools.definitions(),
+            thinking_level: Some(ThinkingLevel::Off),
+            max_tokens: None,
+            temperature: None,
+            provider_options: Default::default(),
+        };
+
+        // 1. Ti bot sees ti_spaces_overview & ti_delegate, NOT escalate_to_ti.
+        let mut ti_req = make_req();
+        h.run_before_model_request(BUILTIN_TI_SESSION_ID, &mut ti_req)
+            .await;
+        let ti_names: Vec<&str> = ti_req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(ti_names.contains(&TI_SPACES_OVERVIEW_TOOL_NAME));
+        assert!(ti_names.contains(&TI_DELEGATE_TOOL_NAME));
+        assert!(!ti_names.contains(&ESCALATE_TOOL_NAME));
+
+        let mut esc_call = ToolCall {
+            id: "c1".into(),
+            name: ESCALATE_TOOL_NAME.into(),
+            arguments: json!({ "kind": "blocked", "summary": "x" }),
+            provider_meta: Default::default(),
+        };
+        assert!(matches!(
+            h.run_before_tool_call(BUILTIN_TI_SESSION_ID, &mut esc_call)
+                .await,
+            HookAction::Block(_)
+        ));
+
+        // 2. Space maintainer sees escalate_to_ti, NOT ti_spaces_overview / ti_delegate.
+        let mut maint_req = make_req();
+        h.run_before_model_request(&alpha_bot.session_id, &mut maint_req)
+            .await;
+        let maint_names: Vec<&str> = maint_req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(maint_names.contains(&ESCALATE_TOOL_NAME));
+        assert!(!maint_names.contains(&TI_SPACES_OVERVIEW_TOOL_NAME));
+        assert!(!maint_names.contains(&TI_DELEGATE_TOOL_NAME));
+
+        for blocked in [TI_SPACES_OVERVIEW_TOOL_NAME, TI_DELEGATE_TOOL_NAME] {
+            let mut call = ToolCall {
+                id: "c2".into(),
+                name: blocked.into(),
+                arguments: json!({}),
+                provider_meta: Default::default(),
+            };
+            assert!(matches!(
+                h.run_before_tool_call(&alpha_bot.session_id, &mut call)
+                    .await,
+                HookAction::Block(_)
+            ));
+        }
+
+        // 3. Regular coding session sees NONE of the three and is blocked from all three.
+        let mut reg_req = make_req();
+        h.run_before_model_request(&regular.id, &mut reg_req).await;
+        let reg_names: Vec<&str> = reg_req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(!reg_names.contains(&TI_SPACES_OVERVIEW_TOOL_NAME));
+        assert!(!reg_names.contains(&TI_DELEGATE_TOOL_NAME));
+        assert!(!reg_names.contains(&ESCALATE_TOOL_NAME));
+
+        for blocked in [
+            TI_SPACES_OVERVIEW_TOOL_NAME,
+            TI_DELEGATE_TOOL_NAME,
+            ESCALATE_TOOL_NAME,
+        ] {
+            let mut call = ToolCall {
+                id: "c3".into(),
+                name: blocked.into(),
+                arguments: json!({}),
+                provider_meta: Default::default(),
+            };
+            assert!(matches!(
+                h.run_before_tool_call(&regular.id, &mut call).await,
+                HookAction::Block(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarding_respects_threshold_digest_only_wakeup_and_bot_inbox_settings() {
+        let h = Harness::new();
+        let ti = h.ti_bot();
+        let (alpha, alpha_bot) = h.create_space_with_maintainer("Alpha");
+        let alpha_sess = h
+            .store
+            .create_session_in_space(&alpha.id, Some("Build".into()), "demo", "demo-1")
+            .unwrap();
+        let root_sess = h
+            .store
+            .create_session_in_space(ROOT_SPACE_ID, Some("Root work".into()), "demo", "demo-1")
+            .unwrap();
+
+        // Default: urgent forwarded, info not forwarded, root space not duplicated.
+        enqueue_space_session_event(
+            &h.store,
+            &alpha_sess,
+            "session_finished",
+            InboxSeverity::Info,
+            "Session finished: Build",
+            "ok",
+            json!({}),
+        );
+        assert!(h.store.list_bot_inbox_messages(&ti.id, true, 10).unwrap().is_empty());
+
+        enqueue_space_session_event(
+            &h.store,
+            &alpha_sess,
+            "session_failed",
+            InboxSeverity::Urgent,
+            "Session failed: Build",
+            "boom",
+            json!({}),
+        );
+        let forwarded = h.store.list_bot_inbox_messages(&ti.id, true, 10).unwrap();
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].source, FORWARDED_SOURCE);
+        assert_eq!(forwarded[0].event_type, "session_failed");
+        assert_eq!(forwarded[0].severity, InboxSeverity::Urgent);
+        assert!(forwarded[0].title.starts_with("[Alpha] "));
+        let meta: Value = serde_json::from_str(&forwarded[0].metadata_json).unwrap();
+        assert_eq!(meta["forwarded"], true);
+        assert_eq!(meta["space_id"], alpha.id);
+
+        // Forwarded urgent events never wake Ti bot immediately, only on digest.
+        let ti_settings = h.store.get_bot_inbox_settings(&ti.id).unwrap();
+        assert!(!wakes_immediately(&ti_settings, &forwarded[0]));
+        assert!(
+            claim_bot_inbox_wakeup(
+                &h.store,
+                &ti.id,
+                BotInboxWakeupMode::Immediate,
+                false,
+                Utc::now()
+            )
+            .unwrap()
+            .is_none()
+        );
+        let due = claim_due_digest_wakeups(
+            &h.store,
+            Utc::now() + Duration::seconds(ti_settings.digest_interval_secs as i64 + 1),
+        );
+        assert!(due.iter().any(|w| w.bot.id == ti.id && w.is_digest));
+
+        // Root-space session failure lands once in Ti bot's inbox (not forwarded/duplicated).
+        enqueue_space_session_event(
+            &h.store,
+            &root_sess,
+            "session_failed",
+            InboxSeverity::Urgent,
+            "Session failed: Root work",
+            "root boom",
+            json!({}),
+        );
+        let root_unread: Vec<_> = h
+            .store
+            .list_bot_inbox_messages(&ti.id, true, 20)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.title.contains("Root work"))
+            .collect();
+        assert_eq!(root_unread.len(), 1);
+        assert_ne!(root_unread[0].source, FORWARDED_SOURCE);
+
+        // `bot_inbox` get_settings / update_settings exposes `forward_min_severity` only on Ti bot.
+        let ti_get = parse_json(
+            &h.call_tool(
+                BUILTIN_TI_SESSION_ID,
+                "bot_inbox",
+                json!({ "action": "get_settings" }),
+            )
+            .await,
+        );
+        assert_eq!(ti_get["forward_min_severity"], "urgent");
+
+        let maint_get = parse_json(
+            &h.call_tool(
+                &alpha_bot.session_id,
+                "bot_inbox",
+                json!({ "action": "get_settings" }),
+            )
+            .await,
+        );
+        assert!(maint_get.get("forward_min_severity").is_none());
+
+        let maint_upd = h
+            .call_tool(
+                &alpha_bot.session_id,
+                "bot_inbox",
+                json!({ "action": "update_settings", "forward_min_severity": "info" }),
+            )
+            .await;
+        assert!(maint_upd.is_error);
+
+        // Lower threshold to `info` -> info events are now forwarded.
+        let ti_upd = parse_json(
+            &h.call_tool(
+                BUILTIN_TI_SESSION_ID,
+                "bot_inbox",
+                json!({ "action": "update_settings", "forward_min_severity": "info" }),
+            )
+            .await,
+        );
+        assert_eq!(ti_upd["forward_min_severity"], "info");
+
+        enqueue_space_session_event(
+            &h.store,
+            &alpha_sess,
+            "session_finished",
+            InboxSeverity::Info,
+            "Session finished: Build 2",
+            "ok 2",
+            json!({}),
+        );
+        assert!(
+            h.store
+                .list_bot_inbox_messages(&ti.id, true, 50)
+                .unwrap()
+                .iter()
+                .any(|m| m.source == FORWARDED_SOURCE && m.title.contains("Build 2"))
+        );
+
+        // Turn forwarding `off` -> even urgent events are not forwarded.
+        let ti_off = parse_json(
+            &h.call_tool(
+                BUILTIN_TI_SESSION_ID,
+                "bot_inbox",
+                json!({ "action": "update_settings", "forward_min_severity": "off" }),
+            )
+            .await,
+        );
+        assert_eq!(ti_off["forward_min_severity"], "off");
+
+        enqueue_space_session_event(
+            &h.store,
+            &alpha_sess,
+            "session_failed",
+            InboxSeverity::Urgent,
+            "Session failed: Build 3",
+            "boom 3",
+            json!({}),
+        );
+        assert!(
+            !h.store
+                .list_bot_inbox_messages(&ti.id, true, 50)
+                .unwrap()
+                .iter()
+                .any(|m| m.title.contains("Build 3"))
+        );
+
+        // Re-enable `urgent` and pause Alpha's maintainer: urgent failure is STILL forwarded to Ti bot.
+        parse_json(
+            &h.call_tool(
+                BUILTIN_TI_SESSION_ID,
+                "bot_inbox",
+                json!({ "action": "update_settings", "forward_min_severity": "urgent" }),
+            )
+            .await,
+        );
+        h.store.set_bot_paused(&alpha_bot.id, true, Utc::now()).unwrap();
+        let maint_msg = enqueue_space_session_event(
+            &h.store,
+            &alpha_sess,
+            "session_failed",
+            InboxSeverity::Urgent,
+            "Session failed: Build 4",
+            "boom 4",
+            json!({}),
+        );
+        assert!(maint_msg.is_none());
+        assert!(
+            h.store
+                .list_bot_inbox_messages(&ti.id, true, 50)
+                .unwrap()
+                .iter()
+                .any(|m| m.source == FORWARDED_SOURCE && m.title.contains("Build 4"))
+        );
+    }
+}

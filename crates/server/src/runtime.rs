@@ -1070,7 +1070,9 @@ impl ServerState {
                 Ok(None) => {}
                 Err(message) => {
                     tracing::warn!(session_id = %session_id, error = %message, "bot turn skipped");
-                    self.settle_session_wakes(&session_id, WakeSettle::Failed(message.clone()));
+                    reports.extend(
+                        self.settle_session_wakes(&session_id, WakeSettle::Failed(message.clone())),
+                    );
                     let api_ev = to_api_server_event(
                         &AgentEvent::Error {
                             session_id: session_id.clone(),
@@ -1127,7 +1129,9 @@ impl ServerState {
                     let outcome = SessionTurnOutcome::Failed(format!(
                         "failed to prepare the space workspace: {err}"
                     ));
-                    self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome));
+                    reports.extend(
+                        self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome)),
+                    );
                     reports.extend(self.record_session_turn_outcome(&session_id, outcome));
                     break;
                 }
@@ -1201,7 +1205,7 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
-            self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome));
+            reports.extend(self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome)));
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
@@ -1524,7 +1528,7 @@ impl ServerState {
         }
     }
 
-    fn process_bot_inbox_wakeups(self: &Arc<Self>, now: DateTime<Utc>) {
+    pub fn process_bot_inbox_wakeups(self: &Arc<Self>, now: DateTime<Utc>) {
         let Ok(bots) = self.store.list_bots_with_unnotified_inbox() else {
             return;
         };
@@ -1713,10 +1717,11 @@ impl ServerState {
 
     /// Settles a bot's wake-ups once one of its turns ended (or a popped message didn't run).
     /// Every in-flight wake-up prompt that is no longer queued was consumed by this turn,
-    /// whether it started the turn or was steered into it.
-    fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) {
+    /// whether it started the turn or was steered into it. Returns any delegation-outcome
+    /// messages queued for the Ti bot so the caller can deliver them once this run is idle.
+    fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) -> Vec<ti_core::InboxMessage> {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
-            return;
+            return Vec::new();
         };
         let _guard = self.wake_lock.lock().expect("wake_lock mutex poisoned");
         let in_flight = self
@@ -1735,13 +1740,14 @@ impl ServerState {
                 .bot_inbox_messages_in_prompts(&bot.id, &consumed)
                 .unwrap_or_default()
         };
+        let mut reported = Vec::new();
         match settle {
             WakeSettle::Delivered { finished } => {
                 // A finished turn shows the runtime works again; a Stop doesn't touch it.
                 if finished {
                     let _ = self.store.clear_bot_wake_backoff(&bot.id);
                 }
-                self.report_delegations(
+                reported = self.report_delegations(
                     &bot,
                     &consumed_events,
                     DelegationTurnOutcome::Finished {
@@ -1759,7 +1765,7 @@ impl ServerState {
             }
             WakeSettle::Failed(error) => {
                 if consumed.is_empty() {
-                    return;
+                    return Vec::new();
                 }
                 // Back off first, so a wake-up tick can't resend before the backoff is in place.
                 let first_failure = self
@@ -1771,7 +1777,7 @@ impl ServerState {
                 let retry_at = self.record_wake_failure(&bot.id, Utc::now());
                 // Once per outage: the task is retried with the rest of the events.
                 if first_failure {
-                    self.report_delegations(
+                    reported = self.report_delegations(
                         &bot,
                         &consumed_events,
                         DelegationTurnOutcome::Failed {
@@ -1794,7 +1800,7 @@ impl ServerState {
             }
             WakeSettle::Requeue => {
                 if consumed.is_empty() {
-                    return;
+                    return Vec::new();
                 }
                 let requeued = self
                     .store
@@ -1808,6 +1814,7 @@ impl ServerState {
                 );
             }
         }
+        reported
     }
 
     /// Tells the Ti bot how a maintainer's turn on its delegated tasks ended.
@@ -1816,22 +1823,16 @@ impl ServerState {
         bot: &BotMeta,
         consumed: &[ti_core::InboxMessage],
         outcome: DelegationTurnOutcome,
-    ) {
-        for msg in report_delegations(&self.store, bot, consumed, &outcome) {
+    ) -> Vec<ti_core::InboxMessage> {
+        let msgs = report_delegations(&self.store, bot, consumed, &outcome);
+        for msg in &msgs {
             tracing::info!(
                 bot_id = %bot.id,
                 event = %msg.event_type,
                 "delegated task outcome sent to the Ti bot"
             );
-            let space_id = self
-                .store
-                .get_bot(&msg.bot_id)
-                .ok()
-                .flatten()
-                .map(|b| b.space_id)
-                .unwrap_or_default();
-            self.emit_bot_inbox_updated(space_id, msg.bot_id);
         }
+        msgs
     }
 
     /// A user removed a queued wake-up prompt: like Stop, its events count as handled.
