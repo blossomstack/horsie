@@ -418,6 +418,13 @@ fn destructive_ti_action(call: &ToolCall) -> Option<String> {
 // Gate Hook: restrict all `ti_*` management tools to the built-in Ti Agent bot
 // ============================================================================
 
+/// Returns `true` for server-wide `ti_*` admin tools reserved for the built-in Ti Agent bot.
+/// Shared agent tools that carry a `ti_` prefix (such as `ti_memory`) are governed by their
+/// own gate hooks and execute-time isolation checks instead of this admin gate.
+fn is_ti_admin_tool(name: &str) -> bool {
+    name.starts_with("ti_") && name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
+}
+
 struct TiAdminToolGateHook;
 
 #[async_trait]
@@ -432,7 +439,7 @@ impl Hook for TiAdminToolGateHook {
         request: &mut ModelRequest,
     ) -> Result<HookAction> {
         if session_id != BUILTIN_TI_SESSION_ID {
-            request.tools.retain(|t| !t.name.starts_with("ti_"));
+            request.tools.retain(|t| !is_ti_admin_tool(&t.name));
         }
         Ok(HookAction::Continue)
     }
@@ -442,7 +449,7 @@ impl Hook for TiAdminToolGateHook {
         session_id: &str,
         call: &mut ToolCall,
     ) -> Result<HookAction> {
-        if session_id != BUILTIN_TI_SESSION_ID && call.name.starts_with("ti_") {
+        if session_id != BUILTIN_TI_SESSION_ID && is_ti_admin_tool(&call.name) {
             return Ok(HookAction::Block(
                 "Ti Agent management tools are only available to the built-in Ti Agent bot."
                     .to_string(),
