@@ -907,9 +907,11 @@ impl ServerState {
         self.draining.load(Ordering::SeqCst)
     }
 
-    /// Atomically transitions `draining` from `false` to `true`. Returns `false` if already
-    /// draining or restarting.
+    /// Atomically transitions `draining` from `false` to `true` while holding `active_runs` so
+    /// no concurrent turn dispatch can insert into `active_runs` after draining begins. Returns
+    /// `false` if already draining or restarting.
     pub fn try_begin_draining(&self) -> bool {
+        let _runs = self.active_runs.lock().expect("active_runs mutex poisoned");
         self.draining
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
@@ -1266,9 +1268,14 @@ impl ServerState {
         }
 
         // Check if session already has an active turn; if so, enqueue as pending.
+        // Re-check `is_draining()` under the `active_runs` lock to prevent a TOCTOU race with
+        // `try_begin_draining()`.
         let now = Utc::now();
         let cancel_token = {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            if self.is_draining() {
+                anyhow::bail!("server is draining for restart; new turns are temporarily rejected");
+            }
             if runs.contains_key(session_id) {
                 self.store.enqueue_pending_message(session_id, &user_msg)?;
                 let waiting_for_input = self
@@ -1391,6 +1398,9 @@ impl ServerState {
         }
         let cancel = {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            if self.is_draining() {
+                return;
+            }
             if runs.contains_key(session_id) {
                 self.resume_requests
                     .lock()
@@ -1805,17 +1815,8 @@ impl ServerState {
                         tick_count = tick_count.wrapping_add(1);
                         let now = Utc::now();
 
-                        // 1. Claim due scheduled tasks
-                        match state.store.claim_due_schedules(now) {
-                            Ok(due_tasks) => {
-                                for task in due_tasks {
-                                    state.handle_due_schedule(task);
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "failed to claim due schedules");
-                            }
-                        }
+                        // 1. Claim due scheduled tasks (deferred while draining so they are not dropped)
+                        state.process_due_schedules(now);
 
                         // 2. Every 5 seconds: bot working hours & bot inbox wake-ups
                         if tick_count == 1 || tick_count % 5 == 0 {
@@ -1909,6 +1910,24 @@ impl ServerState {
         }
 
         delivered
+    }
+
+    /// Claims and dispatches due scheduled tasks. Returns immediately without claiming when the
+    /// server is draining so due schedules are deferred rather than permanently consumed.
+    pub fn process_due_schedules(self: &Arc<Self>, now: DateTime<Utc>) {
+        if self.is_draining() {
+            return;
+        }
+        match self.store.claim_due_schedules(now) {
+            Ok(due_tasks) => {
+                for task in due_tasks {
+                    self.handle_due_schedule(task);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to claim due schedules");
+            }
+        }
     }
 
     fn handle_due_schedule(self: &Arc<Self>, task: ScheduledTask) {

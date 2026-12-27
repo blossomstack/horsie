@@ -3,7 +3,7 @@
 //! - `ti_server_status` (Ti bot only, `ToolRisk::ReadOnly`): reports version, git commit, PID,
 //!   uptime, server mode (desktop local vs headless server), active runtimes & configured
 //!   providers/models, draining/restarting state, and currently running sessions grouped by space.
-//! - `ti_server_control` (Ti bot only, `ToolRisk::Destructive`, always-ask confirmation via
+//! - `ti_server_control` (Ti bot only, `ToolRisk::HighRisk`, always-ask confirmation via
 //!   [`Tool::confirmation_required`]): safe restart (drain active turns up to timeout, or `force`)
 //!   and detached deploy hook (`TI_DEPLOY_SCRIPT` or standard ops `ti-desktop-deploy.sh`).
 
@@ -184,8 +184,9 @@ impl ServerControlExecutor for DefaultServerControlExecutor {
         {
             if let Some(bundle) = Self::macos_app_bundle_for_exe(&exe) {
                 let mut cmd = std::process::Command::new("/bin/sh");
-                // Brief sleep lets the tool response flush before SIGTERM; then wait for exit and
-                // relaunch the .app bundle so macOS preserves bundle identity and permissions.
+                // Brief sleep lets the tool response flush before SIGTERM; wait up to 10s,
+                // escalate to SIGKILL if still alive, and abort relaunch if the old PID still
+                // refuses to exit (avoiding EADDRINUSE or re-focusing a wedged instance).
                 cmd.arg("-c")
                     .arg(
                         "pid=\"$1\"; bundle=\"$2\"; sleep 1; \
@@ -194,6 +195,16 @@ impl ServerControlExecutor for DefaultServerControlExecutor {
                              kill -0 \"$pid\" 2>/dev/null || break; \
                              sleep 0.1; i=$((i + 1)); \
                          done; \
+                         if kill -0 \"$pid\" 2>/dev/null; then \
+                             kill -KILL \"$pid\" 2>/dev/null || true; \
+                             i=0; while [ \"$i\" -lt 30 ]; do \
+                                 kill -0 \"$pid\" 2>/dev/null || break; \
+                                 sleep 0.1; i=$((i + 1)); \
+                             done; \
+                         fi; \
+                         if kill -0 \"$pid\" 2>/dev/null; then \
+                             exit 1; \
+                         fi; \
                          open \"$bundle\"",
                     )
                     .arg("_")
@@ -224,6 +235,16 @@ impl ServerControlExecutor for DefaultServerControlExecutor {
                          kill -0 \"$pid\" 2>/dev/null || break; \
                          sleep 0.1; i=$((i + 1)); \
                      done; \
+                     if kill -0 \"$pid\" 2>/dev/null; then \
+                         kill -KILL \"$pid\" 2>/dev/null || true; \
+                         i=0; while [ \"$i\" -lt 30 ]; do \
+                             kill -0 \"$pid\" 2>/dev/null || break; \
+                             sleep 0.1; i=$((i + 1)); \
+                         done; \
+                     fi; \
+                     if kill -0 \"$pid\" 2>/dev/null; then \
+                         exit 1; \
+                     fi; \
                      exec \"$exe\" \"$@\"",
                 )
                 .arg("_")
@@ -571,21 +592,47 @@ pub async fn execute_restart(
     }
 }
 
+/// Validates that `git_ref` is a safe git ref (branch, tag, or commit SHA) using a strict
+/// allowlist (`[A-Za-z0-9._/-]`) and rejecting leading `-`, `..`, `//`, leading/trailing `.` or
+/// `/`, control characters, whitespace, and shell metacharacters.
+pub fn validate_deploy_ref(git_ref: &str) -> std::result::Result<&str, String> {
+    let git_ref = git_ref.trim();
+    if git_ref.is_empty() {
+        return Err("`ref` is required for action 'deploy'.".to_string());
+    }
+    if git_ref.len() > 256 {
+        return Err("Invalid git ref: exceeds maximum length of 256 characters.".to_string());
+    }
+    if git_ref.starts_with('-')
+        || git_ref.starts_with('.')
+        || git_ref.ends_with('.')
+        || git_ref.starts_with('/')
+        || git_ref.ends_with('/')
+        || git_ref.contains("..")
+        || git_ref.contains("//")
+    {
+        return Err(format!(
+            "Invalid git ref '{git_ref}': must not start with '-', '.', or '/', end with '.' or '/', or contain '..' or '//'."
+        ));
+    }
+    if !git_ref
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+    {
+        return Err(format!(
+            "Invalid git ref '{git_ref}': only ASCII letters, digits, '.', '_', '/', and '-' are allowed."
+        ));
+    }
+    Ok(git_ref)
+}
+
 /// Executes a `deploy` control action against `state`.
 pub async fn execute_deploy(
     state: &ServerState,
     git_ref: &str,
     force: bool,
 ) -> std::result::Result<Value, String> {
-    let git_ref = git_ref.trim();
-    if git_ref.is_empty() {
-        return Err("`ref` is required for action 'deploy'.".to_string());
-    }
-    if git_ref.starts_with('-') || git_ref.chars().any(char::is_whitespace) {
-        return Err(format!(
-            "Invalid git ref '{git_ref}': must not start with '-' or contain whitespace."
-        ));
-    }
+    let git_ref = validate_deploy_ref(git_ref)?;
 
     state.set_deploying_ref(Some(git_ref.to_string()));
     let executor = state.server_control_executor();
@@ -930,5 +977,53 @@ mod tests {
             DefaultServerControlExecutor::macos_app_bundle_for_exe(wrong_ext),
             None
         );
+    }
+
+    #[test]
+    fn validate_deploy_ref_strict_allowlist() {
+        for valid in [
+            "main",
+            "origin/main",
+            "feat/ti-bot-server-control",
+            "v0.1.0",
+            "release-1.2.3_rc1",
+            "4178180abcdef0123456789",
+            "  main  ",
+        ] {
+            assert!(
+                validate_deploy_ref(valid).is_ok(),
+                "expected valid ref '{valid}'"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "-flag",
+            "--force",
+            ".hidden",
+            "trailing.",
+            "/leading",
+            "trailing/",
+            "a..b",
+            "a//b",
+            "main;rm -rf /",
+            "main|cat",
+            "main&bg",
+            "$(whoami)",
+            "`id`",
+            "main\nnewline",
+            "main\x00nul",
+            "main with spaces",
+            "HEAD~1",
+            "HEAD^",
+            "refs/heads/a:b",
+            &"a".repeat(257),
+        ] {
+            assert!(
+                validate_deploy_ref(invalid).is_err(),
+                "expected invalid ref '{invalid:?}' to be rejected"
+            );
+        }
     }
 }

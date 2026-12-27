@@ -730,6 +730,17 @@ async fn ti_server_control_deploy_invokes_executor_and_validates_ref() {
     )
     .await;
     assert!(bad_flag.is_error);
+
+    for bad_ref in ["main;echo", "a..b", "$(id)", "main with spaces", "main\nfoo"] {
+        let bad = execute_tool_raw(
+            &state,
+            BUILTIN_TI_SESSION_ID,
+            TI_SERVER_CONTROL_TOOL_NAME,
+            json!({ "action": "deploy", "ref": bad_ref }),
+        )
+        .await;
+        assert!(bad.is_error, "expected ref '{bad_ref:?}' to be rejected");
+    }
     assert!(executor.deploys().is_empty());
 
     // Valid ref invokes executor and records deploying_ref in status.
@@ -871,6 +882,128 @@ async fn ti_server_control_always_asks_in_full_auto_and_blocks_unattended() {
         executor.restarts().len(),
         1,
         "approved interactive FullAuto call should execute restart"
+    );
+
+    state.graceful_shutdown().await;
+}
+
+struct FailingDeployExecutor;
+
+#[async_trait]
+impl ServerControlExecutor for FailingDeployExecutor {
+    async fn restart(&self, _req: RestartRequest) -> std::result::Result<ControlActionOutcome, String> {
+        Err("mock restart failure".to_string())
+    }
+
+    async fn deploy(&self, _req: DeployRequest) -> std::result::Result<ControlActionOutcome, String> {
+        Err("spawn failed".to_string())
+    }
+}
+
+#[tokio::test]
+async fn ti_server_control_deploy_clears_deploying_ref_on_failure() {
+    let dir = TempDir::new("ti-server-control-deploy-fail");
+    let state = ServerState::initialize(dir.0.clone(), |_| Vec::new()).expect("init server");
+    state.set_server_control_executor(Arc::new(FailingDeployExecutor));
+
+    let res = execute_tool_raw(
+        &state,
+        BUILTIN_TI_SESSION_ID,
+        TI_SERVER_CONTROL_TOOL_NAME,
+        json!({ "action": "deploy", "ref": "main" }),
+    )
+    .await;
+    assert!(res.is_error);
+    assert_eq!(
+        state.deploying_ref(),
+        None,
+        "deploying_ref must be cleared when deploy spawn fails"
+    );
+
+    state.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn draining_defers_due_schedules_without_dropping_them() {
+    let dir = TempDir::new("ti-server-control-schedule-defer");
+    let state = ServerState::initialize(dir.0.clone(), |_| Vec::new()).expect("init server");
+
+    let space = state
+        .store
+        .create_space("SchedSpace")
+        .expect("create space");
+    let bot = state
+        .store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .expect("create space maintainer");
+
+    let now = chrono::Utc::now();
+    let task = ti_extensions::ScheduledTask {
+        id: format!("sched-{}", ti_core::new_id()),
+        session_id: bot.session_id.clone(),
+        label: Some("One-shot check".to_string()),
+        prompt: "run check".to_string(),
+        kind: ti_extensions::ScheduleKind::Once,
+        next_run_at: Some(now - chrono::Duration::seconds(5)),
+        last_run_at: None,
+        run_count: 0,
+        max_runs: Some(1),
+        enabled: true,
+        paused_by_bot: false,
+        severity: ti_core::InboxSeverity::Urgent,
+        created_at: now - chrono::Duration::seconds(10),
+    };
+    state
+        .store
+        .create_schedule(&task)
+        .expect("create due one-shot schedule");
+
+    // Enter draining before the schedule tick runs.
+    assert!(state.try_begin_draining());
+    state.process_due_schedules(now);
+
+    // Schedule must NOT have been claimed or dropped while draining.
+    let after_drain_tick = state
+        .store
+        .list_schedules(&bot.session_id, true)
+        .expect("list schedules");
+    let saved = after_drain_tick
+        .iter()
+        .find(|s| s.id == task.id)
+        .expect("schedule still present");
+    assert!(saved.enabled, "due one-shot schedule must remain enabled during drain");
+    assert_eq!(saved.run_count, 0, "schedule must not be claimed during drain");
+    let inbox_during_drain = state
+        .store
+        .list_bot_inbox_messages(&bot.id, true, 100)
+        .expect("list inbox");
+    assert!(
+        !inbox_during_drain
+            .iter()
+            .any(|m| m.event_type == "schedule_fired"),
+        "schedule must not enqueue inbox event during drain"
+    );
+
+    // Once draining clears, the deferred schedule claims and fires normally.
+    state.clear_draining();
+    state.process_due_schedules(now);
+
+    let after_clear = state
+        .store
+        .list_schedules(&bot.session_id, true)
+        .expect("list schedules after clear");
+    let fired = after_clear
+        .iter()
+        .find(|s| s.id == task.id)
+        .expect("schedule still present");
+    assert_eq!(fired.run_count, 1, "deferred schedule must fire after drain clears");
+    let inbox_after = state
+        .store
+        .list_bot_inbox_messages(&bot.id, true, 100)
+        .expect("list inbox after clear");
+    assert!(
+        inbox_after.iter().any(|m| m.event_type == "schedule_fired"),
+        "deferred schedule must enqueue schedule_fired event once drain clears"
     );
 
     state.graceful_shutdown().await;
