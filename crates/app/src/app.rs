@@ -24462,7 +24462,7 @@ fn classify_inbox_waiting_reason(
     if settings.is_event_muted(&msg.event_type) {
         return InboxWaitingReason::EventMuted;
     }
-    if settings.should_wake_immediately(&msg.event_type, msg.severity) {
+    if ti_server::oversight::wakes_immediately(settings, msg) {
         if bot_is_busy {
             InboxWaitingReason::QueuedBotBusy
         } else {

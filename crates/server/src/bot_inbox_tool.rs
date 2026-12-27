@@ -194,6 +194,23 @@ pub fn claim_due_digest_wakeups(store: &SessionStore, now: DateTime<Utc>) -> Vec
     wakeups
 }
 
+/// Messages queued by a space event: the space maintainer's copy (unless missing or paused) and
+/// any copy forwarded into the Ti bot's inbox.
+#[derive(Debug, Clone, Default)]
+pub struct EnqueuedSpaceEvent {
+    pub maintainer: Option<InboxMessage>,
+    pub forwarded: Option<InboxMessage>,
+}
+
+impl EnqueuedSpaceEvent {
+    /// One message to pass to `ServerState::deliver_bot_inbox_event`: the maintainer's copy when
+    /// present (delivery also notifies the Ti bot for non-root spaces), otherwise the forwarded
+    /// Ti bot copy so live SSE updates still fire when the source maintainer is paused.
+    pub fn delivery_target(self) -> Option<InboxMessage> {
+        self.maintainer.or(self.forwarded)
+    }
+}
+
 /// Enqueues a space coding session lifecycle event into that space's Space Maintainer bot inbox,
 /// and copies it to the Ti bot when it's severe enough ([`crate::oversight::forward_space_event`]).
 ///
@@ -208,6 +225,29 @@ pub fn enqueue_space_session_event(
     body: &str,
     extra_metadata: Value,
 ) -> Option<InboxMessage> {
+    enqueue_space_session_event_with_forwarded(
+        store,
+        session,
+        event_type,
+        severity,
+        title,
+        body,
+        extra_metadata,
+    )
+    .maintainer
+}
+
+/// Like [`enqueue_space_session_event`], but also returns any copy forwarded into the Ti bot's
+/// inbox (even when the source space maintainer is missing or paused).
+pub fn enqueue_space_session_event_with_forwarded(
+    store: &SessionStore,
+    session: &SessionMeta,
+    event_type: &str,
+    severity: InboxSeverity,
+    title: &str,
+    body: &str,
+    extra_metadata: Value,
+) -> EnqueuedSpaceEvent {
     if session.parent_session_id.is_some()
         || store
             .get_bot_by_session_id(&session.id)
@@ -215,7 +255,7 @@ pub fn enqueue_space_session_event(
             .flatten()
             .is_some()
     {
-        return None;
+        return EnqueuedSpaceEvent::default();
     }
     let mut meta = match extra_metadata {
         Value::Object(map) => map,
@@ -224,7 +264,7 @@ pub fn enqueue_space_session_event(
     meta.insert("session_id".to_string(), json!(session.id));
     meta.insert("space_id".to_string(), json!(session.space_id));
     meta.insert("title".to_string(), json!(session.title));
-    crate::oversight::forward_space_event(
+    let forwarded = crate::oversight::forward_space_event(
         store,
         &session.space_id,
         event_type,
@@ -234,13 +274,21 @@ pub fn enqueue_space_session_event(
         &meta,
     );
 
-    let bot = store.get_space_bot(&session.space_id).ok().flatten()?;
+    let Some(bot) = store.get_space_bot(&session.space_id).ok().flatten() else {
+        return EnqueuedSpaceEvent {
+            maintainer: None,
+            forwarded,
+        };
+    };
     if bot.paused {
-        return None;
+        return EnqueuedSpaceEvent {
+            maintainer: None,
+            forwarded,
+        };
     }
     let metadata_json = Value::Object(meta).to_string();
 
-    store
+    let maintainer = store
         .enqueue_bot_inbox_message(
             &bot.id,
             "session_event",
@@ -251,7 +299,11 @@ pub fn enqueue_space_session_event(
             &metadata_json,
         )
         .ok()
-        .flatten()
+        .flatten();
+    EnqueuedSpaceEvent {
+        maintainer,
+        forwarded,
+    }
 }
 
 /// Longest final-message summary carried in a `session_finished` body; the maintainer can read the
@@ -340,12 +392,22 @@ pub fn enqueue_session_turn_outcome(
     session: &SessionMeta,
     outcome: &SessionTurnOutcome,
 ) -> Option<InboxMessage> {
+    enqueue_session_turn_outcome_with_forwarded(store, session, outcome).maintainer
+}
+
+/// Like [`enqueue_session_turn_outcome`], but also returns any copy forwarded into the Ti bot's
+/// inbox (even when the source space maintainer is missing or paused).
+pub fn enqueue_session_turn_outcome_with_forwarded(
+    store: &SessionStore,
+    session: &SessionMeta,
+    outcome: &SessionTurnOutcome,
+) -> EnqueuedSpaceEvent {
     match outcome {
         SessionTurnOutcome::Finished => {
             let messages = store.load_messages(&session.id).unwrap_or_default();
             let snippet = extract_session_finish_snippet(&messages);
             let body = format_session_finish_body(&session.title, &session.id, &snippet);
-            enqueue_space_session_event(
+            enqueue_space_session_event_with_forwarded(
                 store,
                 session,
                 SESSION_FINISHED_EVENT_TYPE,
@@ -355,7 +417,7 @@ pub fn enqueue_session_turn_outcome(
                 json!({ "summary": snippet }),
             )
         }
-        SessionTurnOutcome::Failed(error) => enqueue_space_session_event(
+        SessionTurnOutcome::Failed(error) => enqueue_space_session_event_with_forwarded(
             store,
             session,
             SESSION_FAILED_EVENT_TYPE,
@@ -367,7 +429,7 @@ pub fn enqueue_session_turn_outcome(
             ),
             json!({ "error": error }),
         ),
-        SessionTurnOutcome::Interrupted => enqueue_space_session_event(
+        SessionTurnOutcome::Interrupted => enqueue_space_session_event_with_forwarded(
             store,
             session,
             SESSION_INTERRUPTED_EVENT_TYPE,
@@ -436,6 +498,29 @@ pub fn enqueue_space_issue_event(
     body: &str,
     extra_metadata: Value,
 ) -> Option<InboxMessage> {
+    enqueue_space_issue_event_with_forwarded(
+        store,
+        issue,
+        event_type,
+        severity,
+        title,
+        body,
+        extra_metadata,
+    )
+    .maintainer
+}
+
+/// Like [`enqueue_space_issue_event`], but also returns any copy forwarded into the Ti bot's
+/// inbox (even when the source space maintainer is missing or paused).
+pub fn enqueue_space_issue_event_with_forwarded(
+    store: &SessionStore,
+    issue: &IssueMeta,
+    event_type: &str,
+    severity: InboxSeverity,
+    title: &str,
+    body: &str,
+    extra_metadata: Value,
+) -> EnqueuedSpaceEvent {
     let mut meta = match extra_metadata {
         Value::Object(map) => map,
         _ => serde_json::Map::new(),
@@ -444,7 +529,7 @@ pub fn enqueue_space_issue_event(
     meta.insert("issue_number".to_string(), json!(issue.number));
     meta.insert("space_id".to_string(), json!(issue.space_id));
     meta.insert("title".to_string(), json!(issue.title));
-    crate::oversight::forward_space_event(
+    let forwarded = crate::oversight::forward_space_event(
         store,
         &issue.space_id,
         event_type,
@@ -454,13 +539,21 @@ pub fn enqueue_space_issue_event(
         &meta,
     );
 
-    let bot = store.get_space_bot(&issue.space_id).ok().flatten()?;
+    let Some(bot) = store.get_space_bot(&issue.space_id).ok().flatten() else {
+        return EnqueuedSpaceEvent {
+            maintainer: None,
+            forwarded,
+        };
+    };
     if bot.paused {
-        return None;
+        return EnqueuedSpaceEvent {
+            maintainer: None,
+            forwarded,
+        };
     }
     let metadata_json = Value::Object(meta).to_string();
 
-    store
+    let maintainer = store
         .enqueue_bot_inbox_message(
             &bot.id,
             "issue_event",
@@ -471,7 +564,11 @@ pub fn enqueue_space_issue_event(
             &metadata_json,
         )
         .ok()
-        .flatten()
+        .flatten();
+    EnqueuedSpaceEvent {
+        maintainer,
+        forwarded,
+    }
 }
 
 /// Emits an `issue_created` inbox event when the user creates an issue in the UI.

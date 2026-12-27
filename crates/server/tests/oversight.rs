@@ -392,3 +392,62 @@ async fn forwarded_urgent_event_waits_for_digest_instead_of_immediate_wakeup() {
 
     state.graceful_shutdown().await;
 }
+
+#[tokio::test]
+async fn paused_maintainer_still_emits_ti_bot_inbox_updated_on_forward() {
+    let dir = TempDir::new("ti-oversight-paused-sse");
+    let state = ServerState::initialize(dir.0.clone(), |_| Vec::new()).expect("init server");
+
+    let ti = state
+        .store
+        .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
+        .expect("Ti bot");
+    let space = state.store.create_space("Worker").unwrap();
+    let maintainer = state
+        .store
+        .ensure_space_bot(&space.id, ThinkingLevel::Off)
+        .expect("worker maintainer");
+    state
+        .store
+        .set_bot_paused(&maintainer.id, true, chrono::Utc::now())
+        .unwrap();
+    let sess = state
+        .store
+        .create_session_in_space(&space.id, Some("Build".into()), "demo", "demo-1")
+        .unwrap();
+
+    let mut rx = state.event_tx.subscribe();
+    let enqueued = ti_server::bot_inbox_tool::enqueue_space_session_event_with_forwarded(
+        &state.store,
+        &sess,
+        "session_failed",
+        InboxSeverity::Urgent,
+        "Session failed: Build",
+        "compile error",
+        json!({}),
+    );
+    assert!(enqueued.maintainer.is_none());
+    assert!(enqueued.forwarded.is_some());
+
+    state.deliver_bot_inbox_event(enqueued.delivery_target());
+
+    let mut saw_ti_update = false;
+    let mut saw_maintainer_update = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let ti_api::events::ServerEvent::BotInboxUpdated(ev) = ev {
+            if ev.bot_id == ti.id && ev.space_id == ROOT_SPACE_ID {
+                saw_ti_update = true;
+            }
+            if ev.bot_id == maintainer.id {
+                saw_maintainer_update = true;
+            }
+        }
+    }
+    assert!(saw_ti_update, "expected BotInboxUpdated SSE event for Ti bot");
+    assert!(
+        !saw_maintainer_update,
+        "paused maintainer should not receive BotInboxUpdated"
+    );
+
+    state.graceful_shutdown().await;
+}
