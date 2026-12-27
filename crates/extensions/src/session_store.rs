@@ -3614,6 +3614,26 @@ impl SessionStore {
         Ok(per_bot)
     }
 
+    /// Drops a bot's wake-up prompts that are still queued for `session_id` and puts their
+    /// events back to undelivered (for clearing the queue without interrupting the turn).
+    /// Returns how many events went back.
+    pub fn requeue_queued_bot_inbox_deliveries(
+        &self,
+        bot_id: &str,
+        session_id: &str,
+    ) -> Result<usize> {
+        let queued = self.pending_message_ids(session_id)?;
+        let prompts: Vec<String> = self
+            .in_flight_bot_inbox_prompts(bot_id)?
+            .into_iter()
+            .filter(|p| queued.contains(p))
+            .collect();
+        for p in &prompts {
+            self.remove_pending_message(p)?;
+        }
+        self.finish_bot_inbox_delivery(bot_id, &prompts, false)
+    }
+
     /// Ids of the messages queued for `session_id`.
     pub fn pending_message_ids(&self, session_id: &str) -> Result<HashSet<String>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");

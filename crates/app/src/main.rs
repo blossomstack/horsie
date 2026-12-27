@@ -302,6 +302,11 @@ fn main() {
                         sig.recv().await;
                         tracing::info!("SIGTERM received; quitting");
                         let _ = term_tx.send(());
+                        // The handler replaced the default action: a second SIGTERM (the quit
+                        // hung) exits right away, as SIGTERM would without it.
+                        sig.recv().await;
+                        tracing::warn!("second SIGTERM received; exiting now");
+                        std::process::exit(143);
                     }
                 });
                 cx.spawn(async move |cx| {

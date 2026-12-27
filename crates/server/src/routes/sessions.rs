@@ -402,8 +402,11 @@ pub async fn compact_session(
 
 pub async fn remove_pending_message(
     State(state): State<Arc<ServerState>>,
-    Path((_session_id, message_id)): Path<(String, String)>,
+    Path((session_id, message_id)): Path<(String, String)>,
 ) -> ApiResult<Json<OkResponse>> {
     state.store.remove_pending_message(&message_id)?;
+    // A user removing a queued wake-up decided not to run it: like Stop, its events count as
+    // handled (and aren't mistaken for consumed by the next turn).
+    state.discard_wake_prompt(&session_id, &message_id);
     Ok(Json(OkResponse::new(true)))
 }

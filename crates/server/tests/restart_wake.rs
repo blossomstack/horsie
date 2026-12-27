@@ -533,20 +533,41 @@ async fn stopping_a_wake_turn_does_not_redeliver_it() {
     let bot = space_bot(&handle);
     std::fs::write(bin.0.join("HANG"), "").unwrap();
     let id = hung_wake(&handle, &bot).await;
+    // A second event's wake-up queues behind the hung turn; Stop doesn't handle it.
+    let queued = enqueue_urgent(&handle.state.store, &bot, "Queued");
+    let msg = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&bot.id, true, 10)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == queued)
+        .unwrap();
+    handle.state.deliver_bot_inbox_event(Some(msg));
+    wait_for("the second wake-up to queue", 10, || {
+        handle
+            .state
+            .store
+            .pending_message_ids(&bot.session_id)
+            .is_ok_and(|p| p.len() == 1)
+    })
+    .await;
 
     std::fs::remove_file(bin.0.join("HANG")).unwrap();
     post(&handle, &format!("sessions/{}/interrupt", bot.session_id)).await;
-    wait_for("the turn to stop", 10, || {
-        !handle.state.is_session_running(&bot.session_id)
+    wait_for("the queued event to be delivered", 15, || {
+        prompts_mentioning(&handle, &bot, &queued).1 == 1
     })
     .await;
-    // Three wake-up ticks (and well past the ~12 s the bug took): nothing is sent again.
+    // Three wake-up ticks (and well past the ~12 s the bug took): the stopped one isn't sent
+    // again.
     tokio::time::sleep(Duration::from_secs(13)).await;
     assert_eq!(
         prompts_mentioning(&handle, &bot, &id).0,
         1,
         "redelivered after Stop"
     );
+    assert_eq!(prompts_mentioning(&handle, &bot, &queued).1, 1);
     let store = &handle.state.store;
     assert!(
         store

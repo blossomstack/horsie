@@ -49,62 +49,82 @@ fn wake_retry_delay(base: Duration, failures: u32) -> Duration {
         .min(WAKE_RETRY_MAX.max(base))
 }
 
+/// How the wake-up prompts consumed by a bot turn are settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WakeSettle {
+    /// The turn finished (`finished`), or a user stopped it: the events are handled. Only a
+    /// finished turn clears the backoff.
+    Delivered { finished: bool },
+    /// The turn failed: back off one step, then deliver the events again.
+    Failed(String),
+    /// The prompt never ran, or shutdown cut its turn off: deliver again, no backoff step.
+    Requeue,
+}
+
 /// Inserted at the top of a wake-up prompt that carries events delivered before.
 const REDELIVERY_NOTE: &str = "(Delivered again: an earlier turn with some of these events failed or was cut off. Check what was already done before repeating any action.)";
 
-/// At most this many entries in one wake-up prompt; older ones are summarized in one line.
+/// At most this many entries in one wake-up prompt; older ones wait for a later wake-up.
 const WAKE_PROMPT_MAX_ENTRIES: usize = 20;
 
-/// Formats one or more inbox messages into the canonical wake-up prompt recognized by
-/// `ti-app/src/timeline.rs` (`parse_event_notification`), matching
-/// `crate::bot_inbox_tool::format_coalesced_wakeup`. Repeated `schedule_fired` events of one
-/// schedule collapse into their newest with a count, and only the newest
-/// [`WAKE_PROMPT_MAX_ENTRIES`] entries are listed, so a long backoff doesn't grow the prompt
-/// without bound. `redelivery` adds [`REDELIVERY_NOTE`].
+/// What `schedule_fired` events are collapsed by: the schedule id from the metadata, else the
+/// title and prompt (so unlabeled schedules, which share a default title, stay apart).
+fn schedule_key(msg: &ti_core::InboxMessage) -> String {
+    serde_json::from_str::<serde_json::Value>(&msg.metadata_json)
+        .ok()
+        .and_then(|v| v["schedule_id"].as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{}\u{0}{}", msg.title, msg.body))
+}
+
+/// Formats inbox messages into a wake-up prompt recognized by `ti-app/src/timeline.rs`
+/// (`parse_event_notification`; same header and entry format as
+/// `crate::bot_inbox_tool::format_coalesced_wakeup`, which has none of the following).
+/// Repeated `schedule_fired` events of one schedule collapse into their newest with a count,
+/// and only the newest [`WAKE_PROMPT_MAX_ENTRIES`] entries are included, so a long backoff
+/// doesn't grow the prompt without bound. Returns the prompt and the ids of the messages it
+/// includes; the rest stay undelivered for a later wake-up. `redelivery` adds
+/// [`REDELIVERY_NOTE`].
 fn format_coalesced_wakeup(
     messages: &[&ti_core::InboxMessage],
     is_digest: bool,
     redelivery: bool,
-) -> String {
-    let header = if is_digest {
-        format!(
-            "[Bot Inbox Digest: {} new notification{}]",
-            messages.len(),
-            if messages.len() == 1 { "" } else { "s" }
-        )
-    } else {
-        format!(
-            "[Bot Inbox Urgent Wake-Up: {} notification{}]",
-            messages.len(),
-            if messages.len() == 1 { "" } else { "s" }
-        )
-    };
-
-    // (newest message, how many it stands for, oldest time), oldest first.
-    let mut entries: Vec<(&ti_core::InboxMessage, usize, DateTime<Utc>)> = Vec::new();
+) -> (String, Vec<String>) {
+    // (newest message, ids it stands for, oldest time), oldest first.
+    let mut entries: Vec<(&ti_core::InboxMessage, Vec<String>, DateTime<Utc>)> = Vec::new();
     for msg in messages {
         if msg.event_type == "schedule_fired" {
+            let key = schedule_key(msg);
             if let Some(e) = entries
                 .iter_mut()
-                .find(|e| e.0.event_type == "schedule_fired" && e.0.title == msg.title)
+                .find(|e| e.0.event_type == "schedule_fired" && schedule_key(e.0) == key)
             {
-                e.1 += 1;
+                e.1.push(msg.id.clone());
+                e.2 = e.2.min(msg.created_at);
                 if msg.created_at >= e.0.created_at {
                     e.0 = msg;
-                } else {
-                    e.2 = e.2.min(msg.created_at);
                 }
                 continue;
             }
         }
-        entries.push((msg, 1, msg.created_at));
+        entries.push((msg, vec![msg.id.clone()], msg.created_at));
     }
     entries.sort_by_key(|e| e.0.created_at);
-    let hidden: usize = entries
-        .len()
-        .saturating_sub(WAKE_PROMPT_MAX_ENTRIES);
-    let hidden_events: usize = entries[..hidden].iter().map(|e| e.1).sum();
+    let hidden = entries.len().saturating_sub(WAKE_PROMPT_MAX_ENTRIES);
+    let hidden_events: usize = entries[..hidden].iter().map(|e| e.1.len()).sum();
     let shown = &entries[hidden..];
+    let included: Vec<String> = shown.iter().flat_map(|e| e.1.iter().cloned()).collect();
+    let n = included.len();
+    let header = if is_digest {
+        format!(
+            "[Bot Inbox Digest: {n} new notification{}]",
+            if n == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "[Bot Inbox Urgent Wake-Up: {n} notification{}]",
+            if n == 1 { "" } else { "s" }
+        )
+    };
 
     let mut lines = Vec::with_capacity(shown.len() + 5);
     lines.push(header);
@@ -113,11 +133,12 @@ fn format_coalesced_wakeup(
     }
     if hidden_events > 0 {
         lines.push(format!(
-            "({hidden_events} older notification{} not shown; use `bot_inbox` `list` to see them.)",
+            "({hidden_events} older notification{} will follow in a later wake-up; `bot_inbox` `list` shows them now.)",
             if hidden_events == 1 { "" } else { "s" }
         ));
     }
-    for (idx, (msg, count, oldest)) in shown.iter().enumerate() {
+    for (idx, (msg, ids, oldest)) in shown.iter().enumerate() {
+        let count = ids.len();
         let ts = msg.created_at.format("%Y-%m-%d %H:%M:%S UTC");
         let mut entry = format!(
             "{}. [{}][{}] {} (id: {}, at: {})",
@@ -128,7 +149,7 @@ fn format_coalesced_wakeup(
             msg.id,
             ts,
         );
-        if *count > 1 {
+        if count > 1 {
             entry.push_str(&format!(
                 "\n   Fired {count} times since {}; only the newest is shown.",
                 oldest.format("%Y-%m-%d %H:%M:%S UTC")
@@ -151,7 +172,7 @@ fn format_coalesced_wakeup(
         "Use `bot_inbox` (`ack` with `message_id` or `all: true`) once handled, or `update_settings` to tune your notification preferences."
             .to_string(),
     );
-    lines.join("\n\n")
+    (lines.join("\n\n"), included)
 }
 
 /// The embedder tool whose registration `capabilities.computerControl` reports.
@@ -212,6 +233,8 @@ pub struct ServerState {
     /// Serializes sending a wake-up (record + send/queue) with settling a bot turn, so a turn
     /// that ends never mistakes a prompt that is about to be queued for one it consumed.
     wake_lock: Mutex<()>,
+    /// Session run loops still running (cancelled ones included), for the shutdown wait.
+    live_run_loops: std::sync::atomic::AtomicUsize,
     /// Base retry delay ([`WAKE_RETRY_BASE`]; tests shorten it).
     wake_retry_base_ms: AtomicU64,
     /// The last logged reason a bot's pending wake-up is held, so it is logged once per change.
@@ -452,6 +475,7 @@ impl ServerState {
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
             unreported_cancels: Arc::new(Mutex::new(HashSet::new())),
             wake_lock: Mutex::new(()),
+            live_run_loops: std::sync::atomic::AtomicUsize::new(0),
             wake_retry_base_ms: AtomicU64::new(WAKE_RETRY_BASE.as_millis() as u64),
             wake_hold_logged: Arc::new(Mutex::new(HashMap::new())),
             claude_code_sign_in,
@@ -1003,6 +1027,7 @@ impl ServerState {
         unattended: bool,
         cancel: CancellationToken,
     ) {
+        self.live_run_loops.fetch_add(1, Ordering::SeqCst);
         let mut next_messages = Some(initial_messages);
         let mut finished = false;
         // Inbox events for finished turns, delivered once the session shows as idle.
@@ -1010,8 +1035,8 @@ impl ServerState {
 
         while let Some(msgs) = next_messages {
             if cancel.is_cancelled() {
-                // A wake-up among `msgs` never ran.
-                self.settle_session_wakes(&session_id, &SessionTurnOutcome::Interrupted);
+                // A wake-up among `msgs` (popped after a Stop, or at shutdown) never ran.
+                self.settle_session_wakes(&session_id, WakeSettle::Requeue);
                 break;
             }
 
@@ -1024,10 +1049,7 @@ impl ServerState {
                 Ok(None) => {}
                 Err(message) => {
                     tracing::warn!(session_id = %session_id, error = %message, "bot turn skipped");
-                    self.settle_session_wakes(
-                        &session_id,
-                        &SessionTurnOutcome::Failed(message.clone()),
-                    );
+                    self.settle_session_wakes(&session_id, WakeSettle::Failed(message.clone()));
                     let api_ev = to_api_server_event(
                         &AgentEvent::Error {
                             session_id: session_id.clone(),
@@ -1084,7 +1106,7 @@ impl ServerState {
                     let outcome = SessionTurnOutcome::Failed(format!(
                         "failed to prepare the space workspace: {err}"
                     ));
-                    self.settle_session_wakes(&session_id, &outcome);
+                    self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome));
                     reports.extend(self.record_session_turn_outcome(&session_id, outcome));
                     break;
                 }
@@ -1158,7 +1180,7 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
-            self.settle_session_wakes(&session_id, &outcome);
+            self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome));
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
@@ -1181,6 +1203,7 @@ impl ServerState {
         for msg in reports {
             self.deliver_bot_inbox_event(Some(msg));
         }
+        self.live_run_loops.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// The newest error recorded for the session's current turn, if any.
@@ -1429,7 +1452,7 @@ impl ServerState {
                 task.severity,
                 &title,
                 &task.prompt,
-                "{}",
+                &serde_json::json!({ "schedule_id": task.id }).to_string(),
             );
             self.emit_bot_inbox_updated(bot.space_id.clone(), bot.id.clone());
             return;
@@ -1537,7 +1560,15 @@ impl ServerState {
                 continue;
             }
 
-            let ids: Vec<String> = unnotified.iter().map(|m| m.id.clone()).collect();
+            let (_, included) = format_coalesced_wakeup(&unmuted, !has_immediate, false);
+            // The included events, plus muted ones (they never show, and ride along as before).
+            let ids: Vec<String> = unnotified
+                .iter()
+                .filter(|m| {
+                    included.contains(&m.id) || inbox_settings.is_event_muted(&m.event_type)
+                })
+                .map(|m| m.id.clone())
+                .collect();
             let events = unmuted
                 .iter()
                 .map(|m| m.event_type.as_str())
@@ -1546,6 +1577,11 @@ impl ServerState {
             let prompt_id = uuid::Uuid::new_v4().to_string();
 
             let _guard = self.wake_lock.lock().expect("wake_lock mutex poisoned");
+            // A pause may have landed since the bot was listed (pausing resets in-flight
+            // wake-ups under this lock): don't start one now.
+            if matches!(self.store.get_bot(&bot.id), Ok(Some(b)) if b.paused) {
+                continue;
+            }
             // Recorded before sending, so a crash in between is undone at startup.
             let earlier = match self
                 .store
@@ -1562,7 +1598,7 @@ impl ServerState {
                     .store
                     .update_bot_inbox_settings(&bot.id, None, None, None, Some(now));
             }
-            let prompt = format_coalesced_wakeup(&unmuted, !has_immediate, earlier > 0);
+            let (prompt, _) = format_coalesced_wakeup(&unmuted, !has_immediate, earlier > 0);
             match self.send_or_queue_content_message_with_id(
                 &bot.session_id,
                 vec![ContentBlock::Text { text: prompt }],
@@ -1619,13 +1655,13 @@ impl ServerState {
     /// wake-up may go out.
     fn record_wake_failure(&self, bot_id: &str, now: DateTime<Utc>) -> DateTime<Utc> {
         let base = Duration::from_millis(self.wake_retry_base_ms.load(Ordering::Relaxed));
-        let failures = self
-            .store
-            .get_bot_wake_backoff(bot_id)
-            .ok()
-            .flatten()
-            .map_or(0, |(f, _)| f)
-            + 1;
+        let current = self.store.get_bot_wake_backoff(bot_id).ok().flatten();
+        // Failures while a backoff is still running (e.g. several queued wake-ups failing in a
+        // row) are the same outage: one step, not one per prompt.
+        if let Some((_, retry_at)) = current.filter(|(_, at)| *at > now) {
+            return retry_at;
+        }
+        let failures = current.map_or(0, |(f, _)| f) + 1;
         let retry_at =
             now + chrono::Duration::from_std(wake_retry_delay(base, failures)).unwrap_or_default();
         if let Err(err) = self.store.set_bot_wake_backoff(bot_id, failures, retry_at) {
@@ -1640,12 +1676,21 @@ impl ServerState {
             .store(base.as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// Settles a bot's wake-ups once one of its turns ended. Every in-flight wake-up prompt that
-    /// is no longer queued was consumed by this turn, whether it started the turn or was steered
-    /// into it. If the turn finished, or a user stopped it, its events are delivered. If it
-    /// failed, they go back to undelivered after a backoff step. If shutdown cut it off, they go
-    /// back without one.
-    fn settle_session_wakes(&self, session_id: &str, outcome: &SessionTurnOutcome) {
+    /// How a turn's outcome settles the wake-ups it consumed: a user's Stop counts them as
+    /// handled; only a shutdown cut-off delivers them again.
+    fn wake_settle_for(&self, outcome: &SessionTurnOutcome) -> WakeSettle {
+        match outcome {
+            SessionTurnOutcome::Finished => WakeSettle::Delivered { finished: true },
+            SessionTurnOutcome::Failed(error) => WakeSettle::Failed(error.clone()),
+            SessionTurnOutcome::Interrupted if self.shutdown.is_cancelled() => WakeSettle::Requeue,
+            SessionTurnOutcome::Interrupted => WakeSettle::Delivered { finished: false },
+        }
+    }
+
+    /// Settles a bot's wake-ups once one of its turns ended (or a popped message didn't run).
+    /// Every in-flight wake-up prompt that is no longer queued was consumed by this turn,
+    /// whether it started the turn or was steered into it.
+    fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
             return;
         };
@@ -1654,27 +1699,30 @@ impl ServerState {
             .store
             .in_flight_bot_inbox_prompts(&bot.id)
             .unwrap_or_default();
-        if in_flight.is_empty() {
-            if matches!(outcome, SessionTurnOutcome::Finished) {
-                let _ = self.store.clear_bot_wake_backoff(&bot.id);
-            }
-            return;
-        }
         let queued = self.store.pending_message_ids(session_id).unwrap_or_default();
         let consumed: Vec<String> = in_flight
             .into_iter()
             .filter(|id| !queued.contains(id))
             .collect();
-        if consumed.is_empty() {
-            return;
-        }
-        match outcome {
-            SessionTurnOutcome::Finished => {
-                let _ = self.store.finish_bot_inbox_delivery(&bot.id, &consumed, true);
-                let _ = self.store.clear_bot_wake_backoff(&bot.id);
-                tracing::info!(bot_id = %bot.id, prompts = consumed.len(), "bot wake-up delivered");
+        match settle {
+            WakeSettle::Delivered { finished } => {
+                // A finished turn shows the runtime works again; a Stop doesn't touch it.
+                if finished {
+                    let _ = self.store.clear_bot_wake_backoff(&bot.id);
+                }
+                if !consumed.is_empty() {
+                    let _ = self.store.finish_bot_inbox_delivery(&bot.id, &consumed, true);
+                    tracing::info!(
+                        bot_id = %bot.id,
+                        prompts = consumed.len(),
+                        "bot wake-up handled (turn finished or stopped by the user)"
+                    );
+                }
             }
-            SessionTurnOutcome::Failed(error) => {
+            WakeSettle::Failed(error) => {
+                if consumed.is_empty() {
+                    return;
+                }
                 // Back off first, so a wake-up tick can't resend before the backoff is in place.
                 let retry_at = self.record_wake_failure(&bot.id, Utc::now());
                 let requeued = self
@@ -1689,9 +1737,10 @@ impl ServerState {
                     "bot wake-up turn failed; its events will be delivered again"
                 );
             }
-            SessionTurnOutcome::Interrupted if self.shutdown.is_cancelled() => {
-                // Cut off by shutdown: delivered again (startup reconciles this too, if the
-                // process exits before this runs).
+            WakeSettle::Requeue => {
+                if consumed.is_empty() {
+                    return;
+                }
                 let requeued = self
                     .store
                     .finish_bot_inbox_delivery(&bot.id, &consumed, false)
@@ -1699,19 +1748,25 @@ impl ServerState {
                 tracing::info!(
                     bot_id = %bot.id,
                     requeued,
-                    "bot wake-up turn cut off by shutdown; its events will be delivered again"
+                    shutdown = self.shutdown.is_cancelled(),
+                    "bot wake-up didn't run or was cut off by shutdown; its events will be delivered again"
                 );
             }
-            SessionTurnOutcome::Interrupted => {
-                // A user's Stop: the user has seen the wake-up and chose to stop it, so its
-                // events count as handled. No retry, and the backoff is left as it is.
-                let _ = self.store.finish_bot_inbox_delivery(&bot.id, &consumed, true);
-                tracing::info!(
-                    bot_id = %bot.id,
-                    prompts = consumed.len(),
-                    "bot wake-up turn stopped; its events count as handled"
-                );
-            }
+        }
+    }
+
+    /// A user removed a queued wake-up prompt: like Stop, its events count as handled.
+    pub fn discard_wake_prompt(&self, session_id: &str, prompt_id: &str) {
+        let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
+            return;
+        };
+        let _guard = self.wake_lock.lock().expect("wake_lock mutex poisoned");
+        let in_flight = self.store.in_flight_bot_inbox_prompts(&bot.id).unwrap_or_default();
+        if in_flight.iter().any(|p| p == prompt_id) {
+            let _ = self
+                .store
+                .finish_bot_inbox_delivery(&bot.id, &[prompt_id.to_string()], true);
+            tracing::info!(bot_id = %bot.id, "queued bot wake-up removed by the user; its events count as handled");
         }
     }
 
@@ -1846,9 +1901,7 @@ impl ServerState {
         // Give cancelled run loops a moment to record their outcome. Not needed for correctness:
         // in-flight wake-ups are reconciled at the next start.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline
-            && !self.active_runs.lock().expect("active_runs mutex poisoned").is_empty()
-        {
+        while Instant::now() < deadline && self.live_run_loops.load(Ordering::SeqCst) > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         self.runtimes.shutdown_all().await;
@@ -1942,23 +1995,42 @@ mod wake_tests {
             (0..60).map(|i| msg("schedule_fired", "check-in", i * 300)).collect();
         all.extend((0..30).map(|i| msg("session_failed", &format!("s{i}"), 20_000 + i)));
         let refs: Vec<&InboxMessage> = all.iter().collect();
-        let prompt = format_coalesced_wakeup(&refs, false, true);
-        assert!(prompt.starts_with("[Bot Inbox Urgent Wake-Up: 90 notifications]\n\n"));
+        let (prompt, included) = format_coalesced_wakeup(&refs, false, true);
+        // 31 entries (1 collapsed schedule + 30 failures): the 20 newest are included.
+        assert!(prompt.starts_with("[Bot Inbox Urgent Wake-Up: 20 notifications]\n\n"));
         assert!(prompt.contains(REDELIVERY_NOTE));
-        // 31 entries (1 collapsed schedule + 30 failures) → the 20 newest are listed.
         assert!(prompt.contains("20. [URGENT][session_failed] s29"));
         assert!(!prompt.contains("21. ["));
-        // The 11 hidden entries: the 60-fire schedule (oldest) and 10 failures.
-        assert!(prompt.contains("(70 older notifications not shown"), "{prompt}");
+        // The other 11 entries (the 60-fire schedule and 10 failures) wait for a later wake-up.
+        assert!(prompt.contains("(70 older notifications will follow"), "{prompt}");
         assert_eq!(prompt.matches("Do the thing.").count(), 20);
+        assert_eq!(included.len(), 20);
+        assert!(included.contains(&"session_failed-20029".to_string()));
+        assert!(!included.contains(&"session_failed-20009".to_string()));
 
         let few: Vec<InboxMessage> =
             (0..3).map(|i| msg("schedule_fired", "check-in", i * 300)).collect();
         let refs: Vec<&InboxMessage> = few.iter().collect();
-        let prompt = format_coalesced_wakeup(&refs, false, false);
+        let (prompt, included) = format_coalesced_wakeup(&refs, false, false);
         assert!(prompt.contains("1. [URGENT][schedule_fired] check-in (id: schedule_fired-600"));
         assert!(prompt.contains("Fired 3 times since"));
         assert!(!prompt.contains("2. ["));
         assert!(!prompt.contains(REDELIVERY_NOTE));
+        assert_eq!(included.len(), 3, "a collapsed entry delivers every event it stands for");
+    }
+
+    #[test]
+    fn unlabeled_schedules_stay_apart() {
+        let mut a = msg("schedule_fired", "Scheduled task", 0);
+        a.body = "rotate logs".into();
+        let mut b = msg("schedule_fired", "Scheduled task", 300);
+        b.body = "check CI".into();
+        let (prompt, _) = format_coalesced_wakeup(&[&a, &b], false, false);
+        assert!(prompt.contains("rotate logs") && prompt.contains("check CI"), "{prompt}");
+        // With schedule ids, the id decides.
+        a.metadata_json = r#"{"schedule_id":"s1"}"#.into();
+        b.metadata_json = r#"{"schedule_id":"s1"}"#.into();
+        let (prompt, _) = format_coalesced_wakeup(&[&a, &b], false, false);
+        assert!(prompt.contains("Fired 2 times"), "{prompt}");
     }
 }
