@@ -163,9 +163,14 @@ pub async fn pause_bot(
         .store
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    tracing::info!(bot_id = %bot_id, reason = "api", "pausing bot");
+    // Paused first, so no new wake-up goes out; then its in-flight wake-ups go back to
+    // undelivered before the interrupt, so the stopped turn doesn't count them as handled.
+    // They're delivered again on resume.
+    state.store.set_bot_paused(&bot_id, true, Utc::now())?;
+    state.reset_bot_wake_deliveries(&bot.id);
     state.interrupt_session(&bot.session_id);
     let _ = state.store.clear_pending_messages(&bot.session_id);
-    state.store.set_bot_paused(&bot_id, true, Utc::now())?;
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
     state.emit_bot_updated(&updated);
     Ok(Json(to_api_bot(&updated)))
@@ -179,6 +184,7 @@ pub async fn resume_bot(
         .store
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    tracing::info!(bot_id = %bot_id, reason = "api", "resuming paused bot");
     state.store.set_bot_paused(&bot_id, false, Utc::now())?;
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
     state.emit_bot_updated(&updated);

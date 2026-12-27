@@ -8,7 +8,7 @@ use ti_core::{
     MetricsStore, Result, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta,
     SpacePolicyContext, StopReason, ThinkingLevel, new_id,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -323,6 +323,20 @@ impl SessionStore {
             CREATE TABLE IF NOT EXISTS migrations (
                 name TEXT PRIMARY KEY,
                 applied_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bot_inbox_deliveries (
+                inbox_id TEXT PRIMARY KEY REFERENCES bot_inbox_messages(id) ON DELETE CASCADE,
+                bot_id TEXT NOT NULL,
+                prompt_message_id TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                sent_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_bot_inbox_deliveries_prompt
+                ON bot_inbox_deliveries(bot_id, prompt_message_id);
+            CREATE TABLE IF NOT EXISTS bot_wake_backoff (
+                bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+                failures INTEGER NOT NULL,
+                retry_at TEXT NOT NULL
             );",
         )
         .map_err(|e| AgentError::Storage(format!("failed to init sqlite schema: {e}")))?;
@@ -3439,6 +3453,242 @@ impl SessionStore {
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
         }
         Ok(updated)
+    }
+
+    /// Starts delivering `inbox_ids` in the wake-up prompt `prompt_id`: marks them notified and
+    /// records them as in flight until [`Self::finish_bot_inbox_delivery`], so a crash or kill
+    /// before the prompt's turn finishes can be undone at startup
+    /// ([`Self::reset_in_flight_bot_inbox_deliveries`]). Returns the highest number of earlier
+    /// delivery attempts among them (0 when none was delivered before).
+    pub fn begin_bot_inbox_delivery(
+        &self,
+        bot_id: &str,
+        inbox_ids: &[String],
+        prompt_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u32> {
+        let ts = format_utc_sortable(now);
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut earlier = 0u32;
+        for id in inbox_ids {
+            tx.execute(
+                "UPDATE bot_inbox_messages SET notified_at = COALESCE(notified_at, ?1)
+                 WHERE id = ?2 AND bot_id = ?3",
+                params![ts, id, bot_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let prev: Option<i64> = tx
+                .query_row(
+                    "SELECT attempts FROM bot_inbox_deliveries WHERE inbox_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            earlier = earlier.max(prev.unwrap_or(0) as u32);
+            tx.execute(
+                "INSERT INTO bot_inbox_deliveries (inbox_id, bot_id, prompt_message_id, attempts, sent_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(inbox_id) DO UPDATE SET
+                    prompt_message_id = excluded.prompt_message_id,
+                    attempts = attempts + 1,
+                    sent_at = excluded.sent_at",
+                params![id, bot_id, prompt_id, ts],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(earlier)
+    }
+
+    /// The wake-up prompts (user message ids) of a bot whose events are in flight.
+    pub fn in_flight_bot_inbox_prompts(&self, bot_id: &str) -> Result<Vec<String>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT prompt_message_id FROM bot_inbox_deliveries
+                 WHERE bot_id = ?1 AND prompt_message_id IS NOT NULL",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![bot_id], |r| r.get::<_, String>(0))
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| AgentError::Storage(e.to_string()))
+    }
+
+    /// Settles the events delivered in `prompt_ids`. `delivered`: the turn that saw them
+    /// finished, so they're done. Otherwise they go back to unnotified (unless acked meanwhile)
+    /// and are delivered again; their attempt count is kept. Returns how many went back.
+    pub fn finish_bot_inbox_delivery(
+        &self,
+        bot_id: &str,
+        prompt_ids: &[String],
+        delivered: bool,
+    ) -> Result<usize> {
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = conn
+            .transaction()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut reset = 0usize;
+        for prompt_id in prompt_ids {
+            if delivered {
+                tx.execute(
+                    "DELETE FROM bot_inbox_deliveries WHERE bot_id = ?1 AND prompt_message_id = ?2",
+                    params![bot_id, prompt_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+                continue;
+            }
+            reset += tx
+                .execute(
+                    "UPDATE bot_inbox_messages SET notified_at = NULL
+                     WHERE acked_at IS NULL AND id IN (
+                         SELECT inbox_id FROM bot_inbox_deliveries
+                         WHERE bot_id = ?1 AND prompt_message_id = ?2)",
+                    params![bot_id, prompt_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.execute(
+                "UPDATE bot_inbox_deliveries SET prompt_message_id = NULL
+                 WHERE bot_id = ?1 AND prompt_message_id = ?2",
+                params![bot_id, prompt_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        // Acked events need no redelivery bookkeeping.
+        tx.execute(
+            "DELETE FROM bot_inbox_deliveries WHERE bot_id = ?1 AND inbox_id IN (
+                 SELECT id FROM bot_inbox_messages WHERE bot_id = ?1 AND acked_at IS NOT NULL)",
+            params![bot_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(reset)
+    }
+
+    /// Puts every in-flight delivery (of `bot_id`, or of all bots) back to undelivered and drops
+    /// its wake-up prompt from `pending_messages` if it's still queued there, so the events go
+    /// out once, in a fresh wake-up. For startup (nothing is running yet) and for pausing a bot.
+    /// Returns `(bot_id, events reset)` per bot.
+    pub fn reset_in_flight_bot_inbox_deliveries(
+        &self,
+        bot_id: Option<&str>,
+    ) -> Result<Vec<(String, usize)>> {
+        let in_flight: Vec<(String, String)> = {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT bot_id, prompt_message_id FROM bot_inbox_deliveries
+                     WHERE prompt_message_id IS NOT NULL AND (?1 IS NULL OR bot_id = ?1)",
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![bot_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let v = rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            for (_, prompt_id) in &v {
+                conn.execute(
+                    "DELETE FROM pending_messages WHERE id = ?1",
+                    params![prompt_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            }
+            v
+        };
+        let mut per_bot: Vec<(String, usize)> = Vec::new();
+        for (bot, prompt_id) in in_flight {
+            let n = self.finish_bot_inbox_delivery(&bot, &[prompt_id], false)?;
+            match per_bot.iter_mut().find(|(b, _)| *b == bot) {
+                Some(entry) => entry.1 += n,
+                None => per_bot.push((bot, n)),
+            }
+        }
+        Ok(per_bot)
+    }
+
+    /// Drops a bot's wake-up prompts that are still queued for `session_id` and puts their
+    /// events back to undelivered (for clearing the queue without interrupting the turn).
+    /// Returns how many events went back.
+    pub fn requeue_queued_bot_inbox_deliveries(
+        &self,
+        bot_id: &str,
+        session_id: &str,
+    ) -> Result<usize> {
+        let queued = self.pending_message_ids(session_id)?;
+        let prompts: Vec<String> = self
+            .in_flight_bot_inbox_prompts(bot_id)?
+            .into_iter()
+            .filter(|p| queued.contains(p))
+            .collect();
+        for p in &prompts {
+            self.remove_pending_message(p)?;
+        }
+        self.finish_bot_inbox_delivery(bot_id, &prompts, false)
+    }
+
+    /// Ids of the messages queued for `session_id`.
+    pub fn pending_message_ids(&self, session_id: &str) -> Result<HashSet<String>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare("SELECT id FROM pending_messages WHERE session_id = ?1")
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![session_id], |r| r.get::<_, String>(0))
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(|e| AgentError::Storage(e.to_string()))
+    }
+
+    /// A bot's consecutive failed wake-up turns and when the next wake-up may go out.
+    pub fn get_bot_wake_backoff(&self, bot_id: &str) -> Result<Option<(u32, DateTime<Utc>)>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT failures, retry_at FROM bot_wake_backoff WHERE bot_id = ?1",
+                params![bot_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(row.and_then(|(f, at)| {
+            DateTime::parse_from_rfc3339(&at)
+                .ok()
+                .map(|d| (f as u32, d.with_timezone(&Utc)))
+        }))
+    }
+
+    pub fn set_bot_wake_backoff(
+        &self,
+        bot_id: &str,
+        failures: u32,
+        retry_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO bot_wake_backoff (bot_id, failures, retry_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(bot_id) DO UPDATE SET failures = excluded.failures, retry_at = excluded.retry_at",
+            params![bot_id, failures as i64, format_utc_sortable(retry_at)],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn clear_bot_wake_backoff(&self, bot_id: &str) -> Result<()> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "DELETE FROM bot_wake_backoff WHERE bot_id = ?1",
+            params![bot_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub fn ack_bot_inbox_message(&self, bot_id: &str, message_id: &str) -> Result<bool> {

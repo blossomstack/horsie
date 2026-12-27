@@ -1383,6 +1383,7 @@ impl Tool for TiBotsTool {
 
                 if action == "pause" || action == "resume" {
                     let target_paused = action == "pause";
+                    tracing::info!(bot_id = %bot.id, paused = target_paused, reason = "ti tool", "setting bot paused state");
                     match self
                         .admin
                         .store
@@ -1407,6 +1408,11 @@ impl Tool for TiBotsTool {
                         }
                     }
                     if target_paused {
+                        // Queued wake-ups go back to undelivered, for when the bot resumes.
+                        let _ = self
+                            .admin
+                            .store
+                            .requeue_queued_bot_inbox_deliveries(&bot.id, &bot.session_id);
                         let _ = self.admin.store.clear_pending_messages(&bot.session_id);
                     }
                     self.admin.emit(TiStateChange::BotsUpdated);
