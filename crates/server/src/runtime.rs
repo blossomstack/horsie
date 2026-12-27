@@ -2,7 +2,9 @@ use crate::convert::{
     to_api_approval_request, to_api_bot, to_api_issue, to_api_message, to_api_question_request,
     to_api_server_event, to_api_session, to_api_thinking_level,
 };
-use crate::bot_inbox_tool::{BotInboxExtension, SessionTurnOutcome, enqueue_session_turn_outcome};
+use crate::bot_inbox_tool::{
+    BotInboxExtension, SessionTurnOutcome, enqueue_session_turn_outcome_with_forwarded,
+};
 use crate::pricing::estimate_turn_cost_usd;
 use crate::settings::SettingsService;
 use crate::oversight::{DelegationTurnOutcome, OversightExtension, report_delegations};
@@ -518,16 +520,6 @@ impl ServerState {
                 state.on_parked_cli_event(session_id, event);
             }
         }));
-
-        let active_runs_for_probe = state.active_runs.clone();
-        state
-            .store
-            .set_running_sessions_probe(Arc::new(move || {
-                active_runs_for_probe
-                    .lock()
-                    .map(|runs| runs.keys().cloned().collect())
-                    .unwrap_or_default()
-            }));
 
         state.spawn_agent_event_bridge();
         if spawn_background_loops {
@@ -1281,7 +1273,7 @@ impl ServerState {
             return None;
         }
         let sess = self.store.get_session(session_id).ok().flatten()?;
-        enqueue_session_turn_outcome(&self.store, &sess, &outcome)
+        enqueue_session_turn_outcome_with_forwarded(&self.store, &sess, &outcome).delivery_target()
     }
 
     /// Publishes a freshly enqueued inbox event to SSE clients and wakes its bot right away if
