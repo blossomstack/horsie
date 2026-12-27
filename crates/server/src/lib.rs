@@ -6,6 +6,7 @@ pub mod oversight;
 pub mod pricing;
 pub mod routes;
 pub mod runtime;
+pub mod server_control;
 pub mod settings;
 pub mod space_bot_tools;
 pub mod ti_tools;

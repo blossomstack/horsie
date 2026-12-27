@@ -50,6 +50,14 @@ impl ServerError {
             message: message.into(),
         }
     }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "service_unavailable",
+            message: message.into(),
+        }
+    }
 }
 
 impl From<ti_extensions::SignInError> for ServerError {

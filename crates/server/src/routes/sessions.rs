@@ -275,6 +275,11 @@ pub async fn send_message(
     Path(session_id): Path<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> ApiResult<(StatusCode, Json<SendMessageResponse>)> {
+    if state.is_draining() {
+        return Err(ServerError::service_unavailable(
+            "Server is draining for restart; new turns are temporarily rejected.",
+        ));
+    }
     let has_content = req.content.as_ref().map(|c| !c.is_empty()).unwrap_or(false);
     if !has_content && req.text.trim().is_empty() {
         return Err(ServerError::bad_request("message text cannot be empty"));

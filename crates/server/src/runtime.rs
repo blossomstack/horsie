@@ -7,6 +7,9 @@ use crate::bot_inbox_tool::{
     BotInboxExtension, SessionTurnOutcome, enqueue_session_turn_outcome_with_forwarded,
 };
 use crate::pricing::estimate_turn_cost_usd;
+use crate::server_control::{
+    DefaultServerControlExecutor, ServerControlExecutor, ServerControlExtension, ServerRunMode,
+};
 use crate::settings::SettingsService;
 use crate::oversight::{DelegationTurnOutcome, OversightExtension, report_delegations};
 use crate::space_bot_tools::SpaceBotExtension;
@@ -36,7 +39,7 @@ use ti_extensions::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -202,7 +205,8 @@ pub fn register_engine_extensions(
     extensions.register_extension(Arc::new(ScheduleExtension::new(store.clone())))?;
     extensions.register_extension(Arc::new(TiAdminExtension::new(admin_ctx.clone())))?;
     extensions.register_extension(Arc::new(SpaceBotExtension::new(admin_ctx.clone())))?;
-    extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx)))?;
+    extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx.clone())))?;
+    extensions.register_extension(Arc::new(ServerControlExtension::new(admin_ctx)))?;
     extensions.register_extension(Arc::new(BotInboxExtension::new(store.clone())))?;
     for ext in embedder_extensions {
         extensions.register_extension(ext)?;
@@ -258,6 +262,16 @@ pub struct ServerState {
     pub agy_sign_in: AgySignIn,
     /// The Claude Code runtime, for its kept-alive CLIs (also registered in `runtimes`).
     pub claude_code: Arc<ClaudeCodeRuntime>,
+    /// Whether this server is embedded in the desktop app or running headless.
+    mode: AtomicU8,
+    /// True while draining active turns before a restart; rejects new turn dispatches.
+    draining: AtomicBool,
+    /// True once a restart has been triggered.
+    restarting: AtomicBool,
+    /// Git ref currently being deployed, if a deploy was triggered via `ti_server_control`.
+    deploying_ref: Mutex<Option<String>>,
+    /// Injectable process-level executor for `ti_server_control` (`restart` / `deploy`).
+    server_control_executor: std::sync::RwLock<Arc<dyn ServerControlExecutor>>,
     pub shutdown: CancellationToken,
 }
 
@@ -514,6 +528,13 @@ impl ServerState {
             claude_code_sign_in,
             agy_sign_in,
             claude_code: cc_runtime.clone(),
+            mode: AtomicU8::new(ServerRunMode::HeadlessServer.to_u8()),
+            draining: AtomicBool::new(false),
+            restarting: AtomicBool::new(false),
+            deploying_ref: Mutex::new(None),
+            server_control_executor: std::sync::RwLock::new(Arc::new(
+                DefaultServerControlExecutor,
+            )),
             shutdown,
         });
 
@@ -865,9 +886,84 @@ impl ServerState {
         was_running
     }
 
+    pub fn running_session_ids(&self) -> HashSet<String> {
+        self.active_runs
+            .lock()
+            .expect("active_runs mutex poisoned")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn server_mode(&self) -> ServerRunMode {
+        ServerRunMode::from_u8(self.mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set_server_mode(&self, mode: ServerRunMode) {
+        self.mode.store(mode.to_u8(), Ordering::Relaxed);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Atomically transitions `draining` from `false` to `true`. Returns `false` if already
+    /// draining or restarting.
+    pub fn try_begin_draining(&self) -> bool {
+        self.draining
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn clear_draining(&self) {
+        self.draining.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_restarting(&self) -> bool {
+        self.restarting.load(Ordering::SeqCst)
+    }
+
+    pub fn set_restarting(&self, restarting: bool) {
+        self.restarting.store(restarting, Ordering::SeqCst);
+    }
+
+    pub fn deploying_ref(&self) -> Option<String> {
+        self.deploying_ref
+            .lock()
+            .expect("deploying_ref mutex poisoned")
+            .clone()
+    }
+
+    pub fn set_deploying_ref(&self, git_ref: Option<String>) {
+        *self
+            .deploying_ref
+            .lock()
+            .expect("deploying_ref mutex poisoned") = git_ref;
+    }
+
+    pub fn server_control_executor(&self) -> Arc<dyn ServerControlExecutor> {
+        self.server_control_executor
+            .read()
+            .expect("server_control_executor rwlock poisoned")
+            .clone()
+    }
+
+    pub fn set_server_control_executor(&self, executor: Arc<dyn ServerControlExecutor>) {
+        *self
+            .server_control_executor
+            .write()
+            .expect("server_control_executor rwlock poisoned") = executor;
+    }
+
+    pub(crate) fn run_finished_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.run_finished_notify
+    }
+
     /// Wires `admin_ctx` so management tools (`space_sessions`, `ti_sessions`, `ti_spaces`,
-    /// `ti_bots`) can cancel/stop active session turns and inspect live session state directly.
+    /// `ti_bots`, `ti_server_status`, `ti_server_control`) can inspect/control the live server,
+    /// inspect live session state, and cancel/stop/await active session turns directly.
     pub fn bind_admin_context(self: &Arc<Self>, admin_ctx: &TiAdminContext) {
+        admin_ctx.set_server_state(Arc::downgrade(self));
         let weak = Arc::downgrade(self);
         admin_ctx.set_session_canceller(Arc::new(move |session_ids| {
             let weak = weak.clone();
@@ -1131,6 +1227,9 @@ impl ServerState {
         unattended: bool,
         message_id: Option<String>,
     ) -> anyhow::Result<(String, bool, MessageDeliveryMode)> {
+        if self.is_draining() {
+            anyhow::bail!("server is draining for restart; new turns are temporarily rejected");
+        }
         let sess = self
             .store
             .get_session(session_id)?
@@ -1277,6 +1376,9 @@ impl ServerState {
     /// Starts a turn with no new message for a session whose kept-alive Claude Code CLI started
     /// work on its own (a background task finished), so its output is persisted and reported.
     pub fn resume_external_turn(self: &Arc<Self>, session_id: &str) {
+        if self.is_draining() {
+            return;
+        }
         let Ok(Some(sess)) = self.store.get_session(session_id) else {
             return;
         };
@@ -1328,6 +1430,14 @@ impl ServerState {
         cancel: &CancellationToken,
         finished: &mut bool,
     ) -> Option<Vec<Message>> {
+        if self.is_draining() {
+            let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            runs.remove(session_id);
+            drop(runs);
+            self.run_finished_notify.notify_waiters();
+            *finished = true;
+            return None;
+        }
         if let Some(m) = self
             .store
             .pop_next_pending_message(session_id)
@@ -1802,6 +1912,14 @@ impl ServerState {
     }
 
     fn handle_due_schedule(self: &Arc<Self>, task: ScheduledTask) {
+        if self.is_draining() {
+            tracing::info!(
+                schedule_id = %task.id,
+                session_id = %task.session_id,
+                "schedule skipped: server is draining for restart"
+            );
+            return;
+        }
         tracing::info!(
             schedule_id = %task.id,
             session_id = %task.session_id,
@@ -1875,6 +1993,9 @@ impl ServerState {
     }
 
     pub fn process_bot_inbox_wakeups(self: &Arc<Self>, now: DateTime<Utc>) {
+        if self.is_draining() {
+            return;
+        }
         let Ok(bots) = self.store.list_bots_with_unnotified_inbox() else {
             return;
         };
