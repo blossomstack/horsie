@@ -848,6 +848,8 @@ impl ServerState {
         let deadline = tokio::time::Instant::now() + CANCEL_WAIT_TIMEOUT;
         loop {
             let notified = self.run_finished_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if all_ids.iter().all(|sid| !self.is_session_running(sid)) {
                 break;
             }
