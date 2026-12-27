@@ -1547,6 +1547,10 @@ impl ServerState {
             return RunTransition::Resume;
         }
         runs.remove(session_id);
+        self.pause_cancels
+            .lock()
+            .expect("pause_cancels mutex poisoned")
+            .remove(session_id);
         drop(runs);
         self.active_run_unattended
             .lock()
@@ -1769,6 +1773,10 @@ impl ServerState {
         if !finished {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
+            self.pause_cancels
+                .lock()
+                .expect("pause_cancels mutex poisoned")
+                .remove(&session_id);
             drop(runs);
             self.active_run_unattended
                 .lock()
@@ -1787,10 +1795,6 @@ impl ServerState {
         self.unreported_cancels
             .lock()
             .expect("unreported_cancels mutex poisoned")
-            .remove(&session_id);
-        self.pause_cancels
-            .lock()
-            .expect("pause_cancels mutex poisoned")
             .remove(&session_id);
         if let Ok(Some(updated)) = self.store.get_session(&session_id) {
             self.emit_session_updated(&updated);
@@ -2509,21 +2513,23 @@ impl ServerState {
 
     /// Pausing a bot via API drops its queued messages and interrupts any active turn.
     ///
-    /// Lock ordering: `wake_lock` → `active_runs` / `store.db`.
+    /// Lock ordering: `wake_lock` → `active_runs` → `pause_cancels` (and `wake_lock` → `store.db`).
     /// - If the bot's session is currently running, only queued (`pending_messages`) wake-up
     ///   prompts are requeued up front; the running turn's wake-up prompt stays in flight so that
     ///   if the turn finishes cleanly before the interrupt takes effect, its own settle marks
-    ///   those events handled instead of re-delivering them on resume. If the interrupt cancels
-    ///   the turn, `pause_cancels` makes `wake_settle_for` return `WakeSettle::Requeue`.
-    /// - If the session is not running, every in-flight wake-up delivery is reset to undelivered.
+    ///   those events handled instead of re-delivering them on resume. `active_runs` is then
+    ///   re-locked across `pause_cancels.insert` + `tok.cancel()` so a run that exited in the
+    ///   meantime cannot leave a stale `pause_cancels` entry or miss the cancellation.
+    /// - If the session is not running (including if it exited while requeuing), every in-flight
+    ///   wake-up delivery is reset to undelivered without inserting into `pause_cancels`.
     pub fn pause_bot_wakes_and_interrupt(&self, bot_id: &str, session_id: &str) -> bool {
         let _guard = self.wake_lock.lock().expect("wake_lock mutex poisoned");
-        let is_running = self
+        if self
             .active_runs
             .lock()
             .expect("active_runs mutex poisoned")
-            .contains_key(session_id);
-        if is_running {
+            .contains_key(session_id)
+        {
             match self
                 .store
                 .requeue_queued_bot_inbox_deliveries(bot_id, session_id)
@@ -2544,20 +2550,45 @@ impl ServerState {
                     );
                 }
             }
-            self.pause_cancels
-                .lock()
-                .expect("pause_cancels mutex poisoned")
-                .insert(session_id.to_string());
-        } else if let Ok(per_bot) = self.store.reset_in_flight_bot_inbox_deliveries(Some(bot_id)) {
-            for (bot_id, requeued) in per_bot {
-                tracing::info!(
-                    bot_id = %bot_id,
-                    requeued,
-                    "bot paused; its in-flight wake-up will be delivered on resume"
-                );
-            }
         }
-        let interrupted = self.interrupt_session(session_id);
+        // Hold `active_runs` across `pause_cancels.insert` + `tok.cancel()` so a run that exited
+        // while requeuing can never leave a stale `pause_cancels` entry (or miss the cancel).
+        let cancelled_running = {
+            let runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            if let Some(tok) = runs.get(session_id).cloned() {
+                self.pause_cancels
+                    .lock()
+                    .expect("pause_cancels mutex poisoned")
+                    .insert(session_id.to_string());
+                tok.cancel();
+                true
+            } else {
+                false
+            }
+        };
+        let interrupted = if cancelled_running {
+            self.agent.question_broker.cancel_session(session_id);
+            self.agent.approval_broker.cancel_session(session_id);
+            let runtimes = self.runtimes.clone();
+            let sid = session_id.to_string();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    runtimes.cancel_session_resources(&sid).await;
+                });
+            }
+            true
+        } else {
+            if let Ok(per_bot) = self.store.reset_in_flight_bot_inbox_deliveries(Some(bot_id)) {
+                for (bot_id, requeued) in per_bot {
+                    tracing::info!(
+                        bot_id = %bot_id,
+                        requeued,
+                        "bot paused; its in-flight wake-up will be delivered on resume"
+                    );
+                }
+            }
+            self.interrupt_session(session_id)
+        };
         let _ = self.store.clear_pending_messages(session_id);
         interrupted
     }
@@ -3637,6 +3668,66 @@ mod wake_tests {
             .unwrap();
         assert_eq!(unnotified_idle.len(), 1);
         assert_eq!(unnotified_idle[0].id, idle_event.id);
+
+        let _ = handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for #TiAgent/38 review: `pause_cancels` is cleared atomically under
+    /// `active_runs` when a run exits via `resume_or_finish_run`, and is never set when pausing
+    /// an idle session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_cancels_cleared_on_run_finish_and_never_set_when_idle() {
+        let dir = std::env::temp_dir().join(format!(
+            "ti-pause-cancels-cleanup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = crate::start_server(crate::ServerConfig::local_ephemeral(
+            dir.clone(),
+            Some("pause-cancels-cleanup-token".into()),
+        ))
+        .await
+        .expect("start server");
+        let state = handle.state.clone();
+        let space = state.store.create_space("PauseCancelsCleanup").unwrap();
+        let bot = state
+            .store
+            .create_bot(
+                &space.id,
+                "PauseCleanupBot",
+                "bot",
+                "You are a test bot.",
+                None,
+                ti_core::ThinkingLevel::Off,
+            )
+            .unwrap();
+
+        // Pausing an idle session must never leave `pause_cancels` set.
+        assert!(!state.pause_bot_wakes_and_interrupt(&bot.id, &bot.session_id));
+        assert!(!state.is_pause_cancelled(&bot.session_id));
+
+        // Pausing a running session sets `pause_cancels` and cancels its token; exiting via
+        // `resume_or_finish_run` clears both `active_runs` and `pause_cancels` under the lock.
+        let run_cancel = CancellationToken::new();
+        state
+            .active_runs
+            .lock()
+            .expect("active_runs mutex poisoned")
+            .insert(bot.session_id.clone(), run_cancel.clone());
+        assert!(state.pause_bot_wakes_and_interrupt(&bot.id, &bot.session_id));
+        assert!(run_cancel.is_cancelled());
+        assert!(state.is_pause_cancelled(&bot.session_id));
+
+        assert!(matches!(
+            state.resume_or_finish_run(&bot.session_id, &run_cancel),
+            RunTransition::Finish
+        ));
+        assert!(!state.is_session_running(&bot.session_id));
+        assert!(
+            !state.is_pause_cancelled(&bot.session_id),
+            "resume_or_finish_run must clear pause_cancels while removing active_runs"
+        );
 
         let _ = handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
