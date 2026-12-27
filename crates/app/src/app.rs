@@ -10,7 +10,8 @@ use crate::quick_switcher::{
 };
 use crate::server_bridge::{
     self, ClientEvent, from_api_approval_request, from_api_bot, from_api_bot_inbox_settings,
-    from_api_inbox_message, from_api_issue, from_api_issue_comment, from_api_issue_link,
+    from_api_inbox_message, from_api_issue, from_api_issue_comment, from_api_issue_label,
+    from_api_issue_link,
     from_api_mcp_snapshot, from_api_message, from_api_plugin_info,
     from_api_question_request, from_api_runtime_probe_info, from_api_schedule, from_api_session,
     from_api_space, from_api_stats, to_api_agent_target, to_api_approval_decision,
@@ -48,7 +49,7 @@ use ti_api::bots::{AckInboxRequest, CreateBotRequest, UpdateBotRequest};
 use ti_api::events::{SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest};
 use ti_api::issues::{
     CreateIssueCommentRequest, CreateIssueLinkRequest, CreateIssueRequest, MoveIssueRequest,
-    UpdateIssueRequest,
+    SetIssueLabelsRequest, UpdateIssueRequest,
 };
 use ti_api::sessions::{
     CreateSessionRequest, ForkSessionRequest, SendMessageRequest, UpdateSessionRequest,
@@ -115,8 +116,9 @@ use gpui_kit::component::{
 use ti_core::{
     AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentsConfig, FileAttachment,
-    ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueRef,
-    IssueSessionLink, IssueStatus, TiLink, Message, PermissionMode, PolicyDecisionSource,
+    ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueFilter, IssueLabel, IssueMeta,
+    IssueRef, IssueSessionLink, IssueStatus, LabelMatch, TiLink, Message, PermissionMode,
+    PolicyDecisionSource,
     PolicyVerdict, QuestionOption, QuestionRequest,
     Role, RuntimeCapabilities, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
     ThinkingLevel, TitleModelConfig, ToolCall,
@@ -1598,6 +1600,9 @@ pub struct TiApp {
 
     // Issues + Kanban board (scoped to a space)
     issues: Vec<IssueMeta>,
+    space_labels: Vec<IssueLabel>,
+    issue_filter_labels: HashSet<String>,
+    issue_filter_match_all: bool,
     /// Cached `(space_name, issue_numbers)` across all spaces (longest name first)
     /// for cross-space `<SpaceName>#N` Markdown auto-linking without per-frame DB queries.
     all_space_issue_numbers: Vec<(String, HashSet<i64>)>,
@@ -1614,6 +1619,7 @@ pub struct TiApp {
     issue_edit_title_input: Entity<InputState>,
     issue_edit_desc_input: Entity<TextareaState>,
     issue_comment_input: Entity<TextareaState>,
+    issue_new_label_input: Entity<InputState>,
 
     // Active session inline settings selectors (shown in empty chat view so users can adjust defaults)
     session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
@@ -1985,10 +1991,19 @@ impl TiApp {
             SelectState::new(space_opts, selected_space_ix, window, cx)
         });
 
-        let issues: Vec<IssueMeta> = initial_client
+        let (issues, space_labels): (Vec<IssueMeta>, Vec<IssueLabel>) = initial_client
             .as_ref()
             .and_then(|c| runtime.block_on(c.get_space_board(&active_space_id)).ok())
-            .map(|b| b.issues.into_iter().map(|i| from_api_issue(i.issue)).collect())
+            .map(|b| {
+                (
+                    b.issues.into_iter().map(|i| from_api_issue(i.issue)).collect(),
+                    b.labels
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(from_api_issue_label)
+                        .collect(),
+                )
+            })
             .unwrap_or_default();
 
         let initial_space_bot = bots.first().cloned();
@@ -2085,6 +2100,8 @@ impl TiApp {
                 .auto_grow(2, 6)
                 .placeholder("Add a comment (Markdown supported)…")
         });
+        let issue_new_label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add label…"));
 
         let custom_openai: Vec<CustomOpenAiEntry> = provider_configs
             .iter()
@@ -3056,6 +3073,16 @@ impl TiApp {
             },
         );
 
+        let sub_issue_new_label = cx.subscribe_in(
+            &issue_new_label_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_label_to_selected_issue_from_input(window, cx);
+                }
+            },
+        );
+
         let sub_composer_autocomplete = cx.subscribe_in(
             &composer_input,
             window,
@@ -3411,6 +3438,9 @@ impl TiApp {
             ti_model_select,
             ti_question_input,
             issues,
+            space_labels,
+            issue_filter_labels: HashSet::new(),
+            issue_filter_match_all: false,
             all_space_issue_numbers,
             selected_issue_id: None,
             selected_issue_comments: Vec::new(),
@@ -3425,6 +3455,7 @@ impl TiApp {
             issue_edit_title_input,
             issue_edit_desc_input,
             issue_comment_input,
+            issue_new_label_input,
             session_model_select,
             session_thinking_select,
             new_session_model_select,
@@ -3548,6 +3579,7 @@ impl TiApp {
                 sub_sp_def_thinking,
                 sub_ns_model,
                 sub_new_issue,
+                sub_issue_new_label,
                 sub_ti_model,
                 sub_ti_q,
                 sub_cc_cand,
@@ -4993,8 +5025,16 @@ impl TiApp {
                     .into_iter()
                     .map(|i| from_api_issue(i.issue))
                     .collect();
+                self.space_labels = board
+                    .labels
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(from_api_issue_label)
+                    .collect();
             }
         }
+        self.issue_filter_labels.clear();
+        self.issue_filter_match_all = false;
         if self.bots.is_empty() {
             if let Some(bot) = self.ensure_space_bot_for(&self.active_space_id) {
                 self.bots.push(bot);
@@ -5369,6 +5409,12 @@ impl TiApp {
                     .issues
                     .into_iter()
                     .map(|i| from_api_issue(i.issue))
+                    .collect();
+                self.space_labels = board
+                    .labels
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(from_api_issue_label)
                     .collect();
             }
         }
@@ -6816,6 +6862,7 @@ impl TiApp {
                 None,
                 None,
                 None,
+                None,
             );
             self.runtime
                 .block_on(client.create_space_issue(&self.active_space_id, &req))
@@ -6983,7 +7030,7 @@ impl TiApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(ref client) = self.server_client {
-            let req = UpdateIssueRequest::new(None, None, None, bot_id);
+            let req = UpdateIssueRequest::new(None, None, None, bot_id, None);
             let _ = self.runtime.block_on(client.update_issue(&issue_id, &req));
         }
         self.refresh_issues();
@@ -7013,6 +7060,7 @@ impl TiApp {
                 Some(issue.description.clone()),
                 None,
                 None,
+                None,
             );
             let _ = self.runtime.block_on(client.update_issue(&issue.id, &req));
         }
@@ -7020,6 +7068,94 @@ impl TiApp {
         self.refresh_issues();
         self.issue_overlay_focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    fn toggle_issue_label(&mut self, issue_id: String, label_name: String, cx: &mut Context<Self>) {
+        let Some(issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
+            return;
+        };
+        let mut names = issue.label_names();
+        if let Some(pos) = names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&label_name))
+        {
+            names.remove(pos);
+        } else {
+            names.push(label_name);
+        }
+        if let Some(ref client) = self.server_client {
+            let req = SetIssueLabelsRequest::new(names);
+            let _ = self.runtime.block_on(client.set_issue_labels(&issue_id, &req));
+        }
+        self.refresh_issues();
+        cx.notify();
+    }
+
+    fn add_label_to_selected_issue_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(issue_id) = self.selected_issue_id.clone() else {
+            return;
+        };
+        let raw = self
+            .issue_new_label_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let Some(issue) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
+            return;
+        };
+        let mut names = issue.label_names();
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&raw)) {
+            names.push(raw);
+        }
+        let ok = self
+            .server_client
+            .as_ref()
+            .map(|client| {
+                let req = SetIssueLabelsRequest::new(names);
+                self.runtime
+                    .block_on(client.set_issue_labels(&issue_id, &req))
+                    .is_ok()
+            })
+            .unwrap_or(false);
+        if ok {
+            self.issue_new_label_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.refresh_issues();
+            cx.notify();
+        }
+    }
+
+    fn toggle_issue_filter_label(&mut self, name: String, cx: &mut Context<Self>) {
+        let key = name.to_lowercase();
+        if !self.issue_filter_labels.remove(&key) {
+            self.issue_filter_labels.insert(key);
+        }
+        cx.notify();
+    }
+
+    fn toggle_issue_filter_match_all(&mut self, cx: &mut Context<Self>) {
+        self.issue_filter_match_all = !self.issue_filter_match_all;
+        cx.notify();
+    }
+
+    fn clear_issue_label_filters(&mut self, cx: &mut Context<Self>) {
+        self.issue_filter_labels.clear();
+        self.issue_filter_match_all = false;
+        cx.notify();
+    }
+
+    fn parse_label_hsla(hex: &str) -> gpui::Hsla {
+        let trimmed = hex.trim().trim_start_matches('#');
+        let value = u32::from_str_radix(trimmed, 16).unwrap_or(0x6b7280);
+        rgb(value).into()
     }
 
     // ---- Deep Links (ti://) & Markdown Rendering ----
@@ -7526,7 +7662,7 @@ impl TiApp {
         };
         if let Some(ref client) = self.server_client {
             if issue.assigned_bot_id.as_deref() != Some(bot.id.as_str()) {
-                let req = UpdateIssueRequest::new(None, None, None, Some(bot.id.clone()));
+                let req = UpdateIssueRequest::new(None, None, None, Some(bot.id.clone()), None);
                 let _ = self.runtime.block_on(client.update_issue(&issue.id, &req));
             }
             if issue.status == IssueStatus::Todo {
@@ -17937,6 +18073,28 @@ impl TiApp {
             .as_ref()
             .and_then(|id| self.issues.iter().find(|i| &i.id == id))
             .cloned();
+        let label_filter = IssueFilter {
+            statuses: Vec::new(),
+            labels: self.issue_filter_labels.iter().cloned().collect(),
+            label_match: if self.issue_filter_match_all {
+                LabelMatch::All
+            } else {
+                LabelMatch::Any
+            },
+            query: None,
+        };
+        let filtered_issues: Vec<IssueMeta> = self
+            .issues
+            .iter()
+            .filter(|i| label_filter.matches(i))
+            .cloned()
+            .collect();
+        let has_label_filter = !self.issue_filter_labels.is_empty();
+        let count_text = if has_label_filter {
+            format!("{} of {}", filtered_issues.len(), self.issues.len())
+        } else {
+            format!("{} total", self.issues.len())
+        };
 
         div()
             .relative()
@@ -17974,7 +18132,7 @@ impl TiApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("{} total", self.issues.len())),
+                                    .child(count_text),
                             ),
                     )
                     .child(
@@ -18000,6 +18158,117 @@ impl TiApp {
                             ),
                     ),
             )
+            // Label Filter Strip (shown when the space has any labels)
+            .when(!self.space_labels.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .bg(theme.sidebar)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .mr_1()
+                                .child("Labels"),
+                        )
+                        .children(self.space_labels.iter().map(|lbl| {
+                            let active = self
+                                .issue_filter_labels
+                                .contains(&lbl.name.to_lowercase());
+                            let color = Self::parse_label_hsla(&lbl.color);
+                            let name_for_click = lbl.name.clone();
+                            div()
+                                .id(SharedString::from(format!("filter-lbl-{}", lbl.id)))
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .border_1()
+                                .border_color(if active {
+                                    color
+                                } else {
+                                    color.opacity(0.35)
+                                })
+                                .bg(if active {
+                                    color.opacity(0.24)
+                                } else {
+                                    color.opacity(0.08)
+                                })
+                                .text_xs()
+                                .font_weight(if active {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(theme.foreground)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_issue_filter_label(name_for_click.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(color),
+                                )
+                                .child(lbl.name.clone())
+                        }))
+                        .when(self.issue_filter_labels.len() >= 2, |row| {
+                            row.child(
+                                div()
+                                    .id("filter-lbl-match-mode")
+                                    .ml_1()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_issue_filter_match_all(cx);
+                                    }))
+                                    .child(if self.issue_filter_match_all {
+                                        "Match: All"
+                                    } else {
+                                        "Match: Any"
+                                    }),
+                            )
+                        })
+                        .when(has_label_filter, |row| {
+                            row.child(
+                                div()
+                                    .id("filter-lbl-clear")
+                                    .ml_1()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_issue_label_filters(cx);
+                                    }))
+                                    .child("Clear"),
+                            )
+                        }),
+                )
+            })
             // Full-width Kanban Board (4 columns; issue details render as a floating overlay above)
             .child(
                 div()
@@ -18017,8 +18286,7 @@ impl TiApp {
                             .flex()
                             .gap_3()
                             .children(IssueStatus::all().into_iter().map(|col_status| {
-                                let col_issues: Vec<IssueMeta> = self
-                                    .issues
+                                let col_issues: Vec<IssueMeta> = filtered_issues
                                     .iter()
                                     .filter(|i| i.status == col_status)
                                     .cloned()
@@ -18196,6 +18464,38 @@ impl TiApp {
                                                             .text_color(theme.foreground)
                                                             .child(issue.title.clone()),
                                                     )
+                                                    .when(!issue.labels.is_empty(), |card| {
+                                                        card.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .flex_wrap()
+                                                                .gap_1()
+                                                                .children(issue.labels.iter().map(|lbl| {
+                                                                    let color = Self::parse_label_hsla(&lbl.color);
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py(px(1.0))
+                                                                        .rounded_full()
+                                                                        .bg(color.opacity(0.16))
+                                                                        .border_1()
+                                                                        .border_color(color.opacity(0.42))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .text_xs()
+                                                                        .text_color(theme.foreground)
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(6.0))
+                                                                                .h(px(6.0))
+                                                                                .rounded_full()
+                                                                                .bg(color),
+                                                                        )
+                                                                        .child(lbl.name.clone())
+                                                                })),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .flex()
@@ -18591,7 +18891,134 @@ impl TiApp {
                                             }))
                                             .child(st.label())
                                     })),
-                            ),
+                            )
+                            // Row 4: Labels (attached pills with remove + quick-add space labels + inline input)
+                            .child({
+                                let issue_id_for_lbl = issue.id.clone();
+                                let attached_labels = issue.labels.clone();
+                                let available_labels: Vec<IssueLabel> = self
+                                    .space_labels
+                                    .iter()
+                                    .filter(|sl| !issue.has_label(&sl.name))
+                                    .cloned()
+                                    .collect();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .mr_1()
+                                            .child("Labels"),
+                                    )
+                                    .children(attached_labels.into_iter().map(|lbl| {
+                                        let color = Self::parse_label_hsla(&lbl.color);
+                                        let iid = issue_id_for_lbl.clone();
+                                        let lname = lbl.name.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "issue-detail-lbl-{}",
+                                                lbl.id
+                                            )))
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(color.opacity(0.18))
+                                            .border_1()
+                                            .border_color(color.opacity(0.5))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_issue_label(
+                                                    iid.clone(),
+                                                    lname.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(color),
+                                            )
+                                            .child(lbl.name)
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("×"),
+                                            )
+                                    }))
+                                    .children(available_labels.into_iter().map(|lbl| {
+                                        let color = Self::parse_label_hsla(&lbl.color);
+                                        let iid = issue_id_for_lbl.clone();
+                                        let lname = lbl.name.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "issue-detail-add-lbl-{}",
+                                                lbl.id
+                                            )))
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .hover(|s| s.border_color(color))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(color.opacity(0.6)),
+                                            )
+                                            .child(format!("+ {}", lbl.name))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_issue_label(
+                                                    iid.clone(),
+                                                    lname.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .w(px(140.0))
+                                            .child(
+                                                div().flex_1().child(
+                                                    Input::new(&self.issue_new_label_input).small(),
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new("issue-add-label-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Plus)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.add_label_to_selected_issue_from_input(
+                                                            window, cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                            }),
                     )
                     // ---- Scrollable Body: Rendered Markdown / Edit Textarea + Attachments ----
                     .child(
@@ -23778,6 +24205,7 @@ impl TiApp {
             (!api_image_paths.is_empty()).then_some(api_image_paths),
             // The server swaps the raw text for a generated title and keeps it as the description.
             (!original_text.is_empty()).then_some(true),
+            None,
         );
         let Ok(issue_api) = self.runtime.block_on(client.create_space_issue(&space_id, &req)) else {
             return;
