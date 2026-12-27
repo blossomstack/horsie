@@ -41,7 +41,13 @@ pub struct Inbound {
     pub params: Value,
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<RpcResult>>>>;
+#[derive(Default)]
+struct PendingState {
+    closed: bool,
+    map: HashMap<u64, oneshot::Sender<RpcResult>>,
+}
+
+type Pending = Arc<Mutex<PendingState>>;
 
 /// Writer half of an ACP connection. Responses are routed to [`AcpConnection::request`] callers;
 /// everything else arrives on the [`mpsc::UnboundedReceiver<Inbound>`] from [`AcpConnection::new`].
@@ -58,7 +64,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpConnection<W> {
         writer: W,
         reader: R,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<Inbound>) {
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(Mutex::new(PendingState::default()));
         let (tx, rx) = mpsc::unbounded_channel();
         let reader_pending = pending.clone();
         tokio::spawn(async move {
@@ -81,10 +87,13 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpConnection<W> {
                 };
                 route_incoming(msg, &reader_pending, &tx);
             }
-            // EOF: fail every request still waiting for a response.
+            // EOF: mark closed and fail every request still waiting for a response.
             let waiting: Vec<_> = reader_pending
                 .lock()
-                .map(|mut g| g.drain().collect())
+                .map(|mut g| {
+                    g.closed = true;
+                    g.map.drain().collect()
+                })
                 .unwrap_or_default();
             for (_, sender) in waiting {
                 let _ = sender.send(Err(RpcError {
@@ -116,12 +125,27 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpConnection<W> {
     pub async fn send_request(&self, method: &str, params: Value) -> oneshot::Receiver<RpcResult> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut g) = self.pending.lock() {
-            g.insert(id, tx);
+        let closed_tx = match self.pending.lock() {
+            Ok(mut g) => {
+                if g.closed {
+                    Some(tx)
+                } else {
+                    g.map.insert(id, tx);
+                    None
+                }
+            }
+            Err(_) => Some(tx),
+        };
+        if let Some(tx) = closed_tx {
+            let _ = tx.send(Err(RpcError {
+                code: -32000,
+                message: "agent process closed the connection".to_string(),
+            }));
+            return rx;
         }
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(err) = self.write(&msg).await {
-            if let Some(tx) = self.pending.lock().ok().and_then(|mut g| g.remove(&id)) {
+            if let Some(tx) = self.pending.lock().ok().and_then(|mut g| g.map.remove(&id)) {
                 let _ = tx.send(Err(RpcError {
                     code: -32000,
                     message: format!("failed to write to agent: {err}"),
@@ -174,7 +198,7 @@ fn route_incoming(msg: Value, pending: &Pending, tx: &mpsc::UnboundedSender<Inbo
             let Some(id) = msg.get("id").and_then(Value::as_u64) else {
                 return;
             };
-            let Some(sender) = pending.lock().ok().and_then(|mut g| g.remove(&id)) else {
+            let Some(sender) = pending.lock().ok().and_then(|mut g| g.map.remove(&id)) else {
                 return;
             };
             let result = match msg.get("error") {
@@ -554,5 +578,25 @@ mod tests {
         drop(agent_lines);
         let err = pending.await.unwrap().unwrap_err();
         assert_eq!(err.code, -32000);
+    }
+
+    #[tokio::test]
+    async fn send_request_after_eof_fails_immediately() {
+        let (client_side, agent_side) = tokio::io::duplex(1 << 12);
+        let (client_read, client_write) = tokio::io::split(client_side);
+        let (conn, mut inbound) = AcpConnection::new(client_write, client_read);
+
+        // Close the agent side and wait for the reader task to observe EOF.
+        drop(agent_side);
+        assert!(inbound.recv().await.is_none());
+
+        let rx = conn.send_request("session/prompt", json!({})).await;
+        let err = tokio::time::timeout(std::time::Duration::from_millis(200), rx)
+            .await
+            .expect("send_request after EOF must not hang")
+            .expect("channel should carry RpcError")
+            .unwrap_err();
+        assert_eq!(err.code, -32000);
+        assert!(err.message.contains("closed the connection"));
     }
 }
