@@ -4450,6 +4450,7 @@ impl TiApp {
             None,
             None,
             None,
+            None,
         );
         match self.runtime.block_on(client.update_settings(&req)) {
             Ok(_) => {
@@ -5008,6 +5009,7 @@ impl TiApp {
             None,
             None,
             Some(self.active_space_id.clone()),
+            None,
             None,
             None,
         );
@@ -8532,6 +8534,7 @@ impl TiApp {
                 Some(self.active_space_id.clone()),
                 Some(self.archive_retention_days),
                 Some(self.max_subagents_per_session as u64),
+                None,
             );
             self.runtime.spawn(async move {
                 if let Err(err) = client.update_settings(&req).await {

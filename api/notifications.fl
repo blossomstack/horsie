@@ -1,0 +1,119 @@
+package ti.notifications;
+
+use ti.bots.InboxSeverity;
+
+enum DevicePlatform {
+    Ios,
+    Macos,
+}
+
+struct NotificationHeader {
+    name: String,
+    value: String,
+}
+
+struct WebhookChannelConfig {
+    enabled: bool,
+    url: String,
+    /// Write-only secret (sent as `Authorization: Bearer <secret>`). Empty string clears; None preserves on update; omitted on GET.
+    #[skip_if_none]
+    secret: Option<String>,
+    /// Read-only indicator of whether a secret is currently stored.
+    #[skip_if_none]
+    secret_set: Option<bool>,
+    headers: Vec<NotificationHeader>,
+}
+
+struct NtfyChannelConfig {
+    enabled: bool,
+    server_url: String,
+    topic: String,
+    /// Write-only bearer token. Empty string clears; None preserves on update; omitted on GET.
+    #[skip_if_none]
+    token: Option<String>,
+    /// Read-only indicator of whether a token is currently stored.
+    #[skip_if_none]
+    token_set: Option<bool>,
+}
+
+struct ApnsChannelConfig {
+    enabled: bool,
+    key_id: String,
+    team_id: String,
+    bundle_id: String,
+    #[skip_if_none]
+    key_path: Option<String>,
+    #[skip_if_none]
+    key_env_var: Option<String>,
+    sandbox: bool,
+}
+
+struct SpaceNotificationOverride {
+    space_id: String,
+    muted: bool,
+    #[skip_if_none]
+    min_severity: Option<InboxSeverity>,
+}
+
+struct NotificationEventRules {
+    session_failed: bool,
+    session_waiting_for_input: bool,
+    session_finished: bool,
+    session_finished_delegated_only: bool,
+    session_interrupted: bool,
+    urgent_inbox: bool,
+}
+
+struct NotificationsConfig {
+    enabled: bool,
+    min_severity: InboxSeverity,
+    rules: NotificationEventRules,
+    space_overrides: Vec<SpaceNotificationOverride>,
+    #[skip_if_none]
+    webhook: Option<WebhookChannelConfig>,
+    #[skip_if_none]
+    ntfy: Option<NtfyChannelConfig>,
+    #[skip_if_none]
+    apns: Option<ApnsChannelConfig>,
+}
+
+struct RegisterDeviceRequest {
+    token: String,
+    platform: DevicePlatform,
+    app_id: String,
+    #[skip_if_none]
+    label: Option<String>,
+}
+
+struct NotificationDevice {
+    id: String,
+    token_redacted: String,
+    platform: DevicePlatform,
+    app_id: String,
+    #[skip_if_none]
+    label: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+struct NotificationDeviceListResponse {
+    devices: Vec<NotificationDevice>,
+}
+
+struct TestNotificationRequest {
+    #[skip_if_none]
+    title: Option<String>,
+    #[skip_if_none]
+    body: Option<String>,
+}
+
+struct ChannelDeliveryResult {
+    channel: String,
+    ok: bool,
+    #[skip_if_none]
+    error: Option<String>,
+}
+
+struct TestNotificationResponse {
+    results: Vec<ChannelDeliveryResult>,
+}

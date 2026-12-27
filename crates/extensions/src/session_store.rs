@@ -113,6 +113,55 @@ const ISSUE_LABELS_SCHEMA: &str = "
         ON issue_label_assignments(label_id);
 ";
 
+const NOTIFICATION_DEVICES_MIGRATION: &str = "notification_devices_schema";
+const NOTIFICATION_DEVICES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS notification_devices (
+        id TEXT PRIMARY KEY,
+        token TEXT NOT NULL UNIQUE,
+        platform TEXT NOT NULL,
+        app_id TEXT NOT NULL,
+        label TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_notification_devices_platform
+        ON notification_devices(platform);
+";
+
+/// A registered push-notification device (iOS / macOS) stored in SQLite.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NotificationDeviceRecord {
+    pub id: String,
+    pub token: String,
+    pub platform: String,
+    pub app_id: String,
+    pub label: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for NotificationDeviceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let chars: Vec<char> = self.token.chars().collect();
+        let masked = if chars.len() <= 8 {
+            "****".to_string()
+        } else {
+            let prefix: String = chars[..4].iter().collect();
+            let suffix: String = chars[chars.len() - 4..].iter().collect();
+            format!("{prefix}...{suffix}")
+        };
+        f.debug_struct("NotificationDeviceRecord")
+            .field("id", &self.id)
+            .field("token", &masked)
+            .field("platform", &self.platform)
+            .field("app_id", &self.app_id)
+            .field("label", &self.label)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 /// Runs `sql` once per database: in one transaction with its row in the `migrations` table,
 /// so it is either fully applied and recorded, or not at all.
 fn run_schema_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<()> {
@@ -274,6 +323,136 @@ pub struct SessionStore {
 
 /// Returns the ids of the sessions whose turn is running right now.
 pub type RunningSessionsProbe = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
+
+impl SessionStore {
+    /// Returns whether the session is linked to at least one Kanban issue.
+    pub fn session_has_issue_links(&self, session_id: &str) -> Result<bool> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM issue_session_links WHERE session_id = ?1 LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("check issue_session_links: {e}")))?;
+        Ok(found.is_some())
+    }
+
+    /// Registers or updates a notification device token (upsert by `token`).
+    pub fn upsert_notification_device(
+        &self,
+        token: &str,
+        platform: &str,
+        app_id: &str,
+        label: Option<&str>,
+    ) -> Result<NotificationDeviceRecord> {
+        let token = token.trim();
+        let platform = platform.trim().to_ascii_lowercase();
+        let app_id = app_id.trim();
+        let label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if token.is_empty() {
+            return Err(AgentError::Other(
+                "device token must not be empty".to_string(),
+            ));
+        }
+        if !matches!(platform.as_str(), "ios" | "macos") {
+            return Err(AgentError::Other(format!(
+                "unsupported device platform '{platform}' (expected 'ios' or 'macos')"
+            )));
+        }
+        if app_id.is_empty() {
+            return Err(AgentError::Other(
+                "app_id must not be empty".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let new_id = ti_core::new_id();
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO notification_devices (id, token, platform, app_id, label, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(token) DO UPDATE SET
+                platform = excluded.platform,
+                app_id = excluded.app_id,
+                label = excluded.label,
+                updated_at = excluded.updated_at",
+            params![new_id, token, platform, app_id, label, now_str, now_str],
+        )
+        .map_err(|e| AgentError::Storage(format!("upsert notification device: {e}")))?;
+
+        let record = conn
+            .query_row(
+                "SELECT id, token, platform, app_id, label, created_at, updated_at
+                 FROM notification_devices
+                 WHERE token = ?1",
+                params![token],
+                row_to_notification_device,
+            )
+            .map_err(|e| AgentError::Storage(format!("fetch upserted notification device: {e}")))?;
+        Ok(record)
+    }
+
+    /// Unregisters a notification device by its token. Returns `true` if a device was deleted.
+    pub fn delete_notification_device(&self, token: &str) -> Result<bool> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let deleted = conn
+            .execute(
+                "DELETE FROM notification_devices WHERE token = ?1",
+                params![token.trim()],
+            )
+            .map_err(|e| AgentError::Storage(format!("delete notification device: {e}")))?;
+        Ok(deleted > 0)
+    }
+
+    /// Lists all registered notification devices, most recently updated first.
+    pub fn list_notification_devices(&self) -> Result<Vec<NotificationDeviceRecord>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, token, platform, app_id, label, created_at, updated_at
+                 FROM notification_devices
+                 ORDER BY updated_at DESC, created_at DESC",
+            )
+            .map_err(|e| AgentError::Storage(format!("prepare list notification devices: {e}")))?;
+        let rows = stmt
+            .query_map([], row_to_notification_device)
+            .map_err(|e| AgentError::Storage(format!("query notification devices: {e}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(
+                row.map_err(|e| AgentError::Storage(format!("read notification device row: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_notification_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationDeviceRecord> {
+    let created_raw: String = row.get(5)?;
+    let updated_raw: String = row.get(6)?;
+    let created_at = DateTime::parse_from_rfc3339(&created_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    Ok(NotificationDeviceRecord {
+        id: row.get(0)?,
+        token: row.get(1)?,
+        platform: row.get(2)?,
+        app_id: row.get(3)?,
+        label: row.get(4)?,
+        created_at,
+        updated_at,
+    })
+}
 
 impl SessionStore {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Arc<Self>> {
@@ -461,6 +640,11 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(format!("failed to init sqlite schema: {e}")))?;
 
         run_schema_migration(&mut conn, ISSUE_LABELS_MIGRATION, ISSUE_LABELS_SCHEMA)?;
+        run_schema_migration(
+            &mut conn,
+            NOTIFICATION_DEVICES_MIGRATION,
+            NOTIFICATION_DEVICES_SCHEMA,
+        )?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_thinking_level TEXT", []);
@@ -8085,6 +8269,88 @@ mod tests {
         // Empty slice clears tags.
         let cleared = reopened.set_space_tags(&space.id, &[]).unwrap();
         assert!(cleared.tags.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_devices_migration_and_crud() {
+        let dir = std::env::temp_dir().join(format!("ti-notif-dev-{}", ti_core::new_id()));
+        let store = SessionStore::open(&dir).unwrap();
+        assert!(store.migration_applied(NOTIFICATION_DEVICES_MIGRATION));
+
+        // Re-opening is idempotent.
+        drop(store);
+        let store = SessionStore::open(&dir).unwrap();
+        assert!(store.migration_applied(NOTIFICATION_DEVICES_MIGRATION));
+        assert!(store.list_notification_devices().unwrap().is_empty());
+
+        // Register a device.
+        let dev = store
+            .upsert_notification_device(
+                "apns-token-1234567890abcdef",
+                "ios",
+                "com.blossomstack.ti",
+                Some("My iPhone"),
+            )
+            .unwrap();
+        assert_eq!(dev.token, "apns-token-1234567890abcdef");
+        assert_eq!(dev.platform, "ios");
+        assert_eq!(dev.app_id, "com.blossomstack.ti");
+        assert_eq!(dev.label.as_deref(), Some("My iPhone"));
+
+        // Debug output must mask the raw token.
+        let debug_str = format!("{dev:?}");
+        assert!(
+            !debug_str.contains("apns-token-1234567890abcdef"),
+            "Debug output must not leak raw device token: {debug_str}"
+        );
+        assert!(debug_str.contains("apns...cdef"));
+
+        // Upsert same token updates metadata while preserving id.
+        let updated = store
+            .upsert_notification_device(
+                "apns-token-1234567890abcdef",
+                "macos",
+                "com.blossomstack.ti.mac",
+                Some("Work Mac"),
+            )
+            .unwrap();
+        assert_eq!(updated.id, dev.id);
+        assert_eq!(updated.platform, "macos");
+        assert_eq!(updated.app_id, "com.blossomstack.ti.mac");
+        assert_eq!(updated.label.as_deref(), Some("Work Mac"));
+        assert_eq!(store.list_notification_devices().unwrap().len(), 1);
+
+        // Validation errors.
+        assert!(
+            store
+                .upsert_notification_device("", "ios", "com.example", None)
+                .is_err()
+        );
+        assert!(
+            store
+                .upsert_notification_device("tok-2", "android", "com.example", None)
+                .is_err()
+        );
+        assert!(
+            store
+                .upsert_notification_device("tok-2", "ios", "  ", None)
+                .is_err()
+        );
+
+        // Delete existing and non-existing tokens.
+        assert!(
+            store
+                .delete_notification_device("apns-token-1234567890abcdef")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_notification_device("apns-token-1234567890abcdef")
+                .unwrap()
+        );
+        assert!(store.list_notification_devices().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -362,6 +362,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some(space.id.clone()),
             Some(14),
             Some(8),
+            None,
         ))
         .await
         .expect("update settings");
