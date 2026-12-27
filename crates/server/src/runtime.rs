@@ -29,6 +29,7 @@ use ti_extensions::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -36,6 +37,23 @@ use tokio_util::sync::CancellationToken;
 
 const BOT_AUTOCOMPACT_KEEP_RECENT: usize = 8;
 const BOT_IDLE_AUTOCOMPACT_SECS: i64 = 10 * 60;
+/// First delay before a bot wake-up whose turn failed (e.g. a usage limit) is delivered again;
+/// it doubles per consecutive failure up to [`WAKE_RETRY_MAX`].
+const WAKE_RETRY_BASE: Duration = Duration::from_secs(60);
+const WAKE_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// The inbox events carried by one wake-up prompt, until the turn that runs it ends.
+struct WakeDelivery {
+    bot_id: String,
+    inbox_ids: Vec<String>,
+}
+
+/// Consecutive failed wake-up turns of a bot, and when the next attempt may run.
+#[derive(Debug, Clone, Copy)]
+struct WakeBackoff {
+    failures: u32,
+    not_before: DateTime<Utc>,
+}
 
 /// Formats one or more inbox messages into the canonical wake-up prompt recognized by
 /// `ti-app/src/timeline.rs` (`parse_event_notification`), matching
@@ -143,6 +161,15 @@ pub struct ServerState {
     /// Running sessions cancelled by archiving or deleting them (by a user or a bot tool); their
     /// interrupted turn is not reported to the maintainer. See [`Self::cancel_without_report`].
     pub unreported_cancels: Arc<Mutex<HashSet<String>>>,
+    /// Wake-up prompts not yet run, by user message id: their inbox events go back to
+    /// unnotified if the turn fails or is cut off, so the wake-up is retried.
+    wake_deliveries: Arc<Mutex<HashMap<String, WakeDelivery>>>,
+    /// Bots whose last wake-up turn failed: no new wake-up before `not_before`.
+    wake_backoff: Arc<Mutex<HashMap<String, WakeBackoff>>>,
+    /// Base retry delay ([`WAKE_RETRY_BASE`]; tests shorten it).
+    wake_retry_base_ms: AtomicU64,
+    /// The last logged reason a bot's pending wake-up is held, so it is logged once per change.
+    wake_hold_logged: Arc<Mutex<HashMap<String, String>>>,
     pub claude_code_sign_in: ClaudeCodeSignIn,
     /// The Claude Code runtime, for its kept-alive CLIs (also registered in `runtimes`).
     pub claude_code: Arc<ClaudeCodeRuntime>,
@@ -378,6 +405,10 @@ impl ServerState {
             resume_requests: Arc::new(Mutex::new(HashSet::new())),
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
             unreported_cancels: Arc::new(Mutex::new(HashSet::new())),
+            wake_deliveries: Arc::new(Mutex::new(HashMap::new())),
+            wake_backoff: Arc::new(Mutex::new(HashMap::new())),
+            wake_retry_base_ms: AtomicU64::new(WAKE_RETRY_BASE.as_millis() as u64),
+            wake_hold_logged: Arc::new(Mutex::new(HashMap::new())),
             claude_code_sign_in,
             claude_code: cc_runtime.clone(),
             shutdown,
@@ -738,6 +769,7 @@ impl ServerState {
         if !unattended {
             if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
                 if bot.paused {
+                    tracing::info!(bot_id = %bot.id, reason = "user message", "resuming paused bot");
                     if self.store.set_bot_paused(&bot.id, false, Utc::now()).is_ok() {
                         if let Ok(Some(resumed)) = self.store.get_bot(&bot.id) {
                             self.emit_bot_updated(&resumed);
@@ -932,7 +964,9 @@ impl ServerState {
         let mut reports = Vec::new();
 
         while let Some(msgs) = next_messages {
+            let msg_ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
             if cancel.is_cancelled() {
+                self.settle_wake_deliveries(&msg_ids, &SessionTurnOutcome::Interrupted);
                 break;
             }
 
@@ -945,6 +979,10 @@ impl ServerState {
                 Ok(None) => {}
                 Err(message) => {
                     tracing::warn!(session_id = %session_id, error = %message, "bot turn skipped");
+                    self.settle_wake_deliveries(
+                        &msg_ids,
+                        &SessionTurnOutcome::Failed(message.clone()),
+                    );
                     let api_ev = to_api_server_event(
                         &AgentEvent::Error {
                             session_id: session_id.clone(),
@@ -998,12 +1036,11 @@ impl ServerState {
                         Some(space_id.clone()),
                     );
                     let _ = self.event_tx.send(api_ev);
-                    reports.extend(self.record_session_turn_outcome(
-                        &session_id,
-                        SessionTurnOutcome::Failed(format!(
-                            "failed to prepare the space workspace: {err}"
-                        )),
+                    let outcome = SessionTurnOutcome::Failed(format!(
+                        "failed to prepare the space workspace: {err}"
                     ));
+                    self.settle_wake_deliveries(&msg_ids, &outcome);
+                    reports.extend(self.record_session_turn_outcome(&session_id, outcome));
                     break;
                 }
             };
@@ -1076,6 +1113,7 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
+            self.settle_wake_deliveries(&msg_ids, &outcome);
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
@@ -1189,6 +1227,12 @@ impl ServerState {
         let state = self.clone();
         let shutdown = self.shutdown.clone();
 
+        // Apply working hours first, so a bot that starts outside them is paused before (and
+        // not woken by) `app_started`.
+        let mut last_working_hours: HashMap<String, Option<bool>> = HashMap::new();
+        self.evaluate_bot_working_hours(&mut last_working_hours);
+        self.log_bot_startup_overview();
+
         // Emit `app_started` inbox events once on server startup so unpaused Space Maintainer Bots
         // wake up immediately and resume pending work.
         self.emit_app_started_events();
@@ -1197,7 +1241,6 @@ impl ServerState {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             let mut tick_count: u64 = 0;
-            let mut last_working_hours: HashMap<String, Option<bool>> = HashMap::new();
 
             loop {
                 tokio::select! {
@@ -1207,9 +1250,14 @@ impl ServerState {
                         let now = Utc::now();
 
                         // 1. Claim due scheduled tasks
-                        if let Ok(due_tasks) = state.store.claim_due_schedules(now) {
-                            for task in due_tasks {
-                                state.handle_due_schedule(task);
+                        match state.store.claim_due_schedules(now) {
+                            Ok(due_tasks) => {
+                                for task in due_tasks {
+                                    state.handle_due_schedule(task);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to claim due schedules");
                             }
                         }
 
@@ -1260,6 +1308,11 @@ impl ServerState {
                 continue;
             };
             if bot.paused {
+                tracing::info!(
+                    space_id = %space.id,
+                    bot_id = %bot.id,
+                    "app_started not sent: the bot is paused"
+                );
                 continue;
             }
 
@@ -1290,8 +1343,15 @@ impl ServerState {
                 &body,
                 &metadata_json,
             ) {
+                tracing::info!(space_id = %space.id, bot_id = %bot.id, "app_started enqueued");
                 self.emit_bot_inbox_updated(space.id.clone(), bot.id.clone());
                 delivered.push((space.id, bot.id));
+            } else {
+                tracing::info!(
+                    space_id = %space.id,
+                    bot_id = %bot.id,
+                    "app_started not enqueued (muted or failed)"
+                );
             }
         }
 
@@ -1299,8 +1359,17 @@ impl ServerState {
     }
 
     fn handle_due_schedule(self: &Arc<Self>, task: ScheduledTask) {
+        tracing::info!(
+            schedule_id = %task.id,
+            session_id = %task.session_id,
+            label = task.label.as_deref().unwrap_or(""),
+            run_count = task.run_count,
+            next_run_at = %task.next_run_at.map(|t| t.to_rfc3339()).unwrap_or_else(|| "none (done)".into()),
+            "schedule fired"
+        );
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&task.session_id) {
             if bot.paused {
+                tracing::info!(schedule_id = %task.id, bot_id = %bot.id, "schedule skipped: the bot is paused");
                 return;
             }
             let title = task
@@ -1342,6 +1411,7 @@ impl ServerState {
             match evaluate_working_hours_transition(&bot.working_hours, bot.paused, in_hours, entry)
             {
                 WorkingHoursTransition::Pause => {
+                    tracing::info!(bot_id = %bot.id, reason = "outside working hours", "pausing bot");
                     if self.store.set_bot_paused(&bot.id, true, Utc::now()).is_ok() {
                         if let Ok(Some(updated)) = self.store.get_bot(&bot.id) {
                             self.emit_bot_updated(&updated);
@@ -1349,6 +1419,7 @@ impl ServerState {
                     }
                 }
                 WorkingHoursTransition::Resume => {
+                    tracing::info!(bot_id = %bot.id, reason = "working hours started", "resuming paused bot");
                     if self.store.set_bot_paused(&bot.id, false, Utc::now()).is_ok() {
                         if let Ok(Some(updated)) = self.store.get_bot(&bot.id) {
                             self.emit_bot_updated(&updated);
@@ -1366,6 +1437,24 @@ impl ServerState {
         };
         for bot in bots {
             if bot.paused {
+                self.note_wake_held(&bot.id, "the bot is paused".to_string());
+                continue;
+            }
+            let backoff = self
+                .wake_backoff
+                .lock()
+                .expect("wake_backoff mutex poisoned")
+                .get(&bot.id)
+                .copied();
+            if let Some(b) = backoff.filter(|b| b.not_before > now) {
+                self.note_wake_held(
+                    &bot.id,
+                    format!(
+                        "retrying after {} failed wake-up turn(s), at {}",
+                        b.failures,
+                        b.not_before.to_rfc3339()
+                    ),
+                );
                 continue;
             }
             let Ok(unnotified) = self.store.list_unnotified_bot_inbox_messages(&bot.id) else {
@@ -1414,8 +1503,181 @@ impl ServerState {
             }
 
             let prompt = format_coalesced_wakeup(&unmuted, !has_immediate);
-            let _ = self.send_or_queue_message(&bot.session_id, prompt, None, true);
+            let events = unmuted
+                .iter()
+                .map(|m| m.event_type.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            match self.send_or_queue_message(&bot.session_id, prompt, None, true) {
+                Ok((message_id, queued)) => {
+                    self.wake_deliveries
+                        .lock()
+                        .expect("wake_deliveries mutex poisoned")
+                        .insert(
+                            message_id,
+                            WakeDelivery {
+                                bot_id: bot.id.clone(),
+                                inbox_ids: ids,
+                            },
+                        );
+                    self.wake_hold_logged
+                        .lock()
+                        .expect("wake_hold_logged mutex poisoned")
+                        .remove(&bot.id);
+                    tracing::info!(
+                        bot_id = %bot.id,
+                        events = %events,
+                        digest = !has_immediate,
+                        queued,
+                        "bot woken"
+                    );
+                }
+                Err(err) => {
+                    let _ = self.store.mark_bot_inbox_unnotified(&bot.id, &ids);
+                    let b = self.schedule_wake_retry(&bot.id, now);
+                    tracing::warn!(
+                        bot_id = %bot.id,
+                        events = %events,
+                        error = %err,
+                        retry_at = %b.not_before.to_rfc3339(),
+                        "bot wake-up could not be sent; will retry"
+                    );
+                }
+            }
             self.emit_bot_inbox_updated(bot.space_id.clone(), bot.id.clone());
+        }
+    }
+
+    /// Logs why a bot's pending wake-up is held, once per change of reason (this runs every 5 s).
+    fn note_wake_held(&self, bot_id: &str, reason: String) {
+        let mut logged = self
+            .wake_hold_logged
+            .lock()
+            .expect("wake_hold_logged mutex poisoned");
+        if logged.get(bot_id) != Some(&reason) {
+            tracing::info!(bot_id = %bot_id, reason = %reason, "bot wake-up held");
+            logged.insert(bot_id.to_string(), reason);
+        }
+    }
+
+    /// Records one more failed wake-up for `bot_id` and returns when the next one may run.
+    fn schedule_wake_retry(&self, bot_id: &str, now: DateTime<Utc>) -> WakeBackoff {
+        let base = Duration::from_millis(self.wake_retry_base_ms.load(Ordering::Relaxed));
+        let mut map = self.wake_backoff.lock().expect("wake_backoff mutex poisoned");
+        let failures = map.get(bot_id).map_or(0, |b| b.failures) + 1;
+        let delay = base
+            .saturating_mul(1u32 << (failures - 1).min(16))
+            .min(WAKE_RETRY_MAX.max(base));
+        let b = WakeBackoff {
+            failures,
+            not_before: now + chrono::Duration::from_std(delay).unwrap_or_default(),
+        };
+        map.insert(bot_id.to_string(), b);
+        b
+    }
+
+    /// Overrides the base delay before a failed bot wake-up is retried (default 60 s).
+    pub fn set_wake_retry_base(&self, base: Duration) {
+        self.wake_retry_base_ms
+            .store(base.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Settles the wake-up prompts among `message_ids` once their turn ended: a failed or
+    /// shutdown-cut turn puts its inbox events back to unnotified so they are delivered again
+    /// (failures after a growing delay); a finished one clears the bot's retry backoff.
+    fn settle_wake_deliveries(&self, message_ids: &[String], outcome: &SessionTurnOutcome) {
+        let deliveries: Vec<WakeDelivery> = {
+            let mut map = self
+                .wake_deliveries
+                .lock()
+                .expect("wake_deliveries mutex poisoned");
+            message_ids.iter().filter_map(|id| map.remove(id)).collect()
+        };
+        for d in deliveries {
+            match outcome {
+                SessionTurnOutcome::Finished => {
+                    self.wake_backoff
+                        .lock()
+                        .expect("wake_backoff mutex poisoned")
+                        .remove(&d.bot_id);
+                    tracing::info!(bot_id = %d.bot_id, "bot wake-up turn finished");
+                }
+                SessionTurnOutcome::Failed(error) => {
+                    let requeued = self
+                        .store
+                        .mark_bot_inbox_unnotified(&d.bot_id, &d.inbox_ids)
+                        .unwrap_or(0);
+                    let b = self.schedule_wake_retry(&d.bot_id, Utc::now());
+                    tracing::info!(
+                        bot_id = %d.bot_id,
+                        error = %error,
+                        requeued,
+                        failures = b.failures,
+                        retry_at = %b.not_before.to_rfc3339(),
+                        "bot wake-up turn failed; its events will be delivered again"
+                    );
+                }
+                SessionTurnOutcome::Interrupted if self.shutdown.is_cancelled() => {
+                    let requeued = self
+                        .store
+                        .mark_bot_inbox_unnotified(&d.bot_id, &d.inbox_ids)
+                        .unwrap_or(0);
+                    tracing::info!(
+                        bot_id = %d.bot_id,
+                        requeued,
+                        "bot wake-up turn cut off by shutdown; its events will be delivered after restart"
+                    );
+                }
+                SessionTurnOutcome::Interrupted => {
+                    tracing::info!(bot_id = %d.bot_id, "bot wake-up turn interrupted; not retried");
+                }
+            }
+        }
+    }
+
+    /// One INFO line per bot at startup: paused state, working hours, queued work and schedules,
+    /// so a bot that stays quiet after a restart can be explained from the log.
+    fn log_bot_startup_overview(&self) {
+        let Ok(bots) = self.store.list_all_bots() else {
+            return;
+        };
+        for bot in bots {
+            let unnotified = self
+                .store
+                .list_unnotified_bot_inbox_messages(&bot.id)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let schedules = self
+                .store
+                .list_schedules(&bot.session_id, true)
+                .unwrap_or_default()
+                .iter()
+                .map(|t| {
+                    let state = if t.enabled {
+                        "on"
+                    } else if t.paused_by_bot {
+                        "bot-paused"
+                    } else {
+                        "off"
+                    };
+                    format!(
+                        "{}({state}, next {})",
+                        t.id,
+                        t.next_run_at
+                            .map(|d| d.to_rfc3339())
+                            .unwrap_or_else(|| "-".into())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            tracing::info!(
+                bot_id = %bot.id,
+                paused = bot.paused,
+                working_hours = bot.working_hours.enabled,
+                unnotified_inbox = unnotified,
+                schedules = %schedules,
+                "bot state at startup"
+            );
         }
     }
 

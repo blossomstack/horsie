@@ -3441,6 +3441,26 @@ impl SessionStore {
         Ok(updated)
     }
 
+    /// Clears `notified_at` on a bot's not-yet-acked inbox messages, so a wake-up that never
+    /// reached the bot (its turn failed or was cut off) is delivered again. Returns the count.
+    pub fn mark_bot_inbox_unnotified(&self, bot_id: &str, message_ids: &[String]) -> Result<usize> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "UPDATE bot_inbox_messages
+                 SET notified_at = NULL
+                 WHERE id = ?1 AND bot_id = ?2 AND notified_at IS NOT NULL AND acked_at IS NULL",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut updated = 0usize;
+        for id in message_ids {
+            updated += stmt
+                .execute(params![id, bot_id])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        Ok(updated)
+    }
+
     pub fn ack_bot_inbox_message(&self, bot_id: &str, message_id: &str) -> Result<bool> {
         let ts = format_utc_sortable(Utc::now());
         let conn = self.db.lock().expect("sqlite mutex poisoned");

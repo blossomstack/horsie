@@ -467,7 +467,14 @@ async fn low_events_never_wake_the_maintainer_on_their_own() {
     let data = TempDir::new("ti-inbox-low");
     let handle = start(&data, "/nonexistent/ti-test/claude").await;
     let state = handle.state.clone();
-    let (space_id, bot) = space_with_maintainer(&state);
+    let (space_id, mut bot) = space_with_maintainer(&state);
+    // A runtime that works, so the wake-up turn succeeds (a failed one is retried later).
+    bot.target = Some(AgentTarget::native("demo", "demo-1"));
+    state.store.update_bot(&bot).unwrap();
+    state
+        .store
+        .set_session_target(&bot.session_id, &AgentTarget::native("demo", "demo-1"))
+        .unwrap();
     // A 1 s digest: anything that may wake the bot would do so on the next 5 s tick.
     state
         .store
