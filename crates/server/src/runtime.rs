@@ -2494,6 +2494,35 @@ impl ServerState {
         }
     }
 
+    /// Drops a bot's queued wake-up prompts and puts their events back to undelivered under
+    /// `wake_lock`, without interrupting the running turn (used by `ti_bots pause`).
+    pub fn requeue_queued_wakes(&self, bot_id: &str, session_id: &str) -> usize {
+        let _guard = self.wake_lock.lock().expect("wake_lock mutex poisoned");
+        match self
+            .store
+            .requeue_queued_bot_inbox_deliveries(bot_id, session_id)
+        {
+            Ok(requeued) => {
+                if requeued > 0 {
+                    tracing::info!(
+                        bot_id = %bot_id,
+                        requeued,
+                        "bot paused; queued wake-up events will be delivered on resume"
+                    );
+                }
+                requeued
+            }
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    error = %err,
+                    "failed to requeue queued wake-up deliveries"
+                );
+                0
+            }
+        }
+    }
+
     /// One INFO line per bot at startup: paused state, working hours, queued work and schedules,
     /// so a bot that stays quiet after a restart can be explained from the log.
     fn log_bot_startup_overview(&self) {
@@ -2976,6 +3005,210 @@ mod wake_tests {
         assert!(!state.is_session_running(&sess.id));
 
         // Wait-safe shutdown and cleanup.
+        let _ = handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for #TiAgent/36: `ti_bots pause` routes its wake requeue through
+    /// `ServerState::requeue_queued_wakes` under `wake_lock` (and executes the pending-message
+    /// removal + un-notify atomically in one `write_tx`), so racing with `settle_session_wakes`
+    /// never loses or double-delivers a queued wake-up event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ti_bots_pause_waits_for_wake_lock_and_requeues_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "ti-pause-wake-lock-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = crate::start_server(crate::ServerConfig::local_ephemeral(
+            dir.clone(),
+            Some("pause-wake-lock-token".into()),
+        ))
+        .await
+        .expect("start server");
+        let state = handle.state.clone();
+        let space = state.store.create_space("PauseRace").unwrap();
+        let bot = state
+            .store
+            .create_bot(
+                &space.id,
+                "PauseBot",
+                "bot",
+                "You are a test bot.",
+                None,
+                ti_core::ThinkingLevel::Off,
+            )
+            .unwrap();
+
+        let event = state
+            .store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "test",
+                "issue_assigned",
+                InboxSeverity::Urgent,
+                "Queued wake event",
+                "handle me once after resume",
+                "{}",
+            )
+            .unwrap()
+            .expect("event enqueued");
+
+        let prompt_id = "wake-queued-1".to_string();
+        let mut wake_msg = Message::user_text("wake prompt");
+        wake_msg.id = prompt_id.clone();
+        state
+            .store
+            .enqueue_pending_message_with_mode(&bot.session_id, &wake_msg, true)
+            .unwrap();
+        let earlier = state
+            .store
+            .begin_bot_inbox_delivery(&bot.id, &[event.id.clone()], &prompt_id, Utc::now())
+            .unwrap();
+        assert_eq!(earlier, 0);
+
+        let (changes_tx, _) = broadcast::channel(16);
+        let admin = TiAdminContext::new(state.store.clone(), state.settings.clone(), changes_tx);
+        state.bind_admin_context(&admin);
+        let tools = ti_core::ToolRegistry::new();
+        let host = ti_core::ExtensionHost::new(tools.clone(), state.providers.clone());
+        host.register_extension(Arc::new(TiAdminExtension::new(admin)))
+            .unwrap();
+        let ti_bots = tools.get("ti_bots").expect("ti_bots tool registered");
+        let (events_tx, _) = broadcast::channel(8);
+        let tctx = ti_core::ToolContext {
+            session_id: "root".into(),
+            working_dir: dir.clone(),
+            cancel: CancellationToken::new(),
+            question_broker: ti_core::QuestionBroker::new(),
+            events: events_tx,
+            subagent_executor: None,
+        };
+
+        // Hold `wake_lock` to simulate an active `settle_session_wakes` on a finishing turn.
+        let pause_tool = ti_bots.clone();
+        let pause_bot_id = bot.id.clone();
+        let pause_tctx = tctx.clone();
+        let pause_task = {
+            let guard = state.wake_lock.lock().expect("wake_lock mutex poisoned");
+            let task = tokio::spawn(async move {
+                pause_tool
+                    .execute(
+                        &ti_core::ToolCall {
+                            id: "pause-1".into(),
+                            name: "ti_bots".into(),
+                            arguments: serde_json::json!({
+                                "action": "pause",
+                                "bot_id": pause_bot_id,
+                            }),
+                            provider_meta: Default::default(),
+                        },
+                        &pause_tctx,
+                    )
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !task.is_finished(),
+                "ti_bots pause must block until wake_lock is released"
+            );
+            assert!(
+                state
+                    .store
+                    .pending_message_ids(&bot.session_id)
+                    .unwrap()
+                    .contains(&prompt_id),
+                "queued wake prompt must not be removed while wake_lock is held"
+            );
+            assert!(
+                state
+                    .store
+                    .list_unnotified_bot_inbox_messages(&bot.id)
+                    .unwrap()
+                    .is_empty(),
+                "inbox event must not be un-notified while wake_lock is held"
+            );
+            drop(guard);
+            task
+        };
+
+        let pause_res = pause_task.await.unwrap().unwrap();
+        assert!(!pause_res.is_error, "{}", pause_res.text_summary());
+        assert!(state.store.get_bot(&bot.id).unwrap().unwrap().paused);
+        assert!(
+            state
+                .store
+                .pending_message_ids(&bot.session_id)
+                .unwrap()
+                .is_empty(),
+            "queued wake prompt must be dropped by pause"
+        );
+        assert!(
+            state
+                .store
+                .in_flight_bot_inbox_prompts(&bot.id)
+                .unwrap()
+                .is_empty(),
+            "no in-flight delivery row should remain after pause"
+        );
+        let unnotified = state
+            .store
+            .list_unnotified_bot_inbox_messages(&bot.id)
+            .unwrap();
+        assert_eq!(unnotified.len(), 1);
+        assert_eq!(unnotified[0].id, event.id);
+
+        // A turn settling after pause must not consume or lose the requeued event.
+        state.settle_session_wakes(&bot.session_id, WakeSettle::Delivered { finished: true });
+        let still_unnotified = state
+            .store
+            .list_unnotified_bot_inbox_messages(&bot.id)
+            .unwrap();
+        assert_eq!(still_unnotified.len(), 1);
+        assert_eq!(still_unnotified[0].id, event.id);
+
+        // Resume and deliver cleanly once.
+        let resume_res = ti_bots
+            .execute(
+                &ti_core::ToolCall {
+                    id: "resume-1".into(),
+                    name: "ti_bots".into(),
+                    arguments: serde_json::json!({
+                        "action": "resume",
+                        "bot_id": bot.id,
+                    }),
+                    provider_meta: Default::default(),
+                },
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!resume_res.is_error, "{}", resume_res.text_summary());
+
+        let resume_prompt = "wake-after-resume".to_string();
+        state
+            .store
+            .begin_bot_inbox_delivery(&bot.id, &[event.id.clone()], &resume_prompt, Utc::now())
+            .unwrap();
+        state.settle_session_wakes(&bot.session_id, WakeSettle::Delivered { finished: true });
+
+        assert!(
+            state
+                .store
+                .list_unnotified_bot_inbox_messages(&bot.id)
+                .unwrap()
+                .is_empty(),
+            "event should be settled after single post-resume delivery"
+        );
+        assert!(
+            state
+                .store
+                .in_flight_bot_inbox_prompts(&bot.id)
+                .unwrap()
+                .is_empty(),
+            "in-flight delivery row should be cleared after settle"
+        );
+
         let _ = handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1799,11 +1799,16 @@ impl Tool for TiBotsTool {
                         }
                     }
                     if target_paused {
-                        // Queued wake-ups go back to undelivered, for when the bot resumes.
-                        let _ = self
-                            .admin
-                            .store
-                            .requeue_queued_bot_inbox_deliveries(&bot.id, &bot.session_id);
+                        // Queued wake-ups go back to undelivered under wake_lock, for when the
+                        // bot resumes, without interrupting an already-running turn.
+                        if let Some(state) = self.admin.server_state() {
+                            state.requeue_queued_wakes(&bot.id, &bot.session_id);
+                        } else {
+                            let _ = self
+                                .admin
+                                .store
+                                .requeue_queued_bot_inbox_deliveries(&bot.id, &bot.session_id);
+                        }
                         let _ = self.admin.store.clear_pending_messages(&bot.session_id);
                     }
                     self.admin.emit(TiStateChange::BotsUpdated);
