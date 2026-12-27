@@ -228,15 +228,23 @@ enum PromptEnd {
     Cancelled,
 }
 
+/// Identity key for reusing a kept-alive `agy acp` process across turns.
+/// Intentionally keyed only on `(external_session_id, binary, working_dir)` — never on
+/// `system_prompt` (e.g. `memory/index.md` edits) — so the live conversation preserves its
+/// prompt prefix and KV cache without accidental respawns.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SessionFingerprint {
+struct KeepAliveKey {
+    external_session_id: String,
+    binary: String,
+    working_dir: PathBuf,
+}
+
+struct BootSpec {
     binary: String,
     extra_args: Vec<String>,
     working_dir: PathBuf,
     system_prompt: Option<String>,
     additional_dirs: Vec<String>,
-    scoped_mcp_servers: Vec<Value>,
-    bridge_tool_names: Vec<String>,
 }
 
 struct LiveAgyProcess {
@@ -246,8 +254,7 @@ struct LiveAgyProcess {
     stderr_tail: Arc<Mutex<Vec<String>>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     bridge: Option<LocalMcpBridge>,
-    agy_session_id: String,
-    fingerprint: SessionFingerprint,
+    key: KeepAliveKey,
 }
 
 impl LiveAgyProcess {
@@ -1236,64 +1243,28 @@ impl AgentRuntime for AgyRuntime {
                 .await;
         }
 
-        // Run all Ti `before_model_request` hooks: injects AGENT.md, bot agent.md, space/bot
-        // memories, skills, subagents, custom plugin guidance, and collects Ti bridge tools.
-        let prepared = prepare_bridge_context(
-            &self.extensions,
-            &session_id,
-            config.system_prompt.clone(),
-            config.allowed_tools.as_deref(),
-        )
-        .await?;
-
         let binary = resolve_cli_binary(&ext_cfg.binary_path, "agy")
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| match ext_cfg.binary_path.trim() {
                 "" => "agy".to_string(),
                 b => b.to_string(),
             });
-        let extra_args: Vec<String> = ext_cfg
-            .extra_args
-            .iter()
-            .map(|a| a.trim())
-            .filter(|a| !a.is_empty())
-            .map(str::to_string)
-            .collect();
-        let scoped_mcp = self.collect_scoped_mcp_servers(&session_id);
-        let additional_dirs: Vec<String> = self
-            .additional_dirs(&session_id)
-            .into_iter()
-            .map(|d| d.to_string_lossy().into_owned())
-            .collect();
-        let mut bridge_tool_names: Vec<String> = prepared
-            .bridge_tools
-            .iter()
-            .map(|t| t.definition().name)
-            .collect();
-        bridge_tool_names.sort();
-        let fingerprint = SessionFingerprint {
-            binary: binary.clone(),
-            extra_args,
-            working_dir: config.working_dir.clone(),
-            system_prompt: prepared.system_prompt.clone(),
-            additional_dirs,
-            scoped_mcp_servers: build_acp_mcp_servers(None, &scoped_mcp),
-            bridge_tool_names,
-        };
 
         let reused = match self.take_kept_alive(&session_id).await {
             Some(mut proc) => {
-                let current_ext_id = self
+                let desired_key = self
                     .store
                     .get_session(&session_id)
                     .ok()
                     .flatten()
                     .and_then(|s| s.external_session_id)
-                    .filter(|s| !s.trim().is_empty());
-                if proc.is_alive()
-                    && current_ext_id.as_deref() == Some(proc.agy_session_id.as_str())
-                    && proc.fingerprint == fingerprint
-                {
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|external_session_id| KeepAliveKey {
+                        external_session_id,
+                        binary: binary.clone(),
+                        working_dir: config.working_dir.clone(),
+                    });
+                if proc.is_alive() && desired_key.as_ref() == Some(&proc.key) {
                     while proc.inbound.try_recv().is_ok() {}
                     if let Ok(mut tail) = proc.stderr_tail.lock() {
                         tail.clear();
@@ -1304,7 +1275,7 @@ impl AgentRuntime for AgyRuntime {
                     match self
                         .configure_session(
                             &proc.conn,
-                            &proc.agy_session_id,
+                            &proc.key.external_session_id,
                             config,
                             &ext_cfg,
                             &turn_cancel,
@@ -1315,7 +1286,7 @@ impl AgentRuntime for AgyRuntime {
                             tracing::debug!(
                                 session_id = %session_id,
                                 pid = proc.child.id(),
-                                agy_session = %proc.agy_session_id,
+                                agy_session = %proc.key.external_session_id,
                                 "reusing kept-alive agy acp process"
                             );
                             Some(proc)
@@ -1358,12 +1329,42 @@ impl AgentRuntime for AgyRuntime {
         let mut proc = match reused {
             Some(p) => p,
             None => {
+                // Run all Ti `before_model_request` hooks: injects AGENT.md, bot agent.md,
+                // space/bot memories, skills, subagents, custom plugin guidance, and collects
+                // Ti bridge tools.
+                let prepared = prepare_bridge_context(
+                    &self.extensions,
+                    &session_id,
+                    config.system_prompt.clone(),
+                    config.allowed_tools.as_deref(),
+                )
+                .await?;
+                let extra_args: Vec<String> = ext_cfg
+                    .extra_args
+                    .iter()
+                    .map(|a| a.trim())
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let scoped_mcp = self.collect_scoped_mcp_servers(&session_id);
+                let additional_dirs: Vec<String> = self
+                    .additional_dirs(&session_id)
+                    .into_iter()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .collect();
+                let boot_spec = BootSpec {
+                    binary: binary.clone(),
+                    extra_args,
+                    working_dir: config.working_dir.clone(),
+                    system_prompt: prepared.system_prompt,
+                    additional_dirs,
+                };
                 let prior_snapshot = history[..prior_history_len].to_vec();
                 match self
                     .boot_process_with_auth_retry(
                         config,
                         &ext_cfg,
-                        &fingerprint,
+                        &boot_spec,
                         &scoped_mcp,
                         &prepared.bridge_tools,
                         history,
@@ -1388,13 +1389,14 @@ impl AgentRuntime for AgyRuntime {
             }
         };
 
+        let agy_session_id = proc.key.external_session_id.clone();
         let outcome = self
             .drive_prompts(
                 &proc.conn,
                 &mut proc.inbound,
                 history,
                 config,
-                &proc.agy_session_id,
+                &agy_session_id,
                 user_messages,
                 &turn_cancel,
             )
@@ -1459,7 +1461,7 @@ impl AgyRuntime {
         &self,
         config: &AgentRunConfig,
         ext_cfg: &ExternalAgentConfig,
-        fingerprint: &SessionFingerprint,
+        boot: &BootSpec,
         scoped_mcp: &[DiscoveredMcpServer],
         bridge_tools: &[Arc<dyn Tool>],
         history: &[Message],
@@ -1486,14 +1488,14 @@ impl AgyRuntime {
             Some(b)
         };
 
-        let mut cmd = Command::new(&fingerprint.binary);
+        let mut cmd = Command::new(&boot.binary);
         cmd.arg("acp")
-            .current_dir(&fingerprint.working_dir)
+            .current_dir(&boot.working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for arg in &fingerprint.extra_args {
+        for arg in &boot.extra_args {
             cmd.arg(arg);
         }
         let mut child = match cmd.spawn() {
@@ -1504,7 +1506,7 @@ impl AgyRuntime {
                 }
                 return Err(BootError::Spawn(format!(
                     "Failed to start Antigravity CLI ('{}'): {err}. Check Settings → External Agents.",
-                    fingerprint.binary
+                    boot.binary
                 )));
             }
         };
@@ -1546,7 +1548,7 @@ impl AgyRuntime {
                 // Load Ti's tools eagerly, so they're named `mcp_ti_<tool>` and always visible.
                 meta["antigravity"]["eagerMcpServers"] = json!([TI_MCP_SERVER]);
             }
-            let cwd = fingerprint.working_dir.to_string_lossy().into_owned();
+            let cwd = boot.working_dir.to_string_lossy().into_owned();
             let agy_session = self
                 .open_session(
                     &conn,
@@ -1555,9 +1557,9 @@ impl AgyRuntime {
                     &cwd,
                     json!(mcp_servers),
                     meta,
-                    fingerprint.system_prompt.as_deref(),
+                    boot.system_prompt.as_deref(),
                     prior_snapshot,
-                    fingerprint.additional_dirs.clone(),
+                    boot.additional_dirs.clone(),
                     cancel,
                 )
                 .await?;
@@ -1568,15 +1570,18 @@ impl AgyRuntime {
         .await;
 
         match setup_res {
-            Ok(agy_session_id) => Ok(LiveAgyProcess {
+            Ok(external_session_id) => Ok(LiveAgyProcess {
                 child,
                 conn,
                 inbound,
                 stderr_tail,
                 stderr_task,
                 bridge,
-                agy_session_id,
-                fingerprint: fingerprint.clone(),
+                key: KeepAliveKey {
+                    external_session_id,
+                    binary: boot.binary.clone(),
+                    working_dir: boot.working_dir.clone(),
+                },
             }),
             Err(err) => {
                 let proc = LiveAgyProcess {
@@ -1586,8 +1591,11 @@ impl AgyRuntime {
                     stderr_tail,
                     stderr_task,
                     bridge,
-                    agy_session_id: String::new(),
-                    fingerprint: fingerprint.clone(),
+                    key: KeepAliveKey {
+                        external_session_id: String::new(),
+                        binary: boot.binary.clone(),
+                        working_dir: boot.working_dir.clone(),
+                    },
                 };
                 let tail = proc.kill().await;
                 Err(BootError::Rpc {
@@ -1605,7 +1613,7 @@ impl AgyRuntime {
         &self,
         config: &AgentRunConfig,
         ext_cfg: &ExternalAgentConfig,
-        fingerprint: &SessionFingerprint,
+        boot: &BootSpec,
         scoped_mcp: &[DiscoveredMcpServer],
         bridge_tools: &[Arc<dyn Tool>],
         history: &[Message],
@@ -1620,7 +1628,7 @@ impl AgyRuntime {
                 .spawn_and_open_session(
                     config,
                     ext_cfg,
-                    fingerprint,
+                    boot,
                     scoped_mcp,
                     bridge_tools,
                     history,
@@ -1636,7 +1644,7 @@ impl AgyRuntime {
                         return Err(BootError::Rpc { err, stderr_tail });
                     }
                     let auth_status_ok =
-                        check_auth_status_cancellable(Path::new(&fingerprint.binary), cancel).await;
+                        check_auth_status_cancellable(Path::new(&boot.binary), cancel).await;
                     if cancel.is_cancelled() {
                         return Err(BootError::Rpc {
                             err: RpcError {
@@ -2449,9 +2457,13 @@ done
             other => panic!("unexpected content: {other:?}"),
         };
 
+        // Change system_prompt between turns (e.g. memory/index.md edit): the kept-alive
+        // process must still be reused so the conversation keeps its prompt prefix / KV cache.
+        let mut cfg2 = run_config(&session_id, &dir, PermissionMode::FullAuto);
+        cfg2.system_prompt = Some("Updated Ti system prompt after memory edit".into());
         let stop2 = runtime
             .run_turn_with_messages(
-                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &cfg2,
                 &mut history,
                 vec![Message::user_text("turn 2")],
                 CancellationToken::new(),
@@ -2471,6 +2483,24 @@ done
             .map(str::to_string)
             .collect();
         assert_eq!(pids.len(), 1, "expected only 1 spawn, got {pids:?}");
+
+        // Turn 2 must go directly to session/prompt: 0 extra session/new, 0 extra session/resume.
+        let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
+        assert_eq!(
+            log.matches(r#""method":"session/new""#).count(),
+            1,
+            "expected exactly 1 session/new across both turns: {log}"
+        );
+        assert_eq!(
+            log.matches(r#""method":"session/resume""#).count(),
+            0,
+            "expected 0 session/resume on warm kept-alive turn: {log}"
+        );
+        assert_eq!(
+            log.matches(r#""method":"session/prompt""#).count(),
+            2,
+            "expected 2 session/prompt calls across both turns: {log}"
+        );
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
