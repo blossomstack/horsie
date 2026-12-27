@@ -379,6 +379,7 @@ impl ServerState {
                                     .map(|b| b.space_id)
                                     .unwrap_or_default();
                                 bridge_state.emit_bot_inbox_updated(space_id, bot_id);
+                                bridge_state.process_bot_inbox_wakeups(Utc::now());
                             }
                             Ok(TiStateChange::SendSessionMessage { session_id, prompt, .. })
                                 if drive_sessions =>
@@ -1761,10 +1762,12 @@ impl ServerState {
                     return;
                 }
                 // Back off first, so a wake-up tick can't resend before the backoff is in place.
-                let first_failure = !matches!(
-                    self.store.get_bot_wake_backoff(&bot.id),
-                    Ok(Some((_, at))) if at > Utc::now()
-                );
+                let first_failure = self
+                    .store
+                    .get_bot_wake_backoff(&bot.id)
+                    .ok()
+                    .flatten()
+                    .is_none();
                 let retry_at = self.record_wake_failure(&bot.id, Utc::now());
                 // Once per outage: the task is retried with the rest of the events.
                 if first_failure {
