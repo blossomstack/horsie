@@ -1280,6 +1280,23 @@ impl SessionStore {
         }
     }
 
+    /// Returns the IDs of every session belonging to `space_id`, including active, archived,
+    /// bot, and subagent sessions.
+    pub fn list_all_session_ids_in_space(&self, space_id: &str) -> Result<Vec<String>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare("SELECT id FROM sessions WHERE space_id = ?1")
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![space_id], |r| r.get::<_, String>(0))
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub fn delete_space(&self, space_id: &str) -> Result<()> {
         if space_id == ROOT_SPACE_ID {
             return Err(AgentError::Storage(

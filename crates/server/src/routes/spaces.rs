@@ -128,6 +128,7 @@ pub async fn delete_space(
     State(state): State<Arc<ServerState>>,
     Path(space_id): Path<String>,
 ) -> ApiResult<Json<OkResponse>> {
+    state.cancel_space_sessions_and_wait(&space_id).await;
     state.store.delete_space(&space_id)?;
     state.emit_spaces_updated(Some(space_id));
     Ok(Json(OkResponse::new(true)))

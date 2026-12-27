@@ -200,6 +200,7 @@ fn main() {
             let providers = providers.clone();
             let extensions = engine.extensions.clone();
             let agent = engine.agent.clone();
+            let admin_ctx = engine.admin_ctx.clone();
             let state_rx = state_changes_tx.subscribe();
             rt.block_on(async move {
                 let server_state = ServerState::from_shared_components(
@@ -213,6 +214,7 @@ fn main() {
                     server_settings,
                     true,
                 );
+                server_state.bind_admin_context(&admin_ctx);
                 server_state.spawn_ti_state_bridge(state_rx, false);
                 start_server_with_state(srv_cfg, server_state).await
             })
@@ -414,6 +416,7 @@ struct LocalEngine {
     extensions: Arc<ExtensionHost>,
     agent: Arc<Agent>,
     mcp_manager: Arc<McpManager>,
+    admin_ctx: Arc<TiAdminContext>,
 }
 
 fn build_local_engine(
@@ -431,7 +434,7 @@ fn build_local_engine(
         &extensions,
         store.clone(),
         metrics,
-        admin_ctx,
+        admin_ctx.clone(),
         vec![Arc::new(ComputerControlExtension::new(store.clone()))],
     )
     .expect("failed to register engine extensions");
@@ -457,5 +460,6 @@ fn build_local_engine(
         extensions,
         agent,
         mcp_manager,
+        admin_ctx,
     }
 }

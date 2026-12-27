@@ -227,6 +227,9 @@ pub struct ServerState {
     pub settings: Arc<SettingsService>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Notified whenever a session is removed from `active_runs` so delete/archive waits wake up
+    /// immediately as soon as the cancelled turn exits.
+    run_finished_notify: Arc<tokio::sync::Notify>,
     /// Sessions whose Claude Code CLI woke up (a background task finished) while a run was
     /// active; that run takes one more turn before it exits. Locked after `active_runs`.
     resume_requests: Arc<Mutex<HashSet<String>>>,
@@ -293,7 +296,7 @@ impl ServerState {
             &extensions,
             store.clone(),
             metrics.clone(),
-            admin_ctx,
+            admin_ctx.clone(),
             embedder_extensions(&store),
         )?;
 
@@ -333,6 +336,7 @@ impl ServerState {
             settings,
             true,
         );
+        state.bind_admin_context(&admin_ctx);
         state.spawn_ti_state_bridge(state_changes_rx, true);
         Ok(state)
     }
@@ -394,13 +398,9 @@ impl ServerState {
                                 }
                             }
                             Ok(TiStateChange::CancelSession { session_id }) => {
-                                // Without `drive_sessions` the desktop app does the interrupt
-                                // itself; marking first keeps that interrupt unreported.
-                                if drive_sessions {
-                                    bridge_state.cancel_without_report(&session_id);
-                                } else {
-                                    bridge_state.mark_unreported_cancel(&session_id);
-                                }
+                                // Always cancel on ServerState (which owns `active_runs` in both
+                                // standalone and desktop embedded modes).
+                                bridge_state.cancel_without_report(&session_id);
                             }
                             Ok(_) => {}
                             Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -493,6 +493,7 @@ impl ServerState {
             settings,
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            run_finished_notify: Arc::new(tokio::sync::Notify::new()),
             resume_requests: Arc::new(Mutex::new(HashSet::new())),
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
             unreported_cancels: Arc::new(Mutex::new(HashSet::new())),
@@ -765,6 +766,131 @@ impl ServerState {
             .lock()
             .expect("active_runs mutex poisoned")
             .contains_key(session_id)
+    }
+
+    /// Wires `admin_ctx` so management tools (`space_sessions`, `ti_sessions`, `ti_spaces`,
+    /// `ti_bots`) cancel and await active session turns directly before deleting or archiving.
+    pub fn bind_admin_context(self: &Arc<Self>, admin_ctx: &TiAdminContext) {
+        let weak = Arc::downgrade(self);
+        admin_ctx.set_session_canceller(Arc::new(move |session_ids| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(state) = weak.upgrade() {
+                    state.cancel_sessions_and_wait(&session_ids).await;
+                }
+            })
+        }));
+    }
+
+    /// Collects `session_id` and all descendant subagent session IDs.
+    fn collect_session_tree(&self, session_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![session_id.to_string()];
+        let mut seen = HashSet::new();
+        while let Some(sid) = stack.pop() {
+            if !seen.insert(sid.clone()) {
+                continue;
+            }
+            if let Ok(children) = self.store.list_subagent_sessions(&sid) {
+                for child in children {
+                    stack.push(child.id);
+                }
+            }
+            out.push(sid);
+        }
+        out
+    }
+
+    /// Cancels `session_ids` (plus any descendant subagent sessions) without reporting their
+    /// interrupted turns, awaits runtime resource teardown (`cancel_session_resources`), and waits
+    /// briefly for their active run loops to exit so no orphaned child process keeps mutating the
+    /// workspace after delete/archive.
+    pub async fn cancel_sessions_and_wait(&self, session_ids: &[String]) {
+        const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let mut all_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for sid in session_ids {
+            for id in self.collect_session_tree(sid) {
+                if seen.insert(id.clone()) {
+                    all_ids.push(id);
+                }
+            }
+        }
+        if all_ids.is_empty() {
+            return;
+        }
+
+        // 1. Drain pending messages, mark unreported, cancel brokers and active run tokens first
+        //    so all turns begin tearing down concurrently.
+        for sid in &all_ids {
+            let _ = self.store.drain_pending_messages(sid);
+            self.mark_unreported_cancel(sid);
+            self.agent.question_broker.cancel_session(sid);
+            self.agent.approval_broker.cancel_session(sid);
+            if let Some(tok) = self
+                .active_runs
+                .lock()
+                .expect("active_runs mutex poisoned")
+                .get(sid)
+                .cloned()
+            {
+                tok.cancel();
+            }
+        }
+
+        // 2. Await runtime-level resource cancellation (e.g. active/parked external CLIs).
+        for sid in &all_ids {
+            self.runtimes.cancel_session_resources(sid).await;
+        }
+
+        // 3. Wait briefly for active run loops to finish and reap child processes.
+        let deadline = tokio::time::Instant::now() + CANCEL_WAIT_TIMEOUT;
+        loop {
+            let notified = self.run_finished_notify.notified();
+            if all_ids.iter().all(|sid| !self.is_session_running(sid)) {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let still_running: Vec<&str> = all_ids
+                    .iter()
+                    .filter(|sid| self.is_session_running(sid))
+                    .map(String::as_str)
+                    .collect();
+                tracing::warn!(
+                    sessions = ?still_running,
+                    "timed out waiting for cancelled session turn(s) to exit"
+                );
+                break;
+            }
+        }
+    }
+
+    /// Cancels a single session (plus any descendant subagent sessions) and waits for cleanup.
+    pub async fn cancel_session_and_wait(&self, session_id: &str) {
+        self.cancel_sessions_and_wait(&[session_id.to_string()])
+            .await;
+    }
+
+    /// Cancels all sessions in `space_id` (regular, archived, bot, and subagent) before space
+    /// deletion, skipping spaces that `SessionStore::delete_space` would reject.
+    pub async fn cancel_space_sessions_and_wait(&self, space_id: &str) {
+        if space_id == ti_extensions::ROOT_SPACE_ID {
+            return;
+        }
+        if self
+            .store
+            .list_user_spaces()
+            .map(|s| s.len() <= 1)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let session_ids = self
+            .store
+            .list_all_session_ids_in_space(space_id)
+            .unwrap_or_default();
+        self.cancel_sessions_and_wait(&session_ids).await;
     }
 
     /// Interrupts a running session (archive / delete) without reporting the interrupted turn to
@@ -1047,6 +1173,8 @@ impl ServerState {
             return true;
         }
         runs.remove(session_id);
+        drop(runs);
+        self.run_finished_notify.notify_waiters();
         false
     }
 
@@ -1224,6 +1352,8 @@ impl ServerState {
         if !finished {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
+            drop(runs);
+            self.run_finished_notify.notify_waiters();
         }
         self.unreported_cancels
             .lock()
@@ -1263,16 +1393,18 @@ impl ServerState {
         if self.shutdown.is_cancelled() {
             return None;
         }
-        if outcome == SessionTurnOutcome::Interrupted
-            && self
-                .unreported_cancels
-                .lock()
-                .expect("unreported_cancels mutex poisoned")
-                .remove(session_id)
+        if self
+            .unreported_cancels
+            .lock()
+            .expect("unreported_cancels mutex poisoned")
+            .remove(session_id)
         {
             return None;
         }
         let sess = self.store.get_session(session_id).ok().flatten()?;
+        if sess.archived_at.is_some() {
+            return None;
+        }
         enqueue_session_turn_outcome_with_forwarded(&self.store, &sess, &outcome).delivery_target()
     }
 

@@ -149,7 +149,9 @@ pub async fn delete_bot(
         .store
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
-    state.interrupt_session(&bot.session_id);
+    if bot.id != ti_extensions::BUILTIN_TI_BOT_ID && bot.space_id == ti_extensions::ROOT_SPACE_ID {
+        state.cancel_session_and_wait(&bot.session_id).await;
+    }
     state.store.delete_bot(&bot_id)?;
     state.emit_bot_deleted(bot.space_id, bot_id);
     Ok(Json(OkResponse::new(true)))
