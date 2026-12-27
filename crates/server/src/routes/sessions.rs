@@ -21,9 +21,25 @@ use std::sync::Arc;
 pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 /// Maximum JSON request body size for sending messages (20 MiB, allowing inline base64 images).
 pub const MAX_MESSAGE_BODY_BYTES: usize = 20 * 1024 * 1024;
-const MAX_ATTACHMENT_FILENAME_CHARS: usize = 120;
+/// Cap sanitized filenames in UTF-8 bytes so `{uuid}-{filename}` stays well under POSIX `NAME_MAX` (255).
+const MAX_ATTACHMENT_FILENAME_BYTES: usize = 120;
 const DEFAULT_ATTACHMENT_FILENAME: &str = "attachment";
 const DEFAULT_ATTACHMENT_MEDIA_TYPE: &str = "application/octet-stream";
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SessionViewQuery {
@@ -495,23 +511,23 @@ pub fn sanitize_attachment_filename(raw: Option<&str>) -> String {
         return DEFAULT_ATTACHMENT_FILENAME.to_string();
     }
 
-    // Cap length at MAX_ATTACHMENT_FILENAME_CHARS, preserving a short extension when possible.
-    let capped = if name.chars().count() > MAX_ATTACHMENT_FILENAME_CHARS {
+    // Cap length at MAX_ATTACHMENT_FILENAME_BYTES UTF-8 bytes, preserving a short extension when possible.
+    let capped = if name.len() > MAX_ATTACHMENT_FILENAME_BYTES {
         let ext = name
             .rsplit_once('.')
             .map(|(_, e)| e)
-            .filter(|e| !e.is_empty() && e.chars().count() <= 16);
+            .filter(|e| !e.is_empty() && e.len() <= 16);
         if let Some(ext) = ext {
-            let max_stem = MAX_ATTACHMENT_FILENAME_CHARS.saturating_sub(ext.chars().count() + 1);
-            let stem: String = name.chars().take(max_stem).collect();
-            let stem = stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+            let max_stem_bytes = MAX_ATTACHMENT_FILENAME_BYTES.saturating_sub(ext.len() + 1);
+            let stem = truncate_utf8_bytes(&name, max_stem_bytes)
+                .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
             if stem.is_empty() {
                 format!("{DEFAULT_ATTACHMENT_FILENAME}.{ext}")
             } else {
                 format!("{stem}.{ext}")
             }
         } else {
-            name.chars().take(MAX_ATTACHMENT_FILENAME_CHARS).collect()
+            truncate_utf8_bytes(&name, MAX_ATTACHMENT_FILENAME_BYTES).to_string()
         }
     } else {
         name
@@ -643,7 +659,13 @@ mod tests {
 
         let long_name = format!("{}.pdf", "a".repeat(200));
         let sanitized = sanitize_attachment_filename(Some(&long_name));
-        assert!(sanitized.chars().count() <= 120);
+        assert!(sanitized.len() <= 120);
         assert!(sanitized.ends_with(".pdf"));
+
+        // Multi-byte UTF-8 (3 bytes per char): 100 CJK chars = 300 bytes -> capped <= 120 bytes
+        let utf8_long = format!("{}.pdf", "文".repeat(100));
+        let sanitized_utf8 = sanitize_attachment_filename(Some(&utf8_long));
+        assert!(sanitized_utf8.len() <= 120);
+        assert!(sanitized_utf8.ends_with(".pdf"));
     }
 }

@@ -2310,10 +2310,10 @@ impl SessionStore {
             if m.jsonl_path.exists() {
                 let _ = std::fs::remove_file(&m.jsonl_path);
             }
-        }
-        let att_dir = self.session_attachments_dir(session_id);
-        if att_dir.exists() {
-            let _ = std::fs::remove_dir_all(&att_dir);
+            let att_dir = self.session_attachments_dir(&m.id);
+            if att_dir.exists() {
+                let _ = std::fs::remove_dir_all(&att_dir);
+            }
         }
         Ok(())
     }
@@ -3433,6 +3433,10 @@ impl SessionStore {
         if let Some(b) = bot {
             if b.bot_dir.exists() {
                 let _ = std::fs::remove_dir_all(&b.bot_dir);
+            }
+            let att_dir = self.session_attachments_dir(&b.session_id);
+            if att_dir.exists() {
+                let _ = std::fs::remove_dir_all(&att_dir);
             }
         }
         Ok(())

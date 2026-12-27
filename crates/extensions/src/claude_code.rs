@@ -447,9 +447,16 @@ impl ClaudeCodeRuntime {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
 
-        let attachments = self.store.attachments_dir();
-        if attachments.is_dir() && seen.insert(attachments.clone()) {
-            dirs.push(attachments);
+        if !session_id.is_empty()
+            && !session_id.contains('/')
+            && !session_id.contains('\\')
+            && !session_id.contains("..")
+        {
+            let session_attachments = self.store.session_attachments_dir(session_id);
+            let _ = std::fs::create_dir_all(&session_attachments);
+            if session_attachments.is_dir() && seen.insert(session_attachments.clone()) {
+                dirs.push(session_attachments);
+            }
         }
 
         if let Ok(Some(meta)) = self.store.get_session(session_id) {
@@ -3175,6 +3182,31 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-eff-1","
         assert!(
             logged.contains("--effort high"),
             "expected --effort high in args, got: {logged}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_additional_dirs_scopes_attachments_strictly_to_session_dir() {
+        let dir = make_temp_dir("ti-cc-att-scope");
+        let (store, runtime, session_id) = build_runtime(&dir, dir.join("mock-claude"));
+
+        let dirs = runtime.collect_additional_dirs(&session_id);
+        let session_att_dir = store.session_attachments_dir(&session_id);
+        let global_att_dir = store.attachments_dir();
+
+        assert!(
+            session_att_dir.is_dir(),
+            "session attachments dir should be created upfront"
+        );
+        assert!(
+            dirs.contains(&session_att_dir),
+            "expected session attachments dir in collect_additional_dirs, got: {dirs:?}"
+        );
+        assert!(
+            !dirs.contains(&global_att_dir),
+            "global attachments dir must never be exposed in collect_additional_dirs, got: {dirs:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
