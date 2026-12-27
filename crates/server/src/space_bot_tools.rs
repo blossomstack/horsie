@@ -382,7 +382,9 @@ impl Hook for SpaceBotGateHook {
                 .is_some();
             request.tools.retain(|t| {
                 !is_space_tool_name(&t.name)
-                    && (is_any_bot || t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME)
+                    && (is_any_bot
+                        || (t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
+                            && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME))
             });
         }
         Ok(HookAction::Continue)
@@ -406,6 +408,18 @@ impl Hook for SpaceBotGateHook {
                 session_id,
                 scope_arg,
                 is_write,
+            ) {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME {
+            let scope_arg = call.arguments.get("scope").and_then(|v| v.as_str());
+            if let Err(reason) = crate::ti_plugins_tool::resolve_ti_plugins_access(
+                &self.store,
+                session_id,
+                scope_arg,
             ) {
                 return Ok(HookAction::Block(reason));
             }

@@ -26,7 +26,7 @@ use crate::claude_code::ExternalAgentConfigResolver;
 use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, parse_agy_models, parse_agy_version, resolve_cli_binary, run_cli_capture,
 };
-use crate::mcp::{DiscoveredMcpServer, McpTransportConfig, discover_mcp_servers_in_plugins_dir};
+use crate::mcp::{DiscoveredMcpServer, McpTransportConfig, discover_mcp_servers_from_store};
 use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
@@ -593,9 +593,9 @@ impl AgyRuntime {
             .map(str::to_string)
     }
 
-    /// Extra workspace roots exposed to agy so it can read/write session attachments and
-    /// plugin skills (`SKILL.md`) / custom plugins without permission blocks.
-    /// Memory is managed exclusively via the `ti_memory` MCP tool (not mounted from disk).
+    /// Extra workspace roots exposed to agy so it can read/write session attachments without
+    /// permission blocks. Memory and plugins are managed exclusively via `ti_memory` / `ti_plugins`
+    /// MCP tools (never mounted from `~/.ti/...` on disk).
     fn additional_dirs(&self, session_id: &str) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
@@ -615,27 +615,21 @@ impl AgyRuntime {
             push_dir(session_attachments);
         }
 
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            push_dir(self.store.bot_plugins_dir(&bot.id));
-            return dirs;
-        }
-
-        if let Ok(Some(meta)) = self.store.get_session(session_id) {
-            push_dir(self.store.space_plugins_dir(&meta.space_id));
-        }
-
         dirs
     }
 
-    /// Discovers enabled `.mcp.json` servers strictly scoped to the session's bot or space.
+    /// Discovers enabled `.mcp.json` servers strictly scoped to the session's bot or space
+    /// directly from SQLite (`agent_plugin_files` + `agent_plugin_state`).
     fn collect_scoped_mcp_servers(&self, session_id: &str) -> Vec<DiscoveredMcpServer> {
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            let profile_id = SessionStore::bot_profile_id(&bot.id);
             let plugins_root = self.store.bot_plugins_dir(&bot.id);
-            return discover_mcp_servers_in_plugins_dir(&plugins_root, false);
+            return discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false);
         }
         if let Ok(Some(meta)) = self.store.get_session(session_id) {
+            let profile_id = SessionStore::space_profile_id(&meta.space_id);
             let plugins_root = self.store.space_plugins_dir(&meta.space_id);
-            return discover_mcp_servers_in_plugins_dir(&plugins_root, false);
+            return discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false);
         }
         Vec::new()
     }
@@ -1986,22 +1980,25 @@ done
         // AGENT.md in workspace
         std::fs::write(workspace_dir.join("AGENT.md"), "Always follow space rules.").unwrap();
         // Space skill
-        let skill_dir = store
-            .space_plugins_dir(&space_id)
-            .join("skills")
-            .join("deploy-helper");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: deploy-helper\ndescription: Helps deploy safely.\n---\nRun checks first.\n",
-        )
-        .unwrap();
+        // Space plugin skill & .mcp.json (SQLite-backed)
+        let space_profile = SessionStore::space_profile_id(&space_id);
+        store
+            .write_plugin_file(
+                &space_profile,
+                crate::session_store::PLUGIN_KIND_DIRECT,
+                "skills/deploy-helper/SKILL.md",
+                "---\nname: deploy-helper\ndescription: Helps deploy safely.\n---\nRun checks first.\n",
+            )
+            .unwrap();
         // Space .mcp.json (stdio + http)
-        std::fs::write(
-            store.space_plugins_dir(&space_id).join(".mcp.json"),
-            r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","docs-mcp"],"env":{"KEY":"VAL"}},"remote":{"url":"https://example.test/mcp","headers":{"X-Api":"secret"}}}}"#,
-        )
-        .unwrap();
+        store
+            .write_plugin_file(
+                &space_profile,
+                crate::session_store::PLUGIN_KIND_DIRECT,
+                ".mcp.json",
+                r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","docs-mcp"],"env":{"KEY":"VAL"}},"remote":{"url":"https://example.test/mcp","headers":{"X-Api":"secret"}}}}"#,
+            )
+            .unwrap();
         // Space memory (SQLite-backed)
         store.ensure_space_memory(&space_id, "Default").unwrap();
         store
@@ -2063,7 +2060,10 @@ done
             !log.contains(&store.space_memory_dir(&space_id).display().to_string()),
             "space memory dir must not be mounted in additionalDirectories: {log}"
         );
-        assert!(log.contains(&store.space_plugins_dir(&space_id).display().to_string()), "{log}");
+        assert!(
+            !log.contains(&store.space_plugins_dir(&space_id).display().to_string()),
+            "space plugins dir must not be mounted in additionalDirectories: {log}"
+        );
         assert!(log.contains(r#""modeId":"default""#));
         assert!(log.contains(r#""modelId":"gemini-4-carbon-medium""#));
         assert!(log.contains(r#""optionId":"allow""#), "{log}");
@@ -2145,21 +2145,23 @@ done
         let (store, runtime, space_id, _coding_session_id) = setup(&dir.join("data"), &script);
 
         // Space-only skill & MCP (must NOT leak into bot session).
-        let space_skill = store
-            .space_plugins_dir(&space_id)
-            .join("skills")
-            .join("space-only-skill");
-        std::fs::create_dir_all(&space_skill).unwrap();
-        std::fs::write(
-            space_skill.join("SKILL.md"),
-            "---\nname: space-only-skill\ndescription: Coding sessions only.\n---\nBody\n",
-        )
-        .unwrap();
-        std::fs::write(
-            store.space_plugins_dir(&space_id).join(".mcp.json"),
-            r#"{"mcpServers":{"space_only_mcp":{"url":"https://space.test/mcp"}}}"#,
-        )
-        .unwrap();
+        let space_profile = SessionStore::space_profile_id(&space_id);
+        store
+            .write_plugin_file(
+                &space_profile,
+                crate::session_store::PLUGIN_KIND_DIRECT,
+                "skills/space-only-skill/SKILL.md",
+                "---\nname: space-only-skill\ndescription: Coding sessions only.\n---\nBody\n",
+            )
+            .unwrap();
+        store
+            .write_plugin_file(
+                &space_profile,
+                crate::session_store::PLUGIN_KIND_DIRECT,
+                ".mcp.json",
+                r#"{"mcpServers":{"space_only_mcp":{"url":"https://space.test/mcp"}}}"#,
+            )
+            .unwrap();
 
         let bot = store
             .create_bot(
@@ -2175,21 +2177,23 @@ done
         store
             .write_bot_memory_index(&bot.id, "- [releases.md](releases.md) — Release log.\n")
             .unwrap();
-        let bot_skill = store
-            .bot_plugins_dir(&bot.id)
-            .join("skills")
-            .join("release-check");
-        std::fs::create_dir_all(&bot_skill).unwrap();
-        std::fs::write(
-            bot_skill.join("SKILL.md"),
-            "---\nname: release-check\ndescription: Verify release checklist.\n---\nCheck git tag.\n",
-        )
-        .unwrap();
-        std::fs::write(
-            store.bot_plugins_dir(&bot.id).join(".mcp.json"),
-            r#"{"mcpServers":{"bot_only_mcp":{"url":"https://bot.test/mcp"}}}"#,
-        )
-        .unwrap();
+        let bot_profile = SessionStore::bot_profile_id(&bot.id);
+        store
+            .write_plugin_file(
+                &bot_profile,
+                crate::session_store::PLUGIN_KIND_DIRECT,
+                "skills/release-check/SKILL.md",
+                "---\nname: release-check\ndescription: Verify release checklist.\n---\nCheck git tag.\n",
+            )
+            .unwrap();
+        store
+            .write_plugin_file(
+                &bot_profile,
+                crate::session_store::PLUGIN_KIND_DIRECT,
+                ".mcp.json",
+                r#"{"mcpServers":{"bot_only_mcp":{"url":"https://bot.test/mcp"}}}"#,
+            )
+            .unwrap();
 
         let workspace_dir = store.workspace_dir(&space_id);
         std::fs::create_dir_all(&workspace_dir).unwrap();
@@ -2211,8 +2215,8 @@ done
         assert!(log.contains("release-check"), "bot skill missing: {log}");
         assert!(log.contains(r#""name":"bot_only_mcp""#), "bot MCP missing: {log}");
         assert!(
-            log.contains(&store.bot_plugins_dir(&bot.id).display().to_string()),
-            "bot plugins dir missing from additionalDirectories: {log}"
+            !log.contains(&store.bot_plugins_dir(&bot.id).display().to_string()),
+            "bot plugins dir must not be mounted in additionalDirectories: {log}"
         );
         assert!(
             !log.contains(&store.bot_memory_dir(&bot.id).display().to_string()),

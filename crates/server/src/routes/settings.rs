@@ -17,9 +17,9 @@ use ti_api::settings::{
     UpdateSettingsRequest,
 };
 use ti_extensions::{
-    check_agy_auth_status, claude_code_token_status, delete_claude_code_token, discover_plugins,
-    install_plugin_from_source, logout_agy, mcp_bot_scope_id, mcp_space_scope_id,
-    resolve_cli_binary, set_plugin_enabled,
+    SessionStore, check_agy_auth_status, claude_code_token_status, delete_claude_code_token,
+    discover_plugins_from_store, install_plugin_from_source_to_store, logout_agy,
+    mcp_bot_scope_id, mcp_space_scope_id, resolve_cli_binary, set_plugin_enabled_in_store,
 };
 use std::sync::Arc;
 
@@ -251,8 +251,9 @@ pub async fn list_space_plugins(
             "space not found: {space_id}"
         )));
     }
+    let profile_id = SessionStore::space_profile_id(&space_id);
     let dir = state.store.space_plugins_dir(&space_id);
-    let plugins = discover_plugins(&dir, false)
+    let plugins = discover_plugins_from_store(&state.store, &profile_id, false, &dir)
         .iter()
         .map(to_api_plugin_info)
         .collect();
@@ -269,10 +270,11 @@ pub async fn set_space_plugin_enabled(
             "space not found: {space_id}"
         )));
     }
+    let profile_id = SessionStore::space_profile_id(&space_id);
     let dir = state.store.space_plugins_dir(&space_id);
-    set_plugin_enabled(&dir, &plugin_id, req.enabled)
+    set_plugin_enabled_in_store(&state.store, &profile_id, &plugin_id, req.enabled)
         .map_err(|e| ServerError::internal(format!("failed to update plugin state: {e}")))?;
-    let plugins = discover_plugins(&dir, false)
+    let plugins = discover_plugins_from_store(&state.store, &profile_id, false, &dir)
         .iter()
         .map(to_api_plugin_info)
         .collect();
@@ -322,8 +324,9 @@ pub async fn list_bot_plugins(
     if state.store.get_bot(&bot_id)?.is_none() {
         return Err(ServerError::not_found(format!("bot not found: {bot_id}")));
     }
+    let profile_id = SessionStore::bot_profile_id(&bot_id);
     let dir = state.store.bot_plugins_dir(&bot_id);
-    let plugins = discover_plugins(&dir, true)
+    let plugins = discover_plugins_from_store(&state.store, &profile_id, true, &dir)
         .iter()
         .map(to_api_plugin_info)
         .collect();
@@ -339,10 +342,11 @@ pub async fn set_bot_plugin_enabled(
         .store
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let profile_id = SessionStore::bot_profile_id(&bot_id);
     let dir = state.store.bot_plugins_dir(&bot_id);
-    set_plugin_enabled(&dir, &plugin_id, req.enabled)
+    set_plugin_enabled_in_store(&state.store, &profile_id, &plugin_id, req.enabled)
         .map_err(|e| ServerError::internal(format!("failed to update plugin state: {e}")))?;
-    let plugins = discover_plugins(&dir, true)
+    let plugins = discover_plugins_from_store(&state.store, &profile_id, true, &dir)
         .iter()
         .map(to_api_plugin_info)
         .collect();
@@ -392,10 +396,11 @@ pub async fn install_space_plugin(
             "space not found: {space_id}"
         )));
     }
+    let profile_id = SessionStore::space_profile_id(&space_id);
     let dir = state.store.space_plugins_dir(&space_id);
-    let installed_name = install_plugin_from_source(&dir, &req.source)
+    let installed_name = install_plugin_from_source_to_store(&state.store, &profile_id, &req.source)
         .map_err(|e| ServerError::bad_request(format!("failed to install plugin: {e}")))?;
-    let plugins = discover_plugins(&dir, false)
+    let plugins = discover_plugins_from_store(&state.store, &profile_id, false, &dir)
         .iter()
         .map(to_api_plugin_info)
         .collect();
@@ -412,10 +417,11 @@ pub async fn install_bot_plugin(
         .store
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    let profile_id = SessionStore::bot_profile_id(&bot_id);
     let dir = state.store.bot_plugins_dir(&bot_id);
-    let installed_name = install_plugin_from_source(&dir, &req.source)
+    let installed_name = install_plugin_from_source_to_store(&state.store, &profile_id, &req.source)
         .map_err(|e| ServerError::bad_request(format!("failed to install plugin: {e}")))?;
-    let plugins = discover_plugins(&dir, true)
+    let plugins = discover_plugins_from_store(&state.store, &profile_id, true, &dir)
         .iter()
         .map(to_api_plugin_info)
         .collect();

@@ -1,9 +1,10 @@
 use crate::plugins::{
-    build_available_subagents_prompt, discover_bot_session_subagents,
-    discover_coding_session_subagents,
+    build_available_subagents_prompt, discover_bot_session_subagents_from_store,
+    discover_coding_session_subagents_from_store,
 };
 use crate::skills::{
-    build_available_skills_prompt, discover_bot_session_skills, discover_coding_session_skills,
+    build_available_skills_prompt, discover_bot_session_skills_from_store,
+    discover_coding_session_skills_from_store,
 };
 use crate::{ROOT_SPACE_ID, SessionStore};
 use async_trait::async_trait;
@@ -156,26 +157,20 @@ fn build_bot_memory_prompt(
     )
 }
 
-fn build_custom_plugins_prompt(
-    scope: &str,
-    scope_id: &str,
-    scope_name: &str,
-    custom_plugins_dir: &Path,
-) -> String {
+fn build_custom_plugins_prompt(scope: &str, scope_id: &str, scope_name: &str) -> String {
     let isolation_note = if scope == "bot" {
         format!(
-            "Strictly isolated to bot \"{scope_name}\" (`{scope_id}`): never write to a space's `plugins/` directory or another bot's `plugins/` directory."
+            "Strictly isolated to bot \"{scope_name}\" (`{scope_id}`): you can only access your own bot plugins (`scope: \"bot\"`), never a space's or another bot's plugins."
         )
     } else {
         format!(
-            "Strictly isolated to space \"{scope_name}\" (`{scope_id}`): never write to a bot's `plugins/` directory or another space's `plugins/` directory."
+            "Strictly isolated to space \"{scope_name}\" (`{scope_id}`): you can only access this space's plugins (`scope: \"space\"`), never a bot's or another space's plugins."
         )
     };
-    let dir_display = custom_plugins_dir.display();
 
     format!(
-        "<custom_plugins scope=\"{scope}\" id=\"{scope_id}\" name=\"{scope_name}\" custom_plugins_dir=\"{dir_display}\">\n\
-         You can create, inspect, and manage custom skills, subagents, and lifecycle hooks in `{dir_display}` using `read`/`write`/`edit`. Changes take effect automatically on subsequent turns and tool calls.\n\
+        "<custom_plugins scope=\"{scope}\" id=\"{scope_id}\" name=\"{scope_name}\">\n\
+         You can create, inspect, and manage custom skills, subagents, and lifecycle hooks stored in Ti Agent's database exclusively via the `ti_plugins` tool (`scope: \"{scope}\"`, actions: `list`, `read`, `write`, `edit`, `delete`). Changes take effect automatically on subsequent turns and tool calls.\n\
          - {isolation_note}\n\
          - `skills/<name>/SKILL.md` — reusable skill (YAML frontmatter `name`, `description` + Markdown instructions):\n\
            ```markdown\n\
@@ -195,7 +190,7 @@ fn build_custom_plugins_prompt(
            ---\n\
            Focused system prompt...\n\
            ```\n\
-         - `hooks/hooks.json` — Claude Code lifecycle hooks (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SubagentStop`). Note: writing or editing `hooks/` or `hooks.json` always requires explicit user confirmation.\n\
+         - `hooks/hooks.json` — Claude Code lifecycle hooks (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SubagentStop`). Note: writing, editing, or deleting `hooks/` or `hooks.json` always requires explicit user confirmation (and is blocked in unattended mode).\n\
            ```json\n\
            {{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"bash\",\"hooks\":[{{\"type\":\"command\",\"command\":\"echo check\",\"timeout\":15}}]}}]}}}}\n\
            ```\n\
@@ -320,25 +315,19 @@ impl Hook for SessionContextHook {
             prompt.push_str(&bot_memory_section);
 
             // Inject custom plugins authoring guidance for this bot (strictly isolated).
-            let bot_custom_plugins_dir = self.store.bot_custom_plugins_dir(&bot.id);
-            let bot_custom_plugins_section = build_custom_plugins_prompt(
-                "bot",
-                &bot.id,
-                &bot.name,
-                &bot_custom_plugins_dir,
-            );
+            let bot_custom_plugins_section =
+                build_custom_plugins_prompt("bot", &bot.id, &bot.name);
             prompt.push_str("\n\n");
             prompt.push_str(&bot_custom_plugins_section);
 
             // Inject bot-scoped Agent Skills & custom subagents ONLY (strictly isolated
             // from space plugins and repo `.agents/skills/`).
-            let bot_plugins_dir = self.store.bot_plugins_dir(&bot.id);
-            let bot_skills = discover_bot_session_skills(&bot_plugins_dir);
+            let bot_skills = discover_bot_session_skills_from_store(&self.store, &bot.id);
             if let Some(skills_section) = build_available_skills_prompt(&bot_skills) {
                 prompt.push_str("\n\n");
                 prompt.push_str(&skills_section);
             }
-            let bot_subagents = discover_bot_session_subagents(&bot_plugins_dir);
+            let bot_subagents = discover_bot_session_subagents_from_store(&self.store, &bot.id);
             if let Some(subagents_section) = build_available_subagents_prompt(&bot_subagents) {
                 prompt.push_str("\n\n");
                 prompt.push_str(&subagents_section);
@@ -346,13 +335,13 @@ impl Hook for SessionContextHook {
         }
 
         let session_meta = self.store.get_session(session_id).ok().flatten();
-        let mut space_plugins_dir: Option<PathBuf> = None;
+        let mut space_id_for_plugins: Option<String> = None;
 
         // Inject space-level hierarchical markdown memory instructions and root index
         // (skipped for bot sessions, which have their own hierarchical bot memory).
         if !is_bot_session {
             if let Some(ref session) = session_meta {
-                space_plugins_dir = Some(self.store.space_plugins_dir(&session.space_id));
+                space_id_for_plugins = Some(session.space_id.clone());
                 if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
                     if self.store.ensure_space_memory(&space.id, &space.name).is_ok() {
                         let index_content = self.store.read_space_memory_index(&space.id);
@@ -366,13 +355,8 @@ impl Hook for SessionContextHook {
                         }
                         prompt.push_str(&section);
                     }
-                    let custom_plugins_dir = self.store.space_custom_plugins_dir(&space.id);
-                    let custom_section = build_custom_plugins_prompt(
-                        "space",
-                        &space.id,
-                        &space.name,
-                        &custom_plugins_dir,
-                    );
+                    let custom_section =
+                        build_custom_plugins_prompt("space", &space.id, &space.name);
                     if !prompt.is_empty() {
                         prompt.push_str("\n\n");
                     }
@@ -405,8 +389,11 @@ impl Hook for SessionContextHook {
         // Inject coding-session Agent Skills (space plugins + repo `.agents/skills/`)
         // and custom subagents (space plugins only; omitted inside subagents themselves).
         if !is_bot_session {
-            let skills =
-                discover_coding_session_skills(space_plugins_dir.as_deref(), &working_dir);
+            let skills = if let Some(ref sid) = space_id_for_plugins {
+                discover_coding_session_skills_from_store(&self.store, sid, &working_dir)
+            } else {
+                crate::skills::discover_workspace_skills(&working_dir)
+            };
             if let Some(skills_section) = build_available_skills_prompt(&skills) {
                 if !prompt.is_empty() {
                     prompt.push_str("\n\n");
@@ -414,12 +401,14 @@ impl Hook for SessionContextHook {
                 prompt.push_str(&skills_section);
             }
             if !is_subagent_session {
-                let subagents = discover_coding_session_subagents(space_plugins_dir.as_deref());
-                if let Some(subagents_section) = build_available_subagents_prompt(&subagents) {
-                    if !prompt.is_empty() {
-                        prompt.push_str("\n\n");
+                if let Some(ref sid) = space_id_for_plugins {
+                    let subagents = discover_coding_session_subagents_from_store(&self.store, sid);
+                    if let Some(subagents_section) = build_available_subagents_prompt(&subagents) {
+                        if !prompt.is_empty() {
+                            prompt.push_str("\n\n");
+                        }
+                        prompt.push_str(&subagents_section);
                     }
-                    prompt.push_str(&subagents_section);
                 }
             }
         }

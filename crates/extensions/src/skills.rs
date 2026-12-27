@@ -13,6 +13,9 @@
 //! 1. Space plugins (direct `skills/` > lexicographically first `<bundle>/skills/`)
 //! 2. Workspace `.agents/skills/`
 
+use crate::session_store::{
+    PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, SessionStore,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -64,11 +67,15 @@ pub struct SkillFrontmatter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredSkill {
     pub frontmatter: SkillFrontmatter,
-    /// Absolute path to the `SKILL.md` file.
+    /// Absolute path to the `SKILL.md` file (for workspace / filesystem skills) or logical path
+    /// (for DB-backed skills).
     pub skill_md_path: PathBuf,
     /// Directory containing `SKILL.md` (and optional `scripts/`, `references/`, `assets/`).
     pub skill_dir: PathBuf,
     pub source: SkillSource,
+    /// Present for DB-backed profile skills: `(kind, path)` in `agent_plugin_files`
+    /// (e.g. `("custom", "skills/my-skill/SKILL.md")`). `None` for workspace skills on disk.
+    pub db_ref: Option<(String, String)>,
 }
 
 /// Parses YAML frontmatter (`--- ... ---`) from a `SKILL.md` file.
@@ -674,6 +681,7 @@ fn load_skill_from_dir(skill_dir: &Path, source: SkillSource) -> Option<Discover
         skill_md_path: abs_skill_md,
         skill_dir: abs_skill_dir,
         source,
+        db_ref: None,
     })
 }
 
@@ -825,12 +833,210 @@ pub fn discover_bot_session_skills(bot_plugins_dir: &Path) -> Vec<DiscoveredSkil
     discover_skills_in_plugins_dir(bot_plugins_dir, true)
 }
 
+/// Discovers enabled skills for `profile_id` directly from SQLite (`agent_plugin_files` +
+/// `agent_plugin_state`).
+///
+/// Precedence on `name` collision:
+/// 1. Direct (`kind = "direct"`, `skills/<name>/SKILL.md`)
+/// 2. Custom (`kind = "custom"`, `skills/<name>/SKILL.md`)
+/// 3. Installed bundles (`kind = "installed"`, `<bundle>/skills/<name>/SKILL.md`) in lexicographical
+///    order.
+pub fn discover_skills_from_store(
+    store: &SessionStore,
+    profile_id: &str,
+    is_bot: bool,
+) -> Vec<DiscoveredSkill> {
+    let state = crate::plugins::load_plugin_state_from_store(store, profile_id);
+    let Ok(records) = store.list_plugin_files_with_content(profile_id, None) else {
+        return Vec::new();
+    };
+
+    let mut skills = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    let parse_and_push = |kind: &str,
+                          path: &str,
+                          content: &str,
+                          source: SkillSource,
+                          seen: &mut HashSet<String>,
+                          out: &mut Vec<DiscoveredSkill>| {
+        let frontmatter = match parse_skill_frontmatter(content) {
+            Ok(fm) => fm,
+            Err(reason) => {
+                tracing::warn!(
+                    profile_id,
+                    kind,
+                    path,
+                    reason = %reason,
+                    "invalid DB SKILL.md frontmatter; skipping skill"
+                );
+                return;
+            }
+        };
+        if seen.insert(frontmatter.name.clone()) {
+            let logical_md = PathBuf::from(path);
+            let logical_dir = logical_md
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            out.push(DiscoveredSkill {
+                frontmatter,
+                skill_md_path: logical_md,
+                skill_dir: logical_dir,
+                source,
+                db_ref: Some((kind.to_string(), path.to_string())),
+            });
+        }
+    };
+
+    // 1. Direct: kind='direct', path='skills/<name>/SKILL.md'
+    if state.is_enabled(crate::plugins::DIRECT_PLUGIN_ID) {
+        for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_DIRECT) {
+            if is_direct_skill_md_path(&rec.path) {
+                let src = if is_bot {
+                    SkillSource::BotPlugin { bundle: None }
+                } else {
+                    SkillSource::SpacePlugin { bundle: None }
+                };
+                parse_and_push(
+                    &rec.kind,
+                    &rec.path,
+                    &rec.content,
+                    src,
+                    &mut seen_names,
+                    &mut skills,
+                );
+            }
+        }
+    }
+
+    // 2. Custom: kind='custom', path='skills/<name>/SKILL.md'
+    if state.is_enabled(crate::plugins::CUSTOM_PLUGIN_ID) {
+        for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_CUSTOM) {
+            if is_direct_skill_md_path(&rec.path) {
+                let src = if is_bot {
+                    SkillSource::BotPlugin {
+                        bundle: Some(crate::plugins::CUSTOM_PLUGIN_ID.to_string()),
+                    }
+                } else {
+                    SkillSource::SpacePlugin {
+                        bundle: Some(crate::plugins::CUSTOM_PLUGIN_ID.to_string()),
+                    }
+                };
+                parse_and_push(
+                    &rec.kind,
+                    &rec.path,
+                    &rec.content,
+                    src,
+                    &mut seen_names,
+                    &mut skills,
+                );
+            }
+        }
+    }
+
+    // 3. Installed bundles: kind='installed', path='<bundle>/skills/<name>/SKILL.md'
+    for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_INSTALLED) {
+        if let Some(bundle_name) = installed_skill_md_bundle(&rec.path) {
+            if crate::plugins::is_reserved_plugin_entry(bundle_name)
+                || !state.is_enabled(bundle_name)
+            {
+                continue;
+            }
+            let src = if is_bot {
+                SkillSource::BotPlugin {
+                    bundle: Some(bundle_name.to_string()),
+                }
+            } else {
+                SkillSource::SpacePlugin {
+                    bundle: Some(bundle_name.to_string()),
+                }
+            };
+            parse_and_push(
+                &rec.kind,
+                &rec.path,
+                &rec.content,
+                src,
+                &mut seen_names,
+                &mut skills,
+            );
+        }
+    }
+
+    skills.sort_by(|a, b| a.frontmatter.name.cmp(&b.frontmatter.name));
+    skills
+}
+
+/// Returns `true` when `path` matches `skills/<skill_dir>/SKILL.md`.
+pub(crate) fn is_direct_skill_md_path(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("skills"), Some(skill_dir), Some(SKILL_FILENAME), None) if !skill_dir.is_empty()
+    )
+}
+
+/// Returns `Some(bundle_name)` when `path` matches `<bundle>/skills/<skill_dir>/SKILL.md`.
+pub(crate) fn installed_skill_md_bundle(path: &str) -> Option<&str> {
+    let mut parts = path.split('/');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some(bundle), Some("skills"), Some(skill_dir), Some(SKILL_FILENAME), None)
+            if !bundle.is_empty() && !skill_dir.is_empty() =>
+        {
+            Some(bundle)
+        }
+        _ => None,
+    }
+}
+
+/// Discovers skills for a coding session from SQLite (space profile plugins) + workspace
+/// `.agents/skills/` (space plugins override workspace skills on `name` collision).
+pub fn discover_coding_session_skills_from_store(
+    store: &SessionStore,
+    space_id: &str,
+    working_dir: &Path,
+) -> Vec<DiscoveredSkill> {
+    let profile_id = SessionStore::space_profile_id(space_id);
+    let mut skills = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    for skill in discover_skills_from_store(store, &profile_id, false) {
+        if seen_names.insert(skill.frontmatter.name.clone()) {
+            skills.push(skill);
+        }
+    }
+    for skill in discover_workspace_skills(working_dir) {
+        if seen_names.insert(skill.frontmatter.name.clone()) {
+            skills.push(skill);
+        }
+    }
+
+    skills.sort_by(|a, b| a.frontmatter.name.cmp(&b.frontmatter.name));
+    skills
+}
+
+/// Discovers skills for a bot session strictly from SQLite (`bot:<bot_id>` profile only).
+pub fn discover_bot_session_skills_from_store(
+    store: &SessionStore,
+    bot_id: &str,
+) -> Vec<DiscoveredSkill> {
+    let profile_id = SessionStore::bot_profile_id(bot_id);
+    discover_skills_from_store(store, &profile_id, true)
+}
+
 // ============================================================================
 // Progressive-Disclosure Prompt Formatting
 // ============================================================================
 
 /// Builds the `<available_skills>` system prompt section using progressive disclosure
-/// (only metadata + absolute `SKILL.md` path; never inlines full `SKILL.md` bodies).
+/// (only metadata + `ti_plugins` reference for DB-backed skills or `SKILL.md` path for workspace
+/// skills; never inlines full `SKILL.md` bodies).
 ///
 /// Returns `None` when `skills` is empty.
 pub fn build_available_skills_prompt(skills: &[DiscoveredSkill]) -> Option<String> {
@@ -838,11 +1044,26 @@ pub fn build_available_skills_prompt(skills: &[DiscoveredSkill]) -> Option<Strin
         return None;
     }
 
+    let has_db_skills = skills.iter().any(|s| s.db_ref.is_some());
+    let has_fs_skills = skills.iter().any(|s| s.db_ref.is_none());
+
     let mut out = String::from(
         "<available_skills>\n\
-         The following Agent Skills are available in this session. Only their metadata is loaded below to keep context concise.\n\
-         When a task matches a skill's description, use `read` on its `SKILL.md` path to load the full instructions, and read any referenced files under its `references/`, `scripts/`, or `assets/` directories on demand.\n",
+         The following Agent Skills are available in this session. Only their metadata is loaded below to keep context concise.\n",
     );
+    if has_db_skills && has_fs_skills {
+        out.push_str(
+            "When a task matches a skill's description, load its full instructions using `ti_plugins` (`action: \"read\"`) for database-backed profile skills, or `read` on `SKILL.md` for workspace skills.\n",
+        );
+    } else if has_db_skills {
+        out.push_str(
+            "When a task matches a skill's description, use `ti_plugins` (`action: \"read\"`) with the listed `kind` and `path` to load its full `SKILL.md` instructions and any referenced files under `references/`, `scripts/`, or `assets/` on demand.\n",
+        );
+    } else {
+        out.push_str(
+            "When a task matches a skill's description, use `read` on its `SKILL.md` path to load the full instructions, and read any referenced files under its `references/`, `scripts/`, or `assets/` directories on demand.\n",
+        );
+    }
 
     for skill in skills {
         let single_line_desc = skill
@@ -851,13 +1072,24 @@ pub fn build_available_skills_prompt(skills: &[DiscoveredSkill]) -> Option<Strin
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        out.push_str(&format!(
-            "\n- **{}** (`{}`) — {}\n  - path: `{}`\n",
-            skill.frontmatter.name,
-            skill.source.label(),
-            single_line_desc,
-            skill.skill_md_path.display(),
-        ));
+        if let Some((ref kind, ref path)) = skill.db_ref {
+            out.push_str(&format!(
+                "\n- **{}** (`{}`) — {}\n  - load: `ti_plugins` (`action: \"read\"`, `kind: \"{}\"`, `path: \"{}\"`)\n",
+                skill.frontmatter.name,
+                skill.source.label(),
+                single_line_desc,
+                kind,
+                path,
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n- **{}** (`{}`) — {}\n  - path: `{}`\n",
+                skill.frontmatter.name,
+                skill.source.label(),
+                single_line_desc,
+                skill.skill_md_path.display(),
+            ));
+        }
     }
 
     out.push_str("</available_skills>");

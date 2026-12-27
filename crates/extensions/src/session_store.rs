@@ -134,7 +134,113 @@ const AGENT_MEMORY_FILES_SCHEMA: &str = "
 ";
 const AGENT_MEMORY_FILES_MIGRATION: &str = "agent_memory_files_v1";
 
+const AGENT_PLUGIN_FILES_SCHEMA_MIGRATION: &str = "agent_plugin_files_schema";
+const AGENT_PLUGIN_FILES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS agent_plugin_files (
+        profile_id TEXT NOT NULL REFERENCES agent_profiles(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        path TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (profile_id, kind, path)
+    );
+    CREATE TABLE IF NOT EXISTS agent_plugin_state (
+        profile_id TEXT NOT NULL REFERENCES agent_profiles(id) ON DELETE CASCADE,
+        state_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (profile_id)
+    );
+";
+const AGENT_PLUGINS_MIGRATION: &str = "agent_plugins_v1";
+
+pub const PLUGIN_KIND_CUSTOM: &str = "custom";
+pub const PLUGIN_KIND_INSTALLED: &str = "installed";
+pub const PLUGIN_KIND_DIRECT: &str = "direct";
+
 const MAX_MEMORY_PATH_LEN: usize = 256;
+const MAX_PLUGIN_PATH_LEN: usize = 512;
+const MAX_MIGRATED_PLUGIN_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB
+
+/// Metadata for a single plugin file stored in SQLite (`agent_plugin_files`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginFileMeta {
+    pub kind: String,
+    pub path: String,
+    pub updated_at: DateTime<Utc>,
+    pub byte_len: usize,
+}
+
+/// Full record for a single plugin file stored in SQLite (`agent_plugin_files`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginFileRecord {
+    pub kind: String,
+    pub path: String,
+    pub content: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Validates and normalizes `agent_plugin_files.kind` (`custom`, `installed`, or `direct`).
+pub fn normalize_plugin_kind(raw: &str) -> Result<&'static str> {
+    match raw.trim() {
+        PLUGIN_KIND_CUSTOM => Ok(PLUGIN_KIND_CUSTOM),
+        PLUGIN_KIND_INSTALLED => Ok(PLUGIN_KIND_INSTALLED),
+        PLUGIN_KIND_DIRECT => Ok(PLUGIN_KIND_DIRECT),
+        other => Err(AgentError::Storage(format!(
+            "invalid plugin kind '{other}': must be 'custom', 'installed', or 'direct'"
+        ))),
+    }
+}
+
+/// Validates and normalizes a relative plugin file path for `agent_plugin_files`.
+///
+/// Rules:
+/// - Non-empty and at most 512 bytes.
+/// - Forward slashes only (`\` rejected), no leading or trailing `/`, no empty segments (`//`).
+/// - No `.` or `..` segments.
+/// - No null bytes or ASCII/Unicode control characters.
+pub fn normalize_plugin_path(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        return Err(AgentError::Storage(
+            "invalid plugin path: path must not be empty".to_string(),
+        ));
+    }
+    if raw.len() > MAX_PLUGIN_PATH_LEN {
+        return Err(AgentError::Storage(format!(
+            "invalid plugin path: exceeds maximum length of {MAX_PLUGIN_PATH_LEN} bytes"
+        )));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(AgentError::Storage(
+            "invalid plugin path: must not contain control characters or null bytes".to_string(),
+        ));
+    }
+    if raw.contains('\\') {
+        return Err(AgentError::Storage(
+            "invalid plugin path: use forward slashes '/' only".to_string(),
+        ));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(AgentError::Storage(
+            "invalid plugin path: must be a relative path without leading or trailing '/'"
+                .to_string(),
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg.trim().is_empty() {
+            return Err(AgentError::Storage(
+                "invalid plugin path: must not contain empty path segments".to_string(),
+            ));
+        }
+        if seg == "." || seg == ".." {
+            return Err(AgentError::Storage(
+                "invalid plugin path: must not contain '.' or '..' segments".to_string(),
+            ));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
 
 /// Metadata for a single memory file stored in SQLite (`agent_memory_files`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -778,6 +884,11 @@ impl SessionStore {
             AGENT_MEMORY_FILES_SCHEMA_MIGRATION,
             AGENT_MEMORY_FILES_SCHEMA,
         )?;
+        run_schema_migration(
+            &mut conn,
+            AGENT_PLUGIN_FILES_SCHEMA_MIGRATION,
+            AGENT_PLUGIN_FILES_SCHEMA,
+        )?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_target_json TEXT", []);
@@ -1121,6 +1232,7 @@ impl SessionStore {
         store.migrate_agent_profiles_v1()?;
         store.migrate_root_space_to_full_space();
         store.migrate_agent_memory_files_v1()?;
+        store.migrate_agent_plugins_v1()?;
         store.warn_on_reserved_space_name_clash();
 
         // Ensure every space (the root space included) has its memory index and workspace folder
@@ -1627,6 +1739,114 @@ impl SessionStore {
         })?;
         tx.commit().map_err(|e| {
             AgentError::Storage(format!("migration {AGENT_MEMORY_FILES_MIGRATION}: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// One-time idempotent startup migration (#TiAgent/76) that imports existing disk plugins
+    /// (`spaces/*/plugins/{plugins_state.json, plugin_state.json, custom/**, <bundle>/**, skills/**, agents/**, hooks/**, .mcp.json}`
+    /// and `bots/*/plugins/...`) into SQLite `agent_plugin_files` + `agent_plugin_state`.
+    /// Leaves old disk plugin files untouched as backup.
+    fn migrate_agent_plugins_v1(&self) -> Result<()> {
+        if self.migration_applied(AGENT_PLUGINS_MIGRATION) {
+            return Ok(());
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("migration {AGENT_PLUGINS_MIGRATION}: {e}"))
+        })?;
+
+        let already_applied = tx
+            .query_row(
+                "SELECT 1 FROM migrations WHERE name = ?1",
+                params![AGENT_PLUGINS_MIGRATION],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if already_applied {
+            return Ok(());
+        }
+
+        let space_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM spaces").map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PLUGINS_MIGRATION}: query spaces: {e}"
+                ))
+            })?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PLUGINS_MIGRATION}: map spaces: {e}"
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PLUGINS_MIGRATION}: row space: {e}"
+                    ))
+                })?);
+            }
+            out
+        };
+
+        for space_id in space_ids {
+            let profile_id = Self::space_profile_id(&space_id);
+            let plugins_root = self.space_plugins_dir(&space_id);
+            import_disk_plugins_dir_into_tx(&tx, &profile_id, &plugins_root, &now_str)?;
+        }
+
+        let bots: Vec<(String, PathBuf)> = {
+            let mut stmt = tx.prepare("SELECT id, bot_dir FROM bots").map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PLUGINS_MIGRATION}: query bots: {e}"
+                ))
+            })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let dir: String = row.get(1)?;
+                    Ok((id, PathBuf::from(dir)))
+                })
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PLUGINS_MIGRATION}: map bots: {e}"
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PLUGINS_MIGRATION}: row bot: {e}"
+                    ))
+                })?);
+            }
+            out
+        };
+
+        for (bot_id, bot_dir) in bots {
+            let profile_id = Self::bot_profile_id(&bot_id);
+            let plugins_root = if is_real_dir(&bot_dir.join("plugins")) {
+                bot_dir.join("plugins")
+            } else {
+                self.bot_plugins_dir(&bot_id)
+            };
+            import_disk_plugins_dir_into_tx(&tx, &profile_id, &plugins_root, &now_str)?;
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![AGENT_PLUGINS_MIGRATION, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "migration {AGENT_PLUGINS_MIGRATION}: record migration: {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("migration {AGENT_PLUGINS_MIGRATION}: {e}"))
         })?;
         Ok(())
     }
@@ -2778,6 +2998,373 @@ impl SessionStore {
             AgentError::Storage(format!("failed to commit delete_memory_file: {e}"))
         })?;
         Ok(changed > 0)
+    }
+
+    // ------------------------------------------------------------------------
+    // Agent Plugin Files & State (`agent_plugin_files` / `agent_plugin_state`)
+    // ------------------------------------------------------------------------
+
+    /// Lists plugin file metadata for `profile_id` (optionally filtered by `kind`), sorted by
+    /// `(kind, path)`.
+    pub fn list_plugin_files(
+        &self,
+        profile_id: &str,
+        kind: Option<&str>,
+    ) -> Result<Vec<PluginFileMeta>> {
+        let normalized_kind = match kind {
+            Some(k) => Some(normalize_plugin_kind(k)?),
+            None => None,
+        };
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut out = Vec::new();
+        if let Some(k) = normalized_kind {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT kind, path, updated_at, LENGTH(CAST(content AS BLOB))
+                     FROM agent_plugin_files
+                     WHERE profile_id = ?1 AND kind = ?2
+                     ORDER BY kind ASC, path ASC",
+                )
+                .map_err(|e| AgentError::Storage(format!("failed to prepare list_plugin_files: {e}")))?;
+            let rows = stmt
+                .query_map(params![profile_id, k], |row| {
+                    let kind: String = row.get(0)?;
+                    let path: String = row.get(1)?;
+                    let updated_str: String = row.get(2)?;
+                    let byte_len: i64 = row.get(3)?;
+                    Ok((kind, path, updated_str, byte_len))
+                })
+                .map_err(|e| AgentError::Storage(format!("failed to list plugin files: {e}")))?;
+            for row in rows {
+                let (kind, path, updated_str, byte_len) = row
+                    .map_err(|e| AgentError::Storage(format!("failed to read plugin file row: {e}")))?;
+                let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                out.push(PluginFileMeta {
+                    kind,
+                    path,
+                    updated_at,
+                    byte_len: byte_len.max(0) as usize,
+                });
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT kind, path, updated_at, LENGTH(CAST(content AS BLOB))
+                     FROM agent_plugin_files
+                     WHERE profile_id = ?1
+                     ORDER BY kind ASC, path ASC",
+                )
+                .map_err(|e| AgentError::Storage(format!("failed to prepare list_plugin_files: {e}")))?;
+            let rows = stmt
+                .query_map(params![profile_id], |row| {
+                    let kind: String = row.get(0)?;
+                    let path: String = row.get(1)?;
+                    let updated_str: String = row.get(2)?;
+                    let byte_len: i64 = row.get(3)?;
+                    Ok((kind, path, updated_str, byte_len))
+                })
+                .map_err(|e| AgentError::Storage(format!("failed to list plugin files: {e}")))?;
+            for row in rows {
+                let (kind, path, updated_str, byte_len) = row
+                    .map_err(|e| AgentError::Storage(format!("failed to read plugin file row: {e}")))?;
+                let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                out.push(PluginFileMeta {
+                    kind,
+                    path,
+                    updated_at,
+                    byte_len: byte_len.max(0) as usize,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists full plugin file records (including content) for `profile_id` (optionally filtered by
+    /// `kind`), sorted by `(kind, path)`.
+    pub fn list_plugin_files_with_content(
+        &self,
+        profile_id: &str,
+        kind: Option<&str>,
+    ) -> Result<Vec<PluginFileRecord>> {
+        let normalized_kind = match kind {
+            Some(k) => Some(normalize_plugin_kind(k)?),
+            None => None,
+        };
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut out = Vec::new();
+        if let Some(k) = normalized_kind {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT kind, path, content, updated_at
+                     FROM agent_plugin_files
+                     WHERE profile_id = ?1 AND kind = ?2
+                     ORDER BY kind ASC, path ASC",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "failed to prepare list_plugin_files_with_content: {e}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map(params![profile_id, k], |row| {
+                    let kind: String = row.get(0)?;
+                    let path: String = row.get(1)?;
+                    let content: String = row.get(2)?;
+                    let updated_str: String = row.get(3)?;
+                    Ok((kind, path, content, updated_str))
+                })
+                .map_err(|e| AgentError::Storage(format!("failed to list plugin files: {e}")))?;
+            for row in rows {
+                let (kind, path, content, updated_str) = row
+                    .map_err(|e| AgentError::Storage(format!("failed to read plugin file row: {e}")))?;
+                let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                out.push(PluginFileRecord {
+                    kind,
+                    path,
+                    content,
+                    updated_at,
+                });
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT kind, path, content, updated_at
+                     FROM agent_plugin_files
+                     WHERE profile_id = ?1
+                     ORDER BY kind ASC, path ASC",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "failed to prepare list_plugin_files_with_content: {e}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map(params![profile_id], |row| {
+                    let kind: String = row.get(0)?;
+                    let path: String = row.get(1)?;
+                    let content: String = row.get(2)?;
+                    let updated_str: String = row.get(3)?;
+                    Ok((kind, path, content, updated_str))
+                })
+                .map_err(|e| AgentError::Storage(format!("failed to list plugin files: {e}")))?;
+            for row in rows {
+                let (kind, path, content, updated_str) = row
+                    .map_err(|e| AgentError::Storage(format!("failed to read plugin file row: {e}")))?;
+                let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                out.push(PluginFileRecord {
+                    kind,
+                    path,
+                    content,
+                    updated_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads a single plugin file from SQLite (`agent_plugin_files`).
+    pub fn read_plugin_file(
+        &self,
+        profile_id: &str,
+        kind: &str,
+        path: &str,
+    ) -> Result<Option<String>> {
+        let normalized_kind = normalize_plugin_kind(kind)?;
+        let normalized_path = normalize_plugin_path(path)?;
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT content FROM agent_plugin_files WHERE profile_id = ?1 AND kind = ?2 AND path = ?3",
+            params![profile_id, normalized_kind, normalized_path],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to read plugin file '{profile_id}/{normalized_kind}/{normalized_path}': {e}"
+            ))
+        })
+    }
+
+    /// Reads a single plugin file and its `updated_at` timestamp from SQLite.
+    pub fn read_plugin_file_with_meta(
+        &self,
+        profile_id: &str,
+        kind: &str,
+        path: &str,
+    ) -> Result<Option<(String, DateTime<Utc>)>> {
+        let normalized_kind = normalize_plugin_kind(kind)?;
+        let normalized_path = normalize_plugin_path(path)?;
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT content, updated_at FROM agent_plugin_files WHERE profile_id = ?1 AND kind = ?2 AND path = ?3",
+                params![profile_id, normalized_kind, normalized_path],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "failed to read plugin file '{profile_id}/{normalized_kind}/{normalized_path}': {e}"
+                ))
+            })?;
+        Ok(row.map(|(content, updated_str)| {
+            let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            (content, updated_at)
+        }))
+    }
+
+    /// Upserts a plugin file into SQLite (`agent_plugin_files`) using `write_tx`.
+    pub fn write_plugin_file(
+        &self,
+        profile_id: &str,
+        kind: &str,
+        path: &str,
+        content: &str,
+    ) -> Result<()> {
+        let normalized_kind = normalize_plugin_kind(kind)?;
+        let normalized_path = normalize_plugin_path(path)?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start write_plugin_file tx: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(profile_id, kind, path) DO UPDATE SET
+                 content = excluded.content,
+                 updated_at = excluded.updated_at",
+            params![profile_id, normalized_kind, normalized_path, content, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to write plugin file '{profile_id}/{normalized_kind}/{normalized_path}': {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit write_plugin_file: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Atomically upserts a batch of `(path, content)` plugin files for `(profile_id, kind)`.
+    pub fn write_plugin_files_batch(
+        &self,
+        profile_id: &str,
+        kind: &str,
+        files: &[(String, String)],
+    ) -> Result<()> {
+        let normalized_kind = normalize_plugin_kind(kind)?;
+        let mut normalized_files = Vec::with_capacity(files.len());
+        for (path, content) in files {
+            normalized_files.push((normalize_plugin_path(path)?, content.as_str()));
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start write_plugin_files_batch tx: {e}"))
+        })?;
+        for (path, content) in normalized_files {
+            tx.execute(
+                "INSERT INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(profile_id, kind, path) DO UPDATE SET
+                     content = excluded.content,
+                     updated_at = excluded.updated_at",
+                params![profile_id, normalized_kind, path, content, now_str],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "failed to write plugin file '{profile_id}/{normalized_kind}/{path}': {e}"
+                ))
+            })?;
+        }
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit write_plugin_files_batch: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Deletes a single plugin file from SQLite (`agent_plugin_files`), returning `true` if a row
+    /// existed.
+    pub fn delete_plugin_file(
+        &self,
+        profile_id: &str,
+        kind: &str,
+        path: &str,
+    ) -> Result<bool> {
+        let normalized_kind = normalize_plugin_kind(kind)?;
+        let normalized_path = normalize_plugin_path(path)?;
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start delete_plugin_file tx: {e}"))
+        })?;
+        let changed = tx
+            .execute(
+                "DELETE FROM agent_plugin_files WHERE profile_id = ?1 AND kind = ?2 AND path = ?3",
+                params![profile_id, normalized_kind, normalized_path],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "failed to delete plugin file '{profile_id}/{normalized_kind}/{normalized_path}': {e}"
+                ))
+            })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit delete_plugin_file: {e}"))
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// Reads raw `state_json` for `profile_id` from `agent_plugin_state`.
+    pub fn get_plugin_state(&self, profile_id: &str) -> Result<Option<String>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT state_json FROM agent_plugin_state WHERE profile_id = ?1",
+            params![profile_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to read plugin state for '{profile_id}': {e}"
+            ))
+        })
+    }
+
+    /// Upserts `state_json` for `profile_id` in `agent_plugin_state` using `write_tx`.
+    pub fn set_plugin_state(&self, profile_id: &str, state_json: &str) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start set_plugin_state tx: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO agent_plugin_state (profile_id, state_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                 state_json = excluded.state_json,
+                 updated_at = excluded.updated_at",
+            params![profile_id, state_json, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to write plugin state for '{profile_id}': {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit set_plugin_state: {e}"))
+        })?;
+        Ok(())
     }
 
     /// Inserts the default `index.md` for `profile_id` only if absent. Returns `true` if inserted.
@@ -7730,6 +8317,228 @@ fn collect_disk_memory_files_for_migration(root: &Path) -> Vec<(String, String)>
     out
 }
 
+/// Recursively collects UTF-8 text files under `root` for plugin migration / installation.
+/// Skips symlinks, `.git` directories, files larger than `MAX_MIGRATED_PLUGIN_FILE_BYTES`,
+/// non-UTF-8 files, and paths that fail [`normalize_plugin_path`].
+pub fn collect_plugin_text_files(root: &Path, path_prefix: Option<&str>) -> Vec<(String, String)> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        path_prefix: Option<&str>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            if file_name == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                walk(root, &path, path_prefix, out);
+            } else if file_type.is_file() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() > MAX_MIGRATED_PLUGIN_FILE_BYTES {
+                    continue;
+                }
+                let Ok(rel) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let rel_str = rel
+                    .components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let full_rel = match path_prefix {
+                    Some(prefix) => format!("{prefix}/{rel_str}"),
+                    None => rel_str,
+                };
+                let Ok(normalized) = normalize_plugin_path(&full_rel) else {
+                    continue;
+                };
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    out.push((normalized, content));
+                }
+            }
+        }
+    }
+    if !is_real_dir(root) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    walk(root, root, path_prefix, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Returns `true` iff `path` is a real directory (not a symlink).
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+/// Imports a single `<plugins_dir>` (state JSON + custom + direct + installed bundles) into
+/// `agent_plugin_state` and `agent_plugin_files` inside an existing `write_tx`.
+fn import_disk_plugins_dir_into_tx(
+    tx: &Transaction<'_>,
+    profile_id: &str,
+    plugins_root: &Path,
+    now_str: &str,
+) -> Result<()> {
+    if !is_real_dir(plugins_root) {
+        return Ok(());
+    }
+
+    // 1. State file (`plugins_state.json`, falling back to `plugin_state.json`)
+    for state_name in ["plugins_state.json", "plugin_state.json"] {
+        let state_path = plugins_root.join(state_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&state_path) {
+            if meta.file_type().is_file() && meta.len() <= MAX_MIGRATED_PLUGIN_FILE_BYTES {
+                if let Ok(raw) = std::fs::read_to_string(&state_path) {
+                    if serde_json::from_str::<serde_json::Value>(&raw).is_ok() {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO agent_plugin_state (profile_id, state_json, updated_at)
+                             VALUES (?1, ?2, ?3)",
+                            params![profile_id, raw, now_str],
+                        )
+                        .map_err(|e| {
+                            AgentError::Storage(format!(
+                                "migration {AGENT_PLUGINS_MIGRATION}: insert plugin state '{profile_id}': {e}"
+                            ))
+                        })?;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Custom plugin files (`<plugins_dir>/custom/**` -> kind='custom')
+    let custom_dir = plugins_root.join("custom");
+    if let Ok(meta) = std::fs::symlink_metadata(&custom_dir) {
+        if meta.file_type().is_dir() {
+            for (rel_path, content) in collect_plugin_text_files(&custom_dir, None) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![profile_id, PLUGIN_KIND_CUSTOM, rel_path, content, now_str],
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PLUGINS_MIGRATION}: insert custom plugin '{profile_id}/{rel_path}': {e}"
+                    ))
+                })?;
+            }
+        }
+    }
+
+    // 3. Direct plugin items (`skills/`, `agents/`, `hooks/`, `.mcp.json` -> kind='direct')
+    for direct_subdir in ["skills", "agents", "hooks"] {
+        let dir = plugins_root.join(direct_subdir);
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if meta.file_type().is_dir() {
+                for (rel_path, content) in collect_plugin_text_files(&dir, Some(direct_subdir)) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![profile_id, PLUGIN_KIND_DIRECT, rel_path, content, now_str],
+                    )
+                    .map_err(|e| {
+                        AgentError::Storage(format!(
+                            "migration {AGENT_PLUGINS_MIGRATION}: insert direct plugin '{profile_id}/{rel_path}': {e}"
+                        ))
+                    })?;
+                }
+            }
+        }
+    }
+    let direct_mcp = plugins_root.join(".mcp.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&direct_mcp) {
+        if meta.file_type().is_file() && meta.len() <= MAX_MIGRATED_PLUGIN_FILE_BYTES {
+            if let Ok(content) = std::fs::read_to_string(&direct_mcp) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![profile_id, PLUGIN_KIND_DIRECT, ".mcp.json", content, now_str],
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_PLUGINS_MIGRATION}: insert direct .mcp.json '{profile_id}': {e}"
+                    ))
+                })?;
+            }
+        }
+    }
+
+    // 4. Installed plugin bundles (`<plugins_dir>/<bundle>/**` -> kind='installed', path='<bundle>/...')
+    //    Also supports `<plugins_dir>/installed/<bundle>/**` if present on disk.
+    let Ok(entries) = std::fs::read_dir(plugins_root) else {
+        return Ok(());
+    };
+    let mut bundle_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name == "custom" || name == "skills" || name == "agents" || name == "hooks" || name.starts_with('.') {
+            continue;
+        }
+        if name == "installed" {
+            // Unwrap `<plugins_dir>/installed/<bundle>/**` into `<bundle>/**` if subdirs exist.
+            if let Ok(sub_entries) = std::fs::read_dir(entry.path()) {
+                for sub in sub_entries.flatten() {
+                    if let Ok(sft) = sub.file_type() {
+                        if sft.is_dir() && !sft.is_symlink() {
+                            if let Some(sub_name) = sub.file_name().to_str().map(str::to_string) {
+                                if !sub_name.starts_with('.') {
+                                    bundle_dirs.push((sub_name, sub.path()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        bundle_dirs.push((name, entry.path()));
+    }
+    bundle_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (bundle_name, bundle_path) in bundle_dirs {
+        for (rel_path, content) in collect_plugin_text_files(&bundle_path, Some(&bundle_name)) {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![profile_id, PLUGIN_KIND_INSTALLED, rel_path, content, now_str],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PLUGINS_MIGRATION}: insert installed plugin '{profile_id}/{rel_path}': {e}"
+                ))
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
 struct SessionPersistenceHook {
     store: Arc<SessionStore>,
 }
@@ -10302,6 +11111,345 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_plugin_path_and_kind_validation() {
+        assert_eq!(normalize_plugin_kind("custom").unwrap(), PLUGIN_KIND_CUSTOM);
+        assert_eq!(
+            normalize_plugin_kind("installed").unwrap(),
+            PLUGIN_KIND_INSTALLED
+        );
+        assert_eq!(normalize_plugin_kind("direct").unwrap(), PLUGIN_KIND_DIRECT);
+        assert!(normalize_plugin_kind("other").is_err());
+        assert!(normalize_plugin_kind("").is_err());
+
+        assert_eq!(
+            normalize_plugin_path("skills/my-skill/SKILL.md").unwrap(),
+            "skills/my-skill/SKILL.md"
+        );
+        assert_eq!(
+            normalize_plugin_path("hooks/hooks.json").unwrap(),
+            "hooks/hooks.json"
+        );
+        assert_eq!(
+            normalize_plugin_path("pack/skills/foo/references/doc.md").unwrap(),
+            "pack/skills/foo/references/doc.md"
+        );
+
+        for bad in [
+            "",
+            "/",
+            "/skills/a/SKILL.md",
+            "skills/a/",
+            "skills//a/SKILL.md",
+            ".",
+            "..",
+            "../secret",
+            "skills/../secret",
+            "skills/./a",
+            "skills\\a\\SKILL.md",
+            "skills/a\0b.md",
+            "skills/a\nb.md",
+            &"a".repeat(MAX_PLUGIN_PATH_LEN + 1),
+        ] {
+            assert!(
+                normalize_plugin_path(bad).is_err(),
+                "expected invalid plugin path rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_plugins_v1_migrates_disk_plugins_idempotently_and_leaves_backup() {
+        let dir = std::env::temp_dir().join(format!("ti-plugins-v1-mig-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Alpha").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        let space_profile = SessionStore::space_profile_id(&space.id);
+        let bot_profile = SessionStore::bot_profile_id(&bot.id);
+
+        // Simulate pre-Phase-4 DB state by clearing agent_plugins_v1 migration marker & rows.
+        {
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = ?1",
+                params![AGENT_PLUGINS_MIGRATION],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM agent_plugin_files", []).unwrap();
+            conn.execute("DELETE FROM agent_plugin_state", []).unwrap();
+        }
+        drop(store);
+
+        // Seed disk plugins for Space Alpha: state, custom skill, installed bundle, binary, symlink.
+        let space_plugins = dir.join("spaces").join(&space.id).join("plugins");
+        std::fs::create_dir_all(space_plugins.join("custom/skills/deploy")).unwrap();
+        std::fs::create_dir_all(space_plugins.join("alpha-pack/skills/a")).unwrap();
+        std::fs::write(
+            space_plugins.join("plugins_state.json"),
+            r#"{"disabled":["alpha-pack"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            space_plugins.join("custom/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy\n---\nOriginal disk content\n",
+        )
+        .unwrap();
+        std::fs::write(
+            space_plugins.join("alpha-pack/skills/a/SKILL.md"),
+            "---\nname: a\ndescription: A\n---\nPack body\n",
+        )
+        .unwrap();
+        // Non-UTF-8 binary file must be skipped gracefully.
+        std::fs::write(space_plugins.join("custom/blob.bin"), [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside-secret.md");
+            std::fs::write(&outside, "secret").unwrap();
+            let _ = std::os::unix::fs::symlink(
+                &outside,
+                space_plugins.join("custom/symlink.md"),
+            );
+        }
+
+        // Seed disk plugins for Bot: custom agent + state.
+        let bot_plugins = dir.join("bots").join(&bot.id).join("plugins");
+        std::fs::create_dir_all(bot_plugins.join("custom/agents")).unwrap();
+        std::fs::write(
+            bot_plugins.join("custom/agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviewer\n---\nPrompt\n",
+        )
+        .unwrap();
+
+        // First reopen runs agent_plugins_v1 once.
+        let store = SessionStore::open(&dir).unwrap();
+        assert!(store.migration_applied(AGENT_PLUGINS_MIGRATION));
+
+        // Verify imported space custom & installed files + state; binary & symlink skipped.
+        assert_eq!(
+            store
+                .read_plugin_file(&space_profile, PLUGIN_KIND_CUSTOM, "skills/deploy/SKILL.md")
+                .unwrap()
+                .as_deref(),
+            Some("---\nname: deploy\ndescription: Deploy\n---\nOriginal disk content\n")
+        );
+        assert!(
+            store
+                .read_plugin_file(
+                    &space_profile,
+                    PLUGIN_KIND_INSTALLED,
+                    "alpha-pack/skills/a/SKILL.md"
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .read_plugin_file(&space_profile, PLUGIN_KIND_CUSTOM, "blob.bin")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .read_plugin_file(&space_profile, PLUGIN_KIND_CUSTOM, "symlink.md")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_plugin_state(&space_profile)
+                .unwrap()
+                .unwrap()
+                .contains("alpha-pack")
+        );
+        assert!(
+            store
+                .read_plugin_file(&bot_profile, PLUGIN_KIND_CUSTOM, "agents/reviewer.md")
+                .unwrap()
+                .is_some()
+        );
+
+        // Disk backup files remain untouched!
+        assert!(space_plugins.join("custom/skills/deploy/SKILL.md").is_file());
+        assert!(space_plugins.join("plugins_state.json").is_file());
+
+        // Edit one DB file and delete another, then reopen to prove idempotency.
+        store
+            .write_plugin_file(
+                &space_profile,
+                PLUGIN_KIND_CUSTOM,
+                "skills/deploy/SKILL.md",
+                "DB edited content",
+            )
+            .unwrap();
+        assert!(
+            store
+                .delete_plugin_file(
+                    &space_profile,
+                    PLUGIN_KIND_INSTALLED,
+                    "alpha-pack/skills/a/SKILL.md"
+                )
+                .unwrap()
+        );
+        drop(store);
+
+        let store2 = SessionStore::open(&dir).unwrap();
+        assert_eq!(
+            store2
+                .read_plugin_file(&space_profile, PLUGIN_KIND_CUSTOM, "skills/deploy/SKILL.md")
+                .unwrap()
+                .as_deref(),
+            Some("DB edited content"),
+            "restart must NOT overwrite DB edits from disk backup"
+        );
+        assert!(
+            store2
+                .read_plugin_file(
+                    &space_profile,
+                    PLUGIN_KIND_INSTALLED,
+                    "alpha-pack/skills/a/SKILL.md"
+                )
+                .unwrap()
+                .is_none(),
+            "restart must NOT re-import deleted plugin files"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_plugin_files_and_state_cascade_delete_on_space_and_bot_delete() {
+        let dir = std::env::temp_dir().join(format!("ti-plugins-cascade-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("CascadePlugins").unwrap();
+        let maintainer = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+
+        // Insert a legacy extra bot in ROOT_SPACE_ID so we can exercise delete_bot directly.
+        let custom_bot_id = "legacy-plugin-bot-1".to_string();
+        let custom_session_id = "legacy-plugin-sess-1".to_string();
+        let custom_profile = SessionStore::bot_profile_id(&custom_bot_id);
+        {
+            let now = Utc::now().to_rfc3339();
+            let mut conn = store.db.lock().unwrap();
+            let tx = write_tx(&mut conn).unwrap();
+            tx.execute(
+                "INSERT INTO agent_profiles (id, instructions_md, created_at, updated_at) VALUES (?1, '', ?2, ?2)",
+                params![custom_profile, now],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, is_bot)
+                 VALUES (?1, ?2, 'Legacy', ?3, ?3, '', '', '', 0, 1)",
+                params![custom_session_id, ROOT_SPACE_ID, now],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, agent_profile_id)
+                 VALUES (?1, ?2, ?3, 'Legacy', '🤖', 'medium', ?4, 1000, 0, ?5, ?5, ?6)",
+                params![
+                    custom_bot_id,
+                    ROOT_SPACE_ID,
+                    custom_session_id,
+                    dir.join("bots").join(&custom_bot_id).to_string_lossy().as_ref(),
+                    now,
+                    custom_profile,
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let space_profile = SessionStore::space_profile_id(&space.id);
+        let maintainer_profile = SessionStore::bot_profile_id(&maintainer.id);
+
+        for prof in [&space_profile, &maintainer_profile, &custom_profile] {
+            store
+                .write_plugin_file(prof, PLUGIN_KIND_CUSTOM, "skills/s/SKILL.md", "skill")
+                .unwrap();
+            store
+                .set_plugin_state(prof, r#"{"disabled":["custom"]}"#)
+                .unwrap();
+        }
+
+        // Deleting a bot cascades its agent_plugin_files and agent_plugin_state rows.
+        store.delete_bot(&custom_bot_id).unwrap();
+        assert!(store.list_plugin_files(&custom_profile, None).unwrap().is_empty());
+        assert!(store.get_plugin_state(&custom_profile).unwrap().is_none());
+
+        // Deleting a space cascades both the space's and its maintainer bot's plugin rows.
+        store.delete_space(&space.id).unwrap();
+        assert!(store.list_plugin_files(&space_profile, None).unwrap().is_empty());
+        assert!(store.get_plugin_state(&space_profile).unwrap().is_none());
+        assert!(store.list_plugin_files(&maintainer_profile, None).unwrap().is_empty());
+        assert!(store.get_plugin_state(&maintainer_profile).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_plugins_v1_skips_symlinked_plugins_root_dir() {
+        let dir = std::env::temp_dir().join(format!("ti-plugins-symlink-root-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("SymlinkSpace").unwrap();
+        let space_profile = SessionStore::space_profile_id(&space.id);
+
+        {
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = ?1",
+                params![AGENT_PLUGINS_MIGRATION],
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        // Create an outside directory with plugin files and symlink `<space_dir>/plugins` -> outside.
+        let outside = dir.join("outside-plugins");
+        std::fs::create_dir_all(outside.join("custom/skills/escape")).unwrap();
+        std::fs::write(
+            outside.join("plugins_state.json"),
+            r#"{"disabled":["custom"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("custom/skills/escape/SKILL.md"),
+            "---\nname: escape\ndescription: Should not import\n---\nSecret\n",
+        )
+        .unwrap();
+
+        let space_plugins = dir.join("spaces").join(&space.id).join("plugins");
+        if space_plugins.exists() {
+            let _ = std::fs::remove_dir_all(&space_plugins);
+        }
+        std::fs::create_dir_all(space_plugins.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &space_plugins).unwrap();
+
+        let store2 = SessionStore::open(&dir).unwrap();
+        assert!(store2.migration_applied(AGENT_PLUGINS_MIGRATION));
+        assert!(
+            store2
+                .list_plugin_files(&space_profile, None)
+                .unwrap()
+                .is_empty(),
+            "symlinked plugins/ root must not be followed during migration"
+        );
+        assert!(
+            store2.get_plugin_state(&space_profile).unwrap().is_none(),
+            "symlinked plugins/ root state must not be imported"
+        );
+        // collect_plugin_text_files also refuses symlinked roots directly.
+        assert!(collect_plugin_text_files(&space_plugins, None).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

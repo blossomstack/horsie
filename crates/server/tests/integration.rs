@@ -1810,3 +1810,123 @@ async fn space_tags_http_lifecycle_and_validation() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn space_and_bot_plugins_http_routes_read_write_sqlite() {
+    let dir = std::env::temp_dir().join(format!("ti-server-plugins-http-{}", ti_core::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token = "test-plugins-token".to_string();
+    let cfg = ServerConfig::local_ephemeral(dir.clone(), Some(token.clone()));
+    let handle = start_server(cfg).await.expect("start server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    let space = handle.state.store.create_space("PluginSpace").unwrap();
+    let bot = handle
+        .state
+        .store
+        .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Medium)
+        .unwrap();
+
+    // Seed a custom skill in SQLite for both space and bot.
+    handle
+        .state
+        .store
+        .write_plugin_file(
+            &ti_extensions::SessionStore::space_profile_id(&space.id),
+            ti_extensions::PLUGIN_KIND_CUSTOM,
+            "skills/deploy/SKILL.md",
+            "---\nname: deploy\ndescription: Deploy app\n---\nRun deploy\n",
+        )
+        .unwrap();
+    handle
+        .state
+        .store
+        .write_plugin_file(
+            &ti_extensions::SessionStore::bot_profile_id(&bot.id),
+            ti_extensions::PLUGIN_KIND_CUSTOM,
+            "skills/triage/SKILL.md",
+            "---\nname: triage\ndescription: Triage issues\n---\nRun triage\n",
+        )
+        .unwrap();
+
+    // 1. Space list plugins returns Custom plugin from SQLite.
+    let list: settings::PluginListResponse = client
+        .get(format!("{base}/api/v1/spaces/{}/plugins", space.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.plugins.len(), 1);
+    assert_eq!(list.plugins[0].id, "custom");
+    assert!(list.plugins[0].enabled);
+    assert_eq!(list.plugins[0].skill_names, vec!["deploy"]);
+
+    // 2. Toggle space plugin enabled=false persists in SQLite.
+    let toggled: settings::PluginListResponse = client
+        .put(format!("{base}/api/v1/spaces/{}/plugins/custom", space.id))
+        .bearer_auth(&token)
+        .json(&settings::SetPluginEnabledRequest::new(false))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!toggled.plugins[0].enabled);
+
+    // 3. Install a local plugin bundle into Space via HTTP -> stored in SQLite.
+    let local_bundle = dir.join("my-pack");
+    std::fs::create_dir_all(local_bundle.join("skills/greet")).unwrap();
+    std::fs::write(
+        local_bundle.join("skills/greet/SKILL.md"),
+        "---\nname: greet\ndescription: Greet user\n---\nHello\n",
+    )
+    .unwrap();
+    let installed: settings::InstallPluginResponse = client
+        .post(format!("{base}/api/v1/spaces/{}/plugins/install", space.id))
+        .bearer_auth(&token)
+        .json(&settings::InstallPluginRequest::new(
+            local_bundle.to_string_lossy().to_string(),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(installed.installed_name, "my-pack");
+    assert!(installed.plugins.iter().any(|p| p.id == "my-pack"));
+
+    // 4. Bot plugins list & toggle read/write SQLite independently of space.
+    let bot_list: settings::PluginListResponse = client
+        .get(format!("{base}/api/v1/bots/{}/plugins", bot.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bot_list.plugins.len(), 1);
+    assert_eq!(bot_list.plugins[0].id, "custom");
+    assert!(bot_list.plugins[0].enabled);
+    assert_eq!(bot_list.plugins[0].skill_names, vec!["triage"]);
+
+    let bot_toggled: settings::PluginListResponse = client
+        .put(format!("{base}/api/v1/bots/{}/plugins/custom", bot.id))
+        .bearer_auth(&token)
+        .json(&settings::SetPluginEnabledRequest::new(false))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!bot_toggled.plugins[0].enabled);
+
+    handle.shutdown().await.expect("shutdown");
+}

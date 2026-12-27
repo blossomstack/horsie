@@ -15,11 +15,15 @@
 //! - Enable/disable state:
 //!   - `<plugins_dir>/plugins_state.json`
 
-use crate::SessionStore;
+use crate::session_store::{
+    PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, SessionStore,
+    collect_plugin_text_files,
+};
 use crate::skills::{
     SkillSource, consume_block_scalar, consume_indented_block, extract_frontmatter_and_body,
-    leading_indent, parse_block_scalar_header, parse_inline_scalar, parse_sequence_block,
-    scan_skills_in_dir, sorted_subdirs, split_flow_items, split_key_value, unquote_key,
+    is_direct_skill_md_path, leading_indent, parse_block_scalar_header, parse_inline_scalar,
+    parse_sequence_block, parse_skill_frontmatter, scan_skills_in_dir, sorted_subdirs,
+    split_flow_items, split_key_value, unquote_key,
 };
 use async_trait::async_trait;
 use ti_core::{
@@ -116,6 +120,46 @@ pub fn set_plugin_enabled(
     let mut state = load_plugin_state(plugins_dir);
     state.set_enabled(plugin_id, enabled);
     save_plugin_state(plugins_dir, &state)?;
+    Ok(state)
+}
+
+/// Loads `PluginState` for `profile_id` from SQLite (`agent_plugin_state`).
+/// Returns empty (all enabled) if absent or invalid.
+pub fn load_plugin_state_from_store(store: &SessionStore, profile_id: &str) -> PluginState {
+    let Ok(Some(raw)) = store.get_plugin_state(profile_id) else {
+        return PluginState::default();
+    };
+    serde_json::from_str::<PluginState>(&raw).unwrap_or_else(|err| {
+        tracing::warn!(
+            profile_id,
+            error = %err,
+            "failed to parse agent_plugin_state JSON; defaulting to all enabled"
+        );
+        PluginState::default()
+    })
+}
+
+/// Persists `PluginState` for `profile_id` in SQLite (`agent_plugin_state`).
+pub fn save_plugin_state_to_store(
+    store: &SessionStore,
+    profile_id: &str,
+    state: &PluginState,
+) -> Result<()> {
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| ti_core::AgentError::Storage(format!("failed to serialize plugin state: {e}")))?;
+    store.set_plugin_state(profile_id, &json)
+}
+
+/// Updates enable/disable state for a single plugin ID in SQLite (`agent_plugin_state`).
+pub fn set_plugin_enabled_in_store(
+    store: &SessionStore,
+    profile_id: &str,
+    plugin_id: &str,
+    enabled: bool,
+) -> Result<PluginState> {
+    let mut state = load_plugin_state_from_store(store, profile_id);
+    state.set_enabled(plugin_id, enabled);
+    save_plugin_state_to_store(store, profile_id, &state)?;
     Ok(state)
 }
 
@@ -530,6 +574,147 @@ pub fn discover_bot_session_subagents(bot_plugins_dir: &Path) -> Vec<DiscoveredS
     discover_subagents_in_plugins_dir(bot_plugins_dir, true)
 }
 
+fn is_direct_agent_md_path(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("agents"), Some(file), None)
+            if file.len() > 3 && file[file.len() - 3..].eq_ignore_ascii_case(".md")
+    )
+}
+
+fn installed_agent_md_bundle(path: &str) -> Option<&str> {
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(bundle), Some("agents"), Some(file), None)
+            if !bundle.is_empty()
+                && file.len() > 3
+                && file[file.len() - 3..].eq_ignore_ascii_case(".md") =>
+        {
+            Some(bundle)
+        }
+        _ => None,
+    }
+}
+
+/// Discovers enabled custom subagents (`agents/*.md`) for `profile_id` directly from SQLite
+/// (`agent_plugin_files` + `agent_plugin_state`).
+pub fn discover_subagents_from_store(
+    store: &SessionStore,
+    profile_id: &str,
+    is_bot: bool,
+) -> Vec<DiscoveredSubagent> {
+    let state = load_plugin_state_from_store(store, profile_id);
+    let Ok(records) = store.list_plugin_files_with_content(profile_id, None) else {
+        return Vec::new();
+    };
+
+    let mut subagents = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    let parse_and_push = |path: &str,
+                          content: &str,
+                          source: SkillSource,
+                          seen: &mut HashSet<String>,
+                          out: &mut Vec<DiscoveredSubagent>| {
+        let fallback_name = Path::new(path).file_stem().and_then(|s| s.to_str());
+        let (frontmatter, system_prompt) = match parse_subagent_markdown(content, fallback_name) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                tracing::warn!(
+                    profile_id,
+                    path,
+                    reason = %reason,
+                    "invalid DB subagent markdown frontmatter; skipping"
+                );
+                return;
+            }
+        };
+        let key = frontmatter.name.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(DiscoveredSubagent {
+                frontmatter,
+                system_prompt,
+                agent_md_path: PathBuf::from(path),
+                plugin_root: PathBuf::new(),
+                source,
+            });
+        }
+    };
+
+    // 1. Direct: kind='direct', path='agents/<name>.md'
+    if state.is_enabled(DIRECT_PLUGIN_ID) {
+        for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_DIRECT) {
+            if is_direct_agent_md_path(&rec.path) {
+                let src = if is_bot {
+                    SkillSource::BotPlugin { bundle: None }
+                } else {
+                    SkillSource::SpacePlugin { bundle: None }
+                };
+                parse_and_push(&rec.path, &rec.content, src, &mut seen_names, &mut subagents);
+            }
+        }
+    }
+
+    // 2. Custom: kind='custom', path='agents/<name>.md'
+    if state.is_enabled(CUSTOM_PLUGIN_ID) {
+        for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_CUSTOM) {
+            if is_direct_agent_md_path(&rec.path) {
+                let src = if is_bot {
+                    SkillSource::BotPlugin {
+                        bundle: Some(CUSTOM_PLUGIN_ID.to_string()),
+                    }
+                } else {
+                    SkillSource::SpacePlugin {
+                        bundle: Some(CUSTOM_PLUGIN_ID.to_string()),
+                    }
+                };
+                parse_and_push(&rec.path, &rec.content, src, &mut seen_names, &mut subagents);
+            }
+        }
+    }
+
+    // 3. Installed bundles: kind='installed', path='<bundle>/agents/<name>.md'
+    for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_INSTALLED) {
+        if let Some(bundle_name) = installed_agent_md_bundle(&rec.path) {
+            if is_reserved_plugin_entry(bundle_name) || !state.is_enabled(bundle_name) {
+                continue;
+            }
+            let src = if is_bot {
+                SkillSource::BotPlugin {
+                    bundle: Some(bundle_name.to_string()),
+                }
+            } else {
+                SkillSource::SpacePlugin {
+                    bundle: Some(bundle_name.to_string()),
+                }
+            };
+            parse_and_push(&rec.path, &rec.content, src, &mut seen_names, &mut subagents);
+        }
+    }
+
+    subagents.sort_by(|a, b| a.frontmatter.name.cmp(&b.frontmatter.name));
+    subagents
+}
+
+/// Discovers custom subagents for a coding session from SQLite (`space:<space_id>` profile).
+pub fn discover_coding_session_subagents_from_store(
+    store: &SessionStore,
+    space_id: &str,
+) -> Vec<DiscoveredSubagent> {
+    let profile_id = SessionStore::space_profile_id(space_id);
+    discover_subagents_from_store(store, &profile_id, false)
+}
+
+/// Discovers custom subagents for a bot session from SQLite (`bot:<bot_id>` profile).
+pub fn discover_bot_session_subagents_from_store(
+    store: &SessionStore,
+    bot_id: &str,
+) -> Vec<DiscoveredSubagent> {
+    let profile_id = SessionStore::bot_profile_id(bot_id);
+    discover_subagents_from_store(store, &profile_id, true)
+}
+
 /// Formats discovered custom subagents into a concise `<available_subagents>` system prompt section.
 pub fn build_available_subagents_prompt(subagents: &[DiscoveredSubagent]) -> Option<String> {
     if subagents.is_empty() {
@@ -564,8 +749,8 @@ pub fn build_available_subagents_prompt(subagents: &[DiscoveredSubagent]) -> Opt
 }
 
 /// Resolves a named custom subagent profile (`agents/*.md`) for a parent session ID,
-/// strictly isolating bot sessions to `<data_dir>/bots/<bot_id>/plugins/` and
-/// coding sessions to `<data_dir>/spaces/<space_id>/plugins/`.
+/// reading directly from SQLite (`agent_plugin_files` + `agent_plugin_state`) and strictly
+/// isolating bot sessions (`bot:<bot_id>`) from coding sessions (`space:<space_id>`).
 pub fn resolve_session_subagent_profile(
     store: &SessionStore,
     session_id: &str,
@@ -577,11 +762,9 @@ pub fn resolve_session_subagent_profile(
     }
 
     let subagents = if let Ok(Some(bot)) = store.get_bot_by_session_id(session_id) {
-        let bot_plugins_dir = store.bot_plugins_dir(&bot.id);
-        discover_bot_session_subagents(&bot_plugins_dir)
+        discover_bot_session_subagents_from_store(store, &bot.id)
     } else if let Ok(Some(meta)) = store.get_session(session_id) {
-        let space_plugins_dir = store.space_plugins_dir(&meta.space_id);
-        discover_coding_session_subagents(Some(&space_plugins_dir))
+        discover_coding_session_subagents_from_store(store, &meta.space_id)
     } else {
         Vec::new()
     };
@@ -826,6 +1009,122 @@ pub fn discover_hooks_in_plugins_dir(
     hooks
 }
 
+fn parse_discovered_hooks_from_json(
+    raw: &str,
+    plugin_root: &Path,
+    plugin_id: &str,
+) -> Vec<DiscoveredHook> {
+    let config = match parse_hooks_json(raw) {
+        Ok(c) => c,
+        Err(reason) => {
+            tracing::warn!(
+                plugin_id,
+                reason = %reason,
+                "failed to parse DB hooks.json; skipping"
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut out = Vec::new();
+    for (event, entries) in config.events {
+        for entry in entries {
+            for cmd_def in entry.hooks {
+                if !cmd_def.hook_type.eq_ignore_ascii_case("command") {
+                    continue;
+                }
+                let Some(cmd) = cmd_def
+                    .command
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let timeout_secs = cmd_def
+                    .timeout
+                    .unwrap_or(DEFAULT_HOOK_TIMEOUT_SECS)
+                    .clamp(1, MAX_HOOK_TIMEOUT_SECS);
+                out.push(DiscoveredHook {
+                    event,
+                    matcher: entry.matcher.clone(),
+                    command: cmd,
+                    timeout_secs,
+                    plugin_root: plugin_root.to_path_buf(),
+                    plugin_id: plugin_id.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Discovers enabled command hooks for `profile_id` directly from SQLite
+/// (`agent_plugin_files` + `agent_plugin_state`).
+pub fn discover_hooks_from_store(
+    store: &SessionStore,
+    profile_id: &str,
+    fallback_plugins_dir: &Path,
+    event_filter: Option<HookEventKind>,
+) -> Vec<DiscoveredHook> {
+    let state = load_plugin_state_from_store(store, profile_id);
+    let Ok(records) = store.list_plugin_files_with_content(profile_id, None) else {
+        return Vec::new();
+    };
+
+    let mut hooks = Vec::new();
+
+    // 1. Direct: kind='direct', path='hooks/hooks.json'
+    if state.is_enabled(DIRECT_PLUGIN_ID) {
+        for rec in records
+            .iter()
+            .filter(|r| r.kind == PLUGIN_KIND_DIRECT && r.path == "hooks/hooks.json")
+        {
+            hooks.extend(parse_discovered_hooks_from_json(
+                &rec.content,
+                fallback_plugins_dir,
+                DIRECT_PLUGIN_ID,
+            ));
+        }
+    }
+
+    // 2. Custom: kind='custom', path='hooks/hooks.json'
+    if state.is_enabled(CUSTOM_PLUGIN_ID) {
+        for rec in records
+            .iter()
+            .filter(|r| r.kind == PLUGIN_KIND_CUSTOM && r.path == "hooks/hooks.json")
+        {
+            hooks.extend(parse_discovered_hooks_from_json(
+                &rec.content,
+                &fallback_plugins_dir.join(CUSTOM_PLUGIN_ID),
+                CUSTOM_PLUGIN_ID,
+            ));
+        }
+    }
+
+    // 3. Installed bundles: kind='installed', path='<bundle>/hooks/hooks.json'
+    for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_INSTALLED) {
+        let mut parts = rec.path.split('/');
+        if let (Some(bundle), Some("hooks"), Some("hooks.json"), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if is_reserved_plugin_entry(bundle) || !state.is_enabled(bundle) {
+                continue;
+            }
+            hooks.extend(parse_discovered_hooks_from_json(
+                &rec.content,
+                &fallback_plugins_dir.join(bundle),
+                bundle,
+            ));
+        }
+    }
+
+    if let Some(target_event) = event_filter {
+        hooks.retain(|h| h.event == target_event);
+    }
+
+    hooks
+}
+
 /// Checks whether a hook's optional `matcher` pattern matches `target` (e.g. tool name).
 ///
 /// Empty / `None` / `"*"` matches everything. Otherwise evaluated as a case-insensitive regex
@@ -1018,11 +1317,16 @@ struct PluginHooksHook {
 }
 
 impl PluginHooksHook {
-    /// Resolves `(plugins_dir, working_dir)` for `session_id` with strict space vs. bot isolation.
-    fn resolve_session_scope(&self, session_id: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    /// Resolves `(profile_id, fallback_plugins_dir, working_dir)` for `session_id` with strict
+    /// space vs. bot isolation.
+    fn resolve_session_scope(&self, session_id: &str) -> Option<(String, PathBuf, Option<PathBuf>)> {
         // 1. Direct bot session
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            return Some((self.store.bot_plugins_dir(&bot.id), Some(self.store.workspace_dir(&bot.space_id))));
+            return Some((
+                SessionStore::bot_profile_id(&bot.id),
+                self.store.bot_plugins_dir(&bot.id),
+                Some(self.store.workspace_dir(&bot.space_id)),
+            ));
         }
 
         // 2. Session metadata (coding session or subagent session)
@@ -1031,10 +1335,15 @@ impl PluginHooksHook {
         // If this is a subagent session, inherit its parent session's strict scope.
         if let Some(ref parent_id) = meta.parent_session_id {
             if let Ok(Some(bot)) = self.store.get_bot_by_session_id(parent_id) {
-                return Some((self.store.bot_plugins_dir(&bot.id), Some(self.store.workspace_dir(&meta.space_id))));
+                return Some((
+                    SessionStore::bot_profile_id(&bot.id),
+                    self.store.bot_plugins_dir(&bot.id),
+                    Some(self.store.workspace_dir(&meta.space_id)),
+                ));
             }
             if let Ok(Some(parent_meta)) = self.store.get_session(parent_id) {
                 return Some((
+                    SessionStore::space_profile_id(&parent_meta.space_id),
                     self.store.space_plugins_dir(&parent_meta.space_id),
                     Some(self.store.workspace_dir(&meta.space_id)),
                 ));
@@ -1042,6 +1351,7 @@ impl PluginHooksHook {
         }
 
         Some((
+            SessionStore::space_profile_id(&meta.space_id),
             self.store.space_plugins_dir(&meta.space_id),
             Some(self.store.workspace_dir(&meta.space_id)),
         ))
@@ -1055,11 +1365,14 @@ impl PluginHooksHook {
         payload: Value,
         allow_block: bool,
     ) -> HookAction {
-        let Some((plugins_dir, working_dir)) = self.resolve_session_scope(session_id) else {
+        let Some((profile_id, fallback_plugins_dir, working_dir)) =
+            self.resolve_session_scope(session_id)
+        else {
             return HookAction::Continue;
         };
 
-        let hooks = discover_hooks_in_plugins_dir(&plugins_dir, Some(event));
+        let hooks =
+            discover_hooks_from_store(&self.store, &profile_id, &fallback_plugins_dir, Some(event));
         for hook in hooks {
             if !hook_matcher_matches(hook.matcher.as_deref(), matcher_target) {
                 continue;
@@ -1117,7 +1430,7 @@ impl Hook for PluginHooksHook {
     async fn on_session_created(&self, meta: &SessionMeta) -> Result<()> {
         let wd = self
             .resolve_session_scope(&meta.id)
-            .and_then(|(_, wd)| wd)
+            .and_then(|(_, _, wd)| wd)
             .map(|p| p.to_string_lossy().to_string());
         let payload = json!({
             "event": HookEventKind::SessionStart.as_str(),
@@ -1144,7 +1457,7 @@ impl Hook for PluginHooksHook {
         }
         let wd = self
             .resolve_session_scope(session_id)
-            .and_then(|(_, wd)| wd)
+            .and_then(|(_, _, wd)| wd)
             .map(|p| p.to_string_lossy().to_string());
         let payload = json!({
             "event": HookEventKind::UserPromptSubmit.as_str(),
@@ -1172,7 +1485,7 @@ impl Hook for PluginHooksHook {
     ) -> Result<HookAction> {
         let wd = self
             .resolve_session_scope(session_id)
-            .and_then(|(_, wd)| wd)
+            .and_then(|(_, _, wd)| wd)
             .map(|p| p.to_string_lossy().to_string());
         let payload = json!({
             "event": HookEventKind::PreToolUse.as_str(),
@@ -1202,7 +1515,7 @@ impl Hook for PluginHooksHook {
     ) -> Result<()> {
         let wd = self
             .resolve_session_scope(session_id)
-            .and_then(|(_, wd)| wd)
+            .and_then(|(_, _, wd)| wd)
             .map(|p| p.to_string_lossy().to_string());
         let payload = json!({
             "event": HookEventKind::PostToolUse.as_str(),
@@ -1237,7 +1550,7 @@ impl Hook for PluginHooksHook {
         {
             let wd = self
                 .resolve_session_scope(session_id)
-                .and_then(|(_, wd)| wd)
+                .and_then(|(_, _, wd)| wd)
                 .map(|p| p.to_string_lossy().to_string());
             let payload = json!({
                 "event": HookEventKind::Stop.as_str(),
@@ -1527,6 +1840,523 @@ pub fn discover_plugins(plugins_dir: &Path, is_bot: bool) -> Vec<DiscoveredPlugi
     bundles.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     plugins.extend(bundles);
     plugins
+}
+
+/// Discovers all plugin bundles and direct items for `profile_id` directly from SQLite
+/// (`agent_plugin_files` + `agent_plugin_state`), including disabled ones, for display and
+/// management in the Space / Bot Plugin UI.
+pub fn discover_plugins_from_store(
+    store: &SessionStore,
+    profile_id: &str,
+    _is_bot: bool,
+    fallback_plugins_dir: &Path,
+) -> Vec<DiscoveredPlugin> {
+    let state = load_plugin_state_from_store(store, profile_id);
+    let Ok(records) = store.list_plugin_files_with_content(profile_id, None) else {
+        return Vec::new();
+    };
+    if records.is_empty() {
+        return Vec::new();
+    }
+
+    let mut plugins = Vec::new();
+
+    // Helper to summarize a set of `(relative_path, content)` files belonging to a single bundle.
+    let summarize_group = |bundle_id: &str,
+                           is_direct: bool,
+                           is_custom: bool,
+                           root_dir: PathBuf,
+                           files: &[(&str, &str)]|
+     -> Option<DiscoveredPlugin> {
+        let mut manifest: Option<PluginManifest> = None;
+        let mut skill_names = Vec::new();
+        let mut seen_skills = HashSet::new();
+        let mut subagent_names = Vec::new();
+        let mut seen_agents = HashSet::new();
+        let mut hooks = Vec::new();
+        let mut mcp_servers = Vec::new();
+
+        for (rel, content) in files {
+            if *rel == ".claude-plugin/plugin.json" {
+                if let Ok(m) = serde_json::from_str::<PluginManifest>(content) {
+                    manifest = Some(m);
+                }
+            } else if is_direct_skill_md_path(rel) {
+                if let Ok(fm) = parse_skill_frontmatter(content) {
+                    if seen_skills.insert(fm.name.clone()) {
+                        skill_names.push(fm.name);
+                    }
+                }
+            } else if is_direct_agent_md_path(rel) {
+                let fallback = Path::new(rel).file_stem().and_then(|s| s.to_str());
+                if let Ok((fm, _)) = parse_subagent_markdown(content, fallback) {
+                    if seen_agents.insert(fm.name.to_ascii_lowercase()) {
+                        subagent_names.push(fm.name);
+                    }
+                }
+            } else if *rel == "hooks/hooks.json" {
+                hooks.extend(parse_discovered_hooks_from_json(content, &root_dir, bundle_id));
+            } else if *rel == crate::mcp::MCP_CONFIG_FILENAME {
+                let config_path = root_dir.join(crate::mcp::MCP_CONFIG_FILENAME);
+                if let Ok(parsed) = crate::mcp::parse_mcp_json(
+                    content,
+                    &root_dir,
+                    &config_path,
+                    bundle_id,
+                    state.is_enabled(bundle_id),
+                ) {
+                    mcp_servers.extend(parsed);
+                }
+            }
+        }
+
+        if is_direct || is_custom {
+            if skill_names.is_empty()
+                && subagent_names.is_empty()
+                && hooks.is_empty()
+                && mcp_servers.is_empty()
+            {
+                return None;
+            }
+        } else if manifest.is_none()
+            && skill_names.is_empty()
+            && subagent_names.is_empty()
+            && hooks.is_empty()
+            && mcp_servers.is_empty()
+        {
+            return None;
+        }
+
+        skill_names.sort();
+        subagent_names.sort();
+        let hook_events: Vec<String> = hooks
+            .iter()
+            .map(|h| h.event.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mcp_server_names: Vec<String> = mcp_servers.iter().map(|m| m.name.clone()).collect();
+
+        let name = if is_direct {
+            "Direct Plugins".to_string()
+        } else {
+            manifest
+                .as_ref()
+                .and_then(|m| m.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if is_custom { "Custom" } else { bundle_id })
+                .to_string()
+        };
+        let version = manifest
+            .as_ref()
+            .and_then(|m| m.version.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let description = if is_direct {
+            Some(
+                "Unbundled skills/, agents/, hooks/hooks.json, and .mcp.json placed directly in the plugins directory."
+                    .to_string(),
+            )
+        } else {
+            manifest
+                .as_ref()
+                .and_then(|m| m.description.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    if is_custom {
+                        Some("Agent-authored skills, subagents, and hooks.".to_string())
+                    } else {
+                        None
+                    }
+                })
+        };
+        let author = manifest
+            .as_ref()
+            .and_then(|m| m.author.as_ref())
+            .and_then(PluginAuthor::display_name);
+
+        Some(DiscoveredPlugin {
+            id: bundle_id.to_string(),
+            is_direct,
+            is_custom,
+            name,
+            version,
+            description,
+            author,
+            root_dir,
+            enabled: state.is_enabled(bundle_id),
+            skill_count: skill_names.len(),
+            subagent_count: subagent_names.len(),
+            hook_count: hooks.len(),
+            mcp_server_count: mcp_server_names.len(),
+            skill_names,
+            subagent_names,
+            hook_events,
+            mcp_server_names,
+        })
+    };
+
+    // 1. Direct items (kind == "direct")
+    let direct_files: Vec<(&str, &str)> = records
+        .iter()
+        .filter(|r| r.kind == PLUGIN_KIND_DIRECT)
+        .map(|r| (r.path.as_str(), r.content.as_str()))
+        .collect();
+    if let Some(direct) = summarize_group(
+        DIRECT_PLUGIN_ID,
+        true,
+        false,
+        fallback_plugins_dir.to_path_buf(),
+        &direct_files,
+    ) {
+        plugins.push(direct);
+    }
+
+    // 2. Custom bundle (kind == "custom")
+    let custom_files: Vec<(&str, &str)> = records
+        .iter()
+        .filter(|r| r.kind == PLUGIN_KIND_CUSTOM)
+        .map(|r| (r.path.as_str(), r.content.as_str()))
+        .collect();
+    if let Some(custom) = summarize_group(
+        CUSTOM_PLUGIN_ID,
+        false,
+        true,
+        fallback_plugins_dir.join(CUSTOM_PLUGIN_ID),
+        &custom_files,
+    ) {
+        plugins.push(custom);
+    }
+
+    // 3. Installed bundles (kind == "installed", grouped by first path segment)
+    let mut by_bundle: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_INSTALLED) {
+        if let Some((bundle_id, rel)) = rec.path.split_once('/') {
+            if !bundle_id.is_empty() && !is_reserved_plugin_entry(bundle_id) {
+                by_bundle
+                    .entry(bundle_id)
+                    .or_default()
+                    .push((rel, rec.content.as_str()));
+            }
+        }
+    }
+    let mut bundles = Vec::new();
+    for (bundle_id, files) in by_bundle {
+        if let Some(discovered) = summarize_group(
+            bundle_id,
+            false,
+            false,
+            fallback_plugins_dir.join(bundle_id),
+            &files,
+        ) {
+            bundles.push(discovered);
+        }
+    }
+    bundles.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    plugins.extend(bundles);
+    plugins
+}
+
+/// Installs a plugin bundle from a local folder path or Git URL directly into SQLite
+/// (`agent_plugin_files` with `kind = "installed"`).
+///
+/// Returns the installed bundle name on success.
+pub fn install_plugin_from_source_to_store(
+    store: &SessionStore,
+    profile_id: &str,
+    source: &str,
+) -> std::result::Result<String, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("Please enter a local folder path or Git URL.".to_string());
+    }
+
+    let (bundle_name, src_dir, cleanup_dir): (String, PathBuf, Option<PathBuf>) =
+        if is_git_url(trimmed) {
+            let bundle_name = derive_repo_name_from_url(trimmed)
+                .ok_or_else(|| format!("Could not derive a valid plugin name from URL '{trimmed}'."))?;
+            let staging = std::env::temp_dir().join(format!("ti-plugin-install-{}", ti_core::new_id()));
+            let output = std::process::Command::new("git")
+                .arg("clone")
+                .arg("--depth")
+                .arg("1")
+                .arg(trimmed)
+                .arg(&staging)
+                .output()
+                .map_err(|e| format!("Failed to invoke git: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(if stderr.is_empty() {
+                    format!("git clone failed with status {}", output.status)
+                } else {
+                    format!("git clone failed: {stderr}")
+                });
+            }
+            (bundle_name, staging.clone(), Some(staging))
+        } else {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let cwd = std::env::current_dir().ok();
+            let src_path = ti_core::expand_and_normalize_path(
+                trimmed,
+                home.as_deref(),
+                cwd.as_deref(),
+            );
+            if !src_path.exists() {
+                return Err(format!("Path does not exist: {}", src_path.display()));
+            }
+            if !src_path.is_dir() {
+                return Err(format!(
+                    "Source path must be a directory: {}",
+                    src_path.display()
+                ));
+            }
+            let folder_name = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(sanitize_bundle_dir_name)
+                .or_else(|| {
+                    load_plugin_manifest(&src_path)
+                        .and_then(|m| m.name)
+                        .and_then(|n| sanitize_bundle_dir_name(&n))
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "Could not derive a valid plugin folder name from {}",
+                        src_path.display()
+                    )
+                })?;
+            (folder_name, src_path, None)
+        };
+
+    // Check if bundle already exists in DB
+    let prefix = format!("{bundle_name}/");
+    let existing = store
+        .list_plugin_files(profile_id, Some(PLUGIN_KIND_INSTALLED))
+        .map_err(|e| format!("Failed to inspect installed plugins: {e}"))?;
+    if existing.iter().any(|f| f.path.starts_with(&prefix)) {
+        if let Some(dir) = cleanup_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        return Err(format!("Plugin '{bundle_name}' is already installed."));
+    }
+
+    let files = collect_plugin_text_files(&src_dir, Some(&bundle_name));
+    if let Some(dir) = cleanup_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    if files.is_empty() {
+        return Err(format!(
+            "Plugin '{bundle_name}' contains no readable text files."
+        ));
+    }
+
+    store
+        .write_plugin_files_batch(profile_id, PLUGIN_KIND_INSTALLED, &files)
+        .map_err(|e| format!("Failed to store plugin files: {e}"))?;
+
+    Ok(bundle_name)
+}
+
+// ============================================================================
+// Ephemeral Plugin Materialization for External CLIs
+// ============================================================================
+
+/// Ephemeral `0700` temp directory containing materialized plugin bundles from SQLite for a
+/// single external CLI process (e.g. Claude Code `--plugin-dir`). Removed automatically on drop.
+pub struct EphemeralPluginDir {
+    root: PathBuf,
+    bundle_dirs: Vec<PathBuf>,
+}
+
+impl EphemeralPluginDir {
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn bundle_dirs(&self) -> &[PathBuf] {
+        &self.bundle_dirs
+    }
+}
+
+impl Drop for EphemeralPluginDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Materializes all enabled plugin bundles for `profile_id` from SQLite into an ephemeral `0700`
+/// temporary directory. Returns `Ok(None)` when the profile has no enabled plugin files.
+pub fn materialize_ephemeral_plugins(
+    store: &SessionStore,
+    profile_id: &str,
+) -> Result<Option<EphemeralPluginDir>> {
+    let state = load_plugin_state_from_store(store, profile_id);
+    let records = store.list_plugin_files_with_content(profile_id, None)?;
+    if records.is_empty() {
+        return Ok(None);
+    }
+
+    // Group enabled files by bundle directory name, re-validating every DB path defensively
+    // before joining onto the ephemeral filesystem root.
+    let mut by_bundle: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for rec in records {
+        let Ok(norm_path) = crate::session_store::normalize_plugin_path(&rec.path) else {
+            tracing::warn!(
+                profile_id,
+                kind = %rec.kind,
+                path = %rec.path,
+                "skipping invalid plugin path during ephemeral materialization"
+            );
+            continue;
+        };
+        match rec.kind.as_str() {
+            PLUGIN_KIND_DIRECT => {
+                if state.is_enabled(DIRECT_PLUGIN_ID) {
+                    by_bundle
+                        .entry(DIRECT_PLUGIN_ID.to_string())
+                        .or_default()
+                        .push((norm_path, rec.content));
+                }
+            }
+            PLUGIN_KIND_CUSTOM => {
+                if state.is_enabled(CUSTOM_PLUGIN_ID) {
+                    by_bundle
+                        .entry(CUSTOM_PLUGIN_ID.to_string())
+                        .or_default()
+                        .push((norm_path, rec.content));
+                }
+            }
+            PLUGIN_KIND_INSTALLED => {
+                if let Some((bundle_id, rel)) = norm_path.split_once('/') {
+                    let Ok(norm_rel) = crate::session_store::normalize_plugin_path(rel) else {
+                        continue;
+                    };
+                    if !bundle_id.is_empty()
+                        && !is_reserved_plugin_entry(bundle_id)
+                        && state.is_enabled(bundle_id)
+                    {
+                        by_bundle
+                            .entry(bundle_id.to_string())
+                            .or_default()
+                            .push((norm_rel, rec.content));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if by_bundle.is_empty() {
+        return Ok(None);
+    }
+
+    let root = std::env::temp_dir().join(format!("ti-plugins-{}", ti_core::new_id()));
+    std::fs::create_dir_all(&root).map_err(|e| {
+        ti_core::AgentError::Provider(format!("failed to create ephemeral plugins dir: {e}"))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut bundle_dirs = Vec::new();
+    for (bundle_id, files) in by_bundle {
+        let bundle_dir = root.join(&bundle_id);
+        std::fs::create_dir_all(&bundle_dir).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&root);
+            ti_core::AgentError::Provider(format!(
+                "failed to create ephemeral plugin bundle dir '{bundle_id}': {e}"
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let mut has_manifest = false;
+        for (rel_path, content) in &files {
+            if rel_path == ".claude-plugin/plugin.json" {
+                has_manifest = true;
+            }
+            let target = bundle_dir.join(rel_path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&root);
+                    ti_core::AgentError::Provider(format!(
+                        "failed to create ephemeral plugin parent dir: {e}"
+                    ))
+                })?;
+            }
+            std::fs::write(&target, content).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&root);
+                ti_core::AgentError::Provider(format!(
+                    "failed to write ephemeral plugin file '{rel_path}': {e}"
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if rel_path.starts_with("scripts/") || rel_path.ends_with(".sh") {
+                    0o700
+                } else {
+                    0o600
+                };
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
+            }
+        }
+
+        // Ensure a minimal `.claude-plugin/plugin.json` exists so Claude Code `--plugin-dir`
+        // recognizes custom/direct bundles cleanly.
+        if !has_manifest {
+            let meta_dir = bundle_dir.join(".claude-plugin");
+            let _ = std::fs::create_dir_all(&meta_dir);
+            let manifest = json!({
+                "name": if bundle_id == DIRECT_PLUGIN_ID { "ti-direct" } else { bundle_id.as_str() },
+                "version": "1.0.0",
+                "description": "Ti Agent profile plugin bundle"
+            });
+            let manifest_path = meta_dir.join("plugin.json");
+            let _ = std::fs::write(
+                &manifest_path,
+                serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(
+                    &manifest_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+        }
+
+        bundle_dirs.push(bundle_dir);
+    }
+
+    Ok(Some(EphemeralPluginDir { root, bundle_dirs }))
+}
+
+/// Resolves the profile (`bot:<bot_id>` or `space:<space_id>`) for `session_id` and materializes
+/// its enabled plugins from SQLite into an ephemeral `0700` temp directory.
+pub fn materialize_ephemeral_plugins_for_session(
+    store: &SessionStore,
+    session_id: &str,
+) -> Result<Option<EphemeralPluginDir>> {
+    if let Ok(Some(bot)) = store.get_bot_by_session_id(session_id) {
+        return materialize_ephemeral_plugins(store, &SessionStore::bot_profile_id(&bot.id));
+    }
+    if let Ok(Some(meta)) = store.get_session(session_id) {
+        return materialize_ephemeral_plugins(store, &SessionStore::space_profile_id(&meta.space_id));
+    }
+    Ok(None)
 }
 
 // ============================================================================
@@ -1997,19 +2827,26 @@ Explore files quickly.
             .ensure_space_bot(&space_a.id, ti_core::ThinkingLevel::Off)
             .unwrap();
 
-        // Install a blocking PreToolUse hook ONLY in Space A's plugins dir
-        let space_a_plugins = store.space_plugins_dir(&space_a.id);
-        write_file(
-            &space_a_plugins.join("guard/hooks/hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":"echo 'space A blocked' >&2; exit 2"}]}]}}"#,
-        );
+        // Install a blocking PreToolUse hook ONLY in Space A's profile (SQLite)
+        store
+            .write_plugin_file(
+                &SessionStore::space_profile_id(&space_a.id),
+                PLUGIN_KIND_INSTALLED,
+                "guard/hooks/hooks.json",
+                r#"{"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":"echo 'space A blocked' >&2; exit 2"}]}]}}"#,
+            )
+            .unwrap();
 
-        // Install a different blocking hook ONLY in Bot A's plugins dir (on `read`)
+        // Install a different blocking hook ONLY in Bot A's profile (on `read`)
         let bot_a_plugins = store.bot_plugins_dir(&bot_a.id);
-        write_file(
-            &bot_a_plugins.join("bot-guard/hooks/hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"read","hooks":[{"type":"command","command":"echo 'bot A blocked' >&2; exit 2"}]}]}}"#,
-        );
+        store
+            .write_plugin_file(
+                &SessionStore::bot_profile_id(&bot_a.id),
+                PLUGIN_KIND_INSTALLED,
+                "bot-guard/hooks/hooks.json",
+                r#"{"hooks":{"PreToolUse":[{"matcher":"read","hooks":[{"type":"command","command":"echo 'bot A blocked' >&2; exit 2"}]}]}}"#,
+            )
+            .unwrap();
 
         let hook = PluginHooksHook {
             store: store.clone(),
@@ -2167,5 +3004,169 @@ Explore files quickly.
         assert!(sanitize_bundle_dir_name("custom").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ephemeral_plugin_materialization_and_cleanup_on_drop() {
+        let data_dir = temp_dir("ephemeral-mat");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("SpaceA").unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+
+        // Empty profile returns Ok(None) without creating a temp dir.
+        assert!(materialize_ephemeral_plugins(&store, &profile_id).unwrap().is_none());
+
+        // Populate custom skill, enabled installed bundle, and disabled installed bundle.
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_CUSTOM,
+                "skills/my-skill/SKILL.md",
+                "---\nname: my-skill\ndescription: Custom skill\n---\nBody\n",
+            )
+            .unwrap();
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_INSTALLED,
+                "alpha-pack/.claude-plugin/plugin.json",
+                r#"{"name":"alpha-pack","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_INSTALLED,
+                "alpha-pack/skills/a/SKILL.md",
+                "---\nname: a\ndescription: A skill\n---\nBody\n",
+            )
+            .unwrap();
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_INSTALLED,
+                "disabled-pack/skills/d/SKILL.md",
+                "---\nname: d\ndescription: Disabled skill\n---\nBody\n",
+            )
+            .unwrap();
+        set_plugin_enabled_in_store(&store, &profile_id, "disabled-pack", false).unwrap();
+
+        let ephemeral = materialize_ephemeral_plugins(&store, &profile_id)
+            .unwrap()
+            .expect("expected ephemeral plugin dir");
+        let root_path = ephemeral.root_path().to_path_buf();
+        assert!(root_path.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&root_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "ephemeral root dir must be 0700");
+        }
+
+        // Enabled bundles materialized; disabled bundle excluded.
+        assert_eq!(ephemeral.bundle_dirs().len(), 2);
+        assert!(root_path.join("custom/skills/my-skill/SKILL.md").is_file());
+        assert!(root_path.join("custom/.claude-plugin/plugin.json").is_file());
+        assert!(root_path.join("alpha-pack/skills/a/SKILL.md").is_file());
+        assert!(!root_path.join("disabled-pack").exists());
+
+        // Dropping EphemeralPluginDir removes the temp directory automatically.
+        drop(ephemeral);
+        assert!(!root_path.exists(), "ephemeral dir should be removed on drop");
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ephemeral_plugin_materialization_skips_malformed_db_paths() {
+        let data_dir = temp_dir("ephemeral-malformed");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("SpaceA").unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+
+        // Insert a valid skill via normal API.
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_CUSTOM,
+                "skills/ok/SKILL.md",
+                "---\nname: ok\ndescription: Valid\n---\nBody\n",
+            )
+            .unwrap();
+
+        // Bypass store validation with raw SQLite inserts simulating DB tampering.
+        let escape_marker = format!("ti-escape-{}.txt", ti_core::new_id());
+        let db_path = data_dir.join("ti.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for bad_path in [
+            format!("../../{escape_marker}"),
+            format!("/tmp/{escape_marker}"),
+            "..\\escape.txt".to_string(),
+        ] {
+            conn.execute(
+                "INSERT INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+                 VALUES (?1, ?2, ?3, 'pwned', ?4)",
+                rusqlite::params![profile_id, PLUGIN_KIND_CUSTOM, bad_path, now],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let ephemeral = materialize_ephemeral_plugins(&store, &profile_id)
+            .unwrap()
+            .expect("valid skill should still materialize");
+        let root_path = ephemeral.root_path().to_path_buf();
+        assert!(root_path.join("custom/skills/ok/SKILL.md").is_file());
+        assert!(!std::env::temp_dir().join(&escape_marker).exists());
+        assert!(!Path::new("/tmp").join(&escape_marker).exists());
+
+        drop(ephemeral);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn db_backed_plugin_discovery_install_and_toggle() {
+        let data_dir = temp_dir("db-install-toggle");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("SpaceA").unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+        let fallback = store.space_plugins_dir(&space.id);
+
+        // Create a local plugin bundle to install into SQLite.
+        let src_bundle = data_dir.join("src-pack");
+        write_file(
+            &src_bundle.join(".claude-plugin/plugin.json"),
+            r#"{"name":"Src Pack","version":"0.2.0","description":"Demo pack"}"#,
+        );
+        write_file(
+            &src_bundle.join("skills/hello/SKILL.md"),
+            "---\nname: hello\ndescription: Say hello\n---\nHi\n",
+        );
+
+        let installed =
+            install_plugin_from_source_to_store(&store, &profile_id, src_bundle.to_str().unwrap())
+                .unwrap();
+        assert_eq!(installed, "src-pack");
+
+        // Duplicate install rejected cleanly.
+        assert!(
+            install_plugin_from_source_to_store(&store, &profile_id, src_bundle.to_str().unwrap())
+                .is_err()
+        );
+
+        let discovered = discover_plugins_from_store(&store, &profile_id, false, &fallback);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "src-pack");
+        assert_eq!(discovered[0].name, "Src Pack");
+        assert_eq!(discovered[0].skill_count, 1);
+        assert!(discovered[0].enabled);
+
+        set_plugin_enabled_in_store(&store, &profile_id, "src-pack", false).unwrap();
+        let discovered = discover_plugins_from_store(&store, &profile_id, false, &fallback);
+        assert!(!discovered[0].enabled);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

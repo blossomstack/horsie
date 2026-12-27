@@ -10,9 +10,12 @@
 //! - **stdio**: `{ "command": "...", "args": [...], "env": {...} }`
 //! - **Streamable HTTP**: `{ "url": "https://...", "headers": {...} }`
 
-use crate::SessionStore;
 use crate::plugins::{
     CUSTOM_PLUGIN_ID, DIRECT_PLUGIN_ID, is_reserved_plugin_entry, load_plugin_state,
+    load_plugin_state_from_store,
+};
+use crate::session_store::{
+    PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, SessionStore,
 };
 use crate::skills::sorted_subdirs;
 use async_trait::async_trait;
@@ -308,6 +311,95 @@ pub fn discover_mcp_servers_in_plugins_dir(
             bundle_id,
             state.is_enabled(bundle_id),
         ));
+    }
+
+    out
+}
+
+/// Discovers `.mcp.json` servers for `profile_id` directly from SQLite (`agent_plugin_files` +
+/// `agent_plugin_state`).
+///
+/// Precedence on duplicate server name: Direct > Custom > Installed bundles (lexicographical).
+pub fn discover_mcp_servers_from_store(
+    store: &SessionStore,
+    profile_id: &str,
+    fallback_plugins_dir: &Path,
+    include_disabled: bool,
+) -> Vec<DiscoveredMcpServer> {
+    let state = load_plugin_state_from_store(store, profile_id);
+    let Ok(records) = store.list_plugin_files_with_content(profile_id, None) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    let mut push_parsed = |raw: &str, plugin_root: &Path, plugin_id: &str, enabled: bool| {
+        let config_path = plugin_root.join(MCP_CONFIG_FILENAME);
+        match parse_mcp_json(raw, plugin_root, &config_path, plugin_id, enabled) {
+            Ok(servers) => {
+                for srv in servers {
+                    if !include_disabled && !srv.enabled {
+                        continue;
+                    }
+                    if seen_names.insert(srv.name.clone()) {
+                        out.push(srv);
+                    }
+                }
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    profile_id,
+                    plugin_id,
+                    reason = %reason,
+                    "failed to parse DB .mcp.json; skipping"
+                );
+            }
+        }
+    };
+
+    // 1. Direct: kind='direct', path='.mcp.json'
+    for rec in records
+        .iter()
+        .filter(|r| r.kind == PLUGIN_KIND_DIRECT && r.path == MCP_CONFIG_FILENAME)
+    {
+        push_parsed(
+            &rec.content,
+            fallback_plugins_dir,
+            DIRECT_PLUGIN_ID,
+            state.is_enabled(DIRECT_PLUGIN_ID),
+        );
+    }
+
+    // 2. Custom: kind='custom', path='.mcp.json'
+    for rec in records
+        .iter()
+        .filter(|r| r.kind == PLUGIN_KIND_CUSTOM && r.path == MCP_CONFIG_FILENAME)
+    {
+        push_parsed(
+            &rec.content,
+            &fallback_plugins_dir.join(CUSTOM_PLUGIN_ID),
+            CUSTOM_PLUGIN_ID,
+            state.is_enabled(CUSTOM_PLUGIN_ID),
+        );
+    }
+
+    // 3. Installed bundles: kind='installed', path='<bundle>/.mcp.json'
+    for rec in records.iter().filter(|r| r.kind == PLUGIN_KIND_INSTALLED) {
+        if let Some((bundle_id, rel)) = rec.path.split_once('/') {
+            if rel == MCP_CONFIG_FILENAME
+                && !bundle_id.is_empty()
+                && !is_reserved_plugin_entry(bundle_id)
+                && bundle_id != CUSTOM_PLUGIN_ID
+            {
+                push_parsed(
+                    &rec.content,
+                    &fallback_plugins_dir.join(bundle_id),
+                    bundle_id,
+                    state.is_enabled(bundle_id),
+                );
+            }
+        }
     }
 
     out
@@ -1135,7 +1227,8 @@ impl McpManager {
         scope_id: &str,
         plugins_dir: &Path,
     ) -> Vec<McpServerSnapshot> {
-        let all_discovered = discover_mcp_servers_in_plugins_dir(plugins_dir, true);
+        let all_discovered =
+            discover_mcp_servers_from_store(&self.store, scope_id, plugins_dir, true);
         let enabled_by_name: BTreeMap<String, DiscoveredMcpServer> = all_discovered
             .iter()
             .filter(|s| s.enabled)
@@ -1242,7 +1335,8 @@ impl McpManager {
         scope_id: &str,
         plugins_dir: &Path,
     ) -> Vec<McpServerSnapshot> {
-        let all_discovered = discover_mcp_servers_in_plugins_dir(plugins_dir, true);
+        let all_discovered =
+            discover_mcp_servers_from_store(&self.store, scope_id, plugins_dir, true);
         let pool = self.pool.lock().await;
         build_snapshots(scope_id, &all_discovered, &pool)
     }
@@ -1699,35 +1793,41 @@ for raw in sys.stdin:
         let script_a = write_mock_stdio_mcp_script(&space_a_plugins, "space-a");
         let script_bot = write_mock_stdio_mcp_script(&bot_a_plugins, "bot-a");
 
-        std::fs::write(
-            space_a_plugins.join(".mcp.json"),
-            serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "alpha.srv": {
-                        "command": "python3",
-                        "args": [script_a.to_string_lossy()],
-                        "env": { "MOCK_ENV": "from-space-a" }
+        store
+            .write_plugin_file(
+                &SessionStore::space_profile_id(&space_a.id),
+                PLUGIN_KIND_DIRECT,
+                ".mcp.json",
+                &serde_json::to_string_pretty(&json!({
+                    "mcpServers": {
+                        "alpha.srv": {
+                            "command": "python3",
+                            "args": [script_a.to_string_lossy()],
+                            "env": { "MOCK_ENV": "from-space-a" }
+                        }
                     }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+                }))
+                .unwrap(),
+            )
+            .unwrap();
 
-        std::fs::write(
-            bot_a_plugins.join(".mcp.json"),
-            serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "bot-srv": {
-                        "command": "python3",
-                        "args": [script_bot.to_string_lossy()],
-                        "env": { "MOCK_ENV": "from-bot-a" }
+        store
+            .write_plugin_file(
+                &SessionStore::bot_profile_id(&bot_a.id),
+                PLUGIN_KIND_DIRECT,
+                ".mcp.json",
+                &serde_json::to_string_pretty(&json!({
+                    "mcpServers": {
+                        "bot-srv": {
+                            "command": "python3",
+                            "args": [script_bot.to_string_lossy()],
+                            "env": { "MOCK_ENV": "from-bot-a" }
+                        }
                     }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+                }))
+                .unwrap(),
+            )
+            .unwrap();
 
         let manager = McpManager::new(store.clone());
 
