@@ -743,6 +743,8 @@ impl Tool for SpaceSessionsTool {
                         ))
                     }
                     "archive" => {
+                        let _ = self.admin.store.drain_pending_messages(&sess.id);
+                        self.admin.cancel_session(&sess.id).await;
                         if let Err(e) = self.admin.store.archive_session(&sess.id) {
                             return Ok(ToolResult::error(
                                 &call.id,
@@ -766,6 +768,8 @@ impl Tool for SpaceSessionsTool {
                         ))
                     }
                     "delete" => {
+                        let _ = self.admin.store.drain_pending_messages(&sess.id);
+                        self.admin.cancel_session(&sess.id).await;
                         if let Err(e) = self.admin.store.delete_session(&sess.id) {
                             return Ok(ToolResult::error(
                                 &call.id,

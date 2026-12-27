@@ -5,7 +5,7 @@ use ti_core::{
     SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use ti_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, SessionStore,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, SessionStore,
 };
 use ti_providers::detect_adc_status;
 use serde_json::{Value, json};
@@ -33,12 +33,21 @@ pub enum TiStateChange {
     BotInboxUpdated { bot_id: String },
 }
 
+/// Async hook registered by `ServerState` so admin/bot tools can cancel and await active
+/// session turns before mutating SQLite.
+pub type SessionCanceller = Arc<
+    dyn Fn(Vec<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Shared backend handles used by all `ti_*` management tools.
 pub struct TiAdminContext {
     pub store: Arc<SessionStore>,
     pub data_dir: PathBuf,
     pub settings: Arc<SettingsService>,
     pub changes_tx: broadcast::Sender<TiStateChange>,
+    session_canceller: std::sync::RwLock<Option<SessionCanceller>>,
 }
 
 impl TiAdminContext {
@@ -52,7 +61,33 @@ impl TiAdminContext {
             data_dir: settings.data_dir().to_path_buf(),
             settings,
             changes_tx,
+            session_canceller: std::sync::RwLock::new(None),
         })
+    }
+
+    pub fn set_session_canceller(&self, canceller: SessionCanceller) {
+        *self
+            .session_canceller
+            .write()
+            .expect("session_canceller rwlock poisoned") = Some(canceller);
+    }
+
+    pub(crate) async fn cancel_sessions(&self, session_ids: Vec<String>) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let canceller = self
+            .session_canceller
+            .read()
+            .expect("session_canceller rwlock poisoned")
+            .clone();
+        if let Some(cancel) = canceller {
+            cancel(session_ids).await;
+        }
+    }
+
+    pub(crate) async fn cancel_session(&self, session_id: &str) {
+        self.cancel_sessions(vec![session_id.to_string()]).await;
     }
 
     pub(crate) fn emit(&self, change: TiStateChange) {
@@ -761,8 +796,31 @@ impl Tool for TiSpacesTool {
                     Ok(id) => id,
                     Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
                 };
+                let can_delete = space_id != ROOT_SPACE_ID
+                    && self
+                        .admin
+                        .store
+                        .list_user_spaces()
+                        .map(|s| s.len() > 1)
+                        .unwrap_or(false);
+                let session_ids = if can_delete {
+                    self.admin
+                        .store
+                        .list_all_session_ids_in_space(&space_id)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !session_ids.is_empty() {
+                    self.admin.cancel_sessions(session_ids.clone()).await;
+                }
                 match self.admin.store.delete_space(&space_id) {
                     Ok(()) => {
+                        for sid in session_ids {
+                            self.admin.emit(TiStateChange::CancelSession {
+                                session_id: sid,
+                            });
+                        }
                         self.admin.emit(TiStateChange::SpacesUpdated);
                         Ok(ToolResult::text(
                             &call.id,
@@ -1410,8 +1468,24 @@ impl Tool for TiBotsTool {
                             "Cannot delete the built-in Ti Agent bot.",
                         ));
                     }
+                    let bot_session_id = self
+                        .admin
+                        .store
+                        .get_bot(bot_id)
+                        .ok()
+                        .flatten()
+                        .filter(|b| b.space_id == ROOT_SPACE_ID)
+                        .map(|b| b.session_id);
+                    if let Some(ref sid) = bot_session_id {
+                        self.admin.cancel_session(sid).await;
+                    }
                     return match self.admin.store.delete_bot(bot_id) {
                         Ok(()) => {
+                            if let Some(sid) = bot_session_id {
+                                self.admin.emit(TiStateChange::CancelSession {
+                                    session_id: sid,
+                                });
+                            }
                             self.admin.emit(TiStateChange::BotsUpdated);
                             Ok(ToolResult::text(
                                 &call.id,
@@ -1833,46 +1907,54 @@ impl Tool for TiSessionsTool {
                                 .unwrap_or_default(),
                         ))
                     }
-                    "archive" => match self.admin.store.archive_session(&sess.id) {
-                        Ok(()) => {
-                            let _ = self.admin.store.drain_pending_messages(&sess.id);
-                            self.admin.emit(TiStateChange::CancelSession {
-                                session_id: sess.id.clone(),
-                            });
-                            self.admin.emit(TiStateChange::SessionsUpdated);
-                            Ok(ToolResult::text(
+                    "archive" => {
+                        let _ = self.admin.store.drain_pending_messages(&sess.id);
+                        self.admin.cancel_session(&sess.id).await;
+                        match self.admin.store.archive_session(&sess.id) {
+                            Ok(()) => {
+                                let _ = self.admin.store.drain_pending_messages(&sess.id);
+                                self.admin.emit(TiStateChange::CancelSession {
+                                    session_id: sess.id.clone(),
+                                });
+                                self.admin.emit(TiStateChange::SessionsUpdated);
+                                Ok(ToolResult::text(
+                                    &call.id,
+                                    &call.name,
+                                    serde_json::to_string_pretty(&json!({ "ok": true, "archived_session_id": sid }))
+                                        .unwrap_or_default(),
+                                ))
+                            }
+                            Err(e) => Ok(ToolResult::error(
                                 &call.id,
                                 &call.name,
-                                serde_json::to_string_pretty(&json!({ "ok": true, "archived_session_id": sid }))
-                                    .unwrap_or_default(),
-                            ))
+                                format!("Failed to archive session: {e}"),
+                            )),
                         }
-                        Err(e) => Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            format!("Failed to archive session: {e}"),
-                        )),
-                    },
-                    "delete" => match self.admin.store.delete_session(&sess.id) {
-                        Ok(()) => {
-                            let _ = self.admin.store.drain_pending_messages(&sess.id);
-                            self.admin.emit(TiStateChange::CancelSession {
-                                session_id: sess.id.clone(),
-                            });
-                            self.admin.emit(TiStateChange::SessionsUpdated);
-                            Ok(ToolResult::text(
+                    }
+                    "delete" => {
+                        let _ = self.admin.store.drain_pending_messages(&sess.id);
+                        self.admin.cancel_session(&sess.id).await;
+                        match self.admin.store.delete_session(&sess.id) {
+                            Ok(()) => {
+                                let _ = self.admin.store.drain_pending_messages(&sess.id);
+                                self.admin.emit(TiStateChange::CancelSession {
+                                    session_id: sess.id.clone(),
+                                });
+                                self.admin.emit(TiStateChange::SessionsUpdated);
+                                Ok(ToolResult::text(
+                                    &call.id,
+                                    &call.name,
+                                    serde_json::to_string_pretty(&json!({ "ok": true, "deleted_session_id": sid }))
+                                        .unwrap_or_default(),
+                                ))
+                            }
+                            Err(e) => Ok(ToolResult::error(
                                 &call.id,
                                 &call.name,
-                                serde_json::to_string_pretty(&json!({ "ok": true, "deleted_session_id": sid }))
-                                    .unwrap_or_default(),
-                            ))
+                                format!("Failed to delete session: {e}"),
+                            )),
                         }
-                        Err(e) => Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            format!("Failed to delete session: {e}"),
-                        )),
-                    },
+                    }
                     _ => unreachable!(),
                 }
             }
