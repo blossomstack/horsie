@@ -254,7 +254,6 @@ impl Hook for SessionContextHook {
         let mut is_bot_session = false;
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
             is_bot_session = true;
-            let agent_md_path = bot.bot_dir.join("agent.md");
             let agent_md = self.store.read_bot_agent_md(&bot);
             let memory_dir = self.store.bot_memory_dir(&bot.id);
             let index_path = self
@@ -341,8 +340,7 @@ impl Hook for SessionContextHook {
 
             if !agent_md.trim().is_empty() {
                 prompt.push_str(&format!(
-                    "\n\n<bot_agent_instructions path=\"{}\">\n{}\n</bot_agent_instructions>",
-                    agent_md_path.display(),
+                    "\n\n<bot_agent_instructions>\n{}\n</bot_agent_instructions>",
                     agent_md.trim()
                 ));
             }

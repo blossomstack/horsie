@@ -592,7 +592,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
     let store = SessionStore::open(&dir).unwrap();
     let space = store.create_space("Engineering").unwrap();
 
-    // 1. Create a bot with an initial prompt -> creates agent.md, memory/index.md, history.jsonl
+    // 1. Create a bot with an initial prompt -> stores agent.md in DB, creates memory/index.md & history.jsonl on disk
     let bot = store
         .create_bot(
             space.id.clone(),
@@ -604,7 +604,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
         )
         .unwrap();
 
-    assert!(bot.bot_dir.join("agent.md").is_file());
+    assert!(!bot.bot_dir.join("agent.md").exists());
     assert!(store.bot_memory_index_path(&bot.id).is_file());
     assert!(!bot.bot_dir.join("memory.md").exists());
     assert!(bot.bot_dir.join("history.jsonl").is_file());
@@ -1119,7 +1119,8 @@ fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
     assert_eq!(bot1.id, BUILTIN_TI_BOT_ID);
     assert_eq!(bot1.session_id, BUILTIN_TI_SESSION_ID);
     assert_eq!(bot1.space_id, ROOT_SPACE_ID);
-    assert!(bot1.bot_dir.join("agent.md").exists());
+    assert!(!bot1.bot_dir.join("agent.md").exists());
+    assert!(!store.read_bot_agent_md(&bot1).trim().is_empty());
     assert!(store.bot_memory_index_path(&bot1.id).is_file());
     assert!(!bot1.bot_dir.join("memory.md").exists());
 
