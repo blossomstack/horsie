@@ -1,7 +1,10 @@
 //! Antigravity CLI runtime: drives `agy acp` over the Agent Client Protocol (see [`crate::acp`]).
 //!
-//! One `agy acp` process per turn. The conversation lives in agy and is reattached with
-//! `session/resume` (no history replay) from the session's `external_session_id`.
+//! Keeps one `agy acp` process alive per active session (with idle TTL eviction, immediate teardown
+//! on `cancel_session_resources`, and clean reaping on `shutdown`) so consecutive turns reuse the
+//! warm connection without cold-spawning `agy` and contending on the system keyring. On cold start
+//! or respawn, the conversation is reattached with `session/resume` (no history replay) from the
+//! session's `external_session_id`.
 //!
 //! Ti Agent external-runtime integration:
 //! - **MCP**: Ti's session-scoped tools (`space_issues`, `space_sessions`, `bot_inbox`, `schedule`,
@@ -31,7 +34,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use ti_core::{
     AGY_STANDARD_MODELS, Agent, AgentError, AgentEvent, AgentRunConfig, AgentRuntime,
@@ -42,7 +46,7 @@ use ti_core::{
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// Name of Ti's MCP bridge server as registered with agy.
@@ -89,6 +93,8 @@ pub struct AgyRuntime {
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
     events: broadcast::Sender<AgentEvent>,
     active_cancels: Mutex<HashMap<String, CancellationToken>>,
+    kept_alive: Arc<Mutex<HashMap<String, KeptAliveEntry>>>,
+    next_kept_alive_gen: AtomicU64,
     timings: Mutex<AgyTimings>,
 }
 
@@ -241,11 +247,33 @@ struct LiveAgyProcess {
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     bridge: Option<LocalMcpBridge>,
     agy_session_id: String,
-    #[allow(dead_code)]
     fingerprint: SessionFingerprint,
 }
 
 impl LiveAgyProcess {
+    fn is_alive(&mut self) -> bool {
+        if self.inbound.is_closed() {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown_resources(self) {
+        let Self {
+            conn,
+            stderr_task,
+            bridge,
+            ..
+        } = self;
+        drop(conn);
+        if let Some(task) = stderr_task {
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        }
+        if let Some(b) = bridge {
+            b.shutdown().await;
+        }
+    }
+
     async fn kill(self) -> String {
         let Self {
             mut child,
@@ -265,6 +293,61 @@ impl LiveAgyProcess {
             b.shutdown().await;
         }
         stderr_tail.lock().map(|g| g.join("\n")).unwrap_or_default()
+    }
+}
+
+struct KeptAliveEntry {
+    generation: u64,
+    take: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<Option<LiveAgyProcess>>,
+}
+
+async fn watch_idle_agy(
+    pool: Weak<Mutex<HashMap<String, KeptAliveEntry>>>,
+    session_id: String,
+    generation: u64,
+    mut proc: LiveAgyProcess,
+    idle_ttl: Duration,
+    mut take_rx: oneshot::Receiver<()>,
+) -> Option<LiveAgyProcess> {
+    let sleep = tokio::time::sleep(idle_ttl);
+    tokio::pin!(sleep);
+    tokio::select! {
+        biased;
+        res = &mut take_rx => {
+            if res.is_ok() {
+                Some(proc)
+            } else {
+                proc.kill().await;
+                None
+            }
+        }
+        status = proc.child.wait() => {
+            tracing::info!(session_id = %session_id, ?status, "kept-alive agy acp exited while idle");
+            proc.shutdown_resources().await;
+            if let Some(pool) = pool.upgrade()
+                && let Ok(mut guard) = pool.lock()
+                && guard.get(&session_id).map(|e| e.generation) == Some(generation)
+            {
+                guard.remove(&session_id);
+            }
+            None
+        }
+        _ = &mut sleep => {
+            tracing::info!(
+                session_id = %session_id,
+                idle_secs = idle_ttl.as_secs(),
+                "evicting idle kept-alive agy acp process"
+            );
+            proc.kill().await;
+            if let Some(pool) = pool.upgrade()
+                && let Ok(mut guard) = pool.lock()
+                && guard.get(&session_id).map(|e| e.generation) == Some(generation)
+            {
+                guard.remove(&session_id);
+            }
+            None
+        }
     }
 }
 
@@ -290,8 +373,86 @@ impl AgyRuntime {
             pending_messages_drainer: RwLock::new(None),
             events,
             active_cancels: Mutex::new(HashMap::new()),
+            kept_alive: Arc::new(Mutex::new(HashMap::new())),
+            next_kept_alive_gen: AtomicU64::new(1),
             timings: Mutex::new(AgyTimings::default()),
         })
+    }
+
+    async fn take_entry(mut entry: KeptAliveEntry) -> Option<LiveAgyProcess> {
+        if let Some(tx) = entry.take.take() {
+            let _ = tx.send(());
+        }
+        entry.task.await.ok().flatten()
+    }
+
+    async fn reap_entry(entry: KeptAliveEntry) {
+        if let Some(proc) = Self::take_entry(entry).await {
+            proc.kill().await;
+        }
+    }
+
+    async fn take_kept_alive(&self, session_id: &str) -> Option<LiveAgyProcess> {
+        let entry = self
+            .kept_alive
+            .lock()
+            .expect("kept_alive poisoned")
+            .remove(session_id)?;
+        Self::take_entry(entry).await
+    }
+
+    async fn discard_kept_alive(&self, session_id: &str) {
+        if let Some(proc) = self.take_kept_alive(session_id).await {
+            proc.kill().await;
+        }
+    }
+
+    async fn park_kept_alive(
+        &self,
+        session_id: &str,
+        proc: LiveAgyProcess,
+        turn_cancel: &CancellationToken,
+    ) {
+        if turn_cancel.is_cancelled() {
+            proc.kill().await;
+            return;
+        }
+        let idle_ttl = self.timings.lock().expect("timings poisoned").idle_ttl;
+        let generation = self.next_kept_alive_gen.fetch_add(1, Ordering::Relaxed);
+        let (take_tx, take_rx) = oneshot::channel();
+        let pool_weak = Arc::downgrade(&self.kept_alive);
+        let sid = session_id.to_string();
+
+        // Re-check turn_cancel while holding the pool lock so cancel_session_resources
+        // (which cancels active_cancels first, then discards from kept_alive) can never
+        // miss a newly parked process.
+        let replaced = {
+            let mut guard = self.kept_alive.lock().expect("kept_alive poisoned");
+            if turn_cancel.is_cancelled() {
+                drop(guard);
+                proc.kill().await;
+                return;
+            }
+            let task = tokio::spawn(watch_idle_agy(
+                pool_weak,
+                sid.clone(),
+                generation,
+                proc,
+                idle_ttl,
+                take_rx,
+            ));
+            guard.insert(
+                sid,
+                KeptAliveEntry {
+                    generation,
+                    take: Some(take_tx),
+                    task,
+                },
+            )
+        };
+        if let Some(old) = replaced {
+            Self::reap_entry(old).await;
+        }
     }
 
     #[cfg(test)]
@@ -749,6 +910,12 @@ pub fn is_auth_required_error(err: &RpcError) -> bool {
         || msg.contains("auth required")
 }
 
+fn is_connection_closed_error(err: &RpcError) -> bool {
+    err.code == -32000
+        && (err.message.contains("closed the connection")
+            || err.message.contains("failed to write to agent"))
+}
+
 async fn check_auth_status_cancellable(binary: &Path, cancel: &CancellationToken) -> Option<bool> {
     tokio::select! {
         biased;
@@ -1017,6 +1184,17 @@ impl AgentRuntime for AgyRuntime {
         }
         self.question_broker.cancel_session(session_id);
         self.approval_broker.cancel_session(session_id);
+        self.discard_kept_alive(session_id).await;
+    }
+
+    async fn shutdown(&self) {
+        let entries: Vec<KeptAliveEntry> = {
+            let mut guard = self.kept_alive.lock().expect("kept_alive poisoned");
+            guard.drain().map(|(_, e)| e).collect()
+        };
+        for entry in entries {
+            Self::reap_entry(entry).await;
+        }
     }
 
     async fn run_turn_with_messages(
@@ -1103,31 +1281,110 @@ impl AgentRuntime for AgyRuntime {
             bridge_tool_names,
         };
 
-        let prior_snapshot = history[..prior_history_len].to_vec();
-        let mut proc = match self
-            .boot_process_with_auth_retry(
-                config,
-                &ext_cfg,
-                &fingerprint,
-                &scoped_mcp,
-                &prepared.bridge_tools,
-                history,
-                &prior_snapshot,
-                &turn_cancel,
-            )
-            .await
-        {
-            Ok(p) => p,
-            Err(_) if turn_cancel.is_cancelled() => {
-                return self.finish_interrupted(&session_id).await;
+        let reused = match self.take_kept_alive(&session_id).await {
+            Some(mut proc) => {
+                let current_ext_id = self
+                    .store
+                    .get_session(&session_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.external_session_id)
+                    .filter(|s| !s.trim().is_empty());
+                if proc.is_alive()
+                    && current_ext_id.as_deref() == Some(proc.agy_session_id.as_str())
+                    && proc.fingerprint == fingerprint
+                {
+                    while proc.inbound.try_recv().is_ok() {}
+                    if let Ok(mut tail) = proc.stderr_tail.lock() {
+                        tail.clear();
+                    }
+                    if let Some(bridge) = &proc.bridge {
+                        bridge.set_turn(config, &turn_cancel);
+                    }
+                    match self
+                        .configure_session(
+                            &proc.conn,
+                            &proc.agy_session_id,
+                            config,
+                            &ext_cfg,
+                            &turn_cancel,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                pid = proc.child.id(),
+                                agy_session = %proc.agy_session_id,
+                                "reusing kept-alive agy acp process"
+                            );
+                            Some(proc)
+                        }
+                        Err(err)
+                            if !turn_cancel.is_cancelled() && is_connection_closed_error(&err) =>
+                        {
+                            tracing::info!(
+                                session_id = %session_id,
+                                error = %err,
+                                "kept-alive agy acp closed before turn; respawning with session/resume"
+                            );
+                            let _ = proc.kill().await;
+                            None
+                        }
+                        Err(_) if turn_cancel.is_cancelled() => {
+                            let _ = proc.kill().await;
+                            return self.finish_interrupted(&session_id).await;
+                        }
+                        Err(err) => {
+                            let stderr_tail = proc.kill().await;
+                            return self
+                                .fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
+                                .await;
+                        }
+                    }
+                } else {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        alive = proc.is_alive(),
+                        "discarding kept-alive agy acp process (stale or exited)"
+                    );
+                    let _ = proc.kill().await;
+                    None
+                }
             }
-            Err(BootError::Spawn(msg)) => {
-                return self.fail_turn(&session_id, msg).await;
-            }
-            Err(BootError::Rpc { err, stderr_tail }) => {
-                return self
-                    .fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
-                    .await;
+            None => None,
+        };
+
+        let mut proc = match reused {
+            Some(p) => p,
+            None => {
+                let prior_snapshot = history[..prior_history_len].to_vec();
+                match self
+                    .boot_process_with_auth_retry(
+                        config,
+                        &ext_cfg,
+                        &fingerprint,
+                        &scoped_mcp,
+                        &prepared.bridge_tools,
+                        history,
+                        &prior_snapshot,
+                        &turn_cancel,
+                    )
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(_) if turn_cancel.is_cancelled() => {
+                        return self.finish_interrupted(&session_id).await;
+                    }
+                    Err(BootError::Spawn(msg)) => {
+                        return self.fail_turn(&session_id, msg).await;
+                    }
+                    Err(BootError::Rpc { err, stderr_tail }) => {
+                        return self
+                            .fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
+                            .await;
+                    }
+                }
             }
         };
 
@@ -1143,14 +1400,17 @@ impl AgentRuntime for AgyRuntime {
             )
             .await;
 
-        let stderr_tail = proc.kill().await;
-
         match outcome {
             Ok(stop) if stop == StopReason::Interrupted => {
+                let _ = proc.kill().await;
                 self.finish_interrupted(&session_id).await
             }
-            Err(_) if turn_cancel.is_cancelled() => self.finish_interrupted(&session_id).await,
+            Err(_) if turn_cancel.is_cancelled() => {
+                let _ = proc.kill().await;
+                self.finish_interrupted(&session_id).await
+            }
             Ok(stop) => {
+                self.park_kept_alive(&session_id, proc, &turn_cancel).await;
                 self.emit(AgentEvent::TurnEnd {
                     session_id,
                     stop_reason: stop.clone(),
@@ -1159,6 +1419,7 @@ impl AgentRuntime for AgyRuntime {
                 Ok(stop)
             }
             Err(err) => {
+                let stderr_tail = proc.kill().await;
                 self.fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
                     .await
             }
@@ -2131,6 +2392,292 @@ done
             .parse()
             .unwrap();
         assert_eq!(spawns, 2, "must retry exactly once before failing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    const KEEPALIVE_FAKE_AGY: &str = r#"#!/bin/sh
+DIR="$(dirname "$0")"
+LOG="$DIR/requests.log"
+echo "$$" >> "$DIR/pids.log"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  echo "pid=$$ $line" >> "$LOG"
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/resume"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-ka-1\"}}" ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-ka-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"reply-from-$$\"}}}}"
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keepalive_reuses_same_pid_across_consecutive_turns() {
+        let dir = temp_dir("ti-agy-ka-reuse");
+        let script = write_script(&dir, KEEPALIVE_FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        let mut history = Vec::new();
+        let stop1 = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("turn 1")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop1, StopReason::EndTurn);
+        let reply1 = match &history.last().unwrap().content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("unexpected content: {other:?}"),
+        };
+
+        let stop2 = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("turn 2")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop2, StopReason::EndTurn);
+        let reply2 = match &history.last().unwrap().content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("unexpected content: {other:?}"),
+        };
+
+        assert_eq!(reply1, reply2, "consecutive turns must reuse the same agy acp PID");
+        let pids: Vec<String> = std::fs::read_to_string(dir.join("pids.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(pids.len(), 1, "expected only 1 spawn, got {pids:?}");
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_session_resources_kills_kept_alive_process() {
+        let dir = temp_dir("ti-agy-ka-cancel");
+        let script = write_script(&dir, KEEPALIVE_FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("turn 1")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let pid: u32 = std::fs::read_to_string(dir.join("pids.log"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid_is_alive(pid), "expected kept-alive agy pid {pid} to be alive");
+
+        runtime.cancel_session_resources(&session_id).await;
+        assert!(
+            !pid_is_alive(pid),
+            "cancel_session_resources must kill and reap kept-alive pid {pid}"
+        );
+        assert!(
+            runtime.kept_alive.lock().unwrap().is_empty(),
+            "kept_alive pool must be empty after cancel_session_resources"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_idle_child_exit_transparently_respawns_with_session_resume() {
+        let dir = temp_dir("ti-agy-ka-respawn");
+        let script = write_script(&dir, KEEPALIVE_FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        let mut history = Vec::new();
+        let stop1 = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("turn 1")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop1, StopReason::EndTurn);
+
+        let pid1: u32 = std::fs::read_to_string(dir.join("pids.log"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid_is_alive(pid1), "expected pid {pid1} alive before external kill");
+
+        // Simulate the kept-alive agy process dying while idle between turns.
+        let status = std::process::Command::new("kill")
+            .args(["-9", &pid1.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Wait briefly for the watcher to reap it (and verify pool self-cleans).
+        for _ in 0..40 {
+            if !pid_is_alive(pid1) && runtime.kept_alive.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!pid_is_alive(pid1));
+
+        let stop2 = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("turn 2 after crash")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop2, StopReason::EndTurn);
+
+        let pids: Vec<u32> = std::fs::read_to_string(dir.join("pids.log"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2, "expected respawn after mid-idle death: {pids:?}");
+        assert_ne!(pids[0], pids[1]);
+
+        let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
+        assert!(
+            log.contains(r#""method":"session/resume""#) && log.contains(r#""sessionId":"agy-ka-1""#),
+            "expected transparent session/resume on respawn: {log}"
+        );
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_reaps_all_kept_alive_processes() {
+        let dir = temp_dir("ti-agy-ka-shutdown");
+        let script = write_script(&dir, KEEPALIVE_FAKE_AGY);
+        let (store, runtime, space_id, session1) = setup(&dir.join("data"), &script);
+        let session2 = store
+            .create_session_with_target(
+                &space_id,
+                Some("agy-2".into()),
+                AgentTarget::agy(Some("gemini-4-carbon-medium".into())),
+            )
+            .unwrap()
+            .id;
+
+        let mut h1 = Vec::new();
+        let mut h2 = Vec::new();
+        assert_eq!(
+            runtime
+                .run_turn_with_messages(
+                    &run_config(&session1, &dir, PermissionMode::FullAuto),
+                    &mut h1,
+                    vec![Message::user_text("s1")],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+            StopReason::EndTurn
+        );
+        assert_eq!(
+            runtime
+                .run_turn_with_messages(
+                    &run_config(&session2, &dir, PermissionMode::FullAuto),
+                    &mut h2,
+                    vec![Message::user_text("s2")],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+            StopReason::EndTurn
+        );
+
+        let pids: Vec<u32> = std::fs::read_to_string(dir.join("pids.log"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        assert!(pid_is_alive(pids[0]) && pid_is_alive(pids[1]));
+
+        runtime.shutdown().await;
+        assert!(!pid_is_alive(pids[0]), "pid {} must be reaped by shutdown", pids[0]);
+        assert!(!pid_is_alive(pids[1]), "pid {} must be reaped by shutdown", pids[1]);
+        assert!(runtime.kept_alive.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_ttl_evicts_and_kills_kept_alive_process() {
+        let dir = temp_dir("ti-agy-ka-ttl");
+        let script = write_script(&dir, KEEPALIVE_FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        runtime.set_timings(Duration::from_millis(50), Duration::from_millis(150));
+
+        let mut history = Vec::new();
+        assert_eq!(
+            runtime
+                .run_turn_with_messages(
+                    &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                    &mut history,
+                    vec![Message::user_text("turn 1")],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+            StopReason::EndTurn
+        );
+
+        let pid: u32 = std::fs::read_to_string(dir.join("pids.log"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid_is_alive(pid));
+
+        for _ in 0..80 {
+            if !pid_is_alive(pid) && runtime.kept_alive.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!pid_is_alive(pid), "idle TTL should kill and reap pid {pid}");
+        assert!(runtime.kept_alive.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
