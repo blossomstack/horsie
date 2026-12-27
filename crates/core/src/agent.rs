@@ -740,12 +740,12 @@ impl Agent {
         Ok(None)
     }
 
-    /// Decides a tool call that an external runtime (for example over the MCP bridge) is
-    /// about to run, exactly as a native turn would: `before_tool_call` hooks, then the
-    /// permission policy, asking the user through the approval broker when needed.
-    /// `Ok(None)` allows it, `Ok(Some(msg))` refuses it, `Err(Interrupted)` on cancel.
     /// The always-ask gate alone ([`Tool::confirmation_required`]), for an external runtime
     /// whose own permission system decides everything else (Claude Code). `Ok(None)`: allowed.
+    ///
+    /// Calls from the runtime's own subagents (Claude Code's Task tool) reach the bridge under
+    /// the parent session and cannot be told apart, so they are asked like the parent's calls
+    /// (the prompt shows the tool and its arguments) rather than blocked.
     pub async fn confirm_external_tool_call(
         &self,
         config: &AgentRunConfig,
@@ -798,26 +798,45 @@ impl Agent {
             reason: reason.clone(),
         })
         .await;
-        if plan {
+        if plan || !interactive {
             *consecutive_denials += 1;
             *total_denials += 1;
-            return Ok(Some(format!(
-                "Tool '{}' is blocked in Plan (read-only) mode: {reason}",
-                call.name
-            )));
-        }
-        if !interactive {
-            *consecutive_denials += 1;
-            *total_denials += 1;
-            return Ok(Some(format!(
-                "Blocked in unattended/subagent mode (requires user approval): {reason}. \
-                 Ask the user with `ask_user` in an attended turn first."
-            )));
+            let msg = if plan {
+                format!(
+                    "Tool '{}' is blocked in Plan (read-only) mode: {reason}",
+                    call.name
+                )
+            } else {
+                format!(
+                    "Blocked in unattended/subagent mode (requires user approval): {reason}. \
+                     It can only run in a turn the user is attending, where they are asked to \
+                     confirm it; tell the user what you want to do and let them ask for it."
+                )
+            };
+            if *consecutive_denials >= MAX_CONSECUTIVE_POLICY_DENIALS
+                || *total_denials >= MAX_TOTAL_POLICY_DENIALS
+            {
+                let cb_reason = format!(
+                    "Safety circuit breaker triggered after {} consecutive / {} total denials. Last block: {msg}",
+                    *consecutive_denials, *total_denials
+                );
+                self.emit(AgentEvent::ToolPolicyEvaluated {
+                    session_id: config.session_id.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    source: PolicyDecisionSource::CircuitBreaker,
+                    verdict: PolicyVerdict::Deny,
+                    reason: cb_reason.clone(),
+                })
+                .await;
+                return Ok(Some(cb_reason));
+            }
+            return Ok(Some(msg));
         }
         self.request_user_approval(
             config,
             call,
-            reason,
+            format!("{reason} (asked for every call; \"Allow for this session\" approves this one only)"),
             PolicyDecisionSource::Rule,
             false,
             consecutive_denials,
@@ -827,6 +846,10 @@ impl Agent {
         .await
     }
 
+    /// Decides a tool call that an external runtime (for example over the MCP bridge) is
+    /// about to run, exactly as a native turn would: `before_tool_call` hooks, then the
+    /// permission policy, asking the user through the approval broker when needed.
+    /// `Ok(None)` allows it, `Ok(Some(msg))` refuses it, `Err(Interrupted)` on cancel.
     pub async fn authorize_external_tool_call(
         &self,
         config: &AgentRunConfig,

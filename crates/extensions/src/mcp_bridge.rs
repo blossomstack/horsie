@@ -101,6 +101,7 @@ pub struct LocalMcpBridge {
     tool_names: Vec<String>,
     shutdown: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
+    policy_turn: Option<Arc<std::sync::RwLock<BridgeTurn>>>,
 }
 
 struct BridgeState {
@@ -122,18 +123,35 @@ struct BridgeState {
 ///   whatever the CLI's mode (`bypassPermissions` included).
 pub struct BridgePolicy {
     agent: Arc<Agent>,
-    config: AgentRunConfig,
+    /// The turn the bridged calls belong to. A Claude Code CLI can outlive its turn (parked
+    /// with background tasks) and serve later ones, so the runtime updates this through
+    /// [`LocalMcpBridge::set_turn`]: each call is judged with its own turn's `unattended` flag,
+    /// permission mode and cancel token.
+    turn: Arc<std::sync::RwLock<BridgeTurn>>,
     history: Vec<Message>,
     confirmations_only: bool,
     // Held across a decision so calls are judged one at a time, as in a native turn.
     denials: tokio::sync::Mutex<PolicyDenials>,
 }
 
+struct BridgeTurn {
+    config: AgentRunConfig,
+    /// `None`: the bridge's own `ToolContext` cancel token (the spawning turn's).
+    cancel: Option<CancellationToken>,
+}
+
 impl BridgePolicy {
+    fn turn(config: AgentRunConfig) -> Arc<std::sync::RwLock<BridgeTurn>> {
+        Arc::new(std::sync::RwLock::new(BridgeTurn {
+            config,
+            cancel: None,
+        }))
+    }
+
     pub fn new(agent: Arc<Agent>, config: AgentRunConfig, history: Vec<Message>) -> Self {
         Self {
             agent,
-            config,
+            turn: Self::turn(config),
             history,
             confirmations_only: false,
             denials: tokio::sync::Mutex::new(PolicyDenials::default()),
@@ -145,7 +163,7 @@ impl BridgePolicy {
     pub fn confirmations_only(agent: Arc<Agent>, config: AgentRunConfig) -> Self {
         Self {
             agent,
-            config,
+            turn: Self::turn(config),
             history: Vec::new(),
             confirmations_only: true,
             denials: tokio::sync::Mutex::new(PolicyDenials::default()),
@@ -158,15 +176,24 @@ impl BridgePolicy {
         tool: &dyn Tool,
         cancel: CancellationToken,
     ) -> Option<String> {
+        // Only always-ask calls concern a confirmations-only policy; the others go straight
+        // through without waiting behind a pending approval.
+        if self.confirmations_only && tool.confirmation_required(call).is_none() {
+            return None;
+        }
+        let (config, cancel) = {
+            let turn = self.turn.read().expect("bridge turn lock poisoned");
+            (turn.config.clone(), turn.cancel.clone().unwrap_or(cancel))
+        };
         let mut denials = self.denials.lock().await;
         let verdict = if self.confirmations_only {
             self.agent
-                .confirm_external_tool_call(&self.config, call, tool, &mut denials, cancel)
+                .confirm_external_tool_call(&config, call, tool, &mut denials, cancel)
                 .await
         } else {
             self.agent
                 .authorize_external_tool_call(
-                    &self.config,
+                    &config,
                     &self.history,
                     call,
                     tool,
@@ -212,6 +239,7 @@ impl LocalMcpBridge {
         let config_path = write_temp_mcp_config(&url, &bearer_token)?;
 
         let shutdown = tool_ctx.cancel.child_token();
+        let policy_turn = policy.as_ref().map(|p| p.turn.clone());
         let state = Arc::new(BridgeState {
             bearer_token: bearer_token.clone(),
             mcp_session_id,
@@ -254,7 +282,18 @@ impl LocalMcpBridge {
             tool_names,
             shutdown,
             server_task: Some(server_task),
+            policy_turn,
         })
+    }
+
+    /// Points the policy at a new turn (see [`BridgePolicy`]): a kept-alive CLI serving a later
+    /// turn is judged with that turn's settings, not the ones it was started with.
+    pub fn set_turn(&self, config: &AgentRunConfig, cancel: &CancellationToken) {
+        if let Some(turn) = &self.policy_turn {
+            let mut turn = turn.write().expect("bridge turn lock poisoned");
+            turn.config = config.clone();
+            turn.cancel = Some(cancel.clone());
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -1006,6 +1045,28 @@ mod tests {
             LocalMcpBridge::start(vec![always_ask_tool(&runs)], make_tool_ctx("sess-cc-wake"), Some(policy))
                 .await
                 .expect("bridge starts");
+        let resp = call_tool(&bridge, "ti_spaces", json!({ "action": "delete", "space_id": "x" })).await;
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Blocked in unattended/subagent mode"), "{text}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        bridge.shutdown().await;
+    }
+
+    /// A Claude Code CLI kept alive past its turn serves later turns: each bridged call is
+    /// judged with the current turn's settings (here an unattended wake), not the spawning one's.
+    #[tokio::test]
+    async fn claude_code_bridge_judges_calls_with_the_current_turn() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (_agent, policy) = claude_code_policy("sess-cc-parked", PermissionMode::FullAuto, false);
+        let bridge =
+            LocalMcpBridge::start(vec![always_ask_tool(&runs)], make_tool_ctx("sess-cc-parked"), Some(policy))
+                .await
+                .expect("bridge starts");
+        bridge.set_turn(
+            &make_run_config("sess-cc-parked", PermissionMode::FullAuto, true),
+            &CancellationToken::new(),
+        );
         let resp = call_tool(&bridge, "ti_spaces", json!({ "action": "delete", "space_id": "x" })).await;
         assert_eq!(resp["result"]["isError"], true);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();

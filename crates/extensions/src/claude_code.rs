@@ -688,7 +688,13 @@ impl AgentRuntime for ClaudeCodeRuntime {
         }
 
         let mut cli = match parked {
-            Some(cli) => cli,
+            Some(cli) => {
+                // Bridged calls from here on belong to this turn (attended or not, its mode).
+                if let Some(bridge) = &cli.mcp_bridge {
+                    bridge.set_turn(config, &turn_cancel);
+                }
+                cli
+            }
             None => match self
                 .spawn_cli(config, &ext_cfg, &session_id, &turn_cancel)
                 .await
@@ -1105,7 +1111,12 @@ impl AgentRuntime for ClaudeCodeRuntime {
                                     &format!("AskUserQuestion failed: {err}"),
                                 ),
                             }
-                        } else if tool_name == "mcp__ti__ask_user" {
+                        } else if tool_name == "mcp__ti__ask_user"
+                            || self.bridged_call_confirmed_by_ti(tool_name, &input)
+                        {
+                            // An always-ask bridged call (destructive `ti_*` action) is confirmed
+                            // by Ti's bridge, once per call; Claude Code asking too would make the
+                            // user approve the same call twice.
                             // Auto-allow Ti Agent's bridged read-only `ask_user` MCP tool so it
                             // executes via `LocalMcpBridge` -> `AskUserTool` -> `QuestionBroker`
                             // without prompting the user for permission first.
@@ -1699,6 +1710,24 @@ impl ClaudeCodeRuntime {
             "behavior": "allow",
             "updatedInput": updated
         }))
+    }
+
+    /// True for a bridged Ti tool call that Ti's bridge confirms with the user itself
+    /// ([`ti_core::Tool::confirmation_required`]).
+    fn bridged_call_confirmed_by_ti(&self, tool_name: &str, input: &Value) -> bool {
+        let Some(name) = tool_name.strip_prefix("mcp__ti__") else {
+            return false;
+        };
+        let Ok(tool) = self.extensions.tools.get(name) else {
+            return false;
+        };
+        tool.confirmation_required(&ToolCall {
+            id: String::new(),
+            name: name.to_string(),
+            arguments: input.clone(),
+            provider_meta: Default::default(),
+        })
+        .is_some()
     }
 
     async fn handle_tool_approval(

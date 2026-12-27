@@ -676,6 +676,7 @@ impl SessionStore {
         });
 
         store.migrate_root_space_to_full_space();
+        store.warn_on_reserved_space_name_clash();
 
         // Ensure every space (the root space included) has its memory index and workspace folder
         if let Ok(spaces) = store.list_spaces() {
@@ -688,6 +689,26 @@ impl SessionStore {
         store.migrate_space_bots_to_maintainer();
 
         Ok(store)
+    }
+
+    /// The root space's name is reserved, but data from before #TiAgent/7 may have a user space
+    /// with it. That is the user's choice, so it is kept; this warns on every start until the
+    /// space is renamed, since `#Ti/N` references are ambiguous meanwhile.
+    fn warn_on_reserved_space_name_clash(&self) {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let clash: Option<String> = conn
+            .query_row(
+                "SELECT id FROM spaces WHERE id != ?1 AND trim(name) = ?2 COLLATE NOCASE LIMIT 1",
+                params![ROOT_SPACE_ID, ROOT_SPACE_NAME],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(space_id) = clash {
+            tracing::warn!(
+                space_id,
+                "a user space is named \"{ROOT_SPACE_NAME}\", the root space's reserved name; rename it so `#{ROOT_SPACE_NAME}/N` references are unambiguous"
+            );
+        }
     }
 
     /// One-time upgrade of the root space to a full space (#TiAgent/7). Only defaults the old
@@ -722,21 +743,6 @@ impl SessionStore {
                     tracing::warn!(error = %err, "{LOG}: failed to rename the root space");
                     failed = true;
                 }
-            }
-            // The name is reserved from now on, but a user space may already have it. It is the
-            // user's choice, so it is kept; `#Ti/N` references stay ambiguous until renamed.
-            let clash: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM spaces WHERE id != ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
-                    params![ROOT_SPACE_ID, ROOT_SPACE_NAME],
-                    |r| r.get(0),
-                )
-                .ok();
-            if let Some(space_id) = clash {
-                tracing::warn!(
-                    space_id,
-                    "{LOG}: a user space is named \"{ROOT_SPACE_NAME}\", the root space's reserved name; rename it so `#{ROOT_SPACE_NAME}/N` references are unambiguous"
-                );
             }
         }
         match self.get_bot(BUILTIN_TI_BOT_ID) {
