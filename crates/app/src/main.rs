@@ -4,6 +4,7 @@ mod app;
 mod computer_control;
 mod drafts;
 mod issue_autocomplete;
+mod notifications;
 mod quick_switcher;
 mod server_bridge;
 mod settings;
@@ -32,6 +33,7 @@ use ti_server::ti_tools::{TiAdminContext, TiStateChange};
 use ti_server::{ServerHandle, start_server_with_state};
 use settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const BRAIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg>"#;
@@ -147,6 +149,10 @@ fn main() {
     let app_settings = AppSettings::load(&data_dir);
     let initial_theme = app_settings.theme.clone();
     let initial_global_hotkey = app_settings.global_hotkey;
+    let initial_desktop_notifications = app_settings.desktop_notifications_enabled;
+    let desktop_notifications_enabled = Arc::new(AtomicBool::new(initial_desktop_notifications));
+    let (desktop_notif_tx, desktop_notif_rx) =
+        futures::channel::mpsc::unbounded::<notifications::DesktopNotificationEvent>();
     let mut initial_server_config = app_settings.server.clone();
     if initial_server_config.ensure_local_token() {
         let mut persisted = app_settings.clone();
@@ -181,6 +187,8 @@ fn main() {
         let extension_names = extension_names.clone();
         let state_changes_tx = state_changes_tx.clone();
         let server_settings = server_settings.clone();
+        let desktop_notifications_enabled = desktop_notifications_enabled.clone();
+        let desktop_notif_tx = desktop_notif_tx.clone();
         Arc::new(move |server_config: &ServerConnectionConfig| {
             let srv_cfg = server_config.embedded_server_config(&data_dir)?;
             let engine = local_engine.get_or_init(|| {
@@ -203,6 +211,8 @@ fn main() {
             let agent = engine.agent.clone();
             let admin_ctx = engine.admin_ctx.clone();
             let state_rx = state_changes_tx.subscribe();
+            let hook_enabled = desktop_notifications_enabled.clone();
+            let hook_tx = desktop_notif_tx.clone();
             rt.block_on(async move {
                 let server_state = ServerState::from_shared_components(
                     data_dir,
@@ -218,6 +228,18 @@ fn main() {
                 server_state.set_server_mode(ti_server::server_control::ServerRunMode::DesktopLocal);
                 server_state.bind_admin_context(&admin_ctx);
                 server_state.spawn_ti_state_bridge(state_rx, false);
+                server_state.notifications.set_local_hook(
+                    "desktop",
+                    Arc::new(move || hook_enabled.load(Ordering::Relaxed)),
+                    Arc::new(move |payload, severity| {
+                        hook_tx
+                            .unbounded_send(notifications::DesktopNotificationEvent {
+                                payload,
+                                severity,
+                            })
+                            .map_err(|_| "desktop notification receiver closed".to_string())
+                    }),
+                );
                 start_server_with_state(srv_cfg, server_state).await
             })
         })
@@ -330,6 +352,10 @@ fn main() {
                 initial_global_hotkey,
                 &window_title,
             );
+            let notif_click_rx = notifications::init_desktop_notifications();
+            if initial_desktop_notifications {
+                notifications::request_notification_authorization();
+            }
             TiApp::register_keybindings(cx);
             TiApp::register_menus(cx);
         let mode = if initial_theme == "light" {
@@ -356,6 +382,9 @@ fn main() {
         titlebar.title = Some(SharedString::from(window_title.clone()));
 
         let mut tray_rx = Some(tray_rx);
+        let mut desktop_notif_rx = Some(desktop_notif_rx);
+        let mut notif_click_rx = Some(notif_click_rx);
+        let desktop_notifications_enabled = desktop_notifications_enabled.clone();
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -376,6 +405,12 @@ fn main() {
                 let tray_rx = tray_rx
                     .take()
                     .expect("tray receiver should only be consumed once");
+                let desktop_notif_rx = desktop_notif_rx
+                    .take()
+                    .expect("desktop notification receiver should only be consumed once");
+                let notif_click_rx = notif_click_rx
+                    .take()
+                    .expect("notification click receiver should only be consumed once");
                 cx.new(|cx| {
                     TiApp::new(
                         data_dir,
@@ -385,12 +420,15 @@ fn main() {
                         state_changes_tx,
                         initial_theme,
                         initial_global_hotkey,
+                        desktop_notifications_enabled,
                         initial_server_config,
                         initial_client,
                         initial_server_error,
                         local_server_handle,
                         local_server_starter,
                         tray_rx,
+                        desktop_notif_rx,
+                        notif_click_rx,
                         window,
                         cx,
                     )
