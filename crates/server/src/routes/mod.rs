@@ -10,6 +10,8 @@ pub mod spaces;
 use crate::auth::{AuthConfig, bearer_auth_middleware};
 use crate::runtime::ServerState;
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::handler::Handler;
 use axum::middleware;
 use axum::routing::{delete, get, post, put};
 use std::sync::Arc;
@@ -54,7 +56,17 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         .route("/sessions/{session_id}/fork", post(sessions::fork_session))
         .route(
             "/sessions/{session_id}/messages",
-            get(sessions::list_messages).post(sessions::send_message),
+            get(sessions::list_messages).post(
+                sessions::send_message
+                    .layer(DefaultBodyLimit::max(sessions::MAX_MESSAGE_BODY_BYTES)),
+            ),
+        )
+        .route(
+            "/sessions/{session_id}/attachments",
+            post(
+                sessions::upload_attachment
+                    .layer(DefaultBodyLimit::max(sessions::MAX_ATTACHMENT_UPLOAD_BYTES)),
+            ),
         )
         .route(
             "/sessions/{session_id}/interrupt",

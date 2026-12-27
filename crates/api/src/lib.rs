@@ -172,6 +172,32 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "text": "hello" }))
                 .expect("deserialize legacy SendMessageRequest without messageId");
         assert_eq!(decoded_legacy, send_without_id);
+
+        // UploadAttachmentResponse round-trip & FileAttachment wire compatibility
+        let uploaded = sessions::UploadAttachmentResponse::new(
+            "att-1".to_string(),
+            "report.pdf".to_string(),
+            "application/pdf".to_string(),
+            1024,
+            Some("/tmp/ti/attachments/sess-1/att-1-report.pdf".to_string()),
+            None,
+            None,
+            false,
+        );
+        let uploaded_json =
+            serde_json::to_value(&uploaded).expect("serialize UploadAttachmentResponse");
+        assert_eq!(uploaded_json["mediaType"], "application/pdf");
+        assert_eq!(uploaded_json["sizeBytes"], 1024);
+        assert_eq!(uploaded_json["isImage"], false);
+        let decoded_upload: sessions::UploadAttachmentResponse =
+            serde_json::from_value(uploaded_json.clone())
+                .expect("deserialize UploadAttachmentResponse");
+        assert_eq!(decoded_upload, uploaded);
+        let as_file: sessions::FileAttachment = serde_json::from_value(uploaded_json)
+            .expect("UploadAttachmentResponse must also decode as FileAttachment");
+        assert_eq!(as_file.id, "att-1");
+        assert_eq!(as_file.filename, "report.pdf");
+        assert_eq!(as_file.size_bytes, 1024);
     }
 
     #[test]
@@ -209,6 +235,11 @@ mod tests {
         assert!(out_dir.join("ti/spaces/SpaceViewResponse.swift").exists());
         assert!(out_dir.join("ti/sessions/Session.swift").exists());
         assert!(out_dir.join("ti/sessions/SessionViewResponse.swift").exists());
+        assert!(
+            out_dir
+                .join("ti/sessions/UploadAttachmentResponse.swift")
+                .exists()
+        );
         assert!(out_dir.join("ti/issues/Issue.swift").exists());
         assert!(out_dir.join("ti/issues/SpaceBoardResponse.swift").exists());
         assert!(out_dir.join("ti/bots/Bot.swift").exists());

@@ -26,7 +26,7 @@ use ti_api::issues::{
 use ti_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
-    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
+    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
 };
 use ti_api::settings::{
     AgyAuthStatus, ClaudeCodeAuthStatus, CreateCustomProviderRequest, DiscoverModelsRequest,
@@ -360,6 +360,23 @@ impl TiClient {
     ) -> ClientResult<SendMessageResponse> {
         self.post_json(&["sessions", session_id, "messages"], req)
             .await
+    }
+
+    /// Uploads a raw file or image attachment for a session (`POST /api/v1/sessions/{id}/attachments`).
+    pub async fn upload_attachment(
+        &self,
+        session_id: &str,
+        filename: &str,
+        media_type: &str,
+        bytes: Vec<u8>,
+    ) -> ClientResult<UploadAttachmentResponse> {
+        let url = self.build_url(&["sessions", session_id, "attachments"], &[])?;
+        let builder = self
+            .request(Method::POST, url)
+            .header(reqwest::header::CONTENT_TYPE, media_type)
+            .header("x-filename", filename)
+            .body(bytes);
+        self.send_json(builder).await
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> ClientResult<OkResponse> {

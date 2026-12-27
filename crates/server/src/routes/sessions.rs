@@ -5,16 +5,41 @@ use crate::convert::{
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use ti_api::common::OkResponse;
 use ti_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
-    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
+    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
 };
 use serde::Deserialize;
 use std::sync::Arc;
+
+/// Maximum raw attachment upload size (50 MiB).
+pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum JSON request body size for sending messages (20 MiB, allowing inline base64 images).
+pub const MAX_MESSAGE_BODY_BYTES: usize = 20 * 1024 * 1024;
+/// Cap sanitized filenames in UTF-8 bytes so `{uuid}-{filename}` stays well under POSIX `NAME_MAX` (255).
+const MAX_ATTACHMENT_FILENAME_BYTES: usize = 120;
+const DEFAULT_ATTACHMENT_FILENAME: &str = "attachment";
+const DEFAULT_ATTACHMENT_MEDIA_TYPE: &str = "application/octet-stream";
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SessionViewQuery {
@@ -461,4 +486,200 @@ pub async fn remove_pending_message(
     // handled (and aren't mistaken for consumed by the next turn).
     state.discard_wake_prompt(&session_id, &message_id);
     Ok(Json(OkResponse::new(true)))
+}
+
+/// Sanitizes an untrusted client-supplied filename for safe storage inside a session's
+/// attachments directory.
+pub fn sanitize_attachment_filename(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return DEFAULT_ATTACHMENT_FILENAME.to_string();
+    };
+
+    // Strip null bytes and any Unicode/ASCII control characters first.
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '\0' && !c.is_control())
+        .collect();
+
+    // Strip directory components on both POSIX and Windows separators.
+    let segment = cleaned
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .next_back();
+
+    let Some(segment) = segment else {
+        return DEFAULT_ATTACHMENT_FILENAME.to_string();
+    };
+
+    // Collapse any remaining `..` sequences and trim leading/trailing dots and whitespace.
+    let mut name = segment.to_string();
+    while name.contains("..") {
+        name = name.replace("..", ".");
+    }
+    let name = name
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+
+    if name.is_empty() {
+        return DEFAULT_ATTACHMENT_FILENAME.to_string();
+    }
+
+    // Cap length at MAX_ATTACHMENT_FILENAME_BYTES UTF-8 bytes, preserving a short extension when possible.
+    let capped = if name.len() > MAX_ATTACHMENT_FILENAME_BYTES {
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, e)| e)
+            .filter(|e| !e.is_empty() && e.len() <= 16);
+        if let Some(ext) = ext {
+            let max_stem_bytes = MAX_ATTACHMENT_FILENAME_BYTES.saturating_sub(ext.len() + 1);
+            let stem = truncate_utf8_bytes(&name, max_stem_bytes)
+                .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+            if stem.is_empty() {
+                format!("{DEFAULT_ATTACHMENT_FILENAME}.{ext}")
+            } else {
+                format!("{stem}.{ext}")
+            }
+        } else {
+            truncate_utf8_bytes(&name, MAX_ATTACHMENT_FILENAME_BYTES).to_string()
+        }
+    } else {
+        name
+    };
+
+    let final_name = capped.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if final_name.is_empty() || final_name == "." || final_name == ".." {
+        DEFAULT_ATTACHMENT_FILENAME.to_string()
+    } else {
+        final_name.to_string()
+    }
+}
+
+fn parse_media_type(headers: &HeaderMap) -> String {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| DEFAULT_ATTACHMENT_MEDIA_TYPE.to_string())
+}
+
+/// Uploads a raw attachment for a session (`POST /api/v1/sessions/{session_id}/attachments`).
+///
+/// Files are stored under `<data_dir>/attachments/<session_id>/<uuid>-<sanitized_filename>`
+/// so user git workspaces remain clean while all runtimes (native, Claude Code, Pi, Agy)
+/// can read them via `source_path`.
+pub async fn upload_attachment(
+    State(state): State<Arc<ServerState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<UploadAttachmentResponse>)> {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+        || session_id.contains('\0')
+    {
+        return Err(ServerError::bad_request("invalid session id"));
+    }
+
+    let sess = state
+        .store
+        .get_session(&session_id)?
+        .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
+    if sess.archived_at.is_some() {
+        return Err(ServerError::conflict(format!(
+            "cannot upload attachment to archived session: {session_id}"
+        )));
+    }
+
+    let raw_filename = headers.get("x-filename").and_then(|v| v.to_str().ok());
+    let filename = sanitize_attachment_filename(raw_filename);
+    let media_type = parse_media_type(&headers);
+    let is_image = media_type.starts_with("image/");
+
+    let session_dir = state.store.session_attachments_dir(&session_id);
+    tokio::fs::create_dir_all(&session_dir)
+        .await
+        .map_err(|e| ServerError::internal(format!("failed to create attachments dir: {e}")))?;
+    let canonical_dir = tokio::fs::canonicalize(&session_dir)
+        .await
+        .map_err(|e| ServerError::internal(format!("failed to canonicalize attachments dir: {e}")))?;
+
+    let id = ti_core::new_id();
+    let stored_name = format!("{id}-{filename}");
+    let target_path = canonical_dir.join(&stored_name);
+
+    // Ensure the write target stays strictly inside `<data_dir>/attachments/<session_id>/`.
+    if target_path.parent() != Some(canonical_dir.as_path())
+        || !target_path.starts_with(&canonical_dir)
+    {
+        return Err(ServerError::bad_request("invalid attachment filename"));
+    }
+
+    tokio::fs::write(&target_path, &body)
+        .await
+        .map_err(|e| ServerError::internal(format!("failed to write attachment: {e}")))?;
+
+    let size_bytes = body.len() as u64;
+    let source_path = target_path.to_string_lossy().into_owned();
+
+    Ok((
+        StatusCode::CREATED,
+        Json(UploadAttachmentResponse::new(
+            id,
+            filename,
+            media_type,
+            size_bytes,
+            Some(source_path),
+            None,
+            None,
+            is_image,
+        )),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_attachment_filename;
+
+    #[test]
+    fn sanitize_attachment_filename_handles_traversal_and_control_chars() {
+        assert_eq!(sanitize_attachment_filename(None), "attachment");
+        assert_eq!(sanitize_attachment_filename(Some("")), "attachment");
+        assert_eq!(sanitize_attachment_filename(Some("   ")), "attachment");
+        assert_eq!(sanitize_attachment_filename(Some("..")), "attachment");
+        assert_eq!(sanitize_attachment_filename(Some("../../..")), "attachment");
+        assert_eq!(sanitize_attachment_filename(Some("../../etc/passwd")), "passwd");
+        assert_eq!(
+            sanitize_attachment_filename(Some(r"..\..\Windows\System32\cmd.exe")),
+            "cmd.exe"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(Some("hello\0world\n\r.pdf")),
+            "helloworld.pdf"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(Some("a..b..c.txt")),
+            "a.b.c.txt"
+        );
+        assert_eq!(
+            sanitize_attachment_filename(Some("...leading.dots...")),
+            "leading.dots"
+        );
+
+        let long_name = format!("{}.pdf", "a".repeat(200));
+        let sanitized = sanitize_attachment_filename(Some(&long_name));
+        assert!(sanitized.len() <= 120);
+        assert!(sanitized.ends_with(".pdf"));
+
+        // Multi-byte UTF-8 (3 bytes per char): 100 CJK chars = 300 bytes -> capped <= 120 bytes
+        let utf8_long = format!("{}.pdf", "文".repeat(100));
+        let sanitized_utf8 = sanitize_attachment_filename(Some(&utf8_long));
+        assert!(sanitized_utf8.len() <= 120);
+        assert!(sanitized_utf8.ends_with(".pdf"));
+    }
 }

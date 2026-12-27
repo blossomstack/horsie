@@ -598,6 +598,16 @@ impl AgyRuntime {
             }
         };
 
+        if !session_id.is_empty()
+            && !session_id.contains('/')
+            && !session_id.contains('\\')
+            && !session_id.contains("..")
+        {
+            let session_attachments = self.store.session_attachments_dir(session_id);
+            let _ = std::fs::create_dir_all(&session_attachments);
+            push_dir(session_attachments);
+        }
+
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
             // Bot dir contains `agent.md`, `memory/`, and `plugins/` (isolated per bot).
             push_dir(bot.bot_dir.clone());
@@ -2733,6 +2743,32 @@ done
         }
         assert!(!pid_is_alive(pid), "idle TTL should kill and reap pid {pid}");
         assert!(runtime.kept_alive.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn additional_dirs_scopes_attachments_strictly_to_session_dir() {
+        let dir = temp_dir("ti-agy-att-scope");
+        let fake_bin = dir.join("fake-agy");
+        let (store, runtime, _space_id, session_id) = setup(&dir.join("data"), &fake_bin);
+
+        let dirs = runtime.additional_dirs(&session_id);
+        let session_att_dir = store.session_attachments_dir(&session_id);
+        let global_att_dir = store.attachments_dir();
+
+        assert!(
+            session_att_dir.is_dir(),
+            "session attachments dir should be created upfront"
+        );
+        assert!(
+            dirs.contains(&session_att_dir),
+            "expected session attachments dir in additional_dirs, got: {dirs:?}"
+        );
+        assert!(
+            !dirs.contains(&global_att_dir),
+            "global attachments dir must never be exposed in additional_dirs, got: {dirs:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -89,6 +89,23 @@ struct FileAttachment {
     data_base64: Option<String>,
 }
 
+/// Response payload returned by `POST /api/v1/sessions/{id}/attachments`.
+/// Top-level fields match `FileAttachment` so callers can pass it directly in
+/// `ContentBlock::File` or inspect `is_image` for image uploads.
+struct UploadAttachmentResponse {
+    id: String,
+    filename: String,
+    media_type: String,
+    size_bytes: u64,
+    #[skip_if_none]
+    source_path: Option<String>,
+    #[skip_if_none]
+    text_content: Option<String>,
+    #[skip_if_none]
+    data_base64: Option<String>,
+    is_image: bool,
+}
+
 struct ToolCall {
     id: String,
     name: String,

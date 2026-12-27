@@ -851,3 +851,48 @@ async fn client_provider_configs_mask_keys_and_edit_through_the_server() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn client_uploads_attachment() {
+    let dir = TempDir::new("ti-client-upload-att");
+    let token = "client-upload-token".to_string();
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.path(),
+        Some(token.clone()),
+    ))
+    .await
+    .expect("start server");
+
+    let client = TiClient::new(handle.base_url(), Some(token)).expect("build TiClient");
+    let space = client
+        .create_space(&CreateSpaceRequest::new("Upload Space".to_string()))
+        .await
+        .expect("create space");
+    let session = client
+        .create_session(&CreateSessionRequest::new(
+            space.id,
+            Some("Upload Session".to_string()),
+            Some(ti_api::common::AgentTarget::Native(
+                ti_api::common::NativeAgentTarget::new(
+                    "demo".to_string(),
+                    "demo-default".to_string(),
+                ),
+            )),
+        ))
+        .await
+        .expect("create session");
+
+    let payload = b"hello from TiClient".to_vec();
+    let uploaded = client
+        .upload_attachment(&session.id, "hello.txt", "text/plain", payload.clone())
+        .await
+        .expect("upload attachment");
+    assert_eq!(uploaded.filename, "hello.txt");
+    assert_eq!(uploaded.media_type, "text/plain");
+    assert_eq!(uploaded.size_bytes, payload.len() as u64);
+    assert!(!uploaded.is_image);
+    let path = uploaded.source_path.expect("source_path present");
+    assert_eq!(std::fs::read(&path).expect("read uploaded file"), payload);
+
+    handle.shutdown().await.expect("shutdown");
+}

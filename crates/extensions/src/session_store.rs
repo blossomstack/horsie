@@ -211,9 +211,11 @@ impl SessionStore {
         let sessions_dir = data_dir.join("sessions");
         let bots_dir = data_dir.join("bots");
         let spaces_dir = data_dir.join("spaces");
+        let attachments_dir = data_dir.join("attachments");
         std::fs::create_dir_all(&sessions_dir)?;
         std::fs::create_dir_all(&bots_dir)?;
         std::fs::create_dir_all(&spaces_dir)?;
+        std::fs::create_dir_all(&attachments_dir)?;
 
         let db_path = data_dir.join("ti.db");
         let conn = Connection::open(&db_path)
@@ -1355,6 +1357,10 @@ impl SessionStore {
             if s.jsonl_path.exists() {
                 let _ = std::fs::remove_file(&s.jsonl_path);
             }
+            let att_dir = self.session_attachments_dir(&s.id);
+            if att_dir.exists() {
+                let _ = std::fs::remove_dir_all(&att_dir);
+            }
         }
         for b in bots {
             if b.bot_dir.exists() {
@@ -2277,6 +2283,14 @@ impl SessionStore {
         Ok(purged)
     }
 
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.data_dir.join("attachments")
+    }
+
+    pub fn session_attachments_dir(&self, session_id: &str) -> PathBuf {
+        self.attachments_dir().join(session_id)
+    }
+
     pub fn delete_session(&self, session_id: &SessionId) -> Result<()> {
         let children = self.list_subagent_sessions(session_id).unwrap_or_default();
         for child in children {
@@ -2307,6 +2321,10 @@ impl SessionStore {
         if let Some(m) = meta {
             if m.jsonl_path.exists() {
                 let _ = std::fs::remove_file(&m.jsonl_path);
+            }
+            let att_dir = self.session_attachments_dir(&m.id);
+            if att_dir.exists() {
+                let _ = std::fs::remove_dir_all(&att_dir);
             }
         }
         Ok(())
@@ -3516,6 +3534,10 @@ impl SessionStore {
         if let Some(b) = bot {
             if b.bot_dir.exists() {
                 let _ = std::fs::remove_dir_all(&b.bot_dir);
+            }
+            let att_dir = self.session_attachments_dir(&b.session_id);
+            if att_dir.exists() {
+                let _ = std::fs::remove_dir_all(&att_dir);
             }
         }
         Ok(())
