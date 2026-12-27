@@ -98,18 +98,9 @@ impl ClaudeCodeGatePluginDir {
 
         let script_path = hooks_dir.join("pre_tool_use.sh");
         let script = build_hook_script(gate_url, gate_token);
-        std::fs::write(&script_path, script).map_err(|e| {
+        write_file_with_mode(&script_path, script.as_bytes(), 0o700).map_err(|e| {
             AgentError::Provider(format!("failed to write gate pre_tool_use.sh: {e}"))
         })?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| {
-                    AgentError::Provider(format!("failed to chmod gate pre_tool_use.sh: {e}"))
-                })?;
-        }
 
         let quoted_script = shell_single_quote(&script_path.to_string_lossy());
         let hooks_json = json!({
@@ -161,6 +152,26 @@ impl Drop for ClaudeCodeGatePluginDir {
     }
 }
 
+fn write_file_with_mode(path: &Path, content: &[u8], _mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(_mode)
+            .open(path)?;
+        f.write_all(content)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+    }
+}
+
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -170,11 +181,13 @@ fn build_hook_script(gate_url: &str, gate_token: &str) -> String {
     let token = shell_single_quote(gate_token);
     format!(
         r#"#!/bin/sh
+ALLOW=0
+trap 'if [ "$ALLOW" != "1" ]; then exit 2; fi' EXIT
 set -eu
 CURL_BIN=$(command -v curl 2>/dev/null || echo /usr/bin/curl)
 URL={url}
 TOKEN={token}
-RESP=$("$CURL_BIN" -sS --max-time 300 \
+RESP=$("$CURL_BIN" -sS --noproxy '*' --max-time 285 \
   -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $TOKEN" \
@@ -187,6 +200,7 @@ RESP=$("$CURL_BIN" -sS --max-time 300 \
 HTTP_CODE=$(printf '%s\n' "$RESP" | tail -n 1)
 BODY=$(printf '%s\n' "$RESP" | sed '$d')
 if [ "$HTTP_CODE" = "200" ]; then
+  ALLOW=1
   exit 0
 fi
 if [ -n "$BODY" ]; then
@@ -662,10 +676,16 @@ fn extract_path_candidates(raw_cmd: &str, data_dir: &Path) -> Vec<String> {
         c.is_whitespace()
             || matches!(
                 c,
-                ';' | '|' | '&' | '>' | '<' | '(' | ')' | '\'' | '"' | '`' | ',' | '='
+                ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | ',' | '='
             )
     }) {
-        let tok = raw_tok.trim();
+        // Strip embedded quotes so `"$HOME"/.ti/settings.json` and `'$HOME'/.ti/settings.json`
+        // stay intact as a single path token before env-var expansion.
+        let unquoted: String = raw_tok
+            .chars()
+            .filter(|&c| c != '"' && c != '\'')
+            .collect();
+        let tok = unquoted.trim();
         if tok.is_empty() || tok.starts_with('-') {
             continue;
         }
@@ -1311,6 +1331,136 @@ mod tests {
         );
 
         drop(plugin_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hook_script_hardening_noproxy_timeout_mode_and_exit_2_on_any_error() {
+        let dir = make_temp_dir("ti-cc-gate-script-hardening");
+        let gate_dir_path = dir.join("gate");
+        let plugin_dir = ClaudeCodeGatePluginDir::create_at(
+            gate_dir_path,
+            "http://127.0.0.1:9/hook/pre-tool-use",
+            "test-token",
+        )
+        .expect("create gate plugin dir");
+        let script_path = plugin_dir.script_path();
+        let content = std::fs::read_to_string(&script_path).expect("read script");
+
+        assert!(
+            content.contains("--noproxy '*'"),
+            "hook script must bypass proxy for loopback requests"
+        );
+        assert!(
+            content.contains("--max-time 285"),
+            "hook script curl timeout must be strictly shorter than 300s hooks.json timeout"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&script_path)
+                .expect("stat script")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "pre_tool_use.sh must be created with mode 0700");
+
+            // Simulate a post-curl failure (curl succeeds, but `tail` exits 1):
+            // the EXIT trap must force exit code 2 (fail-closed), never 1 (fail-open).
+            let stub_bin = dir.join("stub-bin");
+            std::fs::create_dir_all(&stub_bin).unwrap();
+            write_file_with_mode(
+                &stub_bin.join("curl"),
+                b"#!/bin/sh\nprintf 'ok\\n200'\nexit 0\n",
+                0o700,
+            )
+            .unwrap();
+            write_file_with_mode(&stub_bin.join("tail"), b"#!/bin/sh\nexit 1\n", 0o700).unwrap();
+
+            let mut child = tokio::process::Command::new(&script_path)
+                .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn script with failing tail");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(b"{}").await.unwrap();
+                drop(stdin);
+            }
+            let out = child.wait_with_output().await.expect("wait script");
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "post-curl failure must still exit 2 (fail-closed), got {:?}",
+                out.status.code()
+            );
+        }
+
+        drop(plugin_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quote_aware_path_extraction_catches_quoted_env_vars_in_bash() {
+        let dir = make_temp_dir("ti-cc-gate-quoted-env");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space = store.list_user_spaces().unwrap()[0].clone();
+        let session = store
+            .create_session_in_space(&space.id, Some("Dev".into()), "claude_code", "sonnet")
+            .expect("create session");
+        let ws = store.workspace_dir(&space.id);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            session.id.clone(),
+            dir.join("gate-dir"),
+        );
+        let cfg = make_config(&session.id, &ws, PermissionMode::FullAuto, true);
+
+        // Quoted $TI_DATA_DIR / ${TI_DATA_DIR} segments must remain intact as a single path.
+        for cmd in [
+            r#"echo '{}' > "$TI_DATA_DIR"/settings.json"#,
+            r#"echo '{}' > '$TI_DATA_DIR'/settings.json"#,
+            r#"sqlite3 "${TI_DATA_DIR}"/ti.db "DELETE FROM spaces""#,
+            r#"rm "$TI_DATA_DIR"/"settings.json""#,
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_err(),
+                "quoted env-var bash command '{cmd}' must be blocked"
+            );
+        }
+
+        // Also verify `"$HOME"/.ti/settings.json` and `'$HOME'/.ti/settings.json` extract cleanly.
+        if let Ok(home) = std::env::var("HOME") {
+            let expected = format!("{home}/.ti/settings.json");
+            for cmd in [
+                r#"echo '{}' > "$HOME"/.ti/settings.json"#,
+                r#"echo '{}' > '$HOME'/.ti/settings.json"#,
+            ] {
+                let candidates = extract_path_candidates(cmd, &dir);
+                assert!(
+                    candidates.iter().any(|c| c == &expected),
+                    "expected '{expected}' in extracted candidates for '{cmd}', got {candidates:?}"
+                );
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

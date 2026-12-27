@@ -357,10 +357,11 @@ fn evaluate_bash(call: &ToolCall, working_dir: &Path) -> RuleOutcome {
     RuleOutcome::NeedsClassifier("Shell command requires safety classification".to_string())
 }
 
-/// Detects shell operators that could redirect, pipe, or smuggle subshells.
+/// Detects shell operators that could redirect, pipe, background, or smuggle subshells.
 /// (`&&` is handled separately by validating every sub-command individually.)
 pub fn has_unsafe_shell_metacharacters(cmd: &str) -> bool {
     cmd.contains("||")
+        || has_standalone_ampersand(cmd)
         || cmd.contains(';')
         || cmd.contains('|')
         || cmd.contains('`')
@@ -369,6 +370,26 @@ pub fn has_unsafe_shell_metacharacters(cmd: &str) -> bool {
         || cmd.contains('<')
         || cmd.contains('\n')
         || cmd.contains('\r')
+}
+
+/// Returns `true` if `cmd` contains a single backgrounding `&` (or `&&&`), while allowing `&&`.
+fn has_standalone_ampersand(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'&' {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn match_hard_deny_bash(lower: &str) -> Option<String> {
@@ -453,10 +474,7 @@ fn is_safe_simple_command(cmd: &str, working_dir: &Path) -> bool {
                 matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")
             })
         }
-        "git" => matches!(
-            args.first().copied(),
-            Some("status" | "diff" | "log" | "branch" | "show" | "rev-parse" | "tag" | "remote")
-        ) && !args.iter().any(|a| matches!(*a, "-d" | "-D" | "--delete" | "set-url" | "add" | "remove")),
+        "git" => is_read_only_git_command(args),
         "cargo" => matches!(
             args.first().copied(),
             Some("check" | "test" | "clippy" | "metadata" | "tree" | "--version")
@@ -519,22 +537,72 @@ fn is_strictly_read_only_simple_command(cmd: &str, working_dir: &Path) -> bool {
                     | "-fprintf" | "-fls"
             )
         }),
-        "git" => matches!(
-            args.first().copied(),
-            Some("status" | "diff" | "log" | "branch" | "show" | "rev-parse" | "tag" | "remote")
-        ) && !args.iter().any(|a| {
-            matches!(
-                *a,
-                "-d" | "-D" | "-m" | "-M" | "--delete" | "--move" | "set-url" | "add" | "remove"
-                    | "rename"
-            )
-        }),
+        "git" => is_read_only_git_command(args),
         "cargo" => matches!(
             args.first().copied(),
             Some("metadata" | "tree" | "--version")
         ),
         "rustc" | "node" | "python3" | "python" | "go" => {
             matches!(args.first().copied(), Some("--version" | "-V" | "version"))
+        }
+        _ => false,
+    }
+}
+
+/// Strict read-only check for `git` subcommands and arguments.
+fn is_read_only_git_command(args: &[&str]) -> bool {
+    let Some(&sub) = args.first() else {
+        return false;
+    };
+    let rest = &args[1..];
+
+    // Never allow `--output` / `--output=<path>` (writes files from diff/log/show).
+    if rest
+        .iter()
+        .any(|a| *a == "--output" || a.starts_with("--output="))
+    {
+        return false;
+    }
+
+    match sub {
+        "status" | "diff" | "log" | "show" | "rev-parse" => true,
+        // `git branch` with positional args creates a branch; allow only read-only listing flags.
+        "branch" => rest.iter().all(|a| {
+            matches!(
+                *a,
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--list"
+                    | "--show-current"
+            )
+        }),
+        // `git tag` with positional args creates a tag; allow only no-arg listing or `-l`/`--list`.
+        "tag" => rest.iter().all(|a| matches!(*a, "-l" | "--list")),
+        // `git remote` allows only no-arg, `-v`/`--verbose`, or `show`/`get-url` inspection.
+        "remote" => {
+            if rest.is_empty()
+                || rest.iter().all(|a| matches!(*a, "-v" | "--verbose"))
+            {
+                true
+            } else {
+                matches!(rest.first().copied(), Some("show" | "get-url"))
+                    && !rest.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "add"
+                                | "remove"
+                                | "rename"
+                                | "set-url"
+                                | "prune"
+                                | "set-head"
+                                | "set-branches"
+                        )
+                    })
+            }
         }
         _ => false,
     }
@@ -1401,5 +1469,93 @@ mod tests {
             evaluate_deterministic(PermissionMode::FullAuto, &mcp_call, ToolRisk::Mutating, &ws),
             RuleOutcome::Allow(_)
         ));
+    }
+
+    #[test]
+    fn rejects_single_ampersand_background_chaining() {
+        let ws = std::env::temp_dir();
+
+        for unsafe_cmd in [
+            "ls & rm -rf .",
+            "echo ok & sqlite3 ~/.ti/ti.db \"DELETE FROM spaces\"",
+            "ls &",
+            "ls &&& git status",
+        ] {
+            assert!(
+                has_unsafe_shell_metacharacters(unsafe_cmd),
+                "expected unsafe metacharacters in '{unsafe_cmd}'"
+            );
+            assert!(
+                !is_read_only_bash_command(unsafe_cmd, &ws),
+                "expected read-only bash to reject '{unsafe_cmd}'"
+            );
+        }
+
+        // Valid `&&` chain of read-only commands remains allowed.
+        assert!(!has_unsafe_shell_metacharacters("ls && git status"));
+        assert!(is_read_only_bash_command("ls && git status", &ws));
+    }
+
+    #[test]
+    fn tightens_read_only_git_subcommands() {
+        let ws = std::env::temp_dir();
+
+        // Allowed read-only git commands
+        for allowed in [
+            "git status",
+            "git diff",
+            "git diff HEAD~1",
+            "git log -n 5",
+            "git show HEAD",
+            "git rev-parse HEAD",
+            "git branch",
+            "git branch -a",
+            "git branch -r",
+            "git branch -v",
+            "git branch -vv",
+            "git branch --list",
+            "git branch --show-current",
+            "git tag",
+            "git tag -l",
+            "git tag --list",
+            "git remote",
+            "git remote -v",
+            "git remote --verbose",
+            "git remote show origin",
+            "git remote get-url origin",
+        ] {
+            assert!(
+                is_read_only_bash_command(allowed, &ws),
+                "expected read-only git command to be allowed: '{allowed}'"
+            );
+        }
+
+        // Blocked mutating / file-writing git commands
+        for blocked in [
+            "git diff --output=/tmp/pwn.txt",
+            "git diff --output /tmp/pwn.txt",
+            "git log --output=/tmp/pwn.txt",
+            "git show --output=/tmp/pwn.txt",
+            "git branch new-branch",
+            "git branch -d old-branch",
+            "git branch -D old-branch",
+            "git branch -m a b",
+            "git branch -M a b",
+            "git branch -f main",
+            "git tag v1.0.0",
+            "git tag -a v1.0.0 -m msg",
+            "git tag -d v1.0.0",
+            "git tag -f v1.0.0",
+            "git remote add evil https://example.com/repo.git",
+            "git remote remove origin",
+            "git remote rename origin upstream",
+            "git remote set-url origin https://example.com/repo.git",
+            "git remote prune origin",
+        ] {
+            assert!(
+                !is_read_only_bash_command(blocked, &ws),
+                "expected mutating git command to be blocked: '{blocked}'"
+            );
+        }
     }
 }
