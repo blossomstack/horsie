@@ -1809,6 +1809,15 @@ impl Tool for SpaceIssuesTool {
                             Ok(v) => v,
                             Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
                         };
+                        if replace_labels.is_some()
+                            && (add_labels.is_some() || remove_labels.is_some())
+                        {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Cannot combine `labels` with `add_labels` or `remove_labels`: pass `labels` to replace all labels, or `add_labels`/`remove_labels` to edit them incrementally.",
+                            ));
+                        }
                         if let Some(ref lbls) = replace_labels {
                             for raw in lbls {
                                 if let Err(msg) = ti_core::normalize_issue_label_name(raw) {
@@ -3750,6 +3759,53 @@ mod tests {
             .map(|l| l["name"].as_str().unwrap())
             .collect();
         assert_eq!(upd_labels, vec!["bug", "ux"]);
+
+        // update rejects combining `labels` with `add_labels` or `remove_labels`
+        let err_add = tool
+            .execute(
+                &mk_call(
+                    "iss-upd-conflict-add",
+                    "space_issues",
+                    json!({
+                        "action": "update",
+                        "issue_id": iss1_id,
+                        "labels": ["bug"],
+                        "add_labels": ["ux"]
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(err_add.is_error, "expected error combining labels and add_labels");
+        assert!(
+            result_text(&err_add).contains("Cannot combine `labels`"),
+            "unexpected error text: {}",
+            result_text(&err_add)
+        );
+
+        let err_rem = tool
+            .execute(
+                &mk_call(
+                    "iss-upd-conflict-rem",
+                    "space_issues",
+                    json!({
+                        "action": "update",
+                        "issue_id": iss1_id,
+                        "labels": ["bug"],
+                        "remove_labels": ["ux"]
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(err_rem.is_error, "expected error combining labels and remove_labels");
+        assert!(
+            result_text(&err_rem).contains("Cannot combine `labels`"),
+            "unexpected error text: {}",
+            result_text(&err_rem)
+        );
 
         // list with labels (all) + multi-status + q
         let res = tool
