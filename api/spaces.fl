@@ -21,9 +21,14 @@ struct Space {
     computer_control_allowed_apps: Vec<String>,
     /// Read-only: the folder every session and bot in this space runs in.
     workspace_dir: String,
+    /// True for the root space (`__ti_root__`), which the built-in Ti bot maintains. It is
+    /// listed first, and cannot be renamed or deleted. Absent from older servers.
+    #[skip_if_none]
+    is_root: Option<bool>,
 }
 
 struct SpaceListResponse {
+    /// Every space, the root space first (`is_root`).
     spaces: Vec<Space>,
 }
 
@@ -117,6 +122,7 @@ struct SpaceIssueNumbers {
 
 /// Composite single-round-trip snapshot for showing a space (`GET /api/v1/spaces/{id}/view`).
 struct SpaceViewResponse {
+    /// Every space, the root space first (`is_root`).
     spaces: Vec<Space>,
     active_space_id: String,
     sessions: Vec<Session>,
@@ -125,6 +131,8 @@ struct SpaceViewResponse {
     settings: Settings,
     providers: Vec<ProviderInfo>,
     space_issue_numbers: Vec<SpaceIssueNumbers>,
+    /// The built-in Ti bot, the maintainer of the root space. Also listed in `bots` when the
+    /// root space is the active space.
     #[skip_if_none]
     root_bot: Option<BotSummary>,
     space_memory_dir: String,

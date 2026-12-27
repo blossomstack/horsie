@@ -4,7 +4,7 @@ use crate::cli_probe::{
 };
 use crate::mcp_bridge::{LocalMcpBridge, prepare_bridge_context};
 use crate::plugins::discover_plugins;
-use crate::session_store::{ROOT_SPACE_ID, SessionStore};
+use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use chrono::Utc;
 use ti_core::{
@@ -424,9 +424,7 @@ impl ClaudeCodeRuntime {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
 
-        if let Ok(Some(meta)) = self.store.get_session(session_id)
-            && meta.space_id != ROOT_SPACE_ID
-        {
+        if let Ok(Some(meta)) = self.store.get_session(session_id) {
             let space_mem = self.store.space_memory_dir(&meta.space_id);
             if space_mem.is_dir() && seen.insert(space_mem.clone()) {
                 dirs.push(space_mem);
@@ -457,9 +455,7 @@ impl ClaudeCodeRuntime {
             return dirs;
         }
 
-        if let Ok(Some(meta)) = self.store.get_session(session_id)
-            && meta.space_id != ROOT_SPACE_ID
-        {
+        if let Ok(Some(meta)) = self.store.get_session(session_id) {
             let plugins_root = self.store.space_plugins_dir(&meta.space_id);
             for p in discover_plugins(&plugins_root, false) {
                 if !p.is_direct && p.enabled && p.root_dir.is_dir() && seen.insert(p.root_dir.clone()) {

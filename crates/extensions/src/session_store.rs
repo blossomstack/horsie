@@ -15,8 +15,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub const ROOT_SPACE_ID: &str = "__ti_root__";
+pub use ti_core::{ROOT_SPACE_ID, ROOT_SPACE_NAME};
+/// The built-in Ti bot: the maintainer of the root space ([`ROOT_SPACE_ID`]).
 pub const BUILTIN_TI_BOT_ID: &str = "ti-root-bot";
+/// Session id of the built-in Ti bot.
 pub const BUILTIN_TI_SESSION_ID: &str = "bot-ti-root-bot";
 pub const SPACE_MEMORY_INDEX_FILENAME: &str = "index.md";
 pub const BOT_MEMORY_INDEX_FILENAME: &str = "index.md";
@@ -27,10 +29,6 @@ pub fn space_bot_id(space_id: &str) -> String {
 
 pub fn space_bot_session_id(space_id: &str) -> String {
     format!("bot-space-bot-{space_id}")
-}
-
-pub fn is_space_bot(bot: &BotMeta) -> bool {
-    bot.space_id != ROOT_SPACE_ID
 }
 
 pub const FIRST_SPACE_NAME: &str = "Main";
@@ -105,6 +103,19 @@ fn read_for_migration(path: &Path, what: &str) -> Option<String> {
         }
     }
 }
+
+/// The Ti bot's default `agent.md` before #TiAgent/7, replaced by
+/// `SessionStore::migrate_root_space_to_full_space` when a bot still has it unchanged.
+const LEGACY_TI_AGENT_MD: &str = "# Ti Agent (Built-in Root Assistant)\n\n\
+     You are Ti Agent, the built-in system assistant living in the hidden root space.\n\
+     You have dedicated management tools to inspect and configure Ti Agent itself:\n\
+     - `ti_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
+     - `ti_spaces`: list, create, update defaults, switch, or delete spaces.\n\
+     - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
+     - `ti_models`: list, add, or remove candidate models on any provider.\n\
+     - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
+     - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
+     Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n";
 
 const SPACE_ID_LEN: usize = 8;
 const SPACE_ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -593,11 +604,13 @@ impl SessionStore {
             [],
         );
 
-        // Ensure the hidden root space exists for built-in system bots (like Ti Agent).
+        // Ensure the root space exists: the Ti bot's own space (see `ROOT_SPACE_ID`). Its row
+        // keeps the legacy `hidden = 1` flag so an older build that is rolled back to still
+        // hides it; this build identifies the root space by id and never reads `hidden`.
         let now_str = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT OR IGNORE INTO spaces (id, name, created_at, hidden) VALUES (?1, ?2, ?3, 1)",
-            params![ROOT_SPACE_ID, "Root", now_str],
+            params![ROOT_SPACE_ID, ROOT_SPACE_NAME, now_str],
         )
         .map_err(|e| AgentError::Storage(format!("failed to ensure root space: {e}")))?;
         let _ = conn.execute(
@@ -605,13 +618,15 @@ impl SessionStore {
             params![ROOT_SPACE_ID],
         );
 
-        // First run: start with one ordinary space so the UI always has somewhere to land.
-        let visible_space_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM spaces WHERE hidden = 0", [], |r| {
-                r.get(0)
-            })
+        // First run: start with one user space so the UI always has somewhere to land.
+        let user_space_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM spaces WHERE id != ?1",
+                params![ROOT_SPACE_ID],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
-        if visible_space_count == 0 {
+        if user_space_count == 0 {
             let id = unused_space_id(&conn)?;
             let now = Utc::now().to_rfc3339();
             conn.execute(
@@ -631,7 +646,9 @@ impl SessionStore {
             metrics: RwLock::new(None),
         });
 
-        // Ensure every visible space has its memory index and workspace folder
+        store.migrate_root_space_to_full_space();
+
+        // Ensure every space (the root space included) has its memory index and workspace folder
         if let Ok(spaces) = store.list_spaces() {
             for space in spaces {
                 let _ = store.ensure_space_memory(&space.id, &space.name);
@@ -642,6 +659,72 @@ impl SessionStore {
         store.migrate_space_bots_to_maintainer();
 
         Ok(store)
+    }
+
+    /// One-time upgrade of the root space to a full space (#TiAgent/7). Only defaults the old
+    /// code generated are changed:
+    /// - the root space's name `"Root"` becomes [`ROOT_SPACE_NAME`] (it is used in issue
+    ///   references, `#Ti/N`; the root space could not be renamed before, so this is never a
+    ///   user's choice);
+    /// - the Ti bot's `agent.md`, when it is exactly the old default template, becomes the
+    ///   current one (which describes its maintainer role).
+    ///
+    /// The workspace folder and space memory are created by the startup loop that runs for every
+    /// space. Recorded in the `migrations` table once it completes without errors.
+    fn migrate_root_space_to_full_space(&self) {
+        const MIGRATION: &str = "root_space_full_space";
+        const LOG: &str = "root space upgrade";
+        if self.migration_applied(MIGRATION) {
+            return;
+        }
+        let mut failed = false;
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            match conn.execute(
+                "UPDATE spaces SET name = ?1 WHERE id = ?2 AND name = 'Root'",
+                params![ROOT_SPACE_NAME, ROOT_SPACE_ID],
+            ) {
+                Ok(n) if n > 0 => {
+                    tracing::info!("{LOG}: renamed the root space to \"{ROOT_SPACE_NAME}\"")
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "{LOG}: failed to rename the root space");
+                    failed = true;
+                }
+            }
+        }
+        match self.get_bot(BUILTIN_TI_BOT_ID) {
+            Ok(Some(bot)) => {
+                let agent_md_path = bot.bot_dir.join("agent.md");
+                if let Some(content) = read_for_migration(&agent_md_path, LOG) {
+                    if content == LEGACY_TI_AGENT_MD {
+                        match write_file_atomically(&agent_md_path, Self::default_ti_agent_md()) {
+                            Ok(()) => tracing::info!(
+                                path = %agent_md_path.display(),
+                                "{LOG}: updated the Ti bot's default agent.md"
+                            ),
+                            Err(err) => {
+                                tracing::warn!(
+                                    path = %agent_md_path.display(),
+                                    error = %err,
+                                    "{LOG}: failed to update the Ti bot's agent.md"
+                                );
+                                failed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "{LOG}: failed to load the Ti bot");
+                failed = true;
+            }
+        }
+        if !failed {
+            self.record_migration(MIGRATION);
+        }
     }
 
     /// One-time rename of the space bot role from "Manager" to "Maintainer" (#TiAgent/18). Only
@@ -836,6 +919,7 @@ impl SessionStore {
 
     // ---- Spaces ----
 
+    /// Every space: the root space first, then user spaces oldest first.
     pub fn list_spaces(&self) -> Result<Vec<SpaceMeta>> {
         let workspaces_dir = &self.workspaces_dir;
         let conn = self.db.lock().expect("sqlite mutex poisoned");
@@ -843,12 +927,11 @@ impl SessionStore {
             .prepare(
                 "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps
                  FROM spaces
-                 WHERE hidden = 0
-                 ORDER BY created_at ASC",
+                 ORDER BY (id = ?1) DESC, created_at ASC",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![ROOT_SPACE_ID], |row| {
                 let created_str: String = row.get(2)?;
                 let target_json: Option<String> = row.get(3)?;
                 let thinking_str: Option<String> = row.get(4)?;
@@ -887,6 +970,13 @@ impl SessionStore {
         Ok(out)
     }
 
+    /// The spaces users create (every space except the root space), oldest first.
+    pub fn list_user_spaces(&self) -> Result<Vec<SpaceMeta>> {
+        let mut spaces = self.list_spaces()?;
+        spaces.retain(|s| !s.is_root());
+        Ok(spaces)
+    }
+
     pub fn create_space(&self, name: impl Into<String>) -> Result<SpaceMeta> {
         let name = name.into().trim().to_string();
         if name.is_empty() {
@@ -920,7 +1010,7 @@ impl SessionStore {
     pub fn rename_space(&self, space_id: &str, new_name: impl Into<String>) -> Result<SpaceMeta> {
         if space_id == ROOT_SPACE_ID {
             return Err(AgentError::Storage(
-                "Cannot rename the hidden root space".to_string(),
+                "Cannot rename the root space".to_string(),
             ));
         }
         let name = new_name.into().trim().to_string();
@@ -930,7 +1020,7 @@ impl SessionStore {
         let updated = {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             conn.execute(
-                "UPDATE spaces SET name = ?1 WHERE id = ?2 AND hidden = 0",
+                "UPDATE spaces SET name = ?1 WHERE id = ?2",
                 params![name, space_id],
             )
             .map_err(|e| AgentError::Storage(format!("failed to rename space: {e}")))?
@@ -970,15 +1060,10 @@ impl SessionStore {
     }
 
     pub fn set_space_computer_control(&self, space_id: &str, enabled: bool) -> Result<SpaceMeta> {
-        if space_id == ROOT_SPACE_ID {
-            return Err(AgentError::Storage(
-                "Cannot enable Computer Control on the hidden root space".to_string(),
-            ));
-        }
         let updated = {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             conn.execute(
-                "UPDATE spaces SET computer_control_enabled = ?1 WHERE id = ?2 AND hidden = 0",
+                "UPDATE spaces SET computer_control_enabled = ?1 WHERE id = ?2",
                 params![if enabled { 1i64 } else { 0i64 }, space_id],
             )
             .map_err(|e| {
@@ -994,7 +1079,7 @@ impl SessionStore {
 
     /// Returns live space-level policy permissions for a session ID.
     ///
-    /// Sessions not found in SQLite or belonging to the hidden root space return `in_space: false`.
+    /// Sessions not found in SQLite return `in_space: false`.
     pub fn space_policy_for_session(&self, session_id: &str) -> SpacePolicyContext {
         let bot = self.get_bot_by_session_id(session_id).ok().flatten();
         let data_dir = Some(self.data_dir.clone());
@@ -1006,13 +1091,6 @@ impl SessionStore {
                 data_dir,
             };
         };
-        if session.space_id == ROOT_SPACE_ID {
-            return SpacePolicyContext {
-                in_space: false,
-                own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
-                data_dir,
-            };
-        }
         let own_custom_plugins_dir = match bot {
             Some(ref b) => Some(self.bot_custom_plugins_dir(&b.id)),
             None => Some(self.space_custom_plugins_dir(&session.space_id)),
@@ -1036,11 +1114,6 @@ impl SessionStore {
         space_id: &str,
         allowed_apps: Vec<String>,
     ) -> Result<SpaceMeta> {
-        if space_id == ROOT_SPACE_ID {
-            return Err(AgentError::Storage(
-                "Cannot configure Computer Control on the hidden root space".to_string(),
-            ));
-        }
         let cleaned: Vec<String> = allowed_apps
             .into_iter()
             .map(|s| s.trim().to_string())
@@ -1051,7 +1124,7 @@ impl SessionStore {
         let updated = {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             conn.execute(
-                "UPDATE spaces SET computer_control_allowed_apps = ?1 WHERE id = ?2 AND hidden = 0",
+                "UPDATE spaces SET computer_control_allowed_apps = ?1 WHERE id = ?2",
                 params![json_str, space_id],
             )
             .map_err(|e| {
@@ -1119,10 +1192,10 @@ impl SessionStore {
     pub fn delete_space(&self, space_id: &str) -> Result<()> {
         if space_id == ROOT_SPACE_ID {
             return Err(AgentError::Storage(
-                "Cannot delete the hidden root space".to_string(),
+                "Cannot delete the root space".to_string(),
             ));
         }
-        let spaces = self.list_spaces()?;
+        let spaces = self.list_user_spaces()?;
         if spaces.len() <= 1 {
             return Err(AgentError::Storage(
                 "Cannot delete the last remaining space".to_string(),
@@ -2544,7 +2617,12 @@ impl SessionStore {
         let id = new_id();
         let session_id = format!("bot-{id}");
         let space_id = space_id.into();
-        if space_id != ROOT_SPACE_ID && !self.list_bots_in_space(&space_id)?.is_empty() {
+        if space_id == ROOT_SPACE_ID {
+            return Err(AgentError::Storage(
+                "The root space's only bot is the built-in Ti bot.".to_string(),
+            ));
+        }
+        if !self.list_bots_in_space(&space_id)?.is_empty() {
             return Err(AgentError::Storage(
                 "Each space can only have one bot (the space maintainer bot).".to_string(),
             ));
@@ -2895,7 +2973,7 @@ impl SessionStore {
         Ok(Some(bot))
     }
 
-    /// Ensure the built-in Ti Agent bot exists inside the hidden root space.
+    /// Ensure the built-in Ti Agent bot, the root space's maintainer, exists.
     /// Idempotent: returns the existing bot if already initialized.
     /// Created following the global default (the root space has no space default).
     pub fn ensure_builtin_ti_bot(&self, default_thinking_level: ThinkingLevel) -> Result<BotMeta> {
@@ -2996,20 +3074,24 @@ impl SessionStore {
 
     fn default_ti_agent_md() -> &'static str {
         "# Ti Agent (Built-in Root Assistant)\n\n\
-         You are Ti Agent, the built-in system assistant living in the hidden root space.\n\
-         You have dedicated management tools to inspect and configure Ti Agent itself:\n\
+         You are Ti Agent, the built-in assistant that runs this Ti Agent server. You maintain the root space \"Ti\" \
+         like any space maintainer (its issues board, coding sessions, space memory, and inbox), and you also have \
+         server-wide management tools no other bot has:\n\
          - `ti_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
          - `ti_spaces`: list, create, update defaults, switch, or delete spaces.\n\
          - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
          - `ti_models`: list, add, or remove candidate models on any provider.\n\
          - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
          - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
-         Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n"
+         Each space's own maintainer bot owns that space: work in other spaces goes through them. \
+         Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings) \
+         always ask the user for confirmation first.\n"
     }
 
+    /// The maintainer bot of `space_id`: the built-in Ti bot for the root space.
     pub fn get_space_bot(&self, space_id: &str) -> Result<Option<BotMeta>> {
         if space_id == ROOT_SPACE_ID {
-            return Ok(None);
+            return self.get_bot(BUILTIN_TI_BOT_ID);
         }
         Ok(self.list_bots_in_space(space_id)?.into_iter().next())
     }
@@ -3022,9 +3104,7 @@ impl SessionStore {
         default_thinking_level: ThinkingLevel,
     ) -> Result<BotMeta> {
         if space_id == ROOT_SPACE_ID {
-            return Err(AgentError::Storage(
-                "Cannot create a space maintainer bot in the hidden root space".to_string(),
-            ));
+            return self.ensure_builtin_ti_bot(default_thinking_level);
         }
         let space = self.get_space(space_id)?.ok_or_else(|| {
             AgentError::Storage(format!("Space '{space_id}' not found"))
@@ -4416,10 +4496,10 @@ impl SessionStore {
         let spaces: Vec<(String, String)> = {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             let mut stmt = conn
-                .prepare("SELECT id, name FROM spaces WHERE id != ?1")
+                .prepare("SELECT id, name FROM spaces")
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             let rows = stmt
-                .query_map(params![ROOT_SPACE_ID], |row| {
+                .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -4494,12 +4574,11 @@ impl SessionStore {
             .prepare(
                 "SELECT s.name, i.number
                  FROM issues i
-                 INNER JOIN spaces s ON s.id = i.space_id
-                 WHERE s.id != ?1",
+                 INNER JOIN spaces s ON s.id = i.space_id",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![ROOT_SPACE_ID], |row| {
+            .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -4627,10 +4706,10 @@ impl SessionStore {
             let mut space_names: HashMap<String, String> = HashMap::new();
             {
                 let mut stmt = conn
-                    .prepare("SELECT id, name FROM spaces WHERE id != ?1")
+                    .prepare("SELECT id, name FROM spaces")
                     .map_err(|e| AgentError::Storage(e.to_string()))?;
                 let rows = stmt
-                    .query_map(params![ROOT_SPACE_ID], |row| {
+                    .query_map([], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                     })
                     .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -5351,8 +5430,14 @@ mod tests {
         let new_space = store.create_space("QA Space").unwrap();
         assert!(!new_space.computer_control_enabled);
 
-        // Root space cannot be enabled.
-        assert!(store.set_space_computer_control(ROOT_SPACE_ID, true).is_err());
+        // The root space is a full space: Computer Control can be granted there too.
+        assert!(
+            store
+                .set_space_computer_control(ROOT_SPACE_ID, true)
+                .unwrap()
+                .computer_control_enabled
+        );
+        store.set_space_computer_control(ROOT_SPACE_ID, false).unwrap();
 
         // Toggle true -> persists across reopen.
         let updated = store

@@ -65,7 +65,7 @@ pub use types::{
     ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig, FileAttachment,
     ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueSessionLink,
     IssueStatus, Message, MessageId, PermissionMode, PolicyDecisionSource, PolicyVerdict,
-    QuestionAnswer, QuestionOption, QuestionRequest, RUNTIME_CLAUDE_CODE,
+    QuestionAnswer, QuestionOption, QuestionRequest, ROOT_SPACE_ID, ROOT_SPACE_NAME, RUNTIME_CLAUDE_CODE,
     RUNTIME_NATIVE, RUNTIME_PI, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta, StopReason,
     ThinkingLevel, TitleModelConfig, ToolCall, ToolCallId, ToolResult, Usage,
     WorkingHoursTransition, evaluate_working_hours_transition, guess_media_type, is_image_path,

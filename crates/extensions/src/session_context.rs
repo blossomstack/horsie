@@ -266,7 +266,15 @@ impl Hook for SessionContextHook {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
             }
-            if bot.space_id != ROOT_SPACE_ID {
+            // Every space has one maintainer bot; for the root space it is the built-in Ti bot.
+            // Other bots (legacy extra bots in the root space) get the generic identity.
+            let is_maintainer = self
+                .store
+                .get_space_bot(&bot.space_id)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.id == bot.id);
+            if is_maintainer {
                 let space_name = self
                     .store
                     .get_space(&bot.space_id)
@@ -276,6 +284,18 @@ impl Hook for SessionContextHook {
                     .unwrap_or_else(|| bot.space_id.clone());
                 let space_memory_dir = self.store.space_memory_dir(&bot.space_id);
                 let sample_issue_uri = TiLink::issue_number(&space_name, 50).to_uri();
+                let scope_line = if bot.space_id == ROOT_SPACE_ID {
+                    format!(
+                        "- Space \"{space_name}\" is the root space, and you are the built-in Ti bot that runs this Ti Agent server: \
+                         besides this space's tools you have the server-wide `ti_*` tools (settings, spaces, providers, models, bots, sessions), \
+                         which no other bot has. Other spaces belong to their own maintainer bots. Destructive server-wide actions \
+                         (deleting spaces, bots, or sessions; changing provider or app settings) always ask the user for confirmation.\n"
+                    )
+                } else {
+                    format!(
+                        "- You are strictly isolated to space \"{space_name}\" and cannot access other spaces' sessions, issues, or memories.\n"
+                    )
+                };
                 prompt.push_str(&format!(
                     "<bot_identity role=\"space_maintainer\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\" bot_dir=\"{}\" space_memory_dir=\"{}\">\n\
                      You are the dedicated Space Maintainer Bot (\"{}\") for space \"{}\" (`{}`).\n\
@@ -285,7 +305,7 @@ impl Hook for SessionContextHook {
                      - Always refer to Kanban issues in this space using `#{}/N` (e.g. `#{}/50` or `[#{}/50]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
                      - You have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`) for session lifecycle notifications and messages.\n\
                      - Workspace access is strictly **read-only**: inspect files or run read-only commands to plan and review, but delegate all code edits and task execution to sessions via `space_sessions`.\n\
-                     - You are strictly isolated to space \"{}\" and cannot access other spaces' sessions, issues, or memories.\n\
+                     {}\
                      </bot_identity>",
                     bot.name,
                     bot.icon,
@@ -302,7 +322,7 @@ impl Hook for SessionContextHook {
                     space_name,
                     space_name,
                     sample_issue_uri,
-                    space_name,
+                    scope_line,
                 ));
             } else {
                 prompt.push_str(&format!(
@@ -369,52 +389,50 @@ impl Hook for SessionContextHook {
         // (skipped for bot sessions, which have their own hierarchical bot memory).
         if !is_bot_session {
             if let Some(ref session) = session_meta {
-                if session.space_id != ROOT_SPACE_ID {
-                    space_plugins_dir = Some(self.store.space_plugins_dir(&session.space_id));
-                    if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
-                        if let Ok(index_path) =
-                            self.store.ensure_space_memory(&space.id, &space.name)
-                        {
-                            let memory_dir = self.store.space_memory_dir(&space.id);
-                            let index_content = self.store.read_space_memory_index(&space.id);
-                            let section = build_space_memory_prompt(
-                                &space.id,
-                                &space.name,
-                                &memory_dir,
-                                &index_path,
-                                &index_content,
-                            );
-                            if !prompt.is_empty() {
-                                prompt.push_str("\n\n");
-                            }
-                            prompt.push_str(&section);
-                        }
-                        let custom_plugins_dir = self.store.space_custom_plugins_dir(&space.id);
-                        let custom_section = build_custom_plugins_prompt(
-                            "space",
+                space_plugins_dir = Some(self.store.space_plugins_dir(&session.space_id));
+                if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
+                    if let Ok(index_path) =
+                        self.store.ensure_space_memory(&space.id, &space.name)
+                    {
+                        let memory_dir = self.store.space_memory_dir(&space.id);
+                        let index_content = self.store.read_space_memory_index(&space.id);
+                        let section = build_space_memory_prompt(
                             &space.id,
                             &space.name,
-                            &custom_plugins_dir,
+                            &memory_dir,
+                            &index_path,
+                            &index_content,
                         );
                         if !prompt.is_empty() {
                             prompt.push_str("\n\n");
                         }
-                        prompt.push_str(&custom_section);
-
-                        let sample_issue_uri = TiLink::issue_number(&space.name, 50).to_uri();
-                        prompt.push_str(&format!(
-                            "\n\n<space_issues_convention space_name=\"{}\">\n\
-                             When referring to Kanban issues in this space (in messages, session titles, issue descriptions, or comments), always use `#{}/N` (e.g. `#{}/50` or `[#{}/50]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
-                             </space_issues_convention>",
-                            space.name, space.name, space.name, space.name, sample_issue_uri
-                        ));
-                        prompt.push_str(&format!(
-                            "\n\n<space_workspace path=\"{}\">\n\
-                             Your working directory is this space's workspace folder, shared by every session in the space. Clone repositories or create files inside it.\n\
-                             </space_workspace>",
-                            space.workspace_dir.display()
-                        ));
+                        prompt.push_str(&section);
                     }
+                    let custom_plugins_dir = self.store.space_custom_plugins_dir(&space.id);
+                    let custom_section = build_custom_plugins_prompt(
+                        "space",
+                        &space.id,
+                        &space.name,
+                        &custom_plugins_dir,
+                    );
+                    if !prompt.is_empty() {
+                        prompt.push_str("\n\n");
+                    }
+                    prompt.push_str(&custom_section);
+
+                    let sample_issue_uri = TiLink::issue_number(&space.name, 50).to_uri();
+                    prompt.push_str(&format!(
+                        "\n\n<space_issues_convention space_name=\"{}\">\n\
+                         When referring to Kanban issues in this space (in messages, session titles, issue descriptions, or comments), always use `#{}/N` (e.g. `#{}/50` or `[#{}/50]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
+                         </space_issues_convention>",
+                        space.name, space.name, space.name, space.name, sample_issue_uri
+                    ));
+                    prompt.push_str(&format!(
+                        "\n\n<space_workspace path=\"{}\">\n\
+                         Your working directory is this space's workspace folder, shared by every session in the space. Clone repositories or create files inside it.\n\
+                         </space_workspace>",
+                        space.workspace_dir.display()
+                    ));
                 }
             }
         }
