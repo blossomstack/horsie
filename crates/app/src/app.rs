@@ -14803,14 +14803,14 @@ impl TiApp {
         } else {
             window.is_window_active()
         };
-        let active_session_id = self
-            .active_bot
-            .as_ref()
-            .map(|b| b.session_id.as_str())
-            .or_else(|| self.active_session.as_ref().map(|s| s.id.as_str()));
+        let (viewing_session, active_session_id) = active_session_for_notification_suppression(
+            self.active_view,
+            self.active_bot.as_ref().map(|b| b.session_id.as_str()),
+            self.active_session.as_ref().map(|s| s.id.as_str()),
+        );
         let ctx = ActiveDesktopContext {
             app_is_frontmost,
-            viewing_chat: self.active_view == ActiveView::Chat,
+            viewing_chat: viewing_session,
             active_space_id: &self.active_space_id,
             active_session_id,
         };
@@ -14835,6 +14835,13 @@ impl TiApp {
             return;
         }
         if let Some(space_id) = target.space_id {
+            if !has_space_id(&self.spaces, &space_id) {
+                tracing::info!(
+                    space_id = %space_id,
+                    "ignoring notification click for deleted or unknown space"
+                );
+                return;
+            }
             if self.active_space_id != space_id {
                 self.switch_space(space_id, window, cx);
             }
@@ -14852,8 +14859,11 @@ impl TiApp {
             }
             self.composer_input
                 .update(cx, |input, cx| input.focus(window, cx));
-        } else if self.active_view == ActiveView::Settings {
-            self.active_view = ActiveView::Chat;
+        } else {
+            self.active_view = resolve_space_only_notification_view(
+                self.active_view,
+                self.active_bot.is_some(),
+            );
         }
         cx.notify();
     }
@@ -27013,6 +27023,117 @@ fn main() {
         );
         assert!(empty_msg.contains("(subagent finished without text output)"));
     }
+
+    #[test]
+    fn desktop_notification_suppression_covers_chat_and_bot_views() {
+        use super::{
+            ActiveDesktopContext, ActiveView, NotificationPayload,
+            active_session_for_notification_suppression, notifications,
+        };
+        let bot_payload = NotificationPayload {
+            event_type: "session_waiting_for_input".to_string(),
+            severity: "urgent".to_string(),
+            space_id: Some("sp-1".to_string()),
+            space_name: Some("Alpha".to_string()),
+            session_id: Some("bot-sess-1".to_string()),
+            request_id: Some("req-1".to_string()),
+            title: "Approval needed: Maintainer".to_string(),
+            body: "Waiting for approval".to_string(),
+            timestamp: "2026-12-27T00:00:00Z".to_string(),
+        };
+
+        // Frontmost in Bot view looking at the bot's session -> suppressed
+        let (viewing, active_id) = active_session_for_notification_suppression(
+            ActiveView::Bot,
+            Some("bot-sess-1"),
+            Some("chat-sess-1"),
+        );
+        assert!(viewing);
+        assert_eq!(active_id, Some("bot-sess-1"));
+        assert!(notifications::should_suppress_notification(
+            &bot_payload,
+            &ActiveDesktopContext {
+                app_is_frontmost: true,
+                viewing_chat: viewing,
+                active_space_id: "sp-1",
+                active_session_id: active_id,
+            }
+        ));
+
+        // Frontmost in Chat view looking at a different session -> NOT suppressed
+        let (viewing, active_id) = active_session_for_notification_suppression(
+            ActiveView::Chat,
+            Some("bot-sess-1"),
+            Some("chat-sess-1"),
+        );
+        assert!(viewing);
+        assert_eq!(active_id, Some("chat-sess-1"));
+        assert!(!notifications::should_suppress_notification(
+            &bot_payload,
+            &ActiveDesktopContext {
+                app_is_frontmost: true,
+                viewing_chat: viewing,
+                active_space_id: "sp-1",
+                active_session_id: active_id,
+            }
+        ));
+
+        // Settings / Issues views -> NOT suppressed
+        for view in [ActiveView::Settings, ActiveView::Issues] {
+            let (viewing, active_id) = active_session_for_notification_suppression(
+                view,
+                Some("bot-sess-1"),
+                Some("chat-sess-1"),
+            );
+            assert!(!viewing);
+            assert_eq!(active_id, None);
+        }
+    }
+
+    #[test]
+    fn desktop_notification_click_guards_deleted_space_and_routes_space_only_view() {
+        use super::{
+            ActiveView, PathBuf, SpaceMeta, has_space_id, resolve_space_only_notification_view,
+        };
+        let spaces = vec![SpaceMeta {
+            id: "sp-live".to_string(),
+            name: "Live".to_string(),
+            created_at: chrono::Utc::now(),
+            default_target: None,
+            default_thinking_level: None,
+            computer_control_enabled: false,
+            computer_control_allowed_apps: vec![],
+            tags: vec![],
+            workspace_dir: PathBuf::new(),
+        }];
+        assert!(has_space_id(&spaces, "sp-live"));
+        assert!(!has_space_id(&spaces, "sp-deleted"));
+
+        assert_eq!(
+            resolve_space_only_notification_view(ActiveView::Settings, true),
+            ActiveView::Bot
+        );
+        assert_eq!(
+            resolve_space_only_notification_view(ActiveView::Settings, false),
+            ActiveView::Chat
+        );
+        assert_eq!(
+            resolve_space_only_notification_view(ActiveView::Issues, true),
+            ActiveView::Bot
+        );
+        assert_eq!(
+            resolve_space_only_notification_view(ActiveView::Issues, false),
+            ActiveView::Chat
+        );
+        assert_eq!(
+            resolve_space_only_notification_view(ActiveView::Bot, true),
+            ActiveView::Bot
+        );
+        assert_eq!(
+            resolve_space_only_notification_view(ActiveView::Chat, false),
+            ActiveView::Chat
+        );
+    }
 }
 
 #[cfg(test)]
@@ -27064,5 +27185,37 @@ fn prompt_for_missing_permissions(perms: ComputerControlPermissions) {
     };
     if req.any() {
         request_computer_control_permissions(req);
+    }
+}
+
+fn has_space_id(spaces: &[SpaceMeta], space_id: &str) -> bool {
+    spaces.iter().any(|s| s.id == space_id)
+}
+
+fn active_session_for_notification_suppression<'a>(
+    active_view: ActiveView,
+    active_bot_session_id: Option<&'a str>,
+    active_chat_session_id: Option<&'a str>,
+) -> (bool, Option<&'a str>) {
+    match active_view {
+        ActiveView::Chat => (true, active_chat_session_id.or(active_bot_session_id)),
+        ActiveView::Bot => (true, active_bot_session_id.or(active_chat_session_id)),
+        ActiveView::Issues | ActiveView::Settings => (false, None),
+    }
+}
+
+fn resolve_space_only_notification_view(
+    active_view: ActiveView,
+    has_active_bot: bool,
+) -> ActiveView {
+    match active_view {
+        ActiveView::Settings | ActiveView::Issues => {
+            if has_active_bot {
+                ActiveView::Bot
+            } else {
+                ActiveView::Chat
+            }
+        }
+        other => other,
     }
 }
