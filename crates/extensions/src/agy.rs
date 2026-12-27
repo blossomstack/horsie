@@ -561,6 +561,7 @@ impl AgyRuntime {
             )
             .await;
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
+        let mut inbound_open = true;
         loop {
             let deadline = async {
                 match cancel_deadline {
@@ -575,8 +576,9 @@ impl AgyRuntime {
                     cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
                 }
                 _ = deadline => return PromptEnd::Cancelled,
-                msg = inbound.recv() => {
+                msg = inbound.recv(), if inbound_open => {
                     let Some(msg) = msg else {
+                        inbound_open = false;
                         continue;
                     };
                     match msg.method.as_str() {
@@ -660,6 +662,7 @@ async fn load_session_draining_replay(
 ) -> std::result::Result<Value, RpcError> {
     let mut response = conn.send_request("session/load", params).await;
     let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+    let mut inbound_open = true;
     loop {
         tokio::select! {
             biased;
@@ -669,9 +672,14 @@ async fn load_session_draining_replay(
                     message: format!("agy did not answer within {}s", SETUP_TIMEOUT.as_secs()),
                 });
             }
-            msg = inbound.recv() => {
-                if let Some(m) = msg && let Some(id) = m.id {
-                    let _ = conn.respond_error(id, -32601, "method not supported during session/load").await;
+            msg = inbound.recv(), if inbound_open => {
+                match msg {
+                    Some(m) => {
+                        if let Some(id) = m.id {
+                            let _ = conn.respond_error(id, -32601, "method not supported during session/load").await;
+                        }
+                    }
+                    None => inbound_open = false,
                 }
             }
             res = &mut response => {
@@ -1609,6 +1617,46 @@ done
         assert!(log.contains("prior_conversation_history"), "missing handoff: {log}");
         assert!(log.contains("We decided to use SQLite WAL mode."), "missing user history: {log}");
         assert!(log.contains("Got it — I will keep SQLite WAL mode enabled."), "missing assistant history: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_exit_mid_prompt_returns_error_promptly() {
+        let dir = temp_dir("ti-agy-crash");
+        let crash_script = r#"#!/bin/sh
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-crash-1\"}}" ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      echo "fatal: simulated crash" >&2
+      exit 1
+      ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, crash_script);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        let mut history = Vec::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("crash now")],
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("mid-prompt crash must not hang in select loop")
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("closed the connection"), "{msg}");
+        assert!(msg.contains("simulated crash"), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
