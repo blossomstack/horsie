@@ -18,6 +18,7 @@ use crate::acp::{
     ACP_PROTOCOL_VERSION, AcpConnection, Inbound, RPC_RESOURCE_NOT_FOUND, RpcError, TurnAccumulator,
     TurnOutput, parse_prompt_usage, permission_outcome, pick_permission_option, prompt_blocks,
 };
+use crate::agy_auth::check_agy_auth_status;
 use crate::claude_code::ExternalAgentConfigResolver;
 use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, parse_agy_models, parse_agy_version, resolve_cli_binary, run_cli_capture,
@@ -28,7 +29,7 @@ use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -36,11 +37,11 @@ use ti_core::{
     AGY_STANDARD_MODELS, Agent, AgentError, AgentEvent, AgentRunConfig, AgentRuntime,
     ApprovalBroker, ApprovalDecision, ApprovalRequest, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionBroker, RUNTIME_AGY,
-    Result, RuntimeCapabilities, RuntimeInfo, RuntimeProbeInfo, StopReason, ThinkingLevel,
+    Result, RuntimeCapabilities, RuntimeInfo, RuntimeProbeInfo, StopReason, ThinkingLevel, Tool,
     ToolContext, new_id,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -52,11 +53,30 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout for `agy models` during probe (may cold-start the CLI auth/model check).
 const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default backoff before retrying a transient `Authentication required` error at boot.
+const DEFAULT_AUTH_RETRY_BACKOFF: Duration = Duration::from_millis(1500);
+/// Default idle TTL for kept-alive `agy acp` processes.
+const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 /// Maximum size of prior Ti session history handed off when starting a fresh agy conversation
 /// (e.g. after switching a session or bot from Claude Code / Native / Pi to Antigravity).
 const MAX_HANDOFF_HISTORY_BYTES: usize = 24 * 1024;
 
 type Conn = AcpConnection<ChildStdin>;
+
+#[derive(Debug, Clone, Copy)]
+struct AgyTimings {
+    auth_retry_backoff: Duration,
+    idle_ttl: Duration,
+}
+
+impl Default for AgyTimings {
+    fn default() -> Self {
+        Self {
+            auth_retry_backoff: DEFAULT_AUTH_RETRY_BACKOFF,
+            idle_ttl: DEFAULT_IDLE_TTL,
+        }
+    }
+}
 
 /// External [`AgentRuntime`] backed by the Antigravity CLI (`agy acp`).
 pub struct AgyRuntime {
@@ -69,6 +89,7 @@ pub struct AgyRuntime {
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
     events: broadcast::Sender<AgentEvent>,
     active_cancels: Mutex<HashMap<String, CancellationToken>>,
+    timings: Mutex<AgyTimings>,
 }
 
 /// How a `session/request_permission` is answered.
@@ -201,6 +222,57 @@ enum PromptEnd {
     Cancelled,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionFingerprint {
+    binary: String,
+    extra_args: Vec<String>,
+    working_dir: PathBuf,
+    system_prompt: Option<String>,
+    additional_dirs: Vec<String>,
+    scoped_mcp_servers: Vec<Value>,
+    bridge_tool_names: Vec<String>,
+}
+
+struct LiveAgyProcess {
+    child: Child,
+    conn: Arc<Conn>,
+    inbound: mpsc::UnboundedReceiver<Inbound>,
+    stderr_tail: Arc<Mutex<Vec<String>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    bridge: Option<LocalMcpBridge>,
+    agy_session_id: String,
+    #[allow(dead_code)]
+    fingerprint: SessionFingerprint,
+}
+
+impl LiveAgyProcess {
+    async fn kill(self) -> String {
+        let Self {
+            mut child,
+            conn,
+            stderr_tail,
+            stderr_task,
+            bridge,
+            ..
+        } = self;
+        drop(conn);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if let Some(task) = stderr_task {
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        }
+        if let Some(b) = bridge {
+            b.shutdown().await;
+        }
+        stderr_tail.lock().map(|g| g.join("\n")).unwrap_or_default()
+    }
+}
+
+enum BootError {
+    Spawn(String),
+    Rpc { err: RpcError, stderr_tail: String },
+}
+
 impl AgyRuntime {
     pub fn new(
         store: Arc<SessionStore>,
@@ -218,7 +290,15 @@ impl AgyRuntime {
             pending_messages_drainer: RwLock::new(None),
             events,
             active_cancels: Mutex::new(HashMap::new()),
+            timings: Mutex::new(AgyTimings::default()),
         })
+    }
+
+    #[cfg(test)]
+    fn set_timings(&self, auth_retry_backoff: Duration, idle_ttl: Duration) {
+        let mut t = self.timings.lock().expect("timings poisoned");
+        t.auth_retry_backoff = auth_retry_backoff;
+        t.idle_ttl = idle_ttl;
     }
 
     pub fn set_pending_messages_drainer(&self, drainer: PendingMessagesDrainer) {
@@ -660,6 +740,23 @@ pub fn is_recoverable_resume_error(err: &RpcError) -> bool {
         || msg.contains("session/load")
 }
 
+/// True when an ACP boot error (`initialize`, `session/resume`, `session/load`, `session/new`)
+/// indicates a transient `Authentication required` / `auth_required` failure.
+pub fn is_auth_required_error(err: &RpcError) -> bool {
+    let msg = err.message.to_ascii_lowercase();
+    msg.contains("authentication required")
+        || msg.contains("auth_required")
+        || msg.contains("auth required")
+}
+
+async fn check_auth_status_cancellable(binary: &Path, cancel: &CancellationToken) -> Option<bool> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        ok = check_agy_auth_status(binary) => Some(ok),
+    }
+}
+
 /// Calls `session/load` while discarding any replayed `session/update` notifications so old
 /// history already stored in Ti isn't duplicated into the transcript.
 async fn load_session_draining_replay(
@@ -970,20 +1067,6 @@ impl AgentRuntime for AgyRuntime {
             config.allowed_tools.as_deref(),
         )
         .await?;
-        let tool_ctx = ToolContext {
-            session_id: session_id.clone(),
-            working_dir: config.working_dir.clone(),
-            cancel: turn_cancel.clone(),
-            question_broker: self.question_broker.clone(),
-            events: self.events.clone(),
-            subagent_executor: None,
-        };
-        let bridge = if prepared.bridge_tools.is_empty() {
-            None
-        } else {
-            let policy = BridgePolicy::new(self.agent.clone(), config.clone(), history.clone());
-            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy)).await?)
-        };
 
         let binary = resolve_cli_binary(&ext_cfg.binary_path, "agy")
             .map(|p| p.to_string_lossy().into_owned())
@@ -991,19 +1074,165 @@ impl AgentRuntime for AgyRuntime {
                 "" => "agy".to_string(),
                 b => b.to_string(),
             });
-        let mut cmd = Command::new(&binary);
-        cmd.arg("acp")
-            .current_dir(&config.working_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for arg in ext_cfg
+        let extra_args: Vec<String> = ext_cfg
             .extra_args
             .iter()
             .map(|a| a.trim())
             .filter(|a| !a.is_empty())
+            .map(str::to_string)
+            .collect();
+        let scoped_mcp = self.collect_scoped_mcp_servers(&session_id);
+        let additional_dirs: Vec<String> = self
+            .additional_dirs(&session_id)
+            .into_iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
+        let mut bridge_tool_names: Vec<String> = prepared
+            .bridge_tools
+            .iter()
+            .map(|t| t.definition().name)
+            .collect();
+        bridge_tool_names.sort();
+        let fingerprint = SessionFingerprint {
+            binary: binary.clone(),
+            extra_args,
+            working_dir: config.working_dir.clone(),
+            system_prompt: prepared.system_prompt.clone(),
+            additional_dirs,
+            scoped_mcp_servers: build_acp_mcp_servers(None, &scoped_mcp),
+            bridge_tool_names,
+        };
+
+        let prior_snapshot = history[..prior_history_len].to_vec();
+        let mut proc = match self
+            .boot_process_with_auth_retry(
+                config,
+                &ext_cfg,
+                &fingerprint,
+                &scoped_mcp,
+                &prepared.bridge_tools,
+                history,
+                &prior_snapshot,
+                &turn_cancel,
+            )
+            .await
         {
+            Ok(p) => p,
+            Err(_) if turn_cancel.is_cancelled() => {
+                return self.finish_interrupted(&session_id).await;
+            }
+            Err(BootError::Spawn(msg)) => {
+                return self.fail_turn(&session_id, msg).await;
+            }
+            Err(BootError::Rpc { err, stderr_tail }) => {
+                return self
+                    .fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
+                    .await;
+            }
+        };
+
+        let outcome = self
+            .drive_prompts(
+                &proc.conn,
+                &mut proc.inbound,
+                history,
+                config,
+                &proc.agy_session_id,
+                user_messages,
+                &turn_cancel,
+            )
+            .await;
+
+        let stderr_tail = proc.kill().await;
+
+        match outcome {
+            Ok(stop) if stop == StopReason::Interrupted => {
+                self.finish_interrupted(&session_id).await
+            }
+            Err(_) if turn_cancel.is_cancelled() => self.finish_interrupted(&session_id).await,
+            Ok(stop) => {
+                self.emit(AgentEvent::TurnEnd {
+                    session_id,
+                    stop_reason: stop.clone(),
+                })
+                .await;
+                Ok(stop)
+            }
+            Err(err) => {
+                self.fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
+                    .await
+            }
+        }
+    }
+}
+
+fn format_rpc_error(err: &RpcError, stderr_tail: &str) -> String {
+    if err.code == -32000 && !stderr_tail.trim().is_empty() {
+        format!("Antigravity CLI: {}\n{stderr_tail}", err.message)
+    } else {
+        format!("Antigravity CLI: {}", err.message)
+    }
+}
+
+impl AgyRuntime {
+    async fn finish_interrupted(&self, session_id: &str) -> Result<StopReason> {
+        for hook in self.extensions.hooks() {
+            let _ = hook.on_interrupted(session_id).await;
+        }
+        self.emit(AgentEvent::Interrupted {
+            session_id: session_id.to_string(),
+        })
+        .await;
+        self.emit(AgentEvent::TurnEnd {
+            session_id: session_id.to_string(),
+            stop_reason: StopReason::Interrupted,
+        })
+        .await;
+        Ok(StopReason::Interrupted)
+    }
+
+    /// Spawns a fresh `agy acp` process, performs `initialize`, opens/resumes the session,
+    /// and applies mode/model/thinking configuration.
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_and_open_session(
+        &self,
+        config: &AgentRunConfig,
+        ext_cfg: &ExternalAgentConfig,
+        fingerprint: &SessionFingerprint,
+        scoped_mcp: &[DiscoveredMcpServer],
+        bridge_tools: &[Arc<dyn Tool>],
+        history: &[Message],
+        prior_snapshot: &[Message],
+        cancel: &CancellationToken,
+    ) -> std::result::Result<LiveAgyProcess, BootError> {
+        let session_id = config.session_id.as_str();
+        let bridge = if bridge_tools.is_empty() {
+            None
+        } else {
+            let tool_ctx = ToolContext {
+                session_id: session_id.to_string(),
+                working_dir: config.working_dir.clone(),
+                cancel: CancellationToken::new(),
+                question_broker: self.question_broker.clone(),
+                events: self.events.clone(),
+                subagent_executor: None,
+            };
+            let policy = BridgePolicy::new(self.agent.clone(), config.clone(), history.to_vec());
+            let b = LocalMcpBridge::start(bridge_tools.to_vec(), tool_ctx, Some(policy))
+                .await
+                .map_err(|e| BootError::Spawn(e.to_string()))?;
+            b.set_turn(config, cancel);
+            Some(b)
+        };
+
+        let mut cmd = Command::new(&fingerprint.binary);
+        cmd.arg("acp")
+            .current_dir(&fingerprint.working_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for arg in &fingerprint.extra_args {
             cmd.arg(arg);
         }
         let mut child = match cmd.spawn() {
@@ -1012,20 +1241,16 @@ impl AgentRuntime for AgyRuntime {
                 if let Some(b) = bridge {
                     b.shutdown().await;
                 }
-                return self
-                    .fail_turn(
-                        &session_id,
-                        format!(
-                            "Failed to start Antigravity CLI ('{binary}'): {err}. Check Settings → External Agents."
-                        ),
-                    )
-                    .await;
+                return Err(BootError::Spawn(format!(
+                    "Failed to start Antigravity CLI ('{}'): {err}. Check Settings → External Agents.",
+                    fingerprint.binary
+                )));
             }
         };
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_task = child.stderr.take().map(|stderr| {
             let tail = stderr_tail.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
@@ -1036,150 +1261,175 @@ impl AgentRuntime for AgyRuntime {
                     }
                     g.push(line);
                 }
-            });
-        }
+            })
+        });
         let (conn, mut inbound) = AcpConnection::new(stdin, stdout);
 
-        let outcome = self
-            .drive_turn(
-                &conn,
-                &mut inbound,
-                history,
-                prior_history_len,
-                config,
-                &ext_cfg,
-                bridge.as_ref(),
-                prepared.system_prompt,
-                user_messages,
-                &turn_cancel,
-            )
-            .await;
-
-        drop(conn);
-        if outcome.is_err() && turn_cancel.is_cancelled() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        } else if tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .is_err()
-        {
-            let _ = child.kill().await;
-        }
-        if let Some(b) = bridge {
-            b.shutdown().await;
-        }
-
-        match outcome {
-            Ok(stop) if stop == StopReason::Interrupted => {
-                for hook in self.extensions.hooks() {
-                    let _ = hook.on_interrupted(&session_id).await;
-                }
-                self.emit(AgentEvent::Interrupted {
-                    session_id: session_id.clone(),
-                })
-                .await;
-                self.emit(AgentEvent::TurnEnd {
-                    session_id,
-                    stop_reason: StopReason::Interrupted,
-                })
-                .await;
-                Ok(StopReason::Interrupted)
-            }
-            Err(_) if turn_cancel.is_cancelled() => {
-                for hook in self.extensions.hooks() {
-                    let _ = hook.on_interrupted(&session_id).await;
-                }
-                self.emit(AgentEvent::Interrupted {
-                    session_id: session_id.clone(),
-                })
-                .await;
-                self.emit(AgentEvent::TurnEnd {
-                    session_id,
-                    stop_reason: StopReason::Interrupted,
-                })
-                .await;
-                Ok(StopReason::Interrupted)
-            }
-            Ok(stop) => {
-                self.emit(AgentEvent::TurnEnd {
-                    session_id,
-                    stop_reason: stop.clone(),
-                })
-                .await;
-                Ok(stop)
-            }
-            Err(err) => {
-                let tail = stderr_tail.lock().map(|g| g.join("\n")).unwrap_or_default();
-                let msg = if err.code == -32000 && !tail.trim().is_empty() {
-                    format!("Antigravity CLI: {}\n{tail}", err.message)
-                } else {
-                    format!("Antigravity CLI: {}", err.message)
-                };
-                self.fail_turn(&session_id, msg).await
-            }
-        }
-    }
-}
-
-impl AgyRuntime {
-    /// The protocol part of a turn: handshake, session setup, then prompts until done.
-    #[allow(clippy::too_many_arguments)]
-    async fn drive_turn(
-        &self,
-        conn: &Conn,
-        inbound: &mut mpsc::UnboundedReceiver<Inbound>,
-        history: &mut Vec<Message>,
-        prior_history_len: usize,
-        config: &AgentRunConfig,
-        ext_cfg: &ExternalAgentConfig,
-        bridge: Option<&LocalMcpBridge>,
-        system_prompt: Option<String>,
-        user_messages: Vec<Message>,
-        cancel: &CancellationToken,
-    ) -> std::result::Result<StopReason, RpcError> {
-        let session_id = config.session_id.as_str();
-        with_timeout(
-            conn.request(
-                "initialize",
-                json!({
-                    "protocolVersion": ACP_PROTOCOL_VERSION,
-                    "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-                    "clientInfo": {"name": "ti", "version": env!("CARGO_PKG_VERSION")},
-                }),
-            ),
-            cancel,
-        )
-        .await?;
-
-        let scoped_mcp = self.collect_scoped_mcp_servers(session_id);
-        let mcp_servers = build_acp_mcp_servers(bridge, &scoped_mcp);
-        let mut meta = json!({"antigravity": {}});
-        if bridge.is_some() {
-            // Load Ti's tools eagerly, so they're named `mcp_ti_<tool>` and always visible.
-            meta["antigravity"]["eagerMcpServers"] = json!([TI_MCP_SERVER]);
-        }
-        let dirs = self
-            .additional_dirs(session_id)
-            .into_iter()
-            .map(|d| d.to_string_lossy().into_owned())
-            .collect();
-        let cwd = config.working_dir.to_string_lossy().into_owned();
-        let prior_snapshot = history[..prior_history_len].to_vec();
-        let agy_session = self
-            .open_session(
-                conn,
-                inbound,
-                session_id,
-                &cwd,
-                json!(mcp_servers),
-                meta,
-                system_prompt.as_deref(),
-                &prior_snapshot,
-                dirs,
+        let setup_res: std::result::Result<String, RpcError> = async {
+            with_timeout(
+                conn.request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": ACP_PROTOCOL_VERSION,
+                        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                        "clientInfo": {"name": "ti", "version": env!("CARGO_PKG_VERSION")},
+                    }),
+                ),
                 cancel,
             )
             .await?;
 
+            let mcp_servers = build_acp_mcp_servers(bridge.as_ref(), scoped_mcp);
+            let mut meta = json!({"antigravity": {}});
+            if bridge.is_some() {
+                // Load Ti's tools eagerly, so they're named `mcp_ti_<tool>` and always visible.
+                meta["antigravity"]["eagerMcpServers"] = json!([TI_MCP_SERVER]);
+            }
+            let cwd = fingerprint.working_dir.to_string_lossy().into_owned();
+            let agy_session = self
+                .open_session(
+                    &conn,
+                    &mut inbound,
+                    session_id,
+                    &cwd,
+                    json!(mcp_servers),
+                    meta,
+                    fingerprint.system_prompt.as_deref(),
+                    prior_snapshot,
+                    fingerprint.additional_dirs.clone(),
+                    cancel,
+                )
+                .await?;
+            self.configure_session(&conn, &agy_session, config, ext_cfg, cancel)
+                .await?;
+            Ok(agy_session)
+        }
+        .await;
+
+        match setup_res {
+            Ok(agy_session_id) => Ok(LiveAgyProcess {
+                child,
+                conn,
+                inbound,
+                stderr_tail,
+                stderr_task,
+                bridge,
+                agy_session_id,
+                fingerprint: fingerprint.clone(),
+            }),
+            Err(err) => {
+                let proc = LiveAgyProcess {
+                    child,
+                    conn,
+                    inbound,
+                    stderr_tail,
+                    stderr_task,
+                    bridge,
+                    agy_session_id: String::new(),
+                    fingerprint: fingerprint.clone(),
+                };
+                let tail = proc.kill().await;
+                Err(BootError::Rpc {
+                    err,
+                    stderr_tail: tail,
+                })
+            }
+        }
+    }
+
+    /// Boots a fresh `agy acp` process, retrying once after a short backoff if boot fails with
+    /// a transient `Authentication required` / `auth_required` error (e.g. macOS Keychain contention).
+    #[allow(clippy::too_many_arguments)]
+    async fn boot_process_with_auth_retry(
+        &self,
+        config: &AgentRunConfig,
+        ext_cfg: &ExternalAgentConfig,
+        fingerprint: &SessionFingerprint,
+        scoped_mcp: &[DiscoveredMcpServer],
+        bridge_tools: &[Arc<dyn Tool>],
+        history: &[Message],
+        prior_snapshot: &[Message],
+        cancel: &CancellationToken,
+    ) -> std::result::Result<LiveAgyProcess, BootError> {
+        let session_id = config.session_id.as_str();
+        let backoff = self.timings.lock().expect("timings poisoned").auth_retry_backoff;
+
+        for attempt in 0..2 {
+            match self
+                .spawn_and_open_session(
+                    config,
+                    ext_cfg,
+                    fingerprint,
+                    scoped_mcp,
+                    bridge_tools,
+                    history,
+                    prior_snapshot,
+                    cancel,
+                )
+                .await
+            {
+                Ok(proc) => return Ok(proc),
+                Err(BootError::Spawn(msg)) => return Err(BootError::Spawn(msg)),
+                Err(BootError::Rpc { err, stderr_tail }) => {
+                    if !is_auth_required_error(&err) || cancel.is_cancelled() {
+                        return Err(BootError::Rpc { err, stderr_tail });
+                    }
+                    let auth_status_ok =
+                        check_auth_status_cancellable(Path::new(&fingerprint.binary), cancel).await;
+                    if cancel.is_cancelled() {
+                        return Err(BootError::Rpc {
+                            err: RpcError {
+                                code: -32800,
+                                message: "cancelled".into(),
+                            },
+                            stderr_tail,
+                        });
+                    }
+                    tracing::warn!(
+                        session_id,
+                        attempt = attempt + 1,
+                        max_attempts = 2,
+                        error = %err,
+                        ?auth_status_ok,
+                        stderr_tail = %stderr_tail,
+                        "agy boot failed with auth_required"
+                    );
+                    if attempt == 0 {
+                        tracing::info!(
+                            session_id,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "retrying agy acp boot once after transient auth_required"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                return Err(BootError::Rpc {
+                                    err: RpcError {
+                                        code: -32800,
+                                        message: "cancelled".into(),
+                                    },
+                                    stderr_tail,
+                                });
+                            }
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        continue;
+                    }
+                    return Err(BootError::Rpc { err, stderr_tail });
+                }
+            }
+        }
+        unreachable!("boot loop always returns within 2 attempts")
+    }
+
+    async fn configure_session(
+        &self,
+        conn: &Conn,
+        agy_session: &str,
+        config: &AgentRunConfig,
+        ext_cfg: &ExternalAgentConfig,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), RpcError> {
         with_timeout(
             conn.request(
                 "session/set_mode",
@@ -1208,7 +1458,22 @@ impl AgyRuntime {
             )
             .await;
         }
+        Ok(())
+    }
 
+    /// Sends prompts on an initialized/configured session until done or interrupted.
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_prompts(
+        &self,
+        conn: &Conn,
+        inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+        history: &mut Vec<Message>,
+        config: &AgentRunConfig,
+        agy_session: &str,
+        user_messages: Vec<Message>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<StopReason, RpcError> {
+        let session_id = config.session_id.as_str();
         let mut acc = TurnAccumulator::new();
         let mut prompt = prompt_blocks(&user_messages);
         loop {
@@ -1219,7 +1484,7 @@ impl AgyRuntime {
                     &mut acc,
                     history,
                     config,
-                    &agy_session,
+                    agy_session,
                     prompt,
                     cancel,
                 )
@@ -1746,6 +2011,126 @@ done
         .expect("cancel during setup must not wait for SETUP_TIMEOUT")
         .unwrap();
         assert_eq!(stop, StopReason::Interrupted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_auth_required_retries_once_and_succeeds() {
+        let dir = temp_dir("ti-agy-auth-retry-ok");
+        let script_body = r#"#!/bin/sh
+DIR="$(dirname "$0")"
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+  echo "checked" >> "$DIR/auth_status.log"
+  exit 0
+fi
+COUNT_FILE="$DIR/spawns.count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*)
+      if [ "$N" -eq 1 ]; then
+        echo "boot.go:103] Silent sign-in failed; auth_required" >&2
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}"
+      else
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-retry-ok\"}}"
+      fi ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-retry-ok","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"recovered"}}}}'
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        runtime.set_timings(Duration::from_millis(50), DEFAULT_IDLE_TTL);
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("hello")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("transient auth_required on first spawn should recover via retry");
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(matches!(
+            &history.last().unwrap().content[0],
+            ContentBlock::Text { text } if text == "recovered"
+        ));
+        let spawns: usize = std::fs::read_to_string(dir.join("spawns.count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(spawns, 2, "expected exactly 2 spawns (1 failure + 1 retry)");
+        assert!(
+            dir.join("auth_status.log").exists(),
+            "expected diagnostic `agy login --status` check"
+        );
+        let meta = store.get_session(&session_id).unwrap().unwrap();
+        assert_eq!(meta.external_session_id.as_deref(), Some("agy-retry-ok"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_auth_required_fails_after_second_consecutive_error() {
+        let dir = temp_dir("ti-agy-auth-retry-fail");
+        let script_body = r#"#!/bin/sh
+DIR="$(dirname "$0")"
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+  echo "checked" >> "$DIR/auth_status.log"
+  exit 1
+fi
+COUNT_FILE="$DIR/spawns.count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*)
+      echo "boot.go:103] Silent sign-in failed (attempt $N)" >&2
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}" ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        runtime.set_timings(Duration::from_millis(50), DEFAULT_IDLE_TTL);
+
+        let mut history = Vec::new();
+        let err = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("hello")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Authentication required"), "{msg}");
+        assert!(msg.contains("Silent sign-in failed (attempt 2)"), "{msg}");
+        let spawns: usize = std::fs::read_to_string(dir.join("spawns.count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(spawns, 2, "must retry exactly once before failing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
