@@ -1621,6 +1621,7 @@ pub struct TiApp {
     issue_edit_desc_input: Entity<TextareaState>,
     issue_comment_input: Entity<TextareaState>,
     issue_new_label_input: Entity<InputState>,
+    issue_label_error: Option<String>,
 
     // Active session inline settings selectors (shown in empty chat view so users can adjust defaults)
     session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
@@ -3081,10 +3082,16 @@ impl TiApp {
         let sub_issue_new_label = cx.subscribe_in(
             &issue_new_label_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     this.add_label_to_selected_issue_from_input(window, cx);
                 }
+                InputEvent::Change => {
+                    if this.issue_label_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                _ => {}
             },
         );
 
@@ -3464,6 +3471,7 @@ impl TiApp {
             issue_edit_desc_input,
             issue_comment_input,
             issue_new_label_input,
+            issue_label_error: None,
             session_model_select,
             session_thinking_select,
             new_session_model_select,
@@ -5555,6 +5563,13 @@ impl TiApp {
                     .into_iter()
                     .map(from_api_issue_label)
                     .collect();
+                prune_stale_issue_filter_labels(
+                    &mut self.issue_filter_labels,
+                    &self.space_labels,
+                );
+                if self.issue_filter_labels.len() < 2 {
+                    self.issue_filter_match_all = false;
+                }
             }
         }
         if let Some(ref sel) = self.selected_issue_id {
@@ -7115,6 +7130,7 @@ impl TiApp {
         self.issue_comment_expanded_ids.clear();
         self.issue_link_expanded_ids.clear();
         self.issue_show_bot_mentions = true;
+        self.issue_label_error = None;
     }
 
     fn close_issue_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7224,7 +7240,17 @@ impl TiApp {
         }
         if let Some(ref client) = self.server_client {
             let req = SetIssueLabelsRequest::new(names);
-            let _ = self.runtime.block_on(client.set_issue_labels(&issue_id, &req));
+            match self.runtime.block_on(client.set_issue_labels(&issue_id, &req)) {
+                Ok(_) => {
+                    self.issue_label_error = None;
+                }
+                Err(ti_client::ClientError::Api { message, .. }) => {
+                    self.issue_label_error = Some(message);
+                }
+                Err(err) => {
+                    self.issue_label_error = Some(err.to_string());
+                }
+            }
         }
         self.refresh_issues();
         cx.notify();
@@ -7254,21 +7280,28 @@ impl TiApp {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(&raw)) {
             names.push(raw);
         }
-        let ok = self
-            .server_client
-            .as_ref()
-            .map(|client| {
-                let req = SetIssueLabelsRequest::new(names);
-                self.runtime
-                    .block_on(client.set_issue_labels(&issue_id, &req))
-                    .is_ok()
-            })
-            .unwrap_or(false);
-        if ok {
-            self.issue_new_label_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.refresh_issues();
-            cx.notify();
+        let result = self.server_client.as_ref().map(|client| {
+            let req = SetIssueLabelsRequest::new(names);
+            self.runtime
+                .block_on(client.set_issue_labels(&issue_id, &req))
+        });
+        match result {
+            Some(Ok(_)) => {
+                self.issue_label_error = None;
+                self.issue_new_label_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.refresh_issues();
+                cx.notify();
+            }
+            Some(Err(ti_client::ClientError::Api { message, .. })) => {
+                self.issue_label_error = Some(message);
+                cx.notify();
+            }
+            Some(Err(err)) => {
+                self.issue_label_error = Some(err.to_string());
+                cx.notify();
+            }
+            None => {}
         }
     }
 
@@ -19201,6 +19234,15 @@ impl TiApp {
                                                     })),
                                             ),
                                     )
+                                    .when_some(self.issue_label_error.clone(), |el, err| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .text_xs()
+                                                .text_color(gpui::Hsla::from(rgb(0xf85149)))
+                                                .child(err),
+                                        )
+                                    })
                             }),
                     )
                     // ---- Scrollable Body: Rendered Markdown / Edit Textarea + Attachments ----
@@ -25138,6 +25180,21 @@ fn issue_overlay_escape_outcome(
     }
 }
 
+/// Removes lowercased filter label keys that no longer exist in `space_labels`.
+/// Returns `true` if any stale entry was removed.
+fn prune_stale_issue_filter_labels(
+    filter_labels: &mut HashSet<String>,
+    space_labels: &[IssueLabel],
+) -> bool {
+    let valid: HashSet<String> = space_labels
+        .iter()
+        .map(|l| l.name.to_lowercase())
+        .collect();
+    let before = filter_labels.len();
+    filter_labels.retain(|k| valid.contains(k));
+    filter_labels.len() != before
+}
+
 fn format_issue_datetime<Tz: chrono::TimeZone>(ts: DateTime<Tz>, now: DateTime<Tz>) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -25575,14 +25632,14 @@ mod tests {
         format_issue_timestamps, format_schedule_cadence, format_schedule_datetime,
         format_schedule_run_count, inbox_message_body_preview,
         issue_overlay_escape_outcome, markdown_to_plain_text, message_has_content,
-        preview_one_line, resolve_comment_author_link, schedule_display_title, schedule_status,
-        toggle_expanded_id,
+        preview_one_line, prune_stale_issue_filter_labels, resolve_comment_author_link,
+        schedule_display_title, schedule_status, toggle_expanded_id,
     };
     use std::collections::HashSet;
     use chrono::{FixedOffset, TimeZone, Utc};
     use ti_core::{
-        BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, TiLink,
-        Message, Role,
+        BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, IssueLabel,
+        TiLink, Message, Role,
     };
     use ti_extensions::{ScheduleKind, ScheduledTask};
 
@@ -26010,6 +26067,35 @@ fn main() {
 
         let prior_year = tz.with_ymd_and_hms(2025, 12, 18, 21, 15, 0).unwrap();
         assert_eq!(format_issue_datetime(prior_year, now), "2025-12-18 21:15");
+    }
+
+    #[test]
+    fn prune_stale_issue_filter_labels_removes_deleted_and_renamed_keys() {
+        let mk_label = |name: &str| IssueLabel {
+            id: format!("id-{name}"),
+            space_id: "sp".to_string(),
+            name: name.to_string(),
+            color: "#3b82f6".to_string(),
+            description: String::new(),
+            created_at: Utc::now(),
+        };
+        let space_labels = vec![mk_label("Bug"), mk_label("Server")];
+
+        // Case-insensitive match keeps valid keys and drops stale ones.
+        let mut active: HashSet<String> = ["bug", "deleted", "renamed"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(prune_stale_issue_filter_labels(&mut active, &space_labels));
+        assert_eq!(active, HashSet::from(["bug".to_string()]));
+
+        // Second pass with only valid keys is a no-op.
+        assert!(!prune_stale_issue_filter_labels(&mut active, &space_labels));
+        assert_eq!(active, HashSet::from(["bug".to_string()]));
+
+        // Deleting the last remaining space label clears the active filter completely.
+        assert!(prune_stale_issue_filter_labels(&mut active, &[]));
+        assert!(active.is_empty());
     }
 
     #[test]
