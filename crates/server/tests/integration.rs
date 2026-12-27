@@ -150,7 +150,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     let created_space: spaces::Space = client
         .post(format!("{base}/api/v1/spaces"))
         .bearer_auth(&token)
-        .json(&spaces::CreateSpaceRequest::new("Alpha Space".to_string()))
+        .json(&spaces::CreateSpaceRequest::new("Alpha Space".to_string(), None))
         .send()
         .await
         .unwrap()
@@ -169,6 +169,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
                 "demo-1".to_string(),
             ))),
             Some(common::ThinkingLevel::High),
+            None,
             None,
             None,
         ))
@@ -773,7 +774,7 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
     let space: spaces::Space = client
         .post(format!("{base}/api/v1/spaces"))
         .bearer_auth(&token)
-        .json(&spaces::CreateSpaceRequest::new("Composite Space".to_string()))
+        .json(&spaces::CreateSpaceRequest::new("Composite Space".to_string(), None))
         .send()
         .await
         .unwrap()
@@ -1160,7 +1161,7 @@ async fn server_with_space(
     let space: spaces::Space = client
         .post(format!("{}/api/v1/spaces", handle.base_url()))
         .bearer_auth(&token)
-        .json(&spaces::CreateSpaceRequest::new("Targets".to_string()))
+        .json(&spaces::CreateSpaceRequest::new("Targets".to_string(), None))
         .send()
         .await
         .unwrap()
@@ -1217,6 +1218,7 @@ async fn new_session_uses_the_space_default_target() {
             None,
             None,
             None,
+            None,
         ))
         .send()
         .await
@@ -1236,7 +1238,7 @@ async fn new_session_uses_the_space_default_target() {
     let cleared: spaces::Space = client
         .patch(format!("{}/api/v1/spaces/{space_id}", handle.base_url()))
         .bearer_auth(&token)
-        .json(&spaces::UpdateSpaceRequest::new(None, None, None, Some(true), None))
+        .json(&spaces::UpdateSpaceRequest::new(None, None, None, Some(true), None, None))
         .send()
         .await
         .unwrap()
@@ -1517,6 +1519,163 @@ async fn issue_labels_crud_assignment_filtering_and_inbox() {
         .await
         .unwrap();
     assert!(!labels_after.labels.iter().any(|l| l.id == bug.id));
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn space_tags_http_lifecycle_and_validation() {
+    let dir = TempDir::new("ti-srv-space-tags");
+    let token = "space-tags-token".to_string();
+    let handle = start_server(ServerConfig::local_ephemeral(dir.path(), Some(token.clone())))
+        .await
+        .expect("start server");
+    let base = handle.base_url();
+    let client = Client::new();
+
+    // Invalid tags on POST return 400.
+    let bad_create = client
+        .post(format!("{base}/api/v1/spaces"))
+        .bearer_auth(&token)
+        .json(&spaces::CreateSpaceRequest::new(
+            "Bad Tags".to_string(),
+            Some(vec!["  ".to_string()]),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_create.status(), StatusCode::BAD_REQUEST);
+
+    // POST with tags normalizes & deduplicates.
+    let created: spaces::Space = client
+        .post(format!("{base}/api/v1/spaces"))
+        .bearer_auth(&token)
+        .json(&spaces::CreateSpaceRequest::new(
+            "Tagged Space".to_string(),
+            Some(vec![
+                "  Work ".to_string(),
+                "iOS  App".to_string(),
+                "WORK".to_string(),
+            ]),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        created.tags,
+        Some(vec!["work".to_string(), "ios app".to_string()])
+    );
+
+    // GET /spaces/{id} returns tags.
+    let fetched: spaces::Space = client
+        .get(format!("{base}/api/v1/spaces/{}", created.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        fetched.tags,
+        Some(vec!["work".to_string(), "ios app".to_string()])
+    );
+
+    // PATCH omitting `tags` preserves existing tags.
+    let renamed: spaces::Space = client
+        .patch(format!("{base}/api/v1/spaces/{}", created.id))
+        .bearer_auth(&token)
+        .json(&spaces::UpdateSpaceRequest::new(
+            Some("Tagged Renamed".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "Tagged Renamed");
+    assert_eq!(
+        renamed.tags,
+        Some(vec!["work".to_string(), "ios app".to_string()])
+    );
+
+    // PATCH with invalid tags returns 400 and does NOT rename the space.
+    let bad_patch = client
+        .patch(format!("{base}/api/v1/spaces/{}", created.id))
+        .bearer_auth(&token)
+        .json(&spaces::UpdateSpaceRequest::new(
+            Some("Should Not Rename".to_string()),
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["bad\ntag".to_string()]),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
+    let after_bad: spaces::Space = client
+        .get(format!("{base}/api/v1/spaces/{}", created.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_bad.name, "Tagged Renamed");
+    assert_eq!(
+        after_bad.tags,
+        Some(vec!["work".to_string(), "ios app".to_string()])
+    );
+
+    // PATCH with `tags: []` clears tags.
+    let cleared: spaces::Space = client
+        .patch(format!("{base}/api/v1/spaces/{}", created.id))
+        .bearer_auth(&token)
+        .json(&spaces::UpdateSpaceRequest::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![]),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared.tags, Some(vec![]));
+
+    // GET /spaces returns all spaces including the cleared tags field.
+    let list: spaces::SpaceListResponse = client
+        .get(format!("{base}/api/v1/spaces"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = list
+        .spaces
+        .iter()
+        .find(|s| s.id == created.id)
+        .expect("space in list");
+    assert_eq!(entry.tags, Some(vec![]));
 
     handle.shutdown().await.expect("shutdown");
 }

@@ -34,7 +34,7 @@ async fn create_demo_session(
     let space: spaces::Space = http
         .post(format!("{base}/api/v1/spaces"))
         .bearer_auth(token)
-        .json(&spaces::CreateSpaceRequest::new("Attachments Space".to_string()))
+        .json(&spaces::CreateSpaceRequest::new("Attachments Space".to_string(), None))
         .send()
         .await
         .expect("create space")

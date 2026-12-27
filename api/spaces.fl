@@ -25,6 +25,9 @@ struct Space {
     /// listed first, and cannot be renamed or deleted. Absent from older servers.
     #[skip_if_none]
     is_root: Option<bool>,
+    /// Optional user-defined tags for grouping and filtering spaces. Absent from older servers.
+    #[skip_if_none]
+    tags: Option<Vec<String>>,
 }
 
 struct SpaceListResponse {
@@ -34,6 +37,8 @@ struct SpaceListResponse {
 
 struct CreateSpaceRequest {
     name: String,
+    #[skip_if_none]
+    tags: Option<Vec<String>>,
 }
 
 struct UpdateSpaceRequest {
@@ -47,6 +52,8 @@ struct UpdateSpaceRequest {
     clear_default_target: Option<bool>,
     #[skip_if_none]
     clear_default_thinking: Option<bool>,
+    #[skip_if_none]
+    tags: Option<Vec<String>>,
 }
 
 struct SpacePermissions {

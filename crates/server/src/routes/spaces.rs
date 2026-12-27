@@ -13,7 +13,7 @@ use ti_api::spaces::{
     CreateSpaceRequest, Space, SpaceIssueNumbers, SpaceListResponse, SpacePermissions,
     SpaceViewResponse, StatsSummary, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
-use ti_core::{IssueStatus, MetricsQuery, MetricsTimeRange};
+use ti_core::{IssueStatus, MetricsQuery, MetricsTimeRange, normalize_space_tags};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -66,7 +66,14 @@ pub async fn create_space(
     if name.is_empty() {
         return Err(ServerError::bad_request("space name cannot be empty"));
     }
-    let created = state.store.create_space(name)?;
+    let normalized_tags = match req.tags.as_deref() {
+        Some(raw) => Some(normalize_space_tags(raw).map_err(ServerError::bad_request)?),
+        None => None,
+    };
+    let mut created = state.store.create_space(name)?;
+    if let Some(tags) = normalized_tags {
+        created = state.store.set_space_tags(&created.id, &tags)?;
+    }
     state.emit_spaces_updated(Some(created.id.clone()));
     Ok((StatusCode::CREATED, Json(to_api_space(&created))))
 }
@@ -81,12 +88,18 @@ pub async fn update_space(
         .get_space(&space_id)?
         .ok_or_else(|| ServerError::not_found(format!("space not found: {space_id}")))?;
 
+    if let Some(ref new_name) = req.name
+        && new_name.trim().is_empty()
+    {
+        return Err(ServerError::bad_request("space name cannot be empty"));
+    }
+    let normalized_tags = match req.tags.as_deref() {
+        Some(raw) => Some(normalize_space_tags(raw).map_err(ServerError::bad_request)?),
+        None => None,
+    };
+
     if let Some(ref new_name) = req.name {
-        let trimmed = new_name.trim();
-        if trimmed.is_empty() {
-            return Err(ServerError::bad_request("space name cannot be empty"));
-        }
-        current = state.store.rename_space(&space_id, trimmed)?;
+        current = state.store.rename_space(&space_id, new_name.trim())?;
     }
 
     let clear_target = req.clear_default_target.unwrap_or(false);
@@ -118,6 +131,10 @@ pub async fn update_space(
             .store
             .get_space(&space_id)?
             .ok_or_else(|| ServerError::not_found(format!("space not found: {space_id}")))?;
+    }
+
+    if let Some(tags) = normalized_tags {
+        current = state.store.set_space_tags(&space_id, &tags)?;
     }
 
     state.emit_spaces_updated(Some(space_id));

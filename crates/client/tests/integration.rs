@@ -70,7 +70,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
 
     // Spaces
     let space = client
-        .create_space(&CreateSpaceRequest::new("Client Space".into()))
+        .create_space(&CreateSpaceRequest::new("Client Space".into(), None))
         .await
         .expect("create space");
     assert_eq!(space.name, "Client Space");
@@ -83,6 +83,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             &space.id,
             &UpdateSpaceRequest::new(
                 Some("Renamed Space".into()),
+                None,
                 None,
                 None,
                 None,
@@ -500,7 +501,7 @@ async fn client_sse_streams_events_and_auto_reconnects_after_server_restart() {
 
     // 2. Trigger a mutation and verify SSE delivers SpacesUpdated
     let created = client
-        .create_space(&CreateSpaceRequest::new("SSE Space".into()))
+        .create_space(&CreateSpaceRequest::new("SSE Space".into(), None))
         .await
         .expect("create space");
 
@@ -560,7 +561,7 @@ async fn client_sse_streams_events_and_auto_reconnects_after_server_restart() {
 
     // 5. Verify events flow again after reconnect
     let created2 = client
-        .create_space(&CreateSpaceRequest::new("After Reconnect".into()))
+        .create_space(&CreateSpaceRequest::new("After Reconnect".into(), None))
         .await
         .expect("create space 2");
 
@@ -609,7 +610,7 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
 
     // Create space, session, bot, issue, and delete issue while streaming SSE
     let space = client
-        .create_space(&CreateSpaceRequest::new("Client Composite".into()))
+        .create_space(&CreateSpaceRequest::new("Client Composite".into(), None))
         .await
         .expect("create space");
 
@@ -868,7 +869,7 @@ async fn client_uploads_attachment() {
 
     let client = TiClient::new(handle.base_url(), Some(token)).expect("build TiClient");
     let space = client
-        .create_space(&CreateSpaceRequest::new("Upload Space".to_string()))
+        .create_space(&CreateSpaceRequest::new("Upload Space".to_string(), None))
         .await
         .expect("create space");
     let session = client
