@@ -1707,7 +1707,7 @@ impl ServerState {
             };
             if had_real_user_message && matches!(outcome, SessionTurnOutcome::Finished) {
                 if let Some((reason, notice)) =
-                    silent_user_turn_notice(&history[history_len_before..])
+                    silent_user_turn_notice(history.get(history_len_before..).unwrap_or(&[]))
                 {
                     tracing::warn!(
                         session_id = %session_id,
@@ -2564,21 +2564,33 @@ impl ServerState {
 }
 
 /// Checks whether an interactive user turn (`!unattended`) ended without a substantive assistant
-/// reply (either literal `"No response requested."` or completely empty assistant text).
+/// reply (either literal `"No response requested."` or a truly empty turn with no text and no
+/// tool/non-text assistant activity).
 fn silent_user_turn_notice(turn_messages: &[Message]) -> Option<(&'static str, &'static str)> {
     let mut last_non_empty_assistant_text: Option<String> = None;
+    let mut has_non_text_activity = false;
     for msg in turn_messages {
+        if msg.role == Role::Tool {
+            has_non_text_activity = true;
+            continue;
+        }
         if msg.role != Role::Assistant {
             continue;
         }
-        let text: String = msg
-            .content
-            .iter()
-            .filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
+        let mut text = String::new();
+        for b in &msg.content {
+            match b {
+                ContentBlock::Text { text: t } => text.push_str(t),
+                ContentBlock::ToolCall(_)
+                | ContentBlock::ToolResult(_)
+                | ContentBlock::Question(_)
+                | ContentBlock::Image(_)
+                | ContentBlock::File(_) => {
+                    has_non_text_activity = true;
+                }
+                ContentBlock::Thinking { .. } | ContentBlock::QuestionAnswer(_) => {}
+            }
+        }
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             last_non_empty_assistant_text = Some(trimmed.to_string());
@@ -2586,6 +2598,7 @@ fn silent_user_turn_notice(turn_messages: &[Message]) -> Option<(&'static str, &
     }
 
     match last_non_empty_assistant_text {
+        None if has_non_text_activity => None,
         None => Some((
             "empty_assistant_reply",
             "The assistant finished without sending a text reply to your message. Your message was received — please retry or re-send if you expected an answer.",
@@ -2714,5 +2727,61 @@ mod wake_tests {
         b.metadata_json = r#"{"schedule_id":"s1"}"#.into();
         let (prompt, _) = format_coalesced_wakeup(&[&a, &b], false, false);
         assert!(prompt.contains("Fired 2 times"), "{prompt}");
+    }
+
+    #[test]
+    fn silent_user_turn_notice_allows_tool_only_turns_and_flags_truly_silent_ones() {
+        let user = Message::user_text("run the check");
+        let tool_call = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ti_core::ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "true"}),
+                provider_meta: std::collections::BTreeMap::new(),
+            })],
+        );
+        let tool_result = Message::tool_result(ti_core::ToolResult::text("call_1", "bash", "ok"));
+
+        // Tool-only turn (no text blocks) must NOT false-positive as empty_assistant_reply.
+        assert_eq!(
+            silent_user_turn_notice(&[user.clone(), tool_call.clone(), tool_result.clone()]),
+            None
+        );
+
+        // Truly empty turn (no text and no tool/non-text activity) IS flagged.
+        let thinking_only = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Thinking {
+                text: "hmm".into(),
+                signature: None,
+            }],
+        );
+        assert_eq!(
+            silent_user_turn_notice(&[user.clone(), thinking_only]).map(|(r, _)| r),
+            Some("empty_assistant_reply")
+        );
+
+        // Explicit "No response requested." is still flagged even after tool activity.
+        let no_resp = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "No response requested.".into(),
+            }],
+        );
+        assert_eq!(
+            silent_user_turn_notice(&[user.clone(), tool_call, tool_result, no_resp])
+                .map(|(r, _)| r),
+            Some("no_response_requested")
+        );
+
+        // Normal text reply is not flagged.
+        let normal = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "Done!".into(),
+            }],
+        );
+        assert_eq!(silent_user_turn_notice(&[user, normal]), None);
     }
 }
