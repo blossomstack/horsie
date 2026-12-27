@@ -199,6 +199,7 @@ impl SettingsService {
             AgentTarget::Native { .. } => true,
             AgentTarget::ClaudeCode { .. } => ext.claude_code.enabled,
             AgentTarget::Pi { .. } => ext.pi.enabled,
+            AgentTarget::Agy { .. } => ext.agy.enabled,
         };
         self.read(|s| {
             space

@@ -495,7 +495,7 @@ impl Tool for TiSpacesTool {
                     },
                     "default_target": {
                         "type": ["object", "null"],
-                        "description": "Default agent target for new sessions in the space (null clears it): {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
+                        "description": "Default agent target for new sessions in the space (null clears it): {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"} | {\"type\":\"agy\",\"model\":\"...\"}."
                     },
                     "default_thinking_level": {
                         "type": "string",
@@ -1228,7 +1228,7 @@ impl Tool for TiBotsTool {
                     },
                     "target": {
                         "type": "object",
-                        "description": "Typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}. Omit on create to follow the space default, then the global default."
+                        "description": "Typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"} | {\"type\":\"agy\",\"model\":\"...\"}. Omit on create to follow the space default, then the global default."
                     },
                     "clear_target": {
                         "type": "boolean",
@@ -1651,7 +1651,7 @@ impl Tool for TiSessionsTool {
                     },
                     "target": {
                         "type": "object",
-                        "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
+                        "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"} | {\"type\":\"agy\",\"model\":\"...\"}."
                     },
                     "open_in_ui": {
                         "type": "boolean",

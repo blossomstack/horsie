@@ -16,6 +16,7 @@ pub fn new_id() -> String {
 pub const RUNTIME_NATIVE: &str = "native";
 pub const RUNTIME_CLAUDE_CODE: &str = "claude_code";
 pub const RUNTIME_PI: &str = "pi";
+pub const RUNTIME_AGY: &str = "agy";
 
 /// Strongly typed sum-type representing which agent runtime & model executes a session or bot.
 ///
@@ -33,6 +34,11 @@ pub enum AgentTarget {
         model: Option<String>,
     },
     Pi {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Antigravity CLI (`agy acp`), driven over the Agent Client Protocol.
+    Agy {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
@@ -81,12 +87,26 @@ impl AgentTarget {
         }
     }
 
+    pub fn agy(model: Option<String>) -> Self {
+        Self::Agy {
+            model: model.and_then(|m| {
+                let t = m.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }),
+        }
+    }
+
     /// Canonical runtime identifier for `RuntimeRegistry` lookup.
     pub fn runtime_id(&self) -> &'static str {
         match self {
             Self::Native { .. } => RUNTIME_NATIVE,
             Self::ClaudeCode { .. } => RUNTIME_CLAUDE_CODE,
             Self::Pi { .. } => RUNTIME_PI,
+            Self::Agy { .. } => RUNTIME_AGY,
         }
     }
 
@@ -96,6 +116,7 @@ impl AgentTarget {
             Self::Native { .. } => "Native",
             Self::ClaudeCode { .. } => "Claude Code",
             Self::Pi { .. } => "Pi",
+            Self::Agy { .. } => "Antigravity",
         }
     }
 
@@ -138,6 +159,14 @@ impl AgentTarget {
                     .unwrap_or("default")
                     .to_string(),
             ),
+            Self::Agy { model } => (
+                RUNTIME_AGY.to_string(),
+                model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("default")
+                    .to_string(),
+            ),
         }
     }
 
@@ -145,7 +174,7 @@ impl AgentTarget {
     pub fn model_label(&self) -> Option<&str> {
         match self {
             Self::Native { model_id, .. } if !model_id.trim().is_empty() => Some(model_id.as_str()),
-            Self::ClaudeCode { model } | Self::Pi { model } => {
+            Self::ClaudeCode { model } | Self::Pi { model } | Self::Agy { model } => {
                 model.as_deref().filter(|s| !s.trim().is_empty())
             }
             _ => None,
@@ -171,6 +200,10 @@ impl AgentTarget {
             Self::Pi { model } => match model.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(m) => format!("Pi · {m}"),
                 None => "Pi".to_string(),
+            },
+            Self::Agy { model } => match model.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(m) => format!("Antigravity · {m}"),
+                None => "Antigravity".to_string(),
             },
         }
     }
@@ -217,6 +250,19 @@ pub struct ExternalAgentConfig {
     pub background_task_timeout_secs: Option<u64>,
 }
 
+/// Fallback model IDs when `agy models` is unavailable (e.g. before sign-in).
+pub const AGY_STANDARD_MODELS: &[&str] = &[
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-helium-high",
+    "gemini-4-helium-medium",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-medium",
+];
+
 /// Default for [`ExternalAgentConfig::background_task_timeout_secs`]: 2 hours.
 pub const DEFAULT_BACKGROUND_TASK_TIMEOUT_SECS: u64 = 2 * 60 * 60;
 
@@ -248,6 +294,18 @@ impl ExternalAgentConfig {
         Self {
             enabled: false,
             binary_path: "pi".to_string(),
+            default_model: None,
+            default_thinking_level: None,
+            models: Vec::new(),
+            extra_args: Vec::new(),
+            background_task_timeout_secs: None,
+        }
+    }
+
+    pub fn default_agy() -> Self {
+        Self {
+            enabled: false,
+            binary_path: "agy".to_string(),
             default_model: None,
             default_thinking_level: None,
             models: Vec::new(),
@@ -346,6 +404,8 @@ pub struct ExternalAgentsConfig {
     pub claude_code: ExternalAgentConfig,
     #[serde(default = "ExternalAgentConfig::default_pi")]
     pub pi: ExternalAgentConfig,
+    #[serde(default = "ExternalAgentConfig::default_agy")]
+    pub agy: ExternalAgentConfig,
 }
 
 impl Default for ExternalAgentsConfig {
@@ -353,6 +413,7 @@ impl Default for ExternalAgentsConfig {
         Self {
             claude_code: ExternalAgentConfig::default_claude_code(),
             pi: ExternalAgentConfig::default_pi(),
+            agy: ExternalAgentConfig::default_agy(),
         }
     }
 }

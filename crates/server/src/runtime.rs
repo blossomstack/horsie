@@ -22,10 +22,10 @@ use ti_core::{
     evaluate_working_hours_transition, is_in_working_hours,
 };
 use ti_extensions::{
-    ClaudeCodeRuntime, ClaudeCodeSignIn, ParkedCliEvent, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
-    PluginHooksExtension, SessionContextExtension, ScheduleExtension, ScheduledTask,
-    SessionStore, SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
-    resolve_session_subagent_profile,
+    AgyRuntime, AgySignIn, ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension, McpManager,
+    MetricsExtension, ParkedCliEvent, PiAgentRuntime, PluginHooksExtension, ScheduleExtension,
+    ScheduledTask, SessionContextExtension, SessionStore, SessionStoreExtension, SqliteMetricsStore,
+    backfill_metrics_from_session_store, resolve_session_subagent_profile,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -240,6 +240,7 @@ pub struct ServerState {
     /// The last logged reason a bot's pending wake-up is held, so it is logged once per change.
     wake_hold_logged: Arc<Mutex<HashMap<String, String>>>,
     pub claude_code_sign_in: ClaudeCodeSignIn,
+    pub agy_sign_in: AgySignIn,
     /// The Claude Code runtime, for its kept-alive CLIs (also registered in `runtimes`).
     pub claude_code: Arc<ClaudeCodeRuntime>,
     pub shutdown: CancellationToken,
@@ -456,8 +457,24 @@ impl ServerState {
             }));
             runtimes.register(pi_runtime);
         }
+        {
+            let agy_settings = settings.clone();
+            let agy_runtime = AgyRuntime::new(
+                store.clone(),
+                agent.clone(),
+                Arc::new(move || agy_settings.read(|s| s.external_agents.agy.clone())),
+            );
+            let drain_store = store.clone();
+            agy_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
+                drain_store
+                    .drain_pending_messages(session_id)
+                    .unwrap_or_default()
+            }));
+            runtimes.register(agy_runtime);
+        }
 
         let claude_code_sign_in = ClaudeCodeSignIn::new(data_dir.clone());
+        let agy_sign_in = AgySignIn::new();
         let state = Arc::new(Self {
             data_dir,
             started_at: Instant::now(),
@@ -479,6 +496,7 @@ impl ServerState {
             wake_retry_base_ms: AtomicU64::new(WAKE_RETRY_BASE.as_millis() as u64),
             wake_hold_logged: Arc::new(Mutex::new(HashMap::new())),
             claude_code_sign_in,
+            agy_sign_in,
             claude_code: cc_runtime.clone(),
             shutdown,
         });

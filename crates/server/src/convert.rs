@@ -182,6 +182,9 @@ pub fn to_api_agent_target(v: &AgentTarget) -> common::AgentTarget {
         AgentTarget::Pi { model } => {
             common::AgentTarget::Pi(common::PiAgentTarget::new(model.clone()))
         }
+        AgentTarget::Agy { model } => {
+            common::AgentTarget::Agy(common::AgyAgentTarget::new(model.clone()))
+        }
     }
 }
 
@@ -196,6 +199,9 @@ pub fn from_api_agent_target(v: &common::AgentTarget) -> AgentTarget {
         },
         common::AgentTarget::Pi(p) => AgentTarget::Pi {
             model: p.model.clone(),
+        },
+        common::AgentTarget::Agy(a) => AgentTarget::Agy {
+            model: a.model.clone(),
         },
     }
 }
@@ -795,6 +801,7 @@ pub fn to_api_external_agents_config(v: &ExternalAgentsConfig) -> settings::Exte
     settings::ExternalAgentsConfig::new(
         to_api_external_agent_config(&v.claude_code),
         to_api_external_agent_config(&v.pi),
+        Some(to_api_external_agent_config(&v.agy)),
     )
 }
 
@@ -810,10 +817,19 @@ pub fn to_api_runtime_probe_info(v: &ti_core::RuntimeProbeInfo) -> settings::Run
     )
 }
 
-pub fn from_api_external_agents_config(v: &settings::ExternalAgentsConfig) -> ExternalAgentsConfig {
+/// `current` supplies runtimes omitted by older clients so they are preserved on save.
+pub fn from_api_external_agents_config(
+    v: &settings::ExternalAgentsConfig,
+    current: &ExternalAgentsConfig,
+) -> ExternalAgentsConfig {
     ExternalAgentsConfig {
         claude_code: from_api_external_agent_config(&v.claude_code),
         pi: from_api_external_agent_config(&v.pi),
+        agy: v
+            .agy
+            .as_ref()
+            .map(from_api_external_agent_config)
+            .unwrap_or_else(|| current.agy.clone()),
     }
 }
 

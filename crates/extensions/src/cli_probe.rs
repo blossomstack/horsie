@@ -36,6 +36,9 @@ pub fn common_cli_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = home_dir {
         dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".antigravity/antigravity/bin"));
+        dirs.push(home.join(".antigravity/bin"));
+        dirs.push(home.join(".gemini/antigravity-cli/bin"));
         dirs.push(home.join(".local/share/mise/shims"));
         dirs.push(home.join(".npm-global/bin"));
         dirs.push(home.join(".bun/bin"));
@@ -46,6 +49,10 @@ pub fn common_cli_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/opt/local/bin"));
+    #[cfg(target_os = "macos")]
+    dirs.push(PathBuf::from(
+        "/Applications/Antigravity.app/Contents/Resources/app/bin",
+    ));
     dirs
 }
 
@@ -194,6 +201,36 @@ pub fn parse_claude_version(output: &str) -> Option<String> {
 /// (e.g. `"1.9.1"` -> `Some("1.9.1")`).
 pub fn parse_pi_version(output: &str) -> Option<String> {
     extract_cli_version(output)
+}
+
+/// Extracts a clean version string from `agy --version` output
+/// (e.g. `"1.6.4"` -> `Some("1.6.4")`).
+pub fn parse_agy_version(output: &str) -> Option<String> {
+    extract_cli_version(output)
+}
+
+/// Parses `agy models` output (`<id>\t<display name>` per line) into deduplicated model IDs.
+pub fn parse_agy_models(output: &str) -> Vec<String> {
+    let cleaned = strip_ansi_codes(output);
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_line in cleaned.lines() {
+        let Some(id) = raw_line.split('\t').next().map(str::trim) else {
+            continue;
+        };
+        if id.is_empty()
+            || id.contains(' ')
+            || id.ends_with("...")
+            || id.ends_with(':')
+            || id.starts_with('[')
+        {
+            continue;
+        }
+        if seen.insert(id.to_string()) {
+            models.push(id.to_string());
+        }
+    }
+    models
 }
 
 fn extract_cli_version(output: &str) -> Option<String> {
@@ -494,5 +531,29 @@ anthropic-vertex  claude-sonnet-4-6                               1M       128K 
     fn parse_pi_list_models_handles_ansi_and_separators() {
         let sample = "\x1b[1mprovider  model  context\x1b[0m\n--------  -----  -------\nopenai    gpt-5  400K\n";
         assert_eq!(parse_pi_list_models(sample), vec!["openai/gpt-5"]);
+    }
+
+    #[test]
+    fn parse_agy_version_and_models_and_search_dirs() {
+        assert_eq!(parse_agy_version("1.6.4\n"), Some("1.6.4".to_string()));
+        assert_eq!(
+            parse_agy_version("\x1b[32m1.6.4\x1b[0m\n"),
+            Some("1.6.4".to_string())
+        );
+        let sample = "\x1b[2mFetching available models...\x1b[0m\n\
+                      gemini-4-neon-high\tGemini Neon (High)\n\
+                      gemini-4-helium-high\tGemini Helium (High)\n\
+                      gemini-4-neon-high\tGemini Neon (High)\n";
+        assert_eq!(
+            parse_agy_models(sample),
+            vec!["gemini-4-neon-high", "gemini-4-helium-high"]
+        );
+
+        let home = Path::new("/Users/tester");
+        let dirs = common_cli_search_dirs(Some(home));
+        assert!(dirs.contains(&home.join(".local/bin")));
+        assert!(dirs.contains(&home.join(".antigravity/antigravity/bin")));
+        assert!(dirs.contains(&home.join(".antigravity/bin")));
+        assert!(dirs.contains(&home.join(".gemini/antigravity-cli/bin")));
     }
 }

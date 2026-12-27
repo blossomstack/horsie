@@ -1,0 +1,1341 @@
+//! Antigravity CLI runtime: drives `agy acp` over the Agent Client Protocol (see [`crate::acp`]).
+//!
+//! One `agy acp` process per turn. The conversation lives in agy and is reattached with
+//! `session/resume` (no history replay) from the session's `external_session_id`.
+//!
+//! Ti Agent external-runtime integration:
+//! - **MCP**: Ti's session-scoped tools (`space_issues`, `space_sessions`, `bot_inbox`, `schedule`,
+//!   `ti_*`, `ask_user`, etc.) are served over [`LocalMcpBridge`] (`name: "ti"`, eagerly loaded),
+//!   and space/bot `.mcp.json` servers are forwarded natively in ACP `mcpServers`.
+//! - **Skills, `agent.md`, Memories**: [`prepare_bridge_context`] runs all `before_model_request`
+//!   hooks (injecting `AGENT.md`, bot `agent.md`, space/bot memory indexes, skills, subagents, and
+//!   custom-plugin instructions) into `_meta.antigravity.systemPrompt.append`, while
+//!   `additionalDirectories` grants workspace access to memory, plugin/skill, and bot directories.
+//! - **Permissions & Approvals**: Ti bridge tools are authorized through Ti's [`BridgePolicy`];
+//!   all other agy tools follow Ti's [`PermissionMode`] and interactive [`ApprovalBroker`].
+
+use crate::acp::{
+    ACP_PROTOCOL_VERSION, AcpConnection, Inbound, RPC_RESOURCE_NOT_FOUND, RpcError, TurnAccumulator,
+    TurnOutput, parse_prompt_usage, permission_outcome, pick_permission_option, prompt_blocks,
+};
+use crate::claude_code::ExternalAgentConfigResolver;
+use crate::cli_probe::{
+    CLI_PROBE_TIMEOUT, parse_agy_models, parse_agy_version, resolve_cli_binary, run_cli_capture,
+};
+use crate::mcp::{DiscoveredMcpServer, McpTransportConfig, discover_mcp_servers_in_plugins_dir};
+use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
+use crate::session_store::SessionStore;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use ti_core::{
+    AGY_STANDARD_MODELS, Agent, AgentError, AgentEvent, AgentRunConfig, AgentRuntime,
+    ApprovalBroker, ApprovalDecision, ApprovalRequest, ExtensionHost, ExternalAgentConfig, Message,
+    PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionBroker, RUNTIME_AGY,
+    Result, RuntimeCapabilities, RuntimeInfo, RuntimeProbeInfo, StopReason, ThinkingLevel,
+    ToolContext, new_id,
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+/// Name of Ti's MCP bridge server as registered with agy.
+const TI_MCP_SERVER: &str = "ti";
+/// How long a cancelled turn may take to report `cancelled` before the process is killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+/// Timeout for setup requests (`initialize`, `session/new`, ...), which start agy's backend.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Timeout for `agy models` during probe (may cold-start the CLI auth/model check).
+const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Conn = AcpConnection<ChildStdin>;
+
+/// External [`AgentRuntime`] backed by the Antigravity CLI (`agy acp`).
+pub struct AgyRuntime {
+    store: Arc<SessionStore>,
+    agent: Arc<Agent>,
+    extensions: Arc<ExtensionHost>,
+    question_broker: Arc<QuestionBroker>,
+    approval_broker: Arc<ApprovalBroker>,
+    config_resolver: ExternalAgentConfigResolver,
+    pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
+    events: broadcast::Sender<AgentEvent>,
+    active_cancels: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// How a `session/request_permission` is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionRoute {
+    /// Allowed without asking.
+    Allow,
+    /// Rejected without asking (unattended runs).
+    Deny,
+    /// Ask the user through Ti's approval broker.
+    AskUser,
+}
+
+/// Routes an agy permission request. Ti's own bridge tools are always allowed here: the bridge
+/// applies Ti's policy itself (including the always-ask confirmation for destructive `ti_*`
+/// actions), so asking at the agy level too would double-prompt or, unattended, block them.
+pub fn permission_route(
+    tool_call: &Value,
+    mode: PermissionMode,
+    unattended: bool,
+) -> PermissionRoute {
+    if is_ti_bridge_tool(tool_call) || mode == PermissionMode::FullAuto {
+        PermissionRoute::Allow
+    } else if unattended {
+        PermissionRoute::Deny
+    } else {
+        PermissionRoute::AskUser
+    }
+}
+
+/// True for calls into Ti's MCP bridge: `mcp_ti_<tool>` (eager tools) or agy's lazy
+/// `call_mcp_tool` with `ServerName: "ti"`.
+pub fn is_ti_bridge_tool(tool_call: &Value) -> bool {
+    let name = tool_call.get("name").and_then(Value::as_str).unwrap_or("");
+    if name.starts_with(&format!("mcp_{TI_MCP_SERVER}_")) {
+        return true;
+    }
+    name == "call_mcp_tool"
+        && tool_call
+            .get("rawInput")
+            .or_else(|| tool_call.get("args"))
+            .and_then(|a| a.get("ServerName"))
+            .and_then(Value::as_str)
+            == Some(TI_MCP_SERVER)
+}
+
+/// Ti permission mode -> agy session mode (`default`, `accept-edits`, `auto`, `plan`).
+pub fn map_agy_mode(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Plan => "plan",
+        PermissionMode::Ask => "default",
+        PermissionMode::Auto | PermissionMode::FullAuto => "auto",
+    }
+}
+
+/// Ti thinking level -> agy's `thought_level` config option.
+pub fn map_agy_thought_level(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off | ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+    }
+}
+
+/// Builds the ACP `mcpServers` list combining Ti's loopback MCP bridge with any enabled
+/// space- or bot-scoped `.mcp.json` servers.
+pub fn build_acp_mcp_servers(
+    bridge: Option<&LocalMcpBridge>,
+    extra_servers: &[DiscoveredMcpServer],
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(b) = bridge {
+        out.push(json!({
+            "type": "http",
+            "name": TI_MCP_SERVER,
+            "url": b.url(),
+            "headers": [{"name": "Authorization", "value": format!("Bearer {}", b.bearer_token())}],
+        }));
+    }
+    for srv in extra_servers {
+        if !srv.enabled || srv.name == TI_MCP_SERVER {
+            continue;
+        }
+        match &srv.transport {
+            McpTransportConfig::Stdio { command, args, env } => {
+                let env_list: Vec<Value> = env
+                    .iter()
+                    .map(|(k, v)| json!({"name": k, "value": v}))
+                    .collect();
+                out.push(json!({
+                    "name": srv.name,
+                    "command": command,
+                    "args": args,
+                    "env": env_list,
+                }));
+            }
+            McpTransportConfig::Http { url, headers } => {
+                let header_list: Vec<Value> = headers
+                    .iter()
+                    .map(|(k, v)| json!({"name": k, "value": v}))
+                    .collect();
+                out.push(json!({
+                    "type": "http",
+                    "name": srv.name,
+                    "url": url,
+                    "headers": header_list,
+                }));
+            }
+        }
+    }
+    out
+}
+
+struct ActiveCancelGuard<'a> {
+    map: &'a Mutex<HashMap<String, CancellationToken>>,
+    session_id: String,
+}
+
+impl Drop for ActiveCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.session_id);
+        }
+    }
+}
+
+enum PromptEnd {
+    Done(Value),
+    Failed(RpcError),
+    Cancelled,
+}
+
+impl AgyRuntime {
+    pub fn new(
+        store: Arc<SessionStore>,
+        agent: Arc<Agent>,
+        config_resolver: ExternalAgentConfigResolver,
+    ) -> Arc<Self> {
+        let (events, _) = broadcast::channel(2048);
+        Arc::new(Self {
+            store,
+            extensions: agent.extensions.clone(),
+            question_broker: agent.question_broker.clone(),
+            approval_broker: agent.approval_broker.clone(),
+            agent,
+            config_resolver,
+            pending_messages_drainer: RwLock::new(None),
+            events,
+            active_cancels: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn set_pending_messages_drainer(&self, drainer: PendingMessagesDrainer) {
+        *self
+            .pending_messages_drainer
+            .write()
+            .expect("pending messages drainer lock poisoned") = Some(drainer);
+    }
+
+    fn drain_pending_messages(&self, session_id: &str) -> Vec<Message> {
+        let drainer = self
+            .pending_messages_drainer
+            .read()
+            .expect("pending messages drainer lock poisoned")
+            .clone();
+        drainer.map(|f| f(session_id)).unwrap_or_default()
+    }
+
+    async fn emit(&self, event: AgentEvent) {
+        let _ = self.events.send(event.clone());
+        for hook in self.extensions.hooks() {
+            let _ = hook.on_event(&event).await;
+        }
+    }
+
+    async fn append_and_persist_message(
+        &self,
+        session_id: &str,
+        history: &mut Vec<Message>,
+        msg: Message,
+    ) {
+        history.push(msg.clone());
+        for hook in self.extensions.hooks() {
+            let _ = hook.on_message_appended(session_id, &msg).await;
+        }
+        self.emit(AgentEvent::MessageAdded {
+            session_id: session_id.to_string(),
+            message: msg,
+        })
+        .await;
+    }
+
+    async fn apply_outputs(
+        &self,
+        session_id: &str,
+        history: &mut Vec<Message>,
+        outputs: Vec<TurnOutput>,
+    ) {
+        let sid = session_id.to_string();
+        for out in outputs {
+            match out {
+                TurnOutput::TextDelta(delta) => {
+                    self.emit(AgentEvent::TextDelta {
+                        session_id: sid.clone(),
+                        delta,
+                    })
+                    .await
+                }
+                TurnOutput::ThinkingDelta(delta) => {
+                    self.emit(AgentEvent::ThinkingDelta {
+                        session_id: sid.clone(),
+                        delta,
+                    })
+                    .await
+                }
+                TurnOutput::ToolCallStarted(call) => {
+                    self.emit(AgentEvent::ToolCallStarted {
+                        session_id: sid.clone(),
+                        call,
+                    })
+                    .await
+                }
+                TurnOutput::ToolCallFinished(result) => {
+                    self.emit(AgentEvent::ToolCallFinished {
+                        session_id: sid.clone(),
+                        result,
+                    })
+                    .await
+                }
+                TurnOutput::Message(msg) => {
+                    self.append_and_persist_message(session_id, history, msg)
+                        .await
+                }
+            }
+        }
+    }
+
+    fn resolve_model(
+        &self,
+        config: &AgentRunConfig,
+        ext_cfg: &ExternalAgentConfig,
+    ) -> Option<String> {
+        let from_run = config.model_id.trim();
+        if !from_run.is_empty() && from_run != "default" && from_run != RUNTIME_AGY {
+            return Some(from_run.to_string());
+        }
+        if let Ok(Some(meta)) = self.store.get_session(&config.session_id)
+            && let ti_core::AgentTarget::Agy { model: Some(m) } = meta.target
+        {
+            let m = m.trim();
+            if !m.is_empty() && m != "default" {
+                return Some(m.to_string());
+            }
+        }
+        ext_cfg
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Extra workspace roots exposed to agy so it can read/write space/bot memories,
+    /// `agent.md`, and plugin skills (`SKILL.md`) / custom plugins without permission blocks.
+    fn additional_dirs(&self, session_id: &str) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_dir = |dir: PathBuf| {
+            if dir.is_dir() && seen.insert(dir.clone()) {
+                dirs.push(dir);
+            }
+        };
+
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            // Bot dir contains `agent.md`, `memory/`, and `plugins/` (isolated per bot).
+            push_dir(bot.bot_dir.clone());
+            push_dir(self.store.bot_memory_dir(&bot.id));
+            push_dir(self.store.bot_plugins_dir(&bot.id));
+            // Space maintainer bots may also consult shared space memory.
+            push_dir(self.store.space_memory_dir(&bot.space_id));
+            return dirs;
+        }
+
+        if let Ok(Some(meta)) = self.store.get_session(session_id) {
+            push_dir(self.store.space_memory_dir(&meta.space_id));
+            push_dir(self.store.space_plugins_dir(&meta.space_id));
+        }
+
+        dirs
+    }
+
+    /// Discovers enabled `.mcp.json` servers strictly scoped to the session's bot or space.
+    fn collect_scoped_mcp_servers(&self, session_id: &str) -> Vec<DiscoveredMcpServer> {
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            let plugins_root = self.store.bot_plugins_dir(&bot.id);
+            return discover_mcp_servers_in_plugins_dir(&plugins_root, false);
+        }
+        if let Ok(Some(meta)) = self.store.get_session(session_id) {
+            let plugins_root = self.store.space_plugins_dir(&meta.space_id);
+            return discover_mcp_servers_in_plugins_dir(&plugins_root, false);
+        }
+        Vec::new()
+    }
+
+    async fn fail_turn(&self, session_id: &str, msg: String) -> Result<StopReason> {
+        self.emit(AgentEvent::Error {
+            session_id: session_id.to_string(),
+            message: msg.clone(),
+        })
+        .await;
+        self.emit(AgentEvent::TurnEnd {
+            session_id: session_id.to_string(),
+            stop_reason: StopReason::Error,
+        })
+        .await;
+        Err(AgentError::Provider(msg))
+    }
+
+    /// Answers a `session/request_permission` (see [`permission_route`]).
+    async fn answer_permission(
+        &self,
+        conn: &Conn,
+        req: Inbound,
+        config: &AgentRunConfig,
+        cancel: &CancellationToken,
+    ) {
+        let Some(id) = req.id else { return };
+        let tool_call = req.params.get("toolCall").cloned().unwrap_or(Value::Null);
+        let route = permission_route(&tool_call, config.permission_mode, config.unattended);
+        let option = match route {
+            PermissionRoute::Allow => pick_permission_option(&req.params, true, false),
+            PermissionRoute::Deny => pick_permission_option(&req.params, false, false),
+            PermissionRoute::AskUser => {
+                let tool_name = tool_call
+                    .get("name")
+                    .or_else(|| tool_call.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let title = tool_call
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&tool_name);
+                let request = ApprovalRequest {
+                    id: new_id(),
+                    session_id: config.session_id.clone(),
+                    tool_call_id: tool_call
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(new_id),
+                    tool_name: tool_name.clone(),
+                    reason: format!("Antigravity wants to run: {title}"),
+                    arguments: tool_call.get("rawInput").cloned().unwrap_or_else(|| json!({})),
+                    source: PolicyDecisionSource::Rule,
+                };
+                match self
+                    .approval_broker
+                    .request(request, &self.events, cancel.clone())
+                    .await
+                {
+                    Ok(ApprovalDecision::AllowOnce) => {
+                        pick_permission_option(&req.params, true, false)
+                    }
+                    Ok(ApprovalDecision::AllowForSession) => {
+                        pick_permission_option(&req.params, true, true)
+                    }
+                    Ok(ApprovalDecision::Deny(_)) => {
+                        pick_permission_option(&req.params, false, false)
+                    }
+                    Err(_) => None,
+                }
+            }
+        };
+        if let Err(err) = conn.respond(id, permission_outcome(option)).await {
+            tracing::warn!(session_id = %config.session_id, error = %err, "failed to answer agy permission request");
+        }
+    }
+
+    /// Creates or reattaches the agy conversation; returns its session id.
+    async fn open_session(
+        &self,
+        conn: &Conn,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: Value,
+        meta: Value,
+        additional_dirs: Vec<String>,
+    ) -> std::result::Result<String, RpcError> {
+        let existing = self
+            .store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.external_session_id)
+            .filter(|s| !s.trim().is_empty());
+        let mut params = json!({"cwd": cwd, "mcpServers": mcp_servers, "_meta": meta});
+        if !additional_dirs.is_empty() {
+            params["additionalDirectories"] = json!(additional_dirs);
+        }
+        if let Some(ext_id) = existing {
+            let mut resume = params.clone();
+            resume["sessionId"] = json!(ext_id);
+            match with_timeout(conn.request("session/resume", resume)).await {
+                Ok(_) => return Ok(ext_id),
+                Err(err) if err.code == RPC_RESOURCE_NOT_FOUND => {
+                    tracing::warn!(session_id, external = %ext_id, "agy conversation not found; starting a new one");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let res = with_timeout(conn.request("session/new", params)).await?;
+        let ext_id = res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError {
+                code: -32603,
+                message: "session/new returned no sessionId".into(),
+            })?
+            .to_string();
+        let _ = self.store.set_session_external_id(session_id, Some(&ext_id));
+        Ok(ext_id)
+    }
+
+    /// Sends one `session/prompt` and pumps updates and permission requests until it completes.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_prompt(
+        &self,
+        conn: &Conn,
+        inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+        acc: &mut TurnAccumulator,
+        history: &mut Vec<Message>,
+        config: &AgentRunConfig,
+        agy_session: &str,
+        prompt: Vec<Value>,
+        cancel: &CancellationToken,
+    ) -> PromptEnd {
+        let session_id = config.session_id.as_str();
+        let mut response = conn
+            .send_request(
+                "session/prompt",
+                json!({"sessionId": agy_session, "prompt": prompt}),
+            )
+            .await;
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let deadline = async {
+                match cancel_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled(), if cancel_deadline.is_none() => {
+                    let _ = conn.notify("session/cancel", json!({"sessionId": agy_session})).await;
+                    cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
+                }
+                _ = deadline => return PromptEnd::Cancelled,
+                msg = inbound.recv() => {
+                    let Some(msg) = msg else {
+                        continue;
+                    };
+                    match msg.method.as_str() {
+                        "session/update" => {
+                            if let Some(update) = msg.params.get("update") {
+                                let outputs = acc.on_update(update);
+                                self.apply_outputs(session_id, history, outputs).await;
+                            }
+                        }
+                        "session/request_permission" => {
+                            self.answer_permission(conn, msg, config, cancel).await;
+                        }
+                        _ => {
+                            if let Some(id) = msg.id {
+                                let _ = conn.respond_error(id, -32601, "method not supported by Ti").await;
+                            }
+                        }
+                    }
+                }
+                res = &mut response => {
+                    while let Ok(msg) = inbound.try_recv() {
+                        if msg.method == "session/update" && let Some(update) = msg.params.get("update") {
+                            let outputs = acc.on_update(update);
+                            self.apply_outputs(session_id, history, outputs).await;
+                        }
+                    }
+                    return match res {
+                        Ok(Ok(v)) if cancel.is_cancelled() || v.get("stopReason").and_then(Value::as_str) == Some("cancelled") => {
+                            let _ = v;
+                            PromptEnd::Cancelled
+                        }
+                        Ok(Ok(v)) => PromptEnd::Done(v),
+                        Ok(Err(e)) if cancel.is_cancelled() => {
+                            let _ = e;
+                            PromptEnd::Cancelled
+                        }
+                        Ok(Err(e)) => PromptEnd::Failed(e),
+                        Err(_) => PromptEnd::Failed(RpcError {
+                            code: -32000,
+                            message: "agent process closed the connection".into(),
+                        }),
+                    };
+                }
+            }
+        }
+    }
+}
+
+async fn with_timeout<F: std::future::Future<Output = std::result::Result<Value, RpcError>>>(
+    fut: F,
+) -> std::result::Result<Value, RpcError> {
+    tokio::time::timeout(SETUP_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| {
+            Err(RpcError {
+                code: -32000,
+                message: format!("agy did not answer within {}s", SETUP_TIMEOUT.as_secs()),
+            })
+        })
+}
+
+fn map_stop_reason(raw: Option<&str>) -> StopReason {
+    match raw {
+        Some("max_tokens") => StopReason::MaxTokens,
+        Some("cancelled") => StopReason::Interrupted,
+        Some("refusal") => StopReason::Error,
+        _ => StopReason::EndTurn,
+    }
+}
+
+#[async_trait]
+impl AgentRuntime for AgyRuntime {
+    fn id(&self) -> &str {
+        RUNTIME_AGY
+    }
+
+    fn info(&self) -> RuntimeInfo {
+        RuntimeInfo {
+            id: RUNTIME_AGY.to_string(),
+            name: "Antigravity".to_string(),
+            description: "Antigravity CLI (agy) over the Agent Client Protocol, with Ti's MCP tool bridge, space/bot MCP servers, skills, AGENT.md, memories, and Ti approvals.".to_string(),
+            capabilities: RuntimeCapabilities {
+                supports_streaming: true,
+                supports_thinking: true,
+                supports_thinking_level: true,
+                supports_tools: true,
+                supports_subagents: false,
+                supports_mcp: true,
+                requires_ti_classifier: false,
+            },
+        }
+    }
+
+    fn event_sender(&self) -> broadcast::Sender<AgentEvent> {
+        self.events.clone()
+    }
+
+    fn question_broker(&self) -> Option<Arc<QuestionBroker>> {
+        Some(self.question_broker.clone())
+    }
+
+    fn approval_broker(&self) -> Option<Arc<ApprovalBroker>> {
+        Some(self.approval_broker.clone())
+    }
+
+    async fn probe(&self) -> RuntimeProbeInfo {
+        let ext_cfg = (self.config_resolver)();
+        let default_model = ext_cfg.default_model.clone().filter(|s| !s.trim().is_empty());
+        let Some(binary) = resolve_cli_binary(&ext_cfg.binary_path, "agy") else {
+            return RuntimeProbeInfo {
+                runtime_id: RUNTIME_AGY.to_string(),
+                available: false,
+                resolved_binary_path: None,
+                version: None,
+                discovered_models: Vec::new(),
+                default_model,
+                error: Some(
+                    "Antigravity CLI ('agy') not found in PATH or common install locations."
+                        .to_string(),
+                ),
+            };
+        };
+        let (ver, models) = tokio::join!(
+            run_cli_capture(&binary, &["--version"], CLI_PROBE_TIMEOUT),
+            run_cli_capture(&binary, &["models"], MODELS_PROBE_TIMEOUT),
+        );
+        let discovered_models = models
+            .as_deref()
+            .map(parse_agy_models)
+            .ok()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| AGY_STANDARD_MODELS.iter().map(|m| m.to_string()).collect());
+        RuntimeProbeInfo {
+            runtime_id: RUNTIME_AGY.to_string(),
+            available: ver.is_ok(),
+            resolved_binary_path: Some(binary.to_string_lossy().into_owned()),
+            version: ver.as_deref().ok().and_then(parse_agy_version),
+            discovered_models,
+            default_model,
+            error: ver.err(),
+        }
+    }
+
+    async fn cancel_session_resources(&self, session_id: &str) {
+        if let Ok(guard) = self.active_cancels.lock()
+            && let Some(token) = guard.get(session_id)
+        {
+            token.cancel();
+        }
+        self.question_broker.cancel_session(session_id);
+        self.approval_broker.cancel_session(session_id);
+    }
+
+    async fn run_turn_with_messages(
+        &self,
+        config: &AgentRunConfig,
+        history: &mut Vec<Message>,
+        user_messages: Vec<Message>,
+        cancel: CancellationToken,
+    ) -> Result<StopReason> {
+        let session_id = config.session_id.clone();
+        let ext_cfg = (self.config_resolver)();
+        if !ext_cfg.enabled {
+            let msg = "Antigravity (agy) runtime is disabled. Enable it in Settings → External Agents.".to_string();
+            self.emit(AgentEvent::Error {
+                session_id: session_id.clone(),
+                message: msg.clone(),
+            })
+            .await;
+            return Err(AgentError::Provider(msg));
+        }
+
+        let turn_cancel = cancel.child_token();
+        self.active_cancels
+            .lock()
+            .expect("active_cancels poisoned")
+            .insert(session_id.clone(), turn_cancel.clone());
+        let _cancel_guard = ActiveCancelGuard {
+            map: &self.active_cancels,
+            session_id: session_id.clone(),
+        };
+
+        self.emit(AgentEvent::TurnStart {
+            session_id: session_id.clone(),
+        })
+        .await;
+        for msg in &user_messages {
+            self.append_and_persist_message(&session_id, history, msg.clone())
+                .await;
+        }
+
+        // Run all Ti `before_model_request` hooks: injects AGENT.md, bot agent.md, space/bot
+        // memories, skills, subagents, custom plugin guidance, and collects Ti bridge tools.
+        let prepared = prepare_bridge_context(
+            &self.extensions,
+            &session_id,
+            config.system_prompt.clone(),
+            config.allowed_tools.as_deref(),
+        )
+        .await?;
+        let tool_ctx = ToolContext {
+            session_id: session_id.clone(),
+            working_dir: config.working_dir.clone(),
+            cancel: turn_cancel.clone(),
+            question_broker: self.question_broker.clone(),
+            events: self.events.clone(),
+            subagent_executor: None,
+        };
+        let bridge = if prepared.bridge_tools.is_empty() {
+            None
+        } else {
+            let policy = BridgePolicy::new(self.agent.clone(), config.clone(), history.clone());
+            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy)).await?)
+        };
+
+        let binary = resolve_cli_binary(&ext_cfg.binary_path, "agy")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| match ext_cfg.binary_path.trim() {
+                "" => "agy".to_string(),
+                b => b.to_string(),
+            });
+        let mut cmd = Command::new(&binary);
+        cmd.arg("acp")
+            .current_dir(&config.working_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for arg in ext_cfg
+            .extra_args
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty())
+        {
+            cmd.arg(arg);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(b) = bridge {
+                    b.shutdown().await;
+                }
+                return self
+                    .fail_turn(
+                        &session_id,
+                        format!(
+                            "Failed to start Antigravity CLI ('{binary}'): {err}. Check Settings → External Agents."
+                        ),
+                    )
+                    .await;
+            }
+        };
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut g = tail.lock().expect("stderr tail poisoned");
+                    if g.len() >= 30 {
+                        g.remove(0);
+                    }
+                    g.push(line);
+                }
+            });
+        }
+        let (conn, mut inbound) = AcpConnection::new(stdin, stdout);
+
+        let outcome = self
+            .drive_turn(
+                &conn,
+                &mut inbound,
+                history,
+                config,
+                &ext_cfg,
+                bridge.as_ref(),
+                prepared.system_prompt,
+                user_messages,
+                &turn_cancel,
+            )
+            .await;
+
+        drop(conn);
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        if let Some(b) = bridge {
+            b.shutdown().await;
+        }
+
+        match outcome {
+            Ok(stop) if stop == StopReason::Interrupted => {
+                for hook in self.extensions.hooks() {
+                    let _ = hook.on_interrupted(&session_id).await;
+                }
+                self.emit(AgentEvent::Interrupted {
+                    session_id: session_id.clone(),
+                })
+                .await;
+                self.emit(AgentEvent::TurnEnd {
+                    session_id,
+                    stop_reason: StopReason::Interrupted,
+                })
+                .await;
+                Ok(StopReason::Interrupted)
+            }
+            Ok(stop) => {
+                self.emit(AgentEvent::TurnEnd {
+                    session_id,
+                    stop_reason: stop.clone(),
+                })
+                .await;
+                Ok(stop)
+            }
+            Err(err) => {
+                let tail = stderr_tail.lock().map(|g| g.join("\n")).unwrap_or_default();
+                let msg = if err.code == -32000 && !tail.trim().is_empty() {
+                    format!("Antigravity CLI: {}\n{tail}", err.message)
+                } else {
+                    format!("Antigravity CLI: {}", err.message)
+                };
+                self.fail_turn(&session_id, msg).await
+            }
+        }
+    }
+}
+
+impl AgyRuntime {
+    /// The protocol part of a turn: handshake, session setup, then prompts until done.
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_turn(
+        &self,
+        conn: &Conn,
+        inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+        history: &mut Vec<Message>,
+        config: &AgentRunConfig,
+        ext_cfg: &ExternalAgentConfig,
+        bridge: Option<&LocalMcpBridge>,
+        system_prompt: Option<String>,
+        user_messages: Vec<Message>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<StopReason, RpcError> {
+        let session_id = config.session_id.as_str();
+        with_timeout(conn.request(
+            "initialize",
+            json!({
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                "clientInfo": {"name": "ti", "version": env!("CARGO_PKG_VERSION")},
+            }),
+        ))
+        .await?;
+
+        let scoped_mcp = self.collect_scoped_mcp_servers(session_id);
+        let mcp_servers = build_acp_mcp_servers(bridge, &scoped_mcp);
+        let mut meta = json!({"antigravity": {}});
+        if bridge.is_some() {
+            // Load Ti's tools eagerly, so they're named `mcp_ti_<tool>` and always visible.
+            meta["antigravity"]["eagerMcpServers"] = json!([TI_MCP_SERVER]);
+        }
+        if let Some(sp) = system_prompt.filter(|s| !s.trim().is_empty()) {
+            meta["antigravity"]["systemPrompt"] = json!({"append": sp});
+        }
+        let dirs = self
+            .additional_dirs(session_id)
+            .into_iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
+        let cwd = config.working_dir.to_string_lossy().into_owned();
+        let agy_session = self
+            .open_session(conn, session_id, &cwd, json!(mcp_servers), meta, dirs)
+            .await?;
+
+        with_timeout(conn.request(
+            "session/set_mode",
+            json!({"sessionId": agy_session, "modeId": map_agy_mode(config.permission_mode)}),
+        ))
+        .await?;
+        if let Some(model) = self.resolve_model(config, ext_cfg) {
+            with_timeout(conn.request(
+                "session/set_model",
+                json!({"sessionId": agy_session, "modelId": model}),
+            ))
+            .await?;
+        }
+        if let Some(level) = config.thinking_level.or(ext_cfg.default_thinking_level) {
+            let _ = with_timeout(conn.request(
+                "session/set_config_option",
+                json!({"sessionId": agy_session, "configId": "thought_level", "value": map_agy_thought_level(level)}),
+            ))
+            .await;
+        }
+
+        let mut acc = TurnAccumulator::new();
+        let mut prompt = prompt_blocks(&user_messages);
+        loop {
+            match self
+                .run_prompt(
+                    conn,
+                    inbound,
+                    &mut acc,
+                    history,
+                    config,
+                    &agy_session,
+                    prompt,
+                    cancel,
+                )
+                .await
+            {
+                PromptEnd::Cancelled => {
+                    if let Some(msg) = acc.flush(None) {
+                        self.append_and_persist_message(session_id, history, msg)
+                            .await;
+                    }
+                    return Ok(StopReason::Interrupted);
+                }
+                PromptEnd::Failed(err) => {
+                    if let Some(msg) = acc.flush(None) {
+                        self.append_and_persist_message(session_id, history, msg)
+                            .await;
+                    }
+                    return Err(err);
+                }
+                PromptEnd::Done(result) => {
+                    let mut stop = map_stop_reason(result.get("stopReason").and_then(Value::as_str));
+                    if let Some(mut msg) = acc.flush(parse_prompt_usage(&result)) {
+                        msg.stop_reason = Some(stop.clone());
+                        self.append_and_persist_message(session_id, history, msg)
+                            .await;
+                    }
+                    let queued = self.drain_pending_messages(session_id);
+                    if queued.is_empty() || stop != StopReason::EndTurn {
+                        if stop == StopReason::ToolUse {
+                            stop = StopReason::EndTurn;
+                        }
+                        return Ok(stop);
+                    }
+                    for m in &queued {
+                        self.append_and_persist_message(session_id, history, m.clone())
+                            .await;
+                    }
+                    prompt = prompt_blocks(&queued);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_context::SessionContextExtension;
+    use crate::session_store::SessionStoreExtension;
+    use std::path::Path;
+    use ti_core::{AgentTarget, ContentBlock, ProviderRegistry, Role, ToolRegistry};
+
+    #[test]
+    fn ti_bridge_tools_are_always_allowed() {
+        let eager = json!({"name": "mcp_ti_space_issues", "rawInput": {"action": "delete"}});
+        let lazy = json!({"name": "call_mcp_tool", "rawInput": {"ServerName": "ti", "ToolName": "ti_spaces"}});
+        let other_mcp = json!({"name": "call_mcp_tool", "rawInput": {"ServerName": "github"}});
+        let shell = json!({"name": "run_command", "rawInput": {"CommandLine": "rm -rf x"}});
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::Plan,
+            PermissionMode::FullAuto,
+        ] {
+            for unattended in [false, true] {
+                assert_eq!(permission_route(&eager, mode, unattended), PermissionRoute::Allow);
+                assert_eq!(permission_route(&lazy, mode, unattended), PermissionRoute::Allow);
+            }
+        }
+        assert_eq!(permission_route(&shell, PermissionMode::Ask, false), PermissionRoute::AskUser);
+        assert_eq!(permission_route(&other_mcp, PermissionMode::Auto, false), PermissionRoute::AskUser);
+        assert_eq!(permission_route(&shell, PermissionMode::Ask, true), PermissionRoute::Deny);
+        assert_eq!(permission_route(&shell, PermissionMode::FullAuto, true), PermissionRoute::Allow);
+    }
+
+    #[test]
+    fn mode_level_and_model_mapping() {
+        assert_eq!(map_agy_mode(PermissionMode::Ask), "default");
+        assert_eq!(map_agy_mode(PermissionMode::Plan), "plan");
+        assert_eq!(map_agy_mode(PermissionMode::FullAuto), "auto");
+        assert_eq!(map_agy_thought_level(ThinkingLevel::Off), "low");
+        assert_eq!(
+            parse_agy_models(
+                "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\nclaude-opus-5-5-low\tClaude\n"
+            ),
+            vec!["gemini-4-neon-high", "claude-opus-5-5-low"]
+        );
+    }
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-agy");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn setup(data_dir: &Path, binary: &Path) -> (Arc<SessionStore>, Arc<AgyRuntime>, String, String) {
+        let store = SessionStore::open(data_dir).unwrap();
+        let extensions = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        extensions
+            .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+            .unwrap();
+        extensions
+            .register_extension(Arc::new(SessionContextExtension::new(store.clone())))
+            .unwrap();
+        let space_id = store.list_user_spaces().unwrap()[0].id.clone();
+        let meta = store
+            .create_session_with_target(
+                &space_id,
+                Some("agy".into()),
+                AgentTarget::agy(Some("gemini-4-carbon-medium".into())),
+            )
+            .unwrap();
+        let mut cfg = ExternalAgentConfig::default_agy();
+        cfg.enabled = true;
+        cfg.binary_path = binary.to_string_lossy().into_owned();
+        let runtime = AgyRuntime::new(
+            store.clone(),
+            Agent::new(extensions),
+            Arc::new(move || cfg.clone()),
+        );
+        (store, runtime, space_id, meta.id)
+    }
+
+    fn run_config(session_id: &str, dir: &Path, mode: PermissionMode) -> AgentRunConfig {
+        AgentRunConfig {
+            session_id: session_id.to_string(),
+            provider_id: RUNTIME_AGY.into(),
+            model_id: "default".into(),
+            working_dir: dir.to_path_buf(),
+            system_prompt: Some("Ti system prompt".into()),
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: mode,
+            unattended: false,
+            classifier: Default::default(),
+            allowed_tools: None,
+        }
+    }
+
+    #[cfg(unix)]
+    const FAKE_AGY: &str = r#"#!/bin/sh
+LOG="$(dirname "$0")/requests.log"
+echo "argv: $*" >> "$LOG"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  echo "$line" >> "$LOG"
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/resume"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32002,\"message\":\"Session not found\"}}" ;;
+    *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-sess-1\"}}" ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/cancel"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$PROMPT_ID,\"result\":{\"stopReason\":\"cancelled\"}}" ;;
+    *'"method":"session/prompt"'*)
+      PROMPT_ID=$id
+      case "$line" in
+        *SLOW*) echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}' ;;
+        *)
+          echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking..."}}}}'
+          echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}'
+          echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"run_command","title":"ls","status":"pending","rawInput":{"CommandLine":"ls"}}}}'
+          echo '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"agy-sess-1","toolCall":{"toolCallId":"c1","name":"mcp_ti_space_issues","rawInput":{}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
+          ;;
+      esac ;;
+    *'"id":900'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","rawOutput":{"output":"a.txt","exit_code":0}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$PROMPT_ID,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":12,\"outputTokens\":3}}}" ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_agy_turn_forwards_context_skills_mcp_agent_md_and_memories() {
+        let dir = temp_dir("ti-agy-context");
+        let script = write_script(&dir, FAKE_AGY);
+        let (store, runtime, space_id, session_id) = setup(&dir.join("data"), &script);
+        let workspace_dir = store.workspace_dir(&space_id);
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        // AGENT.md in workspace
+        std::fs::write(workspace_dir.join("AGENT.md"), "Always follow space rules.").unwrap();
+        // Space skill
+        let skill_dir = store
+            .space_plugins_dir(&space_id)
+            .join("skills")
+            .join("deploy-helper");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: deploy-helper\ndescription: Helps deploy safely.\n---\nRun checks first.\n",
+        )
+        .unwrap();
+        // Space .mcp.json (stdio + http)
+        std::fs::write(
+            store.space_plugins_dir(&space_id).join(".mcp.json"),
+            r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","docs-mcp"],"env":{"KEY":"VAL"}},"remote":{"url":"https://example.test/mcp","headers":{"X-Api":"secret"}}}}"#,
+        )
+        .unwrap();
+        // Space memory
+        let mem_index = store.ensure_space_memory(&space_id, "Default").unwrap();
+        std::fs::write(&mem_index, "- [arch.md](arch.md) — Architecture notes.\n").unwrap();
+
+        store
+            .set_session_external_id(&session_id, Some("stale-id"))
+            .unwrap();
+        let mut events = runtime.event_sender().subscribe();
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &workspace_dir, PermissionMode::Ask),
+                &mut history,
+                vec![Message::user_text("list files")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        assert_eq!(history.len(), 4, "{history:#?}");
+        assert_eq!(history[1].role, Role::Assistant);
+        assert!(matches!(&history[1].content[1], ContentBlock::Text { text } if text == "Hello "));
+        assert!(matches!(&history[1].content[2], ContentBlock::ToolCall(c) if c.name == "run_command"));
+        assert!(matches!(&history[3].content[0], ContentBlock::Text { text } if text == "done"));
+        assert_eq!(history[3].usage.as_ref().map(|u| u.input_tokens), Some(12));
+
+        let mut kinds = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            kinds.push(match ev {
+                AgentEvent::TextDelta { .. } => "text",
+                AgentEvent::ThinkingDelta { .. } => "thinking",
+                AgentEvent::ToolCallStarted { .. } => "tool_start",
+                AgentEvent::ToolCallFinished { .. } => "tool_end",
+                AgentEvent::TurnEnd { .. } => "turn_end",
+                _ => continue,
+            });
+        }
+        assert_eq!(
+            kinds,
+            ["thinking", "text", "tool_start", "tool_end", "text", "turn_end"]
+        );
+
+        let meta = store.get_session(&session_id).unwrap().unwrap();
+        assert_eq!(meta.external_session_id.as_deref(), Some("agy-sess-1"));
+        let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
+        assert!(log.contains("argv: acp"));
+        assert!(log.contains(r#""sessionId":"stale-id""#), "{log}");
+        // Verify AGENT.md, skills, memories, and MCP servers all reached agy
+        assert!(log.contains("Always follow space rules."), "AGENT.md missing: {log}");
+        assert!(log.contains("deploy-helper"), "skill missing: {log}");
+        assert!(log.contains("Architecture notes."), "memory missing: {log}");
+        assert!(log.contains(r#""name":"docs""#), "stdio MCP missing: {log}");
+        assert!(log.contains(r#""name":"remote""#), "http MCP missing: {log}");
+        assert!(log.contains(r#""additionalDirectories""#), "additionalDirectories missing: {log}");
+        assert!(log.contains(&store.space_memory_dir(&space_id).display().to_string()), "{log}");
+        assert!(log.contains(&store.space_plugins_dir(&space_id).display().to_string()), "{log}");
+        assert!(log.contains(r#""modeId":"default""#));
+        assert!(log.contains(r#""modelId":"gemini-4-carbon-medium""#));
+        assert!(log.contains(r#""optionId":"allow""#), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_agy_cancel_sends_session_cancel() {
+        let dir = temp_dir("ti-agy-cancel");
+        let script = write_script(&dir, FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            c2.cancel();
+        });
+        let mut history = Vec::new();
+        let stop = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("SLOW task")],
+                cancel,
+            ),
+        )
+        .await
+        .expect("cancel must not hang")
+        .unwrap();
+        assert_eq!(stop, StopReason::Interrupted);
+        assert!(matches!(&history.last().unwrap().content[0], ContentBlock::Text { text } if text == "working"));
+        let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
+        assert!(log.contains(r#""method":"session/cancel""#));
+        assert!(log.contains(r#""modeId":"auto""#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_binary_fails_the_turn() {
+        let dir = temp_dir("ti-agy-missing");
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &dir.join("no-such-agy"));
+        let mut history = Vec::new();
+        let err = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::Ask),
+                &mut history,
+                vec![Message::user_text("hi")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Failed to start Antigravity CLI"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bot_session_forwards_bot_agent_md_memory_skills_mcp_and_isolates_from_space() {
+        let dir = temp_dir("ti-agy-bot");
+        let script = write_script(&dir, FAKE_AGY);
+        let (store, runtime, space_id, _coding_session_id) = setup(&dir.join("data"), &script);
+
+        // Space-only skill & MCP (must NOT leak into bot session).
+        let space_skill = store
+            .space_plugins_dir(&space_id)
+            .join("skills")
+            .join("space-only-skill");
+        std::fs::create_dir_all(&space_skill).unwrap();
+        std::fs::write(
+            space_skill.join("SKILL.md"),
+            "---\nname: space-only-skill\ndescription: Coding sessions only.\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            store.space_plugins_dir(&space_id).join(".mcp.json"),
+            r#"{"mcpServers":{"space_only_mcp":{"url":"https://space.test/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let bot = store
+            .create_bot(
+                &space_id,
+                "Release Bot",
+                "🤖",
+                "Always double-check release tags.",
+                Some(AgentTarget::agy(Some("gemini-4-neon-high".into()))),
+                ThinkingLevel::High,
+            )
+            .unwrap();
+        let bot_mem_idx = store.ensure_bot_memory(&bot.id, &bot.name).unwrap();
+        std::fs::write(&bot_mem_idx, "- [releases.md](releases.md) — Release log.\n").unwrap();
+        let bot_skill = store
+            .bot_plugins_dir(&bot.id)
+            .join("skills")
+            .join("release-check");
+        std::fs::create_dir_all(&bot_skill).unwrap();
+        std::fs::write(
+            bot_skill.join("SKILL.md"),
+            "---\nname: release-check\ndescription: Verify release checklist.\n---\nCheck git tag.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            store.bot_plugins_dir(&bot.id).join(".mcp.json"),
+            r#"{"mcpServers":{"bot_only_mcp":{"url":"https://bot.test/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let workspace_dir = store.workspace_dir(&space_id);
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&bot.session_id, &workspace_dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("check release")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
+        assert!(log.contains("Always double-check release tags."), "bot agent.md missing: {log}");
+        assert!(log.contains("Release log."), "bot memory missing: {log}");
+        assert!(log.contains("release-check"), "bot skill missing: {log}");
+        assert!(log.contains(r#""name":"bot_only_mcp""#), "bot MCP missing: {log}");
+        assert!(log.contains(&bot.bot_dir.display().to_string()), "bot_dir missing from additionalDirectories: {log}");
+        // Strict bot isolation: no space skill or space MCP server.
+        assert!(!log.contains("space-only-skill"), "space skill leaked into bot: {log}");
+        assert!(!log.contains("space_only_mcp"), "space MCP leaked into bot: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -36,6 +36,9 @@ struct ExternalAgentConfig {
 struct ExternalAgentsConfig {
     claude_code: ExternalAgentConfig,
     pi: ExternalAgentConfig,
+    /// Antigravity CLI; optional so clients that predate it can still save settings.
+    #[skip_if_none]
+    agy: Option<ExternalAgentConfig>,
 }
 
 struct RuntimeProbeInfo {
@@ -72,6 +75,23 @@ struct StartClaudeCodeSignInResponse {
 }
 
 struct SubmitClaudeCodeSignInCodeRequest {
+    code: String,
+}
+
+/// Antigravity CLI (`agy`) sign-in status on the server.
+struct AgyAuthStatus {
+    signed_in: bool,
+    #[skip_if_none]
+    active_sign_in_id: Option<String>,
+}
+
+struct StartAgySignInResponse {
+    sign_in_id: String,
+    url: String,
+    expires_at: String,
+}
+
+struct SubmitAgySignInCodeRequest {
     code: String,
 }
 

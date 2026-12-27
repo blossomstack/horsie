@@ -917,7 +917,10 @@ fn parse_ask_user_args(
 }
 
 pub(crate) fn is_ask_user_tool_name(name: &str) -> bool {
-    name == "ask_user" || name == "mcp__ti__ask_user" || name.ends_with("__ask_user")
+    name == "ask_user"
+        || name == "mcp__ti__ask_user"
+        || name == "mcp_ti_ask_user"
+        || name.ends_with("__ask_user")
 }
 
 fn format_ask_user_result(raw: &str, options: &[QuestionOption]) -> AskUserStatus {
@@ -1542,6 +1545,11 @@ mod tests {
         assert_eq!(
             tool_call_brief("mcp__ti__ask_user", r#"{"prompt":"Hello?"}"#),
             "Hello?"
+        );
+        assert!(is_ask_user_tool_name("mcp_ti_ask_user"));
+        assert_eq!(
+            tool_call_brief("mcp_ti_ask_user", r#"{"prompt":"From agy?"}"#),
+            "From agy?"
         );
     }
 

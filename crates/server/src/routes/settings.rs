@@ -10,15 +10,16 @@ use axum::Json;
 use axum::extract::{Path, State};
 use ti_api::common::OkResponse;
 use ti_api::settings::{
-    ClaudeCodeAuthStatus, InstallPluginRequest, InstallPluginResponse, McpServerListResponse,
-    PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo, ProviderListResponse,
-    SetPluginEnabledRequest, Settings, StartClaudeCodeSignInResponse,
-    SubmitClaudeCodeSignInCodeRequest, UpdateSettingsRequest,
+    AgyAuthStatus, ClaudeCodeAuthStatus, InstallPluginRequest, InstallPluginResponse,
+    McpServerListResponse, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
+    ProviderListResponse, SetPluginEnabledRequest, Settings, StartAgySignInResponse,
+    StartClaudeCodeSignInResponse, SubmitAgySignInCodeRequest, SubmitClaudeCodeSignInCodeRequest,
+    UpdateSettingsRequest,
 };
 use ti_extensions::{
-    claude_code_token_status, delete_claude_code_token, discover_plugins,
-    install_plugin_from_source, mcp_bot_scope_id, mcp_space_scope_id, resolve_cli_binary,
-    set_plugin_enabled,
+    check_agy_auth_status, claude_code_token_status, delete_claude_code_token, discover_plugins,
+    install_plugin_from_source, logout_agy, mcp_bot_scope_id, mcp_space_scope_id,
+    resolve_cli_binary, set_plugin_enabled,
 };
 use std::sync::Arc;
 
@@ -54,7 +55,8 @@ pub async fn update_settings(
                 guard.default_target = Some(from_api_agent_target(&default_target));
             }
             if let Some(external_agents) = req.external_agents {
-                guard.external_agents = from_api_external_agents_config(&external_agents);
+                guard.external_agents =
+                    from_api_external_agents_config(&external_agents, &guard.external_agents);
             }
             if let Some(last_space_id) = req.last_space_id {
                 guard.last_space_id = Some(last_space_id);
@@ -165,6 +167,73 @@ pub async fn cancel_claude_code_sign_in(
     Path(sign_in_id): Path<String>,
 ) -> ApiResult<Json<OkResponse>> {
     state.claude_code_sign_in.cancel(&sign_in_id).await?;
+    state.emit_settings_updated();
+    Ok(Json(OkResponse::new(true)))
+}
+
+async fn agy_auth_status(state: &ServerState) -> AgyAuthStatus {
+    let configured = state
+        .settings
+        .read(|s| s.external_agents.agy.binary_path.clone());
+    let signed_in = match resolve_cli_binary(&configured, "agy") {
+        Some(binary) => check_agy_auth_status(&binary).await,
+        None => false,
+    };
+    AgyAuthStatus::new(signed_in, state.agy_sign_in.active_sign_in_id())
+}
+
+pub async fn get_agy_auth(State(state): State<Arc<ServerState>>) -> ApiResult<Json<AgyAuthStatus>> {
+    Ok(Json(agy_auth_status(&state).await))
+}
+
+pub async fn sign_out_agy(State(state): State<Arc<ServerState>>) -> ApiResult<Json<AgyAuthStatus>> {
+    state.agy_sign_in.cancel_active().await;
+    let configured = state
+        .settings
+        .read(|s| s.external_agents.agy.binary_path.clone());
+    if let Some(binary) = resolve_cli_binary(&configured, "agy") {
+        logout_agy(&binary).await?;
+    }
+    state.emit_settings_updated();
+    Ok(Json(agy_auth_status(&state).await))
+}
+
+pub async fn start_agy_sign_in(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<StartAgySignInResponse>> {
+    let configured = state
+        .settings
+        .read(|s| s.external_agents.agy.binary_path.clone());
+    let binary = resolve_cli_binary(&configured, "agy").ok_or_else(|| {
+        ServerError::bad_request(
+            "Antigravity CLI ('agy') not found; install it or set its path in Settings → External Agents",
+        )
+    })?;
+    let started = state.agy_sign_in.start(&binary).await?;
+    state.emit_settings_updated();
+    Ok(Json(StartAgySignInResponse::new(
+        started.id,
+        started.url,
+        started.expires_at.to_rfc3339(),
+    )))
+}
+
+pub async fn submit_agy_sign_in_code(
+    State(state): State<Arc<ServerState>>,
+    Path(sign_in_id): Path<String>,
+    Json(req): Json<SubmitAgySignInCodeRequest>,
+) -> ApiResult<Json<AgyAuthStatus>> {
+    let result = state.agy_sign_in.submit_code(&sign_in_id, &req.code).await;
+    state.emit_settings_updated();
+    result?;
+    Ok(Json(agy_auth_status(&state).await))
+}
+
+pub async fn cancel_agy_sign_in(
+    State(state): State<Arc<ServerState>>,
+    Path(sign_in_id): Path<String>,
+) -> ApiResult<Json<OkResponse>> {
+    state.agy_sign_in.cancel(&sign_in_id).await?;
     state.emit_settings_updated();
     Ok(Json(OkResponse::new(true)))
 }

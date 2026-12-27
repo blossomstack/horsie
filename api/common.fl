@@ -105,6 +105,12 @@ struct PiAgentTarget {
     model: Option<String>,
 }
 
+/// Antigravity CLI (`agy acp`) external agent target.
+struct AgyAgentTarget {
+    #[skip_if_none]
+    model: Option<String>,
+}
+
 /// Strongly typed sum-type selecting which agent runtime & model executes a session or bot.
 #[type_tag = "type"]
 #[content_tag = "value"]
@@ -112,6 +118,7 @@ union AgentTarget {
     Native(NativeAgentTarget),
     ClaudeCode(ClaudeCodeAgentTarget),
     Pi(PiAgentTarget),
+    Agy(AgyAgentTarget),
 }
 
 /// Memory directory metadata and markdown file list for a space or bot.

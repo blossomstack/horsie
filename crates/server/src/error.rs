@@ -67,6 +67,20 @@ impl From<ti_extensions::SignInError> for ServerError {
     }
 }
 
+impl From<ti_extensions::AgySignInError> for ServerError {
+    fn from(err: ti_extensions::AgySignInError) -> Self {
+        use ti_extensions::AgySignInError as E;
+        let (status, code) = match &err {
+            E::NotFound => (StatusCode::NOT_FOUND, "sign_in_not_found"),
+            E::Expired => (StatusCode::GONE, "sign_in_expired"),
+            E::InvalidCode(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            E::Spawn(_) | E::Failed(_) => (StatusCode::BAD_GATEWAY, "sign_in_failed"),
+            E::TimedOut(_) => (StatusCode::GATEWAY_TIMEOUT, "sign_in_timed_out"),
+        };
+        Self { status, code, message: err.to_string() }
+    }
+}
+
 impl From<crate::settings::NoDefaultTarget> for ServerError {
     fn from(err: crate::settings::NoDefaultTarget) -> Self {
         Self::bad_request(err.to_string())
