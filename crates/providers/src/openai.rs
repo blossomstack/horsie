@@ -411,10 +411,18 @@ fn encode_openai_messages(system_prompt: Option<&str>, messages: &[Message]) -> 
                         }
                         ContentBlock::File(file) => {
                             let body = file.text_content.clone().unwrap_or_else(|| {
-                                format!(
-                                    "[Binary file: {} ({} bytes)]",
-                                    file.filename, file.size_bytes
-                                )
+                                match file.source_path.as_deref() {
+                                    Some(path) => format!(
+                                        "[Binary file: {} ({} bytes, path: {})]",
+                                        file.filename,
+                                        file.size_bytes,
+                                        path.display()
+                                    ),
+                                    None => format!(
+                                        "[Binary file: {} ({} bytes)]",
+                                        file.filename, file.size_bytes
+                                    ),
+                                }
                             });
                             parts.push(json!({
                                 "type": "text",

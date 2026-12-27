@@ -447,6 +447,11 @@ impl ClaudeCodeRuntime {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
 
+        let attachments = self.store.attachments_dir();
+        if attachments.is_dir() && seen.insert(attachments.clone()) {
+            dirs.push(attachments);
+        }
+
         if let Ok(Some(meta)) = self.store.get_session(session_id) {
             let space_mem = self.store.space_memory_dir(&meta.space_id);
             if space_mem.is_dir() && seen.insert(space_mem.clone()) {

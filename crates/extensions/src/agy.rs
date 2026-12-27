@@ -598,6 +598,8 @@ impl AgyRuntime {
             }
         };
 
+        push_dir(self.store.attachments_dir());
+
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
             // Bot dir contains `agent.md`, `memory/`, and `plugins/` (isolated per bot).
             push_dir(bot.bot_dir.clone());
