@@ -670,6 +670,12 @@ impl Tool for TiDelegateTool {
             return error("`task` is required.".to_string());
         };
         let severity = match severity_arg(call) {
+            Ok(Some(InboxSeverity::Low)) => {
+                return error(
+                    "Invalid `severity` 'low': delegated tasks must be info, warning, or urgent."
+                        .to_string(),
+                );
+            }
             Ok(s) => s.unwrap_or(InboxSeverity::Urgent),
             Err(e) => return error(e),
         };
@@ -1209,14 +1215,16 @@ mod tests {
             .await;
         assert!(empty_err.is_error);
 
-        let sev_err = h
-            .call_tool(
-                BUILTIN_TI_SESSION_ID,
-                TI_DELEGATE_TOOL_NAME,
-                json!({ "space": "alpha", "task": "Work", "severity": "critical" }),
-            )
-            .await;
-        assert!(sev_err.is_error);
+        for bad_sev in ["critical", "low"] {
+            let sev_err = h
+                .call_tool(
+                    BUILTIN_TI_SESSION_ID,
+                    TI_DELEGATE_TOOL_NAME,
+                    json!({ "space": "alpha", "task": "Work", "severity": bad_sev }),
+                )
+                .await;
+            assert!(sev_err.is_error, "severity '{bad_sev}' must be rejected");
+        }
     }
 
     #[test]
