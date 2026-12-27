@@ -26,6 +26,10 @@ struct Bot {
     working_hours: BotWorkingHours,
     created_at: String,
     updated_at: String,
+    #[skip_if_none]
+    is_running: Option<bool>,
+    #[skip_if_none]
+    state: Option<String>,
 }
 
 struct BotListResponse {
@@ -37,6 +41,8 @@ struct BotSummary {
     bot: Bot,
     unread_inbox_count: u64,
     is_running: bool,
+    #[skip_if_none]
+    state: Option<String>,
 }
 
 struct AgentMdResponse {

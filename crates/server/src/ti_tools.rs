@@ -41,6 +41,86 @@ pub type SessionCanceller = Arc<
         + Sync,
 >;
 
+/// Live execution state of a session or bot backing session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRunState {
+    Idle,
+    Running,
+    WaitingForInput,
+    WaitingOnBackgroundTasks,
+}
+
+impl SessionRunState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::WaitingForInput => "waiting_for_input",
+            Self::WaitingOnBackgroundTasks => "waiting_on_background_tasks",
+        }
+    }
+}
+
+/// Live runtime status snapshot for a session.
+#[derive(Debug, Clone)]
+pub struct SessionStatusSnapshot {
+    pub state: SessionRunState,
+    pub is_running: bool,
+    pub current_turn_started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_activity_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// How a message dispatched to a session will be delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageDeliveryMode {
+    Started,
+    Steered,
+    Queued,
+}
+
+impl MessageDeliveryMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Steered => "steered",
+            Self::Queued => "queued",
+        }
+    }
+}
+
+/// Classifies how a new message sent to a session with `status` and `target` will be delivered.
+pub fn classify_message_delivery(
+    status: &SessionStatusSnapshot,
+    target: &AgentTarget,
+) -> MessageDeliveryMode {
+    if !status.is_running {
+        return MessageDeliveryMode::Started;
+    }
+    if status.state == SessionRunState::WaitingForInput {
+        return MessageDeliveryMode::Queued;
+    }
+    match target {
+        AgentTarget::Native { .. }
+        | AgentTarget::ClaudeCode { .. }
+        | AgentTarget::Pi { .. } => MessageDeliveryMode::Steered,
+        AgentTarget::Agy { .. } => MessageDeliveryMode::Queued,
+    }
+}
+
+/// Synchronous hook registered by `ServerState` so admin/bot tools can inspect live session state
+/// (running, waiting for input, waiting on background tasks, turn start time, last activity).
+pub type SessionStatusProbe = Arc<
+    dyn Fn(&str, chrono::DateTime<chrono::Utc>) -> SessionStatusSnapshot + Send + Sync,
+>;
+
+/// Async hook registered by `ServerState` so `space_sessions stop` can interrupt a running turn
+/// (and tear down external CLI resources) without archiving the session. Returns `was_running`.
+pub type SessionStopper = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Shared backend handles used by all `ti_*` management tools.
 pub struct TiAdminContext {
     pub store: Arc<SessionStore>,
@@ -48,6 +128,8 @@ pub struct TiAdminContext {
     pub settings: Arc<SettingsService>,
     pub changes_tx: broadcast::Sender<TiStateChange>,
     session_canceller: std::sync::RwLock<Option<SessionCanceller>>,
+    session_status_probe: std::sync::RwLock<Option<SessionStatusProbe>>,
+    session_stopper: std::sync::RwLock<Option<SessionStopper>>,
 }
 
 impl TiAdminContext {
@@ -62,6 +144,8 @@ impl TiAdminContext {
             settings,
             changes_tx,
             session_canceller: std::sync::RwLock::new(None),
+            session_status_probe: std::sync::RwLock::new(None),
+            session_stopper: std::sync::RwLock::new(None),
         })
     }
 
@@ -70,6 +154,63 @@ impl TiAdminContext {
             .session_canceller
             .write()
             .expect("session_canceller rwlock poisoned") = Some(canceller);
+    }
+
+    pub fn set_session_status_probe(&self, probe: SessionStatusProbe) {
+        *self
+            .session_status_probe
+            .write()
+            .expect("session_status_probe rwlock poisoned") = Some(probe);
+    }
+
+    pub fn set_session_stopper(&self, stopper: SessionStopper) {
+        *self
+            .session_stopper
+            .write()
+            .expect("session_stopper rwlock poisoned") = Some(stopper);
+    }
+
+    pub fn session_status(
+        &self,
+        session_id: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> SessionStatusSnapshot {
+        let probe = self
+            .session_status_probe
+            .read()
+            .expect("session_status_probe rwlock poisoned")
+            .clone();
+        if let Some(probe) = probe {
+            return probe(session_id, updated_at);
+        }
+        let is_running = self
+            .store
+            .running_session_ids()
+            .is_some_and(|set| set.contains(session_id));
+        SessionStatusSnapshot {
+            state: if is_running {
+                SessionRunState::Running
+            } else {
+                SessionRunState::Idle
+            },
+            is_running,
+            current_turn_started_at: None,
+            last_activity_at: updated_at,
+        }
+    }
+
+    pub(crate) async fn stop_session(&self, session_id: &str) -> bool {
+        let stopper = self
+            .session_stopper
+            .read()
+            .expect("session_stopper rwlock poisoned")
+            .clone();
+        if let Some(stop) = stopper {
+            return stop(session_id.to_string()).await;
+        }
+        self.store
+            .running_session_ids()
+            .is_some_and(|set| set.contains(session_id))
     }
 
     pub(crate) async fn cancel_sessions(&self, session_ids: Vec<String>) {

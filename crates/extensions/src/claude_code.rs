@@ -131,6 +131,14 @@ impl ClaudeCodeRuntime {
         }
     }
 
+    /// True while a kept-alive CLI is parked waiting on background tasks for `session_id`.
+    pub fn is_parked(&self, session_id: &str) -> bool {
+        self.parked
+            .lock()
+            .expect("parked mutex poisoned")
+            .contains_key(session_id)
+    }
+
     /// Keeps `cli` alive after its turn, watched until it wakes up, exits, or idles past `max_idle`.
     fn park(&self, session_id: &str, cli: LiveCli, max_idle: Duration) {
         let stop = CancellationToken::new();

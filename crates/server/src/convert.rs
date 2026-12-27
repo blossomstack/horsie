@@ -1,4 +1,5 @@
 use crate::settings::ServerSettings;
+use crate::ti_tools::SessionStatusSnapshot;
 use ti_api::{bots, common, events, issues, sessions, settings, spaces};
 use ti_core::{
     AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
@@ -222,6 +223,34 @@ pub fn to_api_session(v: &SessionMeta, is_running: bool) -> sessions::Session {
         v.message_count as u64,
         v.archived_at.map(|dt| dt.to_rfc3339()),
         is_running,
+        Some(if is_running { "running" } else { "idle" }.to_string()),
+        None,
+        Some(v.updated_at.to_rfc3339()),
+    )
+}
+
+pub fn to_api_session_with_status(
+    v: &SessionMeta,
+    status: &SessionStatusSnapshot,
+) -> sessions::Session {
+    sessions::Session::new(
+        v.id.clone(),
+        v.space_id.clone(),
+        v.parent_session_id.clone(),
+        v.parent_tool_call_id.clone(),
+        v.title.clone(),
+        v.created_at.to_rfc3339(),
+        v.updated_at.to_rfc3339(),
+        v.provider_id.clone(),
+        v.model_id.clone(),
+        to_api_agent_target(&v.target),
+        v.external_session_id.clone(),
+        v.message_count as u64,
+        v.archived_at.map(|dt| dt.to_rfc3339()),
+        status.is_running,
+        Some(status.state.as_str().to_string()),
+        status.current_turn_started_at.map(|dt| dt.to_rfc3339()),
+        Some(status.last_activity_at.to_rfc3339()),
     )
 }
 
@@ -672,6 +701,28 @@ pub fn to_api_bot(v: &BotMeta) -> bots::Bot {
         to_api_working_hours(&v.working_hours),
         v.created_at.to_rfc3339(),
         v.updated_at.to_rfc3339(),
+        None,
+        None,
+    )
+}
+
+pub fn to_api_bot_with_status(v: &BotMeta, status: &SessionStatusSnapshot) -> bots::Bot {
+    bots::Bot::new(
+        v.id.clone(),
+        v.space_id.clone(),
+        v.session_id.clone(),
+        v.name.clone(),
+        v.icon.clone(),
+        v.target.as_ref().map(to_api_agent_target),
+        to_api_thinking_level(v.thinking_level),
+        v.bot_dir.to_string_lossy().into_owned(),
+        v.auto_compact_threshold as u64,
+        v.paused,
+        to_api_working_hours(&v.working_hours),
+        v.created_at.to_rfc3339(),
+        v.updated_at.to_rfc3339(),
+        Some(status.is_running),
+        Some(status.state.as_str().to_string()),
     )
 }
 

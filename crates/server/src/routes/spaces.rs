@@ -1,6 +1,6 @@
 use crate::convert::{
-    from_api_agent_target, from_api_thinking_level, to_api_model_info, to_api_session, to_api_settings, to_api_space,
-    to_api_stats,
+    from_api_agent_target, from_api_thinking_level, to_api_model_info, to_api_session_with_status,
+    to_api_settings, to_api_space, to_api_stats,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
@@ -227,7 +227,10 @@ pub async fn get_space_view(
     }
     let api_sessions = sessions
         .iter()
-        .map(|s| to_api_session(s, state.is_session_running(&s.id)))
+        .map(|s| {
+            let status = state.session_status(&s.id, s.updated_at);
+            to_api_session_with_status(s, &status)
+        })
         .collect();
 
     let default_thinking = state.settings.read(|s| s.thinking_level);

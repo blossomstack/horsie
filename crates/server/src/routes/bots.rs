@@ -1,7 +1,7 @@
 use crate::convert::{
     from_api_agent_target, from_api_inbox_severity, from_api_thinking_level,
-    from_api_working_hours, to_api_bot, to_api_bot_inbox_settings, to_api_inbox_message,
-    to_api_schedule,
+    from_api_working_hours, to_api_bot_inbox_settings, to_api_bot_with_status,
+    to_api_inbox_message, to_api_schedule,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
@@ -49,7 +49,12 @@ pub async fn list_bots(
         state.store.list_all_bots()?
     };
     Ok(Json(BotListResponse::new(
-        bots.iter().map(to_api_bot).collect(),
+        bots.iter()
+            .map(|b| {
+                let status = state.session_status(&b.session_id, b.updated_at);
+                to_api_bot_with_status(b, &status)
+            })
+            .collect(),
     )))
 }
 
@@ -61,7 +66,8 @@ pub async fn get_bot(
         .store
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
-    Ok(Json(to_api_bot(&bot)))
+    let status = state.session_status(&bot.session_id, bot.updated_at);
+    Ok(Json(to_api_bot_with_status(&bot, &status)))
 }
 
 pub async fn create_bot(
@@ -86,7 +92,8 @@ pub async fn create_bot(
     )?;
 
     state.emit_bot_updated(&bot);
-    Ok((StatusCode::CREATED, Json(to_api_bot(&bot))))
+    let status = state.session_status(&bot.session_id, bot.updated_at);
+    Ok((StatusCode::CREATED, Json(to_api_bot_with_status(&bot, &status))))
 }
 
 pub async fn update_bot(
@@ -138,7 +145,8 @@ pub async fn update_bot(
 
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
     state.emit_bot_updated(&updated);
-    Ok(Json(to_api_bot(&updated)))
+    let status = state.session_status(&updated.session_id, updated.updated_at);
+    Ok(Json(to_api_bot_with_status(&updated, &status)))
 }
 
 pub async fn delete_bot(
@@ -175,7 +183,8 @@ pub async fn pause_bot(
     let _ = state.store.clear_pending_messages(&bot.session_id);
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
     state.emit_bot_updated(&updated);
-    Ok(Json(to_api_bot(&updated)))
+    let status = state.session_status(&updated.session_id, updated.updated_at);
+    Ok(Json(to_api_bot_with_status(&updated, &status)))
 }
 
 pub async fn resume_bot(
@@ -190,7 +199,8 @@ pub async fn resume_bot(
     state.store.set_bot_paused(&bot_id, false, Utc::now())?;
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
     state.emit_bot_updated(&updated);
-    Ok(Json(to_api_bot(&updated)))
+    let status = state.session_status(&updated.session_id, updated.updated_at);
+    Ok(Json(to_api_bot_with_status(&updated, &status)))
 }
 
 pub async fn get_bot_agent_md(
