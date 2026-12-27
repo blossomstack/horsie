@@ -485,12 +485,30 @@ impl ServerState {
             shutdown,
         });
 
+        let weak_runs = Arc::downgrade(&state.active_runs);
+        state.store.set_running_sessions_probe(Arc::new(move || {
+            weak_runs
+                .upgrade()
+                .and_then(|runs| runs.lock().ok().map(|r| r.keys().cloned().collect()))
+                .unwrap_or_default()
+        }));
+
         let weak_state = Arc::downgrade(&state);
         cc_runtime.set_parked_cli_handler(Arc::new(move |session_id, event| {
             if let Some(state) = weak_state.upgrade() {
                 state.on_parked_cli_event(session_id, event);
             }
         }));
+
+        let active_runs_for_probe = state.active_runs.clone();
+        state
+            .store
+            .set_running_sessions_probe(Arc::new(move || {
+                active_runs_for_probe
+                    .lock()
+                    .map(|runs| runs.keys().cloned().collect())
+                    .unwrap_or_default()
+            }));
 
         state.spawn_agent_event_bridge();
         if spawn_background_loops {
