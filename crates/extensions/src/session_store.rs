@@ -129,7 +129,7 @@ const NOTIFICATION_DEVICES_SCHEMA: &str = "
 ";
 
 /// A registered push-notification device (iOS / macOS) stored in SQLite.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NotificationDeviceRecord {
     pub id: String,
     pub token: String,
@@ -138,6 +138,28 @@ pub struct NotificationDeviceRecord {
     pub label: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for NotificationDeviceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let chars: Vec<char> = self.token.chars().collect();
+        let masked = if chars.len() <= 8 {
+            "****".to_string()
+        } else {
+            let prefix: String = chars[..4].iter().collect();
+            let suffix: String = chars[chars.len() - 4..].iter().collect();
+            format!("{prefix}...{suffix}")
+        };
+        f.debug_struct("NotificationDeviceRecord")
+            .field("id", &self.id)
+            .field("token", &masked)
+            .field("platform", &self.platform)
+            .field("app_id", &self.app_id)
+            .field("label", &self.label)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Runs `sql` once per database: in one transaction with its row in the `migrations` table,
@@ -8276,6 +8298,14 @@ mod tests {
         assert_eq!(dev.platform, "ios");
         assert_eq!(dev.app_id, "com.blossomstack.ti");
         assert_eq!(dev.label.as_deref(), Some("My iPhone"));
+
+        // Debug output must mask the raw token.
+        let debug_str = format!("{dev:?}");
+        assert!(
+            !debug_str.contains("apns-token-1234567890abcdef"),
+            "Debug output must not leak raw device token: {debug_str}"
+        );
+        assert!(debug_str.contains("apns...cdef"));
 
         // Upsert same token updates metadata while preserving id.
         let updated = store

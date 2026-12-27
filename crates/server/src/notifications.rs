@@ -697,7 +697,7 @@ async fn send_webhook(
         .json(payload)
         .send()
         .await
-        .map_err(|e| format!("webhook request failed: {e}"))?;
+        .map_err(|e| format!("webhook request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("webhook returned HTTP {}", resp.status().as_u16()));
@@ -754,7 +754,7 @@ async fn send_ntfy(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("ntfy request failed: {e}"))?;
+        .map_err(|e| format!("ntfy request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("ntfy returned HTTP {}", resp.status().as_u16()));
@@ -896,8 +896,9 @@ async fn send_apns(
                 r.status().as_u16()
             )),
             Err(e) => failures.push(format!(
-                "device {} request failed: {e}",
-                redact_device_token(&dev.token)
+                "device {} request failed: {}",
+                redact_device_token(&dev.token),
+                e.without_url()
             )),
         }
     }
