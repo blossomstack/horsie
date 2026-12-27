@@ -101,6 +101,18 @@ impl From<ti_core::AgentError> for ServerError {
     }
 }
 
+impl From<ti_extensions::IssueLabelError> for ServerError {
+    fn from(err: ti_extensions::IssueLabelError) -> Self {
+        use ti_extensions::IssueLabelError as E;
+        match err {
+            E::Invalid(msg) => Self::bad_request(msg),
+            E::NotFound(msg) => Self::not_found(msg),
+            E::Conflict(msg) => Self::conflict(msg),
+            E::Storage(e) => Self::from(e),
+        }
+    }
+}
+
 impl From<anyhow::Error> for ServerError {
     fn from(err: anyhow::Error) -> Self {
         Self::internal(err.to_string())

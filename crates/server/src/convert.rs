@@ -622,6 +622,17 @@ pub fn from_api_issue_status(v: issues::IssueStatus) -> IssueStatus {
     }
 }
 
+pub fn to_api_issue_label(v: &ti_core::IssueLabel) -> issues::IssueLabel {
+    issues::IssueLabel::new(
+        v.id.clone(),
+        v.space_id.clone(),
+        v.name.clone(),
+        v.color.clone(),
+        v.description.clone(),
+        v.created_at.to_rfc3339(),
+    )
+}
+
 pub fn to_api_issue(v: &IssueMeta) -> issues::Issue {
     issues::Issue::new(
         v.id.clone(),
@@ -638,6 +649,7 @@ pub fn to_api_issue(v: &IssueMeta) -> issues::Issue {
             .collect(),
         v.created_at.to_rfc3339(),
         v.updated_at.to_rfc3339(),
+        Some(v.labels.iter().map(to_api_issue_label).collect()),
     )
 }
 

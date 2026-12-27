@@ -3,26 +3,84 @@ use crate::bot_inbox_tool::{
     enqueue_issue_updated,
 };
 use crate::convert::{
-    from_api_issue_status, to_api_issue, to_api_issue_comment, to_api_issue_link,
+    from_api_issue_status, to_api_issue, to_api_issue_comment, to_api_issue_label,
+    to_api_issue_link,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use ti_api::common::OkResponse;
-use ti_api::issues::{
-    BoardIssueItem, CreateIssueCommentRequest, CreateIssueLinkRequest, CreateIssueRequest, Issue,
-    IssueComment, IssueCommentListResponse, IssueDetail, IssueLinkListResponse, IssueListResponse,
-    MoveIssueRequest, ReorderIssueRequest, SpaceBoardResponse, UpdateIssueRequest,
-};
-use ti_core::IssueStatus;
 use serde::Deserialize;
 use std::sync::Arc;
+use ti_api::common::OkResponse;
+use ti_api::issues::{
+    BoardIssueItem, CreateIssueCommentRequest, CreateIssueLabelRequest, CreateIssueLinkRequest,
+    CreateIssueRequest, Issue, IssueComment, IssueCommentListResponse, IssueDetail, IssueLabel,
+    IssueLabelListResponse, IssueLinkListResponse, IssueListResponse, MoveIssueRequest,
+    ReorderIssueRequest, SetIssueLabelsRequest, SpaceBoardResponse, UpdateIssueLabelRequest,
+    UpdateIssueRequest,
+};
+use ti_core::{IssueFilter, IssueStatus, LabelMatch, normalize_issue_label_name};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListIssuesQuery {
+    /// Comma-separated statuses (`todo`, `in_progress`, `review`, `done`).
     pub status: Option<String>,
+    /// Comma-separated label names (case-insensitive).
+    pub labels: Option<String>,
+    /// `any` (default) or `all`.
+    pub label_match: Option<String>,
+    /// Substring search over title, description, or `#number`.
+    pub q: Option<String>,
+}
+
+fn parse_issue_filter(query: &ListIssuesQuery) -> ApiResult<IssueFilter> {
+    let mut statuses = Vec::new();
+    if let Some(ref raw) = query.status {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(st) = IssueStatus::parse(part) else {
+                return Err(ServerError::bad_request(format!(
+                    "invalid status '{part}': expected todo, in_progress, review, or done"
+                )));
+            };
+            if !statuses.contains(&st) {
+                statuses.push(st);
+            }
+        }
+    }
+    let mut labels = Vec::new();
+    if let Some(ref raw) = query.labels {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            labels.push(part.to_string());
+        }
+    }
+    let label_match = match query
+        .label_match
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => LabelMatch::parse(raw).ok_or_else(|| {
+            ServerError::bad_request(format!(
+                "invalid label_match '{raw}': expected 'any' or 'all'"
+            ))
+        })?,
+        None => LabelMatch::Any,
+    };
+    Ok(IssueFilter {
+        statuses,
+        labels,
+        label_match,
+        query: query.q.clone(),
+    })
+}
+
+fn validate_label_names(names: &[String]) -> ApiResult<()> {
+    for raw in names {
+        normalize_issue_label_name(raw).map_err(ServerError::bad_request)?;
+    }
+    Ok(())
 }
 
 pub async fn list_space_issues(
@@ -30,11 +88,8 @@ pub async fn list_space_issues(
     Path(space_id): Path<String>,
     Query(query): Query<ListIssuesQuery>,
 ) -> ApiResult<Json<IssueListResponse>> {
-    let mut issues = state.store.list_issues_in_space(&space_id)?;
-    if let Some(ref status_str) = query.status {
-        let target = IssueStatus::from_str_lossy(status_str);
-        issues.retain(|i| i.status == target);
-    }
+    let filter = parse_issue_filter(&query)?;
+    let issues = state.store.list_issues_filtered(&space_id, &filter)?;
     Ok(Json(IssueListResponse::new(
         issues.iter().map(to_api_issue).collect(),
     )))
@@ -49,11 +104,13 @@ pub async fn create_space_issue(
     if title.is_empty() {
         return Err(ServerError::bad_request("issue title cannot be empty"));
     }
+    let requested_labels = req.labels.unwrap_or_default();
+    validate_label_names(&requested_labels)?;
     let status = req
         .status
         .map(from_api_issue_status)
         .unwrap_or(IssueStatus::Todo);
-    let issue = if let Some(image_paths) = req.image_paths.filter(|v| !v.is_empty()) {
+    let mut issue = if let Some(image_paths) = req.image_paths.filter(|v| !v.is_empty()) {
         let paths: Vec<std::path::PathBuf> =
             image_paths.into_iter().map(std::path::PathBuf::from).collect();
         state.store.create_issue_with_images(
@@ -73,6 +130,11 @@ pub async fn create_space_issue(
             req.assigned_bot_id,
         )?
     };
+    if !requested_labels.is_empty() {
+        issue = state
+            .store
+            .set_issue_labels(&issue.id, &requested_labels)?;
+    }
     state.emit_issue_updated(&issue);
     state.deliver_bot_inbox_event(enqueue_issue_created(&state.store, &issue));
     if req.generate_title == Some(true) && issue.description.is_empty() {
@@ -109,6 +171,10 @@ pub async fn update_issue(
         .ok_or_else(|| ServerError::not_found(format!("issue not found: {issue_id}")))?;
     let prev = issue.clone();
 
+    if let Some(ref labels) = req.labels {
+        validate_label_names(labels)?;
+    }
+
     if let Some(title) = req.title {
         let trimmed = title.trim();
         if trimmed.is_empty() {
@@ -128,6 +194,9 @@ pub async fn update_issue(
     issue.updated_at = chrono::Utc::now();
 
     state.store.update_issue(&issue)?;
+    if let Some(ref labels) = req.labels {
+        state.store.set_issue_labels(&issue_id, labels)?;
+    }
     let updated = state
         .store
         .get_issue(&issue_id)?
@@ -139,6 +208,9 @@ pub async fn update_issue(
     }
     if updated.description != prev.description {
         changed_fields.push("description");
+    }
+    if updated.label_names() != prev.label_names() {
+        changed_fields.push("labels");
     }
     state.deliver_bot_inbox_event(enqueue_issue_updated(&state.store, &updated, &changed_fields));
     state.deliver_bot_inbox_event(enqueue_issue_moved(&state.store, &updated, prev.status));
@@ -282,8 +354,11 @@ pub async fn add_issue_link(
 pub async fn get_space_board(
     State(state): State<Arc<ServerState>>,
     Path(space_id): Path<String>,
+    Query(query): Query<ListIssuesQuery>,
 ) -> ApiResult<Json<SpaceBoardResponse>> {
-    let issues = state.store.list_issues_in_space(&space_id)?;
+    let filter = parse_issue_filter(&query)?;
+    let issues = state.store.list_issues_filtered(&space_id, &filter)?;
+    let labels = state.store.list_issue_labels(&space_id)?;
     let items = issues
         .iter()
         .map(|issue| {
@@ -300,7 +375,86 @@ pub async fn get_space_board(
             BoardIssueItem::new(to_api_issue(issue), comment_count, link_count)
         })
         .collect();
-    Ok(Json(SpaceBoardResponse::new(space_id, items)))
+    Ok(Json(SpaceBoardResponse::new(
+        space_id,
+        items,
+        Some(labels.iter().map(to_api_issue_label).collect()),
+    )))
+}
+
+pub async fn list_space_labels(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+) -> ApiResult<Json<IssueLabelListResponse>> {
+    if state.store.get_space(&space_id)?.is_none() {
+        return Err(ServerError::not_found(format!(
+            "space not found: {space_id}"
+        )));
+    }
+    let labels = state.store.list_issue_labels(&space_id)?;
+    Ok(Json(IssueLabelListResponse::new(
+        labels.iter().map(to_api_issue_label).collect(),
+    )))
+}
+
+pub async fn create_space_label(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+    Json(req): Json<CreateIssueLabelRequest>,
+) -> ApiResult<(StatusCode, Json<IssueLabel>)> {
+    let label = state.store.create_issue_label(
+        &space_id,
+        &req.name,
+        req.color.as_deref(),
+        req.description.as_deref(),
+    )?;
+    state.emit_issues_updated(Some(space_id), None);
+    Ok((StatusCode::CREATED, Json(to_api_issue_label(&label))))
+}
+
+pub async fn update_issue_label(
+    State(state): State<Arc<ServerState>>,
+    Path(label_id): Path<String>,
+    Json(req): Json<UpdateIssueLabelRequest>,
+) -> ApiResult<Json<IssueLabel>> {
+    let updated = state.store.update_issue_label(
+        &label_id,
+        req.name.as_deref(),
+        req.color.as_deref(),
+        req.description.as_deref(),
+    )?;
+    state.emit_issues_updated(Some(updated.space_id.clone()), None);
+    Ok(Json(to_api_issue_label(&updated)))
+}
+
+pub async fn delete_issue_label(
+    State(state): State<Arc<ServerState>>,
+    Path(label_id): Path<String>,
+) -> ApiResult<Json<OkResponse>> {
+    let existing = state
+        .store
+        .get_issue_label(&label_id)?
+        .ok_or_else(|| ServerError::not_found(format!("label not found: {label_id}")))?;
+    state.store.delete_issue_label(&label_id)?;
+    state.emit_issues_updated(Some(existing.space_id), None);
+    Ok(Json(OkResponse::new(true)))
+}
+
+pub async fn set_issue_labels(
+    State(state): State<Arc<ServerState>>,
+    Path(issue_id): Path<String>,
+    Json(req): Json<SetIssueLabelsRequest>,
+) -> ApiResult<Json<Issue>> {
+    let prev = state
+        .store
+        .get_issue(&issue_id)?
+        .ok_or_else(|| ServerError::not_found(format!("issue not found: {issue_id}")))?;
+    let updated = state.store.set_issue_labels(&issue_id, &req.labels)?;
+    state.emit_issue_updated(&updated);
+    if updated.label_names() != prev.label_names() {
+        state.deliver_bot_inbox_event(enqueue_issue_updated(&state.store, &updated, &["labels"]));
+    }
+    Ok(Json(to_api_issue(&updated)))
 }
 
 pub async fn get_issue_by_number(
