@@ -253,7 +253,9 @@ const ANTHROPIC_CATALOG: &[&str] = &[
 fn capabilities_for_target(target: &AgentTarget) -> RuntimeCapabilities {
     match target {
         AgentTarget::Native { .. } => RuntimeCapabilities::native(),
-        AgentTarget::ClaudeCode { .. } | AgentTarget::Pi { .. } => RuntimeCapabilities {
+        AgentTarget::ClaudeCode { .. }
+        | AgentTarget::Pi { .. }
+        | AgentTarget::Agy { .. } => RuntimeCapabilities {
             supports_streaming: true,
             supports_thinking: true,
             supports_thinking_level: true,
@@ -604,6 +606,7 @@ fn target_from_option_value((id, model): &(String, String)) -> AgentTarget {
     match id.as_str() {
         ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(model_opt),
         ti_core::RUNTIME_PI => AgentTarget::pi(model_opt),
+        ti_core::RUNTIME_AGY => AgentTarget::agy(model_opt),
         _ => AgentTarget::native(id.clone(), model.clone()),
     }
 }
@@ -919,7 +922,7 @@ impl SettingsTab {
             Self::General => "Theme, hotkey, retention, and local storage",
             Self::ServerConnection => "Local daemon or remote Ti Agent server",
             Self::NativeAgent => "Direct LLM API providers for Native Agent",
-            Self::ExternalAgents => "Local CLI runtimes (Claude Code, Pi Agent)",
+            Self::ExternalAgents => "Local CLI runtimes (Claude Code, Pi Agent, Antigravity)",
             Self::ClassifierAndUtility => "Models for Auto-mode safety and title generation",
             Self::Spaces => "Space defaults, workspace, memory, Computer Control, and plugins",
             Self::Bots => "Configure bots across all spaces",
@@ -1518,6 +1521,11 @@ pub struct TiApp {
     external_agents_probing: bool,
     cc_advanced_expanded: bool,
     pi_advanced_expanded: bool,
+    agy_advanced_expanded: bool,
+    agy_auth_signed_in: Option<bool>,
+    agy_auth_busy: bool,
+    agy_auth_error: Option<String>,
+    agy_sign_in_attempt: Option<ti_api::settings::StartAgySignInResponse>,
     archive_retention_days: u32,
     max_subagents_per_session: usize,
 
@@ -1672,6 +1680,12 @@ pub struct TiApp {
     pi_candidate_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     pi_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     pi_default_thinking_select: Entity<SelectState<Vec<OptionalThinkingOption>>>,
+    agy_binary_path_input: Entity<InputState>,
+    agy_extra_args_input: Entity<InputState>,
+    agy_candidate_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    agy_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    agy_default_thinking_select: Entity<SelectState<Vec<OptionalThinkingOption>>>,
+    agy_sign_in_code_input: Entity<InputState>,
     ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     session_ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     bot_ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
@@ -1880,7 +1894,7 @@ impl TiApp {
         let initial_external_agents = initial_server_settings
             .as_ref()
             .and_then(|s| s.external_agents.as_ref())
-            .map(from_api_external_agents_config)
+            .map(|e| from_api_external_agents_config(e, &ExternalAgentsConfig::default()))
             .unwrap_or_default();
         let initial_server_theme = initial_server_settings
             .as_ref()
@@ -2235,6 +2249,11 @@ impl TiApp {
             .position(|o| o.level == initial_external_agents.pi.default_thinking_level)
             .map(IndexPath::new)
             .or(Some(IndexPath::new(0)));
+        let agy_thinking_ix = opt_thinking_opts
+            .iter()
+            .position(|o| o.level == initial_external_agents.agy.default_thinking_level)
+            .map(IndexPath::new)
+            .or(Some(IndexPath::new(0)));
 
         let cc_candidate_model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
@@ -2273,7 +2292,40 @@ impl TiApp {
             SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
         });
         let pi_default_thinking_select = cx.new(|cx| {
-            SelectState::new(opt_thinking_opts, pi_thinking_ix, window, cx)
+            SelectState::new(opt_thinking_opts.clone(), pi_thinking_ix, window, cx)
+        });
+        let agy_binary_path_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Auto-detect (agy)");
+            let bin = initial_external_agents.agy.binary_path.trim();
+            if !bin.is_empty() && bin != "agy" {
+                input.set_value(bin.to_string(), window, cx);
+            }
+            input
+        });
+        let agy_extra_args_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder("Optional flags, e.g. --sandbox");
+            if !initial_external_agents.agy.extra_args.is_empty() {
+                input.set_value(
+                    initial_external_agents.agy.extra_args.join(" "),
+                    window,
+                    cx,
+                );
+            }
+            input
+        });
+        let agy_candidate_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        let agy_default_model_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        let agy_default_thinking_select = cx.new(|cx| {
+            SelectState::new(opt_thinking_opts, agy_thinking_ix, window, cx)
+        });
+        let agy_sign_in_code_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste authorization code or full callback URL...")
         });
         let ext_model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
@@ -3159,6 +3211,55 @@ impl TiApp {
                 }
             },
         );
+        let sub_agy_cand = cx.subscribe_in(
+            &agy_candidate_model_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
+                if let SelectEvent::Confirm(Some((_, mid))) = event {
+                    let trimmed = mid.trim();
+                    if !trimmed.is_empty()
+                        && !this
+                            .external_agents
+                            .agy
+                            .models
+                            .iter()
+                            .any(|m| m.trim() == trimmed)
+                    {
+                        this.external_agents.agy.models.push(trimmed.to_string());
+                        this.persist_all_settings(cx);
+                    }
+                    this.sync_external_model_selects(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        let sub_agy_def_model = cx.subscribe_in(
+            &agy_default_model_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, window, cx| {
+                if let SelectEvent::Confirm(Some((_, mid))) = event {
+                    this.external_agents.agy.default_model = if mid.trim().is_empty() {
+                        None
+                    } else {
+                        Some(mid.clone())
+                    };
+                    this.persist_all_settings(cx);
+                    this.sync_external_model_selects(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        let sub_agy_def_thinking = cx.subscribe_in(
+            &agy_default_thinking_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<OptionalThinkingOption>>, _, cx| {
+                if let SelectEvent::Confirm(Some(level)) = event {
+                    this.external_agents.agy.default_thinking_level = *level;
+                    this.persist_all_settings(cx);
+                    cx.notify();
+                }
+            },
+        );
         let sub_ext_model = cx.subscribe_in(
             &ext_model_select,
             window,
@@ -3168,6 +3269,7 @@ impl TiApp {
                     let next = match rt.as_str() {
                         ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
                         ti_core::RUNTIME_PI => AgentTarget::pi(m_opt),
+                        ti_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
                         _ => return,
                     };
                     this.switch_active_session_target(next, window, cx);
@@ -3183,6 +3285,7 @@ impl TiApp {
                     let next = match rt.as_str() {
                         ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
                         ti_core::RUNTIME_PI => AgentTarget::pi(m_opt),
+                        ti_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
                         _ => return,
                     };
                     this.switch_active_session_target(next, window, cx);
@@ -3198,6 +3301,7 @@ impl TiApp {
                     let next = match rt.as_str() {
                         ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
                         ti_core::RUNTIME_PI => AgentTarget::pi(m_opt),
+                        ti_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
                         _ => return,
                     };
                     this.set_active_bot_target(Some(next), cx);
@@ -3242,6 +3346,11 @@ impl TiApp {
             external_agents_probing: false,
             cc_advanced_expanded: false,
             pi_advanced_expanded: false,
+            agy_advanced_expanded: false,
+            agy_auth_signed_in: None,
+            agy_auth_busy: false,
+            agy_auth_error: None,
+            agy_sign_in_attempt: None,
             archive_retention_days: initial_archive_retention_days,
             max_subagents_per_session: initial_max_subagents_per_session,
             spaces,
@@ -3366,6 +3475,12 @@ impl TiApp {
             pi_candidate_model_select,
             pi_default_model_select,
             pi_default_thinking_select,
+            agy_binary_path_input,
+            agy_extra_args_input,
+            agy_candidate_model_select,
+            agy_default_model_select,
+            agy_default_thinking_select,
+            agy_sign_in_code_input,
             ext_model_select,
             session_ext_model_select,
             bot_ext_model_select,
@@ -3441,6 +3556,9 @@ impl TiApp {
                 sub_pi_cand,
                 sub_pi_def_model,
                 sub_pi_def_thinking,
+                sub_agy_cand,
+                sub_agy_def_model,
+                sub_agy_def_thinking,
                 sub_ext_model,
                 sub_session_ext_model,
                 sub_bot_ext_model,
@@ -3926,12 +4044,51 @@ impl TiApp {
             state.set_selected_index(pi_think_ix, window, cx);
         });
 
+        // Antigravity (agy) settings selects
+        let agy_disc = self.discovered_external_models(ti_core::RUNTIME_AGY);
+        let agy_add_opts = build_candidate_add_opts(
+            ti_core::RUNTIME_AGY,
+            agy_disc,
+            &self.external_agents.agy.models,
+        );
+        self.agy_candidate_model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(agy_add_opts), window, cx);
+            state.set_selected_index(None, window, cx);
+        });
+
+        let agy_def_val = self.external_agents.agy.default_model.clone();
+        let agy_def_models =
+            self.available_external_models(ti_core::RUNTIME_AGY, agy_def_val.as_deref());
+        let agy_def_opts = build_picker_opts(ti_core::RUNTIME_AGY, agy_def_models, "CLI Default");
+        let agy_def_ix = match agy_def_val.as_deref() {
+            Some(m) => agy_def_opts
+                .iter()
+                .position(|o| o.value.1 == m)
+                .map(IndexPath::new)
+                .or(Some(IndexPath::new(0))),
+            None => Some(IndexPath::new(0)),
+        };
+        self.agy_default_model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(agy_def_opts), window, cx);
+            state.set_selected_index(agy_def_ix, window, cx);
+        });
+
+        let agy_think_ix = opt_thinking
+            .iter()
+            .position(|o| o.level == self.external_agents.agy.default_thinking_level)
+            .map(IndexPath::new)
+            .or(Some(IndexPath::new(0)));
+        self.agy_default_thinking_select.update(cx, |state, cx| {
+            state.set_selected_index(agy_think_ix, window, cx);
+        });
+
         // Active session external model selects (Composer Bar + Empty Session Setup)
         let active_ext = self.active_session.as_ref().and_then(|s| match &s.target {
             AgentTarget::ClaudeCode { model } => {
                 Some((ti_core::RUNTIME_CLAUDE_CODE, model.clone()))
             }
             AgentTarget::Pi { model } => Some((ti_core::RUNTIME_PI, model.clone())),
+            AgentTarget::Agy { model } => Some((ti_core::RUNTIME_AGY, model.clone())),
             AgentTarget::Native { .. } => None,
         });
         if let Some((rt, cur_model)) = active_ext {
@@ -3952,6 +4109,7 @@ impl TiApp {
                 Some((ti_core::RUNTIME_CLAUDE_CODE, model))
             }
             Some(AgentTarget::Pi { model }) => Some((ti_core::RUNTIME_PI, model)),
+            Some(AgentTarget::Agy { model }) => Some((ti_core::RUNTIME_AGY, model)),
             Some(AgentTarget::Native { .. }) | None => None,
         });
         if let Some((rt, cur_model)) = bot_ext {
@@ -4043,7 +4201,12 @@ impl TiApp {
             state.set_items(SearchableVec::new(candidates), window, cx);
             state.set_selected_index(native_ix, window, cx);
         });
-        if let Some(AgentTarget::ClaudeCode { model } | AgentTarget::Pi { model }) = target {
+        if let Some(
+            AgentTarget::ClaudeCode { model }
+            | AgentTarget::Pi { model }
+            | AgentTarget::Agy { model },
+        ) = target
+        {
             let rt = target.map(AgentTarget::runtime_id).unwrap_or_default();
             let (opts, ix) = self.ext_model_options(rt, model.as_deref());
             external.update(cx, |state, cx| {
@@ -4473,6 +4636,7 @@ impl TiApp {
         self.custom_openai.push(entry);
         self.persist_all_settings(cx);
         self.sync_model_select(window, cx);
+        self.refresh_agy_auth(window, cx);
         cx.notify();
     }
 
@@ -4496,6 +4660,7 @@ impl TiApp {
         self.custom_openai.retain(|e| e.id != provider_id);
         self.persist_all_settings(cx);
         self.sync_model_select(window, cx);
+        self.refresh_agy_auth(window, cx);
         cx.notify();
     }
 
@@ -7472,6 +7637,7 @@ impl TiApp {
                     self.external_agents.claude_code.default_thinking_level
                 }
                 AgentTarget::Pi { .. } => self.external_agents.pi.default_thinking_level,
+                AgentTarget::Agy { .. } => self.external_agents.agy.default_thinking_level,
                 AgentTarget::Native { .. } => None,
             };
             if let Some(level) = runtime_default_thinking {
@@ -7480,6 +7646,7 @@ impl TiApp {
             }
         }
         self.sync_model_select(window, cx);
+        self.refresh_agy_auth(window, cx);
         cx.notify();
     }
 
@@ -7501,6 +7668,7 @@ impl TiApp {
                     self.external_agents.claude_code.default_thinking_level
                 }
                 Some(AgentTarget::Pi { .. }) => self.external_agents.pi.default_thinking_level,
+                Some(AgentTarget::Agy { .. }) => self.external_agents.agy.default_thinking_level,
                 Some(AgentTarget::Native { .. }) | None => None,
             };
             if let Some(level) = runtime_default_thinking {
@@ -7579,6 +7747,7 @@ impl TiApp {
         let configured: &[String] = match runtime_id {
             ti_core::RUNTIME_CLAUDE_CODE => &self.external_agents.claude_code.models,
             ti_core::RUNTIME_PI => &self.external_agents.pi.models,
+            ti_core::RUNTIME_AGY => &self.external_agents.agy.models,
             _ => &[],
         };
         for m in configured {
@@ -7594,6 +7763,11 @@ impl TiApp {
                 "opus".to_string(),
                 "haiku".to_string(),
             ];
+        } else if models.is_empty() && runtime_id == ti_core::RUNTIME_AGY {
+            models = ti_core::AGY_STANDARD_MODELS
+                .iter()
+                .map(|m| m.to_string())
+                .collect();
         }
 
         models
@@ -7622,6 +7796,10 @@ impl TiApp {
                 .external_agents
                 .pi
                 .curated_or_discovered_models(discovered, active_model),
+            ti_core::RUNTIME_AGY => self
+                .external_agents
+                .agy
+                .curated_or_discovered_models(discovered, active_model),
             _ => Vec::new(),
         };
 
@@ -7631,6 +7809,11 @@ impl TiApp {
                 "opus".to_string(),
                 "haiku".to_string(),
             ];
+        } else if models.is_empty() && runtime_id == ti_core::RUNTIME_AGY {
+            models = ti_core::AGY_STANDARD_MODELS
+                .iter()
+                .map(|m| m.to_string())
+                .collect();
         }
 
         models
@@ -7656,6 +7839,20 @@ impl TiApp {
         } else {
             pi_bin
         };
+
+        let agy_bin = self
+            .agy_binary_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.external_agents.agy.binary_path = if agy_bin.is_empty() {
+            "agy".to_string()
+        } else {
+            agy_bin
+        };
+
+        self.refresh_agy_auth(window, cx);
 
         let (tx, mut rx) = futures_mpsc::unbounded::<Vec<ti_core::RuntimeProbeInfo>>();
         let client_opt = self.server_client.clone();
@@ -7689,6 +7886,176 @@ impl TiApp {
                 app.sync_external_model_selects(window, cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn refresh_agy_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let (tx, mut rx) =
+            futures_mpsc::unbounded::<Result<ti_api::settings::AgyAuthStatus, String>>();
+        self.runtime.spawn(async move {
+            let res = client.get_agy_auth().await.map_err(|e| e.to_string());
+            let _ = tx.unbounded_send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(Ok(status)) = rx.next().await {
+                let _ = this.update_in(cx, |app, _, cx| {
+                    app.agy_auth_signed_in = Some(status.signed_in);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_agy_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agy_auth_busy {
+            return;
+        }
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        self.agy_auth_busy = true;
+        self.agy_auth_error = None;
+        cx.notify();
+
+        let (tx, mut rx) =
+            futures_mpsc::unbounded::<Result<ti_api::settings::StartAgySignInResponse, String>>();
+        self.runtime.spawn(async move {
+            let res = client.start_agy_sign_in().await.map_err(|e| e.to_string());
+            let _ = tx.unbounded_send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(res) = rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.agy_auth_busy = false;
+                    match res {
+                        Ok(started) => {
+                            let url = started.url.clone();
+                            app.agy_sign_in_attempt = Some(started);
+                            app.agy_sign_in_code_input.update(cx, |inp, cx| {
+                                inp.set_value(String::new(), window, cx);
+                            });
+                            cx.open_url(&url);
+                        }
+                        Err(err) => {
+                            app.agy_auth_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn submit_agy_sign_in_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agy_auth_busy {
+            return;
+        }
+        let Some(attempt) = self.agy_sign_in_attempt.clone() else {
+            return;
+        };
+        let code = self
+            .agy_sign_in_code_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if code.is_empty() {
+            self.agy_auth_error = Some("Paste the authorization code or callback URL first.".into());
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        self.agy_auth_busy = true;
+        self.agy_auth_error = None;
+        cx.notify();
+
+        let (tx, mut rx) =
+            futures_mpsc::unbounded::<Result<ti_api::settings::AgyAuthStatus, String>>();
+        self.runtime.spawn(async move {
+            let res = client
+                .submit_agy_sign_in_code(&attempt.sign_in_id, code)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.unbounded_send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(res) = rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.agy_auth_busy = false;
+                    match res {
+                        Ok(status) => {
+                            app.agy_auth_signed_in = Some(status.signed_in);
+                            app.agy_sign_in_attempt = None;
+                            app.agy_sign_in_code_input.update(cx, |inp, cx| {
+                                inp.set_value(String::new(), window, cx);
+                            });
+                            app.probe_external_agents(window, cx);
+                        }
+                        Err(err) => {
+                            app.agy_auth_error = Some(err);
+                            app.agy_sign_in_attempt = None;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn cancel_agy_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(attempt) = self.agy_sign_in_attempt.take() else {
+            return;
+        };
+        self.agy_auth_error = None;
+        self.agy_sign_in_code_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+        });
+        if let Some(client) = self.server_client.clone() {
+            self.runtime.spawn(async move {
+                let _ = client.cancel_agy_sign_in(&attempt.sign_in_id).await;
+            });
+        }
+        cx.notify();
+    }
+
+    fn sign_out_agy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agy_auth_busy {
+            return;
+        }
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        self.agy_auth_busy = true;
+        self.agy_auth_error = None;
+        self.agy_sign_in_attempt = None;
+        cx.notify();
+
+        let (tx, mut rx) =
+            futures_mpsc::unbounded::<Result<ti_api::settings::AgyAuthStatus, String>>();
+        self.runtime.spawn(async move {
+            let res = client.sign_out_agy().await.map_err(|e| e.to_string());
+            let _ = tx.unbounded_send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(res) = rx.next().await {
+                let _ = this.update_in(cx, |app, _, cx| {
+                    app.agy_auth_busy = false;
+                    match res {
+                        Ok(status) => app.agy_auth_signed_in = Some(status.signed_in),
+                        Err(err) => app.agy_auth_error = Some(err),
+                    }
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -7734,6 +8101,20 @@ impl TiApp {
         };
         self.external_agents.pi.extra_args =
             Self::parse_extra_args(&self.pi_extra_args_input.read(cx).value());
+
+        let agy_bin = self
+            .agy_binary_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.external_agents.agy.binary_path = if agy_bin.is_empty() {
+            "agy".to_string()
+        } else {
+            agy_bin
+        };
+        self.external_agents.agy.extra_args =
+            Self::parse_extra_args(&self.agy_extra_args_input.read(cx).value());
 
         let settings = AppSettings {
             theme: self.theme_mode.clone(),
@@ -10777,6 +11158,7 @@ impl TiApp {
         let theme = cx.theme().clone();
         let cc_enabled = self.external_agents.claude_code.enabled;
         let pi_enabled = self.external_agents.pi.enabled;
+        let agy_enabled = self.external_agents.agy.enabled;
         let is_probing = self.external_agents_probing;
 
         let cc_probe = self
@@ -10786,6 +11168,10 @@ impl TiApp {
         let pi_probe = self
             .external_agent_probes
             .get(ti_core::RUNTIME_PI)
+            .cloned();
+        let agy_probe = self
+            .external_agent_probes
+            .get(ti_core::RUNTIME_AGY)
             .cloned();
 
         let probe_badge = |probe: &Option<ti_core::RuntimeProbeInfo>| -> AnyElement {
@@ -10852,7 +11238,7 @@ impl TiApp {
 
         let render_curated_pills = |prefix: &'static str,
                                     curated: Vec<String>,
-                                    is_pi_agent: bool,
+                                    runtime_id: &'static str,
                                     cx: &mut Context<Self>|
          -> AnyElement {
             if curated.is_empty() {
@@ -10893,14 +11279,22 @@ impl TiApp {
                                 .text_color(theme.muted_foreground)
                                 .hover(|s| s.text_color(theme.foreground))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if is_pi_agent {
-                                        this.external_agents
-                                            .pi
-                                            .toggle_candidate_model(&m_remove);
-                                    } else {
-                                        this.external_agents
-                                            .claude_code
-                                            .toggle_candidate_model(&m_remove);
+                                    match runtime_id {
+                                        ti_core::RUNTIME_PI => {
+                                            this.external_agents
+                                                .pi
+                                                .toggle_candidate_model(&m_remove);
+                                        }
+                                        ti_core::RUNTIME_AGY => {
+                                            this.external_agents
+                                                .agy
+                                                .toggle_candidate_model(&m_remove);
+                                        }
+                                        _ => {
+                                            this.external_agents
+                                                .claude_code
+                                                .toggle_candidate_model(&m_remove);
+                                        }
                                     }
                                     this.persist_all_settings(cx);
                                     this.sync_external_model_selects(window, cx);
@@ -11028,7 +11422,12 @@ impl TiApp {
                                         ),
                                     ),
                             )
-                            .child(render_curated_pills("cc", cc_curated, false, cx)),
+                            .child(render_curated_pills(
+                                "cc",
+                                cc_curated,
+                                ti_core::RUNTIME_CLAUDE_CODE,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -11267,7 +11666,7 @@ impl TiApp {
                                         ),
                                     ),
                             )
-                            .child(render_curated_pills("pi", pi_curated, true, cx)),
+                            .child(render_curated_pills("pi", pi_curated, ti_core::RUNTIME_PI, cx)),
                     )
                     .child(
                         div()
@@ -11391,6 +11790,414 @@ impl TiApp {
             )
         };
 
+        let agy_discovered_count = self.discovered_external_models(ti_core::RUNTIME_AGY).len();
+        let agy_curated: Vec<String> = self
+            .external_agents
+            .agy
+            .models
+            .iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        let agy_selected_count = agy_curated.len();
+        let agy_advanced = self.agy_advanced_expanded;
+        let agy_signed_in = self.agy_auth_signed_in;
+        let agy_auth_busy = self.agy_auth_busy;
+        let agy_auth_error = self.agy_auth_error.clone();
+        let agy_sign_in_attempt = self.agy_sign_in_attempt.clone();
+
+        let agy_auth_badge = match agy_signed_in {
+            Some(true) => settings_status_badge("Signed in", StatusBadgeTone::Success, &theme),
+            Some(false) => settings_status_badge("Not signed in", StatusBadgeTone::Muted, &theme),
+            None => settings_status_badge("Checking auth...", StatusBadgeTone::Muted, &theme),
+        };
+
+        let agy_header_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(probe_badge(&agy_probe))
+            .child(
+                Button::new("toggle-agy-enabled-btn")
+                    .outline()
+                    .small()
+                    .label(if agy_enabled { "Disable" } else { "Enable" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.external_agents.agy.enabled = !this.external_agents.agy.enabled;
+                        this.persist_all_settings(cx);
+                        this.sync_external_model_selects(window, cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+
+        let agy_card = if !agy_enabled {
+            settings_header_card("Antigravity (agy)", None, Some(agy_header_right), &theme)
+        } else {
+            settings_section_card(
+                "Antigravity (agy)",
+                None,
+                Some(agy_header_right),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(probe_meta_line(&agy_probe))
+                    .child(
+                        div()
+                            .w_full()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.secondary.opacity(0.45))
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child("Google Account Sign-In"),
+                                            )
+                                            .child(agy_auth_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("agy-sign-in-btn")
+                                                    .outline()
+                                                    .small()
+                                                    .disabled(agy_auth_busy)
+                                                    .label(if agy_auth_busy {
+                                                        "Working..."
+                                                    } else if agy_signed_in == Some(true) {
+                                                        "Sign In Again"
+                                                    } else {
+                                                        "Sign In"
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.start_agy_sign_in(window, cx);
+                                                    })),
+                                            )
+                                            .when(agy_signed_in == Some(true), |el| {
+                                                el.child(
+                                                    Button::new("agy-sign-out-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .disabled(agy_auth_busy)
+                                                        .label("Sign Out")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.sign_out_agy(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when_some(agy_sign_in_attempt, |el, attempt| {
+                                let open_url = attempt.url.clone();
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .pt_2()
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Approve sign-in in your browser, then paste the authorization code or callback URL below."),
+                                                )
+                                                .child(
+                                                    Button::new("agy-reopen-url-btn")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Open Link")
+                                                        .on_click(cx.listener(
+                                                            move |_, _, _, cx| {
+                                                                cx.open_url(&open_url);
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div().flex_1().min_w_0().child(
+                                                        Input::new(&self.agy_sign_in_code_input)
+                                                            .small(),
+                                                    ),
+                                                )
+                                                .child(
+                                                    Button::new("agy-submit-code-btn")
+                                                        .primary()
+                                                        .small()
+                                                        .disabled(agy_auth_busy)
+                                                        .label("Complete Sign-In")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.submit_agy_sign_in_code(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("agy-cancel-sign-in-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .disabled(agy_auth_busy)
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.cancel_agy_sign_in(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when_some(agy_auth_error, |el, err| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(gpui::Hsla::from(rgb(0xf85149)))
+                                        .child(err),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child("Candidate Models"),
+                                            )
+                                            .child(settings_status_badge(
+                                                if agy_selected_count > 0 {
+                                                    format!("{agy_selected_count} selected")
+                                                } else {
+                                                    format!("All {agy_discovered_count} discovered")
+                                                },
+                                                if agy_selected_count > 0 {
+                                                    StatusBadgeTone::Success
+                                                } else {
+                                                    StatusBadgeTone::Muted
+                                                },
+                                                &theme,
+                                            ))
+                                            .when(agy_selected_count > 0, |el| {
+                                                el.child(
+                                                    Button::new("settings-agy-clear-candidates-btn")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Clear")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.external_agents
+                                                                    .agy
+                                                                    .models
+                                                                    .clear();
+                                                                this.persist_all_settings(cx);
+                                                                this.sync_external_model_selects(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div().w(px(280.0)).flex_shrink_0().child(
+                                            Select::new(&self.agy_candidate_model_select)
+                                                .small()
+                                                .placeholder("Search & add model...")
+                                                .menu_width(px(340.0)),
+                                        ),
+                                    ),
+                            )
+                            .child(render_curated_pills(
+                                "agy",
+                                agy_curated,
+                                ti_core::RUNTIME_AGY,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_end()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Default Model"),
+                                    )
+                                    .child(
+                                        Select::new(&self.agy_default_model_select)
+                                            .small()
+                                            .menu_width(px(340.0)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(180.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Default Thinking Level"),
+                                    )
+                                    .child(
+                                        Select::new(&self.agy_default_thinking_select)
+                                            .small()
+                                            .menu_width(px(180.0)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("toggle-agy-advanced-btn")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.agy_advanced_expanded = !this.agy_advanced_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(if agy_advanced {
+                                        "▾ Advanced"
+                                    } else {
+                                        "▸ Advanced"
+                                    }),
+                            )
+                            .when(agy_advanced, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(theme.secondary.opacity(0.5))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Binary Path Override"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.agy_binary_path_input).small(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Extra CLI Arguments"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.agy_extra_args_input).small(),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+                &theme,
+            )
+        };
+
         div()
             .w_full()
             .flex()
@@ -11398,6 +12205,7 @@ impl TiApp {
             .gap_4()
             .child(cc_card)
             .child(pi_card)
+            .child(agy_card)
     }
 
     fn render_classifier_and_utility_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -19522,9 +20330,11 @@ impl TiApp {
     ) -> gpui::Div {
         let cc_enabled = self.external_agents.claude_code.enabled;
         let pi_enabled = self.external_agents.pi.enabled;
+        let agy_enabled = self.external_agents.agy.enabled;
         let show_cycle = default_label.is_some()
             || cc_enabled
             || pi_enabled
+            || agy_enabled
             || current.is_some_and(|t| !t.is_native());
 
         let (def_p, def_m) = self.resolve_space_default_model(space_id);
@@ -19541,6 +20351,11 @@ impl TiApp {
         if pi_enabled {
             cycle.push(Some(AgentTarget::pi(self.external_agents.pi.default_model.clone())));
         }
+        if agy_enabled {
+            cycle.push(Some(AgentTarget::agy(
+                self.external_agents.agy.default_model.clone(),
+            )));
+        }
         let current_runtime = current.map(AgentTarget::runtime_id);
         let next_target = match cycle
             .iter()
@@ -19556,6 +20371,7 @@ impl TiApp {
                 let disabled = match t {
                     AgentTarget::ClaudeCode { .. } => !cc_enabled,
                     AgentTarget::Pi { .. } => !pi_enabled,
+                    AgentTarget::Agy { .. } => !agy_enabled,
                     AgentTarget::Native { .. } => false,
                 };
                 if disabled {
@@ -19921,17 +20737,23 @@ impl TiApp {
                                         let is_cc =
                                             matches!(active_target, AgentTarget::ClaudeCode { .. });
                                         let is_pi = matches!(active_target, AgentTarget::Pi { .. });
+                                        let is_agy =
+                                            matches!(active_target, AgentTarget::Agy { .. });
                                         let cc_enabled = self.external_agents.claude_code.enabled;
                                         let pi_enabled = self.external_agents.pi.enabled;
+                                        let agy_enabled = self.external_agents.agy.enabled;
                                         let show_cc = cc_enabled || is_cc;
                                         let show_pi = pi_enabled || is_pi;
-                                        let show_runtime_row = show_cc || show_pi;
+                                        let show_agy = agy_enabled || is_agy;
+                                        let show_runtime_row = show_cc || show_pi || show_agy;
 
                                         let (def_p, def_m) =
                                             self.resolve_space_default_model(&self.active_space_id);
                                         let cc_def =
                                             self.external_agents.claude_code.default_model.clone();
                                         let pi_def = self.external_agents.pi.default_model.clone();
+                                        let agy_def =
+                                            self.external_agents.agy.default_model.clone();
 
                                         let rt_pill = |id: &'static str,
                                                        label: &'static str,
@@ -20035,6 +20857,18 @@ impl TiApp {
                                                                         },
                                                                         is_pi,
                                                                         AgentTarget::pi(pi_def),
+                                                                    ))
+                                                                })
+                                                                .when(show_agy, |el| {
+                                                                    el.child(rt_pill(
+                                                                        "session-target-agy",
+                                                                        if agy_enabled {
+                                                                            "Antigravity"
+                                                                        } else {
+                                                                            "Antigravity (Disabled)"
+                                                                        },
+                                                                        is_agy,
+                                                                        AgentTarget::agy(agy_def),
                                                                     ))
                                                                 }),
                                                         ),
@@ -21289,6 +22123,7 @@ impl TiApp {
             self.provider_catalog = catalog;
         }
         self.sync_model_select(window, cx);
+        self.refresh_agy_auth(window, cx);
         cx.notify();
     }
 
@@ -22777,6 +23612,7 @@ impl TiApp {
             AgentTarget::Native { .. } => true,
             AgentTarget::ClaudeCode { .. } => self.external_agents.claude_code.enabled,
             AgentTarget::Pi { .. } => self.external_agents.pi.enabled,
+            AgentTarget::Agy { .. } => self.external_agents.agy.enabled,
         };
         self.spaces
             .iter()
@@ -22852,6 +23688,11 @@ impl TiApp {
             Some(AgentTarget::Pi { .. }) => {
                 self.external_agents.pi.default_thinking_level.or(space_thinking)
             }
+            Some(AgentTarget::Agy { .. }) => self
+                .external_agents
+                .agy
+                .default_thinking_level
+                .or(space_thinking),
             _ => space_thinking,
         };
         if let Some(level) = initial_thinking {

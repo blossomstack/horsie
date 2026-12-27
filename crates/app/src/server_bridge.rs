@@ -408,6 +408,9 @@ pub fn to_api_agent_target(v: &AgentTarget) -> common::AgentTarget {
         AgentTarget::Pi { model } => {
             common::AgentTarget::Pi(common::PiAgentTarget::new(model.clone()))
         }
+        AgentTarget::Agy { model } => {
+            common::AgentTarget::Agy(common::AgyAgentTarget::new(model.clone()))
+        }
     }
 }
 
@@ -419,6 +422,7 @@ pub fn from_api_agent_target(v: common::AgentTarget) -> AgentTarget {
         },
         common::AgentTarget::ClaudeCode(c) => AgentTarget::ClaudeCode { model: c.model },
         common::AgentTarget::Pi(p) => AgentTarget::Pi { model: p.model },
+        common::AgentTarget::Agy(a) => AgentTarget::Agy { model: a.model },
     }
 }
 
@@ -442,6 +446,7 @@ pub fn to_api_external_agents_config(v: &ExternalAgentsConfig) -> settings::Exte
     settings::ExternalAgentsConfig::new(
         to_api_external_agent_config(&v.claude_code),
         to_api_external_agent_config(&v.pi),
+        Some(to_api_external_agent_config(&v.agy)),
     )
 }
 

@@ -206,6 +206,22 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             post(settings::submit_claude_code_sign_in_code),
         )
         .route(
+            "/external-agents/agy/auth",
+            get(settings::get_agy_auth).delete(settings::sign_out_agy),
+        )
+        .route(
+            "/external-agents/agy/sign-in",
+            post(settings::start_agy_sign_in),
+        )
+        .route(
+            "/external-agents/agy/sign-in/{sign_in_id}",
+            delete(settings::cancel_agy_sign_in),
+        )
+        .route(
+            "/external-agents/agy/sign-in/{sign_in_id}/code",
+            post(settings::submit_agy_sign_in_code),
+        )
+        .route(
             "/spaces/{space_id}/plugins",
             get(settings::list_space_plugins),
         )

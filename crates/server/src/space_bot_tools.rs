@@ -336,7 +336,7 @@ impl Tool for SpaceSessionsTool {
                     },
                     "target": {
                         "type": "object",
-                        "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"}."
+                        "description": "Optional typed agent target overriding provider_id/model_id: {\"type\":\"native\",\"provider_id\":\"...\",\"model_id\":\"...\"} | {\"type\":\"claude_code\",\"model\":\"sonnet\"} | {\"type\":\"pi\",\"model\":\"...\"} | {\"type\":\"agy\",\"model\":\"...\"}."
                     },
                     "open": {
                         "type": "boolean",

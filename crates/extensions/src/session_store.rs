@@ -2100,20 +2100,31 @@ impl SessionStore {
     }
 
     /// Updates a session's typed [`AgentTarget`] and synchronizes legacy `provider_id`/`model_id` columns.
+    /// When the runtime itself changes (e.g. Claude Code -> Antigravity), clears `external_session_id`
+    /// so the new runtime never tries to resume another runtime's conversation ID.
     pub fn set_session_target(&self, session_id: &str, target: &AgentTarget) -> Result<()> {
         let Some(meta) = self.get_session(session_id)? else {
             return Ok(());
         };
+        let runtime_changed = meta.target.runtime_id() != target.runtime_id();
         let (provider_id, model_id) = target.legacy_provider_model();
         let target_json = serde_json::to_string(target)
             .map_err(|e| AgentError::Storage(format!("failed to serialize session target: {e}")))?;
         let now = Utc::now();
         let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE sessions SET provider_id = ?1, model_id = ?2, target_json = ?3, updated_at = ?4 WHERE id = ?5",
-            params![provider_id, model_id, target_json, now.to_rfc3339(), session_id],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if runtime_changed {
+            conn.execute(
+                "UPDATE sessions SET provider_id = ?1, model_id = ?2, target_json = ?3, external_session_id = NULL, updated_at = ?4 WHERE id = ?5",
+                params![provider_id, model_id, target_json, now.to_rfc3339(), session_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        } else {
+            conn.execute(
+                "UPDATE sessions SET provider_id = ?1, model_id = ?2, target_json = ?3, updated_at = ?4 WHERE id = ?5",
+                params![provider_id, model_id, target_json, now.to_rfc3339(), session_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
 
         drop(conn);
         self.append_entry(
@@ -2903,12 +2914,35 @@ impl SessionStore {
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         // A bot following the defaults keeps its last resolved target until its next run.
-        if bot.target.is_some() {
-            conn.execute(
-                "UPDATE sessions SET provider_id = ?1, model_id = ?2, target_json = ?3 WHERE id = ?4",
-                params![provider_id, model_id, target_json, bot.session_id],
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        if let Some(ref new_target) = bot.target {
+            let prev_runtime: Option<String> = conn
+                .query_row(
+                    "SELECT target_json, provider_id, model_id FROM sessions WHERE id = ?1",
+                    params![bot.session_id],
+                    |row| {
+                        let tj: Option<String> = row.get(0)?;
+                        let pid: String = row.get(1)?;
+                        let mid: String = row.get(2)?;
+                        Ok(AgentTarget::from_json_or_legacy(tj.as_deref(), &pid, &mid)
+                            .runtime_id()
+                            .to_string())
+                    },
+                )
+                .ok();
+            let runtime_changed = prev_runtime.as_deref() != Some(new_target.runtime_id());
+            if runtime_changed {
+                conn.execute(
+                    "UPDATE sessions SET provider_id = ?1, model_id = ?2, target_json = ?3, external_session_id = NULL WHERE id = ?4",
+                    params![provider_id, model_id, target_json, bot.session_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            } else {
+                conn.execute(
+                    "UPDATE sessions SET provider_id = ?1, model_id = ?2, target_json = ?3 WHERE id = ?4",
+                    params![provider_id, model_id, target_json, bot.session_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            }
         }
         Ok(())
     }
@@ -6853,7 +6887,17 @@ mod tests {
         assert_eq!(reloaded.target, cc_target);
         assert_eq!(reloaded.external_session_id.as_deref(), Some("ext-cc-123"));
 
-        // Update target to Pi
+        // Changing model within the same runtime preserves external_session_id
+        store
+            .set_session_target(&sess.id, &AgentTarget::claude_code(Some("opus".to_string())))
+            .expect("update model on same runtime");
+        let reloaded_same_rt = store.get_session(&sess.id).unwrap().unwrap();
+        assert_eq!(
+            reloaded_same_rt.external_session_id.as_deref(),
+            Some("ext-cc-123")
+        );
+
+        // Switching to a different runtime clears external_session_id
         let pi_target = AgentTarget::pi(Some("pi-fast".to_string()));
         store
             .set_session_target(&sess.id, &pi_target)
@@ -6862,6 +6906,7 @@ mod tests {
         assert_eq!(reloaded_pi.target, pi_target);
         assert_eq!(reloaded_pi.provider_id, "pi");
         assert_eq!(reloaded_pi.model_id, "pi-fast");
+        assert_eq!(reloaded_pi.external_session_id, None);
 
         // 2. Simulate legacy row with NULL target_json -> falls back to Native(provider_id, model_id)
         let legacy_sess = store
@@ -6906,6 +6951,23 @@ mod tests {
             loaded_bot.target,
             Some(AgentTarget::claude_code(Some("opus".to_string())))
         );
+
+        store
+            .set_session_external_id(&bot.session_id, Some("cc-bot-sess-1"))
+            .expect("set bot external id");
+        bot.target = Some(AgentTarget::agy(Some("gemini-4-neon-high".to_string())));
+        store.update_bot(&bot).expect("update bot to agy");
+        let updated_bot = store.get_bot(&bot.id).unwrap().unwrap();
+        assert_eq!(
+            updated_bot.target,
+            Some(AgentTarget::agy(Some("gemini-4-neon-high".to_string())))
+        );
+        let backing = store.get_session(&bot.session_id).unwrap().unwrap();
+        assert_eq!(
+            backing.target,
+            AgentTarget::agy(Some("gemini-4-neon-high".to_string()))
+        );
+        assert_eq!(backing.external_session_id, None);
 
         bot.target = Some(AgentTarget::pi(None));
         store.update_bot(&bot).expect("update bot target");

@@ -29,12 +29,13 @@ use ti_api::sessions::{
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
 };
 use ti_api::settings::{
-    ClaudeCodeAuthStatus, CreateCustomProviderRequest, DiscoverModelsRequest,
-    DiscoverModelsResponse, ProviderAuthTestResponse, ProviderConfig, ProviderConfigListResponse,
-    ProviderModelRequest, UpdateProviderConfigRequest, InstallPluginRequest, InstallPluginResponse, McpServerListResponse, McpServerSnapshot,
-    PluginInfo, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
-    ProviderListResponse, RuntimeProbeInfo, SetPluginEnabledRequest, Settings,
-    StartClaudeCodeSignInResponse, SubmitClaudeCodeSignInCodeRequest, UpdateSettingsRequest,
+    AgyAuthStatus, ClaudeCodeAuthStatus, CreateCustomProviderRequest, DiscoverModelsRequest,
+    DiscoverModelsResponse, InstallPluginRequest, InstallPluginResponse, McpServerListResponse,
+    McpServerSnapshot, PluginInfo, PluginListResponse, ProbeExternalAgentsResponse,
+    ProviderAuthTestResponse, ProviderConfig, ProviderConfigListResponse, ProviderInfo,
+    ProviderListResponse, ProviderModelRequest, RuntimeProbeInfo, SetPluginEnabledRequest,
+    Settings, StartAgySignInResponse, StartClaudeCodeSignInResponse, SubmitAgySignInCodeRequest,
+    SubmitClaudeCodeSignInCodeRequest, UpdateProviderConfigRequest, UpdateSettingsRequest,
 };
 use ti_api::spaces::{
     CreateSpaceRequest, Space, SpaceListResponse, SpacePermissions, SpaceViewResponse,
@@ -842,6 +843,39 @@ impl TiClient {
 
     pub async fn cancel_claude_code_sign_in(&self, sign_in_id: &str) -> ClientResult<OkResponse> {
         self.delete_json(&["external-agents", "claude-code", "sign-in", sign_in_id])
+            .await
+    }
+
+    pub async fn get_agy_auth(&self) -> ClientResult<AgyAuthStatus> {
+        self.get_json(&["external-agents", "agy", "auth"], &[])
+            .await
+    }
+
+    pub async fn sign_out_agy(&self) -> ClientResult<AgyAuthStatus> {
+        self.delete_json(&["external-agents", "agy", "auth"]).await
+    }
+
+    /// Starts `agy login --no-browser` on the server; open the returned URL and submit the code or callback URL.
+    pub async fn start_agy_sign_in(&self) -> ClientResult<StartAgySignInResponse> {
+        self.post_empty(&["external-agents", "agy", "sign-in"])
+            .await
+    }
+
+    pub async fn submit_agy_sign_in_code(
+        &self,
+        sign_in_id: &str,
+        code: String,
+    ) -> ClientResult<AgyAuthStatus> {
+        let req = SubmitAgySignInCodeRequest::new(code);
+        self.post_json(
+            &["external-agents", "agy", "sign-in", sign_in_id, "code"],
+            &req,
+        )
+        .await
+    }
+
+    pub async fn cancel_agy_sign_in(&self, sign_in_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["external-agents", "agy", "sign-in", sign_in_id])
             .await
     }
 

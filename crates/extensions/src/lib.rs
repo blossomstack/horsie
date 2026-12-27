@@ -1,3 +1,6 @@
+pub mod acp;
+pub mod agy;
+pub mod agy_auth;
 pub mod background_jobs;
 pub mod claude_code;
 pub mod claude_code_auth;
@@ -13,6 +16,14 @@ pub mod scheduler;
 pub mod session_store;
 pub mod skills;
 
+pub use agy::{
+    AgyRuntime, PermissionRoute, build_acp_mcp_servers, is_ti_bridge_tool, map_agy_mode,
+    map_agy_thought_level, permission_route,
+};
+pub use agy_auth::{
+    AGY_AUTH_STATUS_TIMEOUT, AGY_LOGOUT_TIMEOUT, AgySignIn, AgySignInError, AgySignInStarted,
+    AgySignInTimings, check_agy_auth_status, logout_agy,
+};
 pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
 pub use claude_code::{
     ClaudeCodeRuntime, ExternalAgentConfigResolver, ParkedCliEvent, ParkedCliHandler,
@@ -26,9 +37,9 @@ pub use claude_code_auth::{
 };
 pub use cli_probe::{
     CLAUDE_CODE_STANDARD_MODELS, CLI_PROBE_TIMEOUT, common_cli_search_dirs,
-    discover_claude_models_from_settings, discover_local_claude_models, parse_claude_version,
-    parse_pi_list_models, parse_pi_version, resolve_cli_binary, resolve_cli_binary_with,
-    run_cli_capture,
+    discover_claude_models_from_settings, discover_local_claude_models, parse_agy_models,
+    parse_agy_version, parse_claude_version, parse_pi_list_models, parse_pi_version,
+    resolve_cli_binary, resolve_cli_binary_with, run_cli_capture,
 };
 pub use core_tools::CoreToolsExtension;
 pub use mcp::{

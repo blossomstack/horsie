@@ -4,7 +4,7 @@ use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
 use crate::question::QuestionBroker;
 use crate::types::{
-    AgentTarget, Message, RUNTIME_CLAUDE_CODE, RUNTIME_NATIVE, RUNTIME_PI, StopReason,
+    AgentTarget, Message, RUNTIME_AGY, RUNTIME_CLAUDE_CODE, RUNTIME_NATIVE, RUNTIME_PI, StopReason,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -249,6 +249,7 @@ impl RuntimeRegistry {
             RUNTIME_PI => {
                 "External runtime 'pi' is not active yet (Pi CLI adapter arrives in Phase 3)."
             }
+            RUNTIME_AGY => "External runtime 'agy' (Antigravity CLI) is not registered.",
             _ => "Requested agent runtime is not registered.",
         };
         Err(AgentError::Provider(format!(
@@ -282,9 +283,9 @@ impl RuntimeRegistry {
         }
         match target {
             AgentTarget::Native { .. } => RuntimeCapabilities::native(),
-            AgentTarget::ClaudeCode { .. } | AgentTarget::Pi { .. } => {
-                RuntimeCapabilities::external_cli()
-            }
+            AgentTarget::ClaudeCode { .. }
+            | AgentTarget::Pi { .. }
+            | AgentTarget::Agy { .. } => RuntimeCapabilities::external_cli(),
         }
     }
 
