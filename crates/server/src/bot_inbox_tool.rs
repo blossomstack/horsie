@@ -1804,7 +1804,7 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_app_started_events_targets_all_space_maintainer_bots_only() {
+    fn enqueue_app_started_events_targets_every_space_maintainer_including_ti_bot() {
         let dir = temp_dir("app_started_all_bots");
         let store = SessionStore::open(&dir).unwrap();
         let ti_bot = store
@@ -1831,21 +1831,17 @@ mod tests {
         };
 
         let enqueued = enqueue_app_started_events(&store, &meta);
-        assert_eq!(enqueued.len(), 3);
+        assert_eq!(enqueued.len(), 4);
 
         let enqueued_bot_ids: Vec<&str> = enqueued.iter().map(|m| m.bot_id.as_str()).collect();
         assert!(enqueued_bot_ids.contains(&default_bot.id.as_str()));
         assert!(enqueued_bot_ids.contains(&bot_a.id.as_str()));
         assert!(enqueued_bot_ids.contains(&bot_b.id.as_str()));
-        assert!(!enqueued_bot_ids.contains(&ti_bot.id.as_str()));
-
-        // Built-in Ti Agent bot in hidden root space must not receive app_started
-        assert!(
-            store
-                .list_bot_inbox_messages(&ti_bot.id, true, 10)
-                .unwrap()
-                .is_empty()
-        );
+        // The root space's maintainer, the built-in Ti bot, gets it too.
+        assert!(enqueued_bot_ids.contains(&ti_bot.id.as_str()));
+        let ti_msgs = store.list_bot_inbox_messages(&ti_bot.id, true, 10).unwrap();
+        assert_eq!(ti_msgs.len(), 1);
+        assert!(ti_msgs[0].body.contains("space 'Ti'"));
 
         // Verify payload & metadata for one Space Maintainer bot
         let bot_a_msgs = store.list_bot_inbox_messages(&bot_a.id, true, 10).unwrap();

@@ -1917,6 +1917,66 @@ mod tests {
     use ti_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
     use tokio_util::sync::CancellationToken;
 
+    fn ti_call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments,
+            provider_meta: Default::default(),
+        }
+    }
+
+    #[test]
+    fn destructive_server_wide_actions_always_ask_the_user() {
+        let destructive = [
+            ti_call("ti_spaces", json!({ "action": "delete", "space_id": "x" })),
+            ti_call("ti_bots", json!({ "action": "delete", "bot_id": "x" })),
+            ti_call("ti_sessions", json!({ "action": "delete", "session_id": "x" })),
+            ti_call("ti_models", json!({ "action": "remove", "provider_id": "openai" })),
+            ti_call("ti_providers", json!({ "action": "update", "provider_id": "openai", "api_key": "k" })),
+            ti_call("ti_settings", json!({ "action": "update", "theme": "dark" })),
+        ];
+        for call in &destructive {
+            for mode in [PermissionMode::Ask, PermissionMode::Auto, PermissionMode::FullAuto] {
+                assert!(
+                    matches!(ti_permission_rule(mode, call), Some(RuleOutcome::AskUser(_))),
+                    "{} {} in {mode:?}",
+                    call.name,
+                    call.arguments
+                );
+            }
+            // Plan mode blocks mutations through the generic rules.
+            assert_eq!(ti_permission_rule(PermissionMode::Plan, call), None);
+        }
+
+        let harmless = [
+            ti_call("ti_spaces", json!({ "action": "list" })),
+            ti_call("ti_spaces", json!({ "action": "create", "name": "New" })),
+            ti_call("ti_spaces", json!({ "action": "switch", "space_id": "x" })),
+            ti_call("ti_settings", json!({ "action": "get" })),
+            ti_call("ti_settings", json!({ "action": "update", "active_space_id": "x" })),
+            ti_call("ti_providers", json!({ "action": "get", "provider_id": "openai" })),
+            ti_call("ti_models", json!({ "action": "add", "provider_id": "openai" })),
+            ti_call("ti_bots", json!({ "action": "pause", "bot_id": "x" })),
+            ti_call("ti_sessions", json!({ "action": "archive", "session_id": "x" })),
+        ];
+        for call in &harmless {
+            assert_eq!(
+                ti_permission_rule(PermissionMode::FullAuto, call),
+                None,
+                "{} {}",
+                call.name,
+                call.arguments
+            );
+        }
+
+        // Approving one `ti_*` action for the session does not approve the others.
+        assert_ne!(
+            ti_core::ApprovalBroker::allowance_key(&harmless[0]),
+            ti_core::ApprovalBroker::allowance_key(&destructive[0])
+        );
+    }
+
     fn make_test_ctx(tag: &str) -> (PathBuf, Arc<TiAdminContext>, Arc<ExtensionHost>) {
         let dir = std::env::temp_dir().join(format!(
             "ti-admin-tools-{}-{}",
@@ -2033,6 +2093,17 @@ mod tests {
         assert!(!res.is_error, "{}", res.text_summary());
         let parsed: Value = serde_json::from_str(&res.text_summary()).unwrap();
         let space_id = parsed["space"]["id"].as_str().unwrap().to_string();
+
+        // The list shows the root space first, flagged, then the user spaces.
+        let res = spaces_tool
+            .execute(&ti_call("ti_spaces", json!({"action": "list"})), &tctx)
+            .await
+            .unwrap();
+        let listed: Value = serde_json::from_str(&res.text_summary()).unwrap();
+        let listed = listed.get("spaces").unwrap_or(&listed).as_array().unwrap().clone();
+        assert_eq!(listed[0]["id"], ti_extensions::ROOT_SPACE_ID);
+        assert_eq!(listed[0]["is_root"], true);
+        assert!(listed.iter().any(|s| s["id"] == space_id && s["is_root"] == false));
 
         // Rename the space
         let res = spaces_tool

@@ -291,8 +291,11 @@ fn test_spaces_sessions_and_workspaces() {
     let dir = temp_dir("spaces_workspaces");
     let store = SessionStore::open(&dir).unwrap();
 
-    // First run creates one ordinary space
-    let spaces = store.list_spaces().unwrap();
+    // First run creates one ordinary space, listed after the root space
+    let all_spaces = store.list_spaces().unwrap();
+    assert_eq!(all_spaces.len(), 2);
+    assert!(all_spaces[0].is_root());
+    let spaces = store.list_user_spaces().unwrap();
     assert_eq!(spaces.len(), 1);
     assert_eq!(spaces[0].name, ti_extensions::FIRST_SPACE_NAME);
     assert!(is_short_space_id(&spaces[0].id), "{}", spaces[0].id);
@@ -320,7 +323,7 @@ fn test_spaces_sessions_and_workspaces() {
 
     // Deleting Work space removes it cleanly
     store.delete_space(&work.id).unwrap();
-    assert_eq!(store.list_spaces().unwrap().len(), 1);
+    assert_eq!(store.list_user_spaces().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1073,24 +1076,36 @@ async fn test_subagent_delegation_and_max_count_per_session() {
 }
 
 #[test]
-fn test_hidden_root_space_and_builtin_ti_bot() {
-    use ti_core::ThinkingLevel;
-    use ti_extensions::{BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID};
+fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
+    use ti_core::{IssueStatus, ThinkingLevel};
+    use ti_extensions::{BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, ROOT_SPACE_NAME};
 
-    let dir = temp_dir("hidden-root-space");
+    let dir = temp_dir("root-space");
     let store = SessionStore::open(&dir).expect("open store");
 
-    // Hidden root space exists in DB, but is excluded from visible list_spaces()
-    let visible_spaces = store.list_spaces().unwrap();
-    assert_eq!(visible_spaces.len(), 1);
-    assert!(visible_spaces.iter().all(|s| s.id != ROOT_SPACE_ID));
-    assert!(store.get_space(ROOT_SPACE_ID).unwrap().is_some());
+    // The root space is listed first, flagged, and named "Ti"; it is not a user space.
+    let spaces = store.list_spaces().unwrap();
+    assert_eq!(spaces.len(), 2);
+    let root = &spaces[0];
+    assert_eq!(root.id, ROOT_SPACE_ID);
+    assert!(root.is_root());
+    assert_eq!(root.name, ROOT_SPACE_NAME);
+    let user_spaces = store.list_user_spaces().unwrap();
+    assert_eq!(user_spaces.len(), 1);
+    assert!(!user_spaces[0].is_root());
 
-    // Cannot delete hidden root space or last visible space
+    // Like every space it has a workspace folder and space memory.
+    assert!(root.workspace_dir.is_dir());
+    assert_eq!(root.workspace_dir, dir.join("workspaces").join(ROOT_SPACE_ID));
+    assert!(store.space_memory_index_path(ROOT_SPACE_ID).is_file());
+
+    // It can be neither renamed nor deleted, and the last user space still cannot be deleted.
+    assert!(store.rename_space(ROOT_SPACE_ID, "Hacked").is_err());
     assert!(store.delete_space(ROOT_SPACE_ID).is_err());
-    assert!(store.delete_space(&visible_spaces[0].id).is_err());
+    assert!(store.delete_space(&user_spaces[0].id).is_err());
 
-    // Ensure built-in Ti Agent bot is created in the hidden root space and is idempotent
+    // Its maintainer is the built-in Ti bot (idempotent), and it gets no other bot.
+    assert!(store.get_space_bot(ROOT_SPACE_ID).unwrap().is_none());
     let bot1 = store
         .ensure_builtin_ti_bot(ThinkingLevel::Medium)
         .unwrap();
@@ -1108,14 +1123,44 @@ fn test_hidden_root_space_and_builtin_ti_bot() {
     assert_eq!(bot2.target, None);
     assert_eq!(bot2.thinking_level, ThinkingLevel::Medium);
 
-    // Built-in Ti Agent bot does not appear in visible spaces and cannot be deleted
+    assert_eq!(store.get_space_bot(ROOT_SPACE_ID).unwrap().unwrap().id, BUILTIN_TI_BOT_ID);
+    assert_eq!(
+        store.ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Low).unwrap().id,
+        BUILTIN_TI_BOT_ID
+    );
     assert!(
         store
-            .list_bots_in_space(&visible_spaces[0].id)
+            .create_bot(ROOT_SPACE_ID, "Extra", "🤖", "", None, ThinkingLevel::Low)
+            .is_err()
+    );
+    assert!(store.delete_bot(BUILTIN_TI_BOT_ID).is_err());
+    assert!(
+        store
+            .list_bots_in_space(&user_spaces[0].id)
             .unwrap()
             .is_empty()
     );
-    assert!(store.delete_bot(BUILTIN_TI_BOT_ID).is_err());
+
+    // Coding sessions run in the root space's workspace and count as in a space for policy.
+    let session = store
+        .create_session_in_space(ROOT_SPACE_ID, None, "demo", "ti-demo-v1")
+        .unwrap();
+    assert_eq!(session.space_id, ROOT_SPACE_ID);
+    assert_eq!(store.list_sessions_in_space(ROOT_SPACE_ID).unwrap().len(), 1);
+    assert!(store.space_policy_for_session(&session.id).in_space);
+    assert!(store.space_policy_for_session(BUILTIN_TI_SESSION_ID).in_space);
+
+    // Issues work, and `#Ti/N` references resolve to the root space.
+    let issue = store
+        .create_issue(ROOT_SPACE_ID, "Root work", "", IssueStatus::Todo, None)
+        .unwrap();
+    assert_eq!(issue.number, 1);
+    let numbers = store.list_all_space_issue_numbers().unwrap();
+    assert!(
+        numbers
+            .iter()
+            .any(|(name, nums)| name == ROOT_SPACE_NAME && nums.contains(&1))
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1673,9 +1718,10 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
 
     let dir = temp_dir("bot_inbox_persistence");
     let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("Inbox").unwrap();
     let bot = store
         .create_bot(
-            ti_extensions::ROOT_SPACE_ID,
+            &space.id,
             "Helper Bot",
             "🤖",
             "You are a helper bot.",
@@ -1779,7 +1825,8 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
             "{}",
         )
         .unwrap();
-    store.delete_bot(&bot.id).unwrap();
+    // A maintainer bot goes away with its space.
+    store.delete_space(&space.id).unwrap();
     assert!(store.list_bot_inbox_messages(&bot.id, false, 10).unwrap().is_empty());
     // Settings row cascaded, so get_bot_inbox_settings falls back to defaults
     let after_delete = store.get_bot_inbox_settings(&bot.id).unwrap();

@@ -1529,7 +1529,8 @@ mod tests {
             thinking_level: None,
             provider_options: Default::default(),
         };
-        hook.before_model_request(BUILTIN_TI_SESSION_ID, &mut req_root).await.unwrap();
+        // A session outside any space (unknown to the store) gets no space tools.
+        hook.before_model_request("orphan-session", &mut req_root).await.unwrap();
         assert!(req_root.tools.iter().all(|t| !is_space_tool_name(&t.name)));
 
         let mut req_bot = ModelRequest {
@@ -1635,6 +1636,127 @@ mod tests {
             hook.before_tool_call(&bot_a.session_id, &mut bash_cargo_test).await.unwrap(),
             HookAction::Block(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[tokio::test]
+    async fn ti_bot_maintains_the_root_space_with_space_tools() {
+        use ti_extensions::{BUILTIN_TI_BOT_ID, ROOT_SPACE_ID};
+
+        let (data_dir, work_dir, store, host, _rx) = make_test_env("root_maintainer");
+        let ti_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+        assert_eq!(ti_bot.id, BUILTIN_TI_BOT_ID);
+        let other = store.create_space("Other").unwrap();
+        let other_issue = store
+            .create_issue(&other.id, "Not yours", "", IssueStatus::Todo, None)
+            .unwrap();
+        let hook = SpaceBotGateHook {
+            store: store.clone(),
+        };
+
+        // The Ti bot sees the maintainer's space tools, under the maintainer's restrictions.
+        let tool_def = |name: &str| ToolDefinition {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({}),
+        };
+        let mut req = ModelRequest {
+            model: "m".into(),
+            system_prompt: None,
+            messages: vec![],
+            tools: ["space_sessions", "space_issues", "subagent", "read"]
+                .into_iter()
+                .map(tool_def)
+                .collect(),
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            provider_options: Default::default(),
+        };
+        hook.before_model_request(BUILTIN_TI_SESSION_ID, &mut req)
+            .await
+            .unwrap();
+        let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["space_sessions", "space_issues", "read"]);
+        let mut call = mk_call("g1", "space_issues", json!({ "action": "list" }));
+        assert_eq!(
+            hook.before_tool_call(BUILTIN_TI_SESSION_ID, &mut call).await.unwrap(),
+            HookAction::Continue
+        );
+        let mut write = mk_call(
+            "g2",
+            "write",
+            json!({ "path": store.workspace_dir(ROOT_SPACE_ID).join("x.txt").to_string_lossy(), "content": "x" }),
+        );
+        assert!(matches!(
+            hook.before_tool_call(BUILTIN_TI_SESSION_ID, &mut write).await.unwrap(),
+            HookAction::Block(_)
+        ));
+
+        // It files an issue in its own space, and only sees its own space's issues.
+        let ctx = tool_ctx(BUILTIN_TI_SESSION_ID, work_dir.clone());
+        let issues_tool = host.tools.get("space_issues").unwrap();
+        let res = issues_tool
+            .execute(
+                &mk_call(
+                    "i1",
+                    "space_issues",
+                    json!({ "action": "create", "title": "Upgrade the server" }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let body = result_text(&res);
+        assert!(!res.is_error, "{body}");
+        let root_issues = store.list_issues_in_space(ROOT_SPACE_ID).unwrap();
+        assert_eq!(root_issues.len(), 1);
+        assert_eq!(root_issues[0].title, "Upgrade the server");
+        assert_eq!(root_issues[0].number, 1);
+        let res = issues_tool
+            .execute(
+                &mk_call("i2", "space_issues", json!({ "action": "list" })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let body = result_text(&res);
+        assert!(body.contains("Upgrade the server"), "{body}");
+        assert!(!body.contains(&other_issue.title), "{body}");
+        assert!(body.contains("#Ti/1"), "{body}");
+
+        // It delegates coding sessions inside the root space.
+        let sessions_tool = host.tools.get("space_sessions").unwrap();
+        let res = sessions_tool
+            .execute(
+                &mk_call(
+                    "s1",
+                    "space_sessions",
+                    json!({
+                        "action": "create",
+                        "title": "Check server health",
+                        "provider_id": "demo",
+                        "model_id": "demo-1"
+                    }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let body = result_text(&res);
+        assert!(!res.is_error, "{body}");
+        let root_sessions = store.list_sessions_in_space(ROOT_SPACE_ID).unwrap();
+        assert_eq!(root_sessions.len(), 1);
+        assert!(store.list_sessions_in_space(&other.id).unwrap().is_empty());
+
+        // Root-space coding sessions get `space_issues` for the root space.
+        let mut call = mk_call("g3", "space_issues", json!({ "action": "list" }));
+        assert_eq!(
+            hook.before_tool_call(&root_sessions[0].id, &mut call).await.unwrap(),
+            HookAction::Continue
+        );
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&work_dir);
@@ -2493,10 +2615,10 @@ mod tests {
             HookAction::Continue
         );
 
-        // Root Ti bot still cannot see or call `space_issues`.
+        // A session outside any space cannot call `space_issues`.
         let mut call_root_issues = mk_call("h3", "space_issues", json!({ "action": "list" }));
         assert!(matches!(
-            hook.before_tool_call(BUILTIN_TI_SESSION_ID, &mut call_root_issues)
+            hook.before_tool_call("orphan-session", &mut call_root_issues)
                 .await
                 .unwrap(),
             HookAction::Block(_)
@@ -2506,9 +2628,9 @@ mod tests {
         let ctx_sess = tool_ctx(&sess_a.id, work_dir.clone());
         let ctx_untitled = tool_ctx(&sess_a_untitled.id, work_dir.clone());
         let ctx_bot = tool_ctx(&bot_a.session_id, work_dir.clone());
-        let ctx_root = tool_ctx(BUILTIN_TI_SESSION_ID, work_dir.clone());
+        let ctx_root = tool_ctx("orphan-session", work_dir.clone());
 
-        // Root session rejected at tool level too.
+        // Rejected at tool level too.
         let root_res = issues_tool
             .execute(&mk_call("r1", "space_issues", json!({ "action": "list" })), &ctx_root)
             .await
