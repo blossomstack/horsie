@@ -1,3 +1,4 @@
+use crate::runtime::ServerState;
 use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
 use ti_core::{
@@ -10,7 +11,7 @@ use ti_extensions::{
 use ti_providers::detect_adc_status;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::broadcast;
 
 /// Live UI notification emitted whenever a Ti Agent or Space Bot management tool mutates state.
@@ -130,6 +131,7 @@ pub struct TiAdminContext {
     session_canceller: std::sync::RwLock<Option<SessionCanceller>>,
     session_status_probe: std::sync::RwLock<Option<SessionStatusProbe>>,
     session_stopper: std::sync::RwLock<Option<SessionStopper>>,
+    server_state: std::sync::RwLock<Option<Weak<ServerState>>>,
 }
 
 impl TiAdminContext {
@@ -146,6 +148,7 @@ impl TiAdminContext {
             session_canceller: std::sync::RwLock::new(None),
             session_status_probe: std::sync::RwLock::new(None),
             session_stopper: std::sync::RwLock::new(None),
+            server_state: std::sync::RwLock::new(None),
         })
     }
 
@@ -211,6 +214,21 @@ impl TiAdminContext {
         self.store
             .running_session_ids()
             .is_some_and(|set| set.contains(session_id))
+    }
+
+    pub fn set_server_state(&self, state: Weak<ServerState>) {
+        *self
+            .server_state
+            .write()
+            .expect("server_state rwlock poisoned") = Some(state);
+    }
+
+    pub fn server_state(&self) -> Option<Arc<ServerState>> {
+        self.server_state
+            .read()
+            .expect("server_state rwlock poisoned")
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub(crate) async fn cancel_sessions(&self, session_ids: Vec<String>) {

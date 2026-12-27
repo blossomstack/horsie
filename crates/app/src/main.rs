@@ -214,6 +214,7 @@ fn main() {
                     server_settings,
                     true,
                 );
+                server_state.set_server_mode(ti_server::server_control::ServerRunMode::DesktopLocal);
                 server_state.bind_admin_context(&admin_ctx);
                 server_state.spawn_ti_state_bridge(state_rx, false);
                 start_server_with_state(srv_cfg, server_state).await
