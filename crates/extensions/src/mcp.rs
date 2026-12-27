@@ -430,6 +430,12 @@ pub fn validate_mcp_http_url(raw: &str) -> std::result::Result<String, String> {
     if trimmed.is_empty() {
         return Err("MCP HTTP 'url' must not be empty.".to_string());
     }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "Invalid MCP HTTP 'url': must not contain whitespace or control characters."
+                .to_string(),
+        );
+    }
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|err| format!("Invalid MCP HTTP 'url': {err}"))?;
     match parsed.scheme() {
@@ -2486,5 +2492,10 @@ for raw in sys.stdin:
         assert!(validate_mcp_http_url("ftp://example.com/mcp").is_err());
         assert!(validate_mcp_http_url("javascript:alert(1)").is_err());
         assert!(validate_mcp_http_url("not a url").is_err());
+        assert!(validate_mcp_http_url("https://example.com/mcp path").is_err());
+        assert!(validate_mcp_http_url("https://example.com/\tmcp").is_err());
+        assert!(validate_mcp_http_url("https://example.com/\nmcp").is_err());
+        assert!(validate_mcp_http_url("https://example.com/\rmcp").is_err());
+        assert!(validate_mcp_http_url("https://example.com/\u{0000}mcp").is_err());
     }
 }

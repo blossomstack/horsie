@@ -1245,6 +1245,7 @@ impl SessionStore {
 
         store.migrate_agent_profiles_v1()?;
         store.migrate_root_space_to_full_space();
+        store.migrate_ti_agent_md_mcp_servers_v1();
         store.migrate_agent_memory_files_v1()?;
         store.migrate_agent_plugins_v1()?;
         store.warn_on_reserved_space_name_clash();
@@ -1947,6 +1948,72 @@ impl SessionStore {
         }
         if !failed {
             self.record_migration(MIGRATION);
+        }
+    }
+
+    /// One-time upgrade of the built-in Ti bot's default `instructions_md` in `agent_profiles`
+    /// to document `ti_mcp_servers` (#TiAgent/79). Only updates when the current stored content
+    /// is empty or matches one of [`KNOWN_OLD_TI_AGENT_MDS`]; user-customized instructions are
+    /// never modified. Recorded in `migrations` inside the same `write_tx`.
+    fn migrate_ti_agent_md_mcp_servers_v1(&self) {
+        const MIGRATION: &str = "ti_agent_md_mcp_servers_v1";
+        const LOG: &str = "ti agent.md mcp_servers upgrade";
+        if self.migration_applied(MIGRATION) {
+            return;
+        }
+        let profile_id = Self::bot_profile_id(BUILTIN_TI_BOT_ID);
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = match write_tx(&mut conn) {
+            Ok(tx) => tx,
+            Err(err) => {
+                tracing::warn!(error = %err, "{LOG}: failed to start transaction");
+                return;
+            }
+        };
+        let existing: Option<String> = match tx
+            .query_row(
+                "SELECT instructions_md FROM agent_profiles WHERE id = ?1",
+                params![profile_id],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(val) => val,
+            Err(err) => {
+                tracing::warn!(error = %err, "{LOG}: failed to read Ti bot profile");
+                return;
+            }
+        };
+        let mut updated = false;
+        if let Some(current) = existing {
+            if current.trim().is_empty() || KNOWN_OLD_TI_AGENT_MDS.contains(&current.as_str()) {
+                if let Err(err) = tx.execute(
+                    "UPDATE agent_profiles SET instructions_md = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![Self::default_ti_agent_md(), now_str, profile_id],
+                ) {
+                    tracing::warn!(error = %err, "{LOG}: failed to update Ti bot instructions_md");
+                    return;
+                }
+                updated = true;
+            }
+        }
+        if let Err(err) = tx.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![MIGRATION, now_str],
+        ) {
+            tracing::warn!(error = %err, "{LOG}: failed to record migration");
+            return;
+        }
+        match tx.commit() {
+            Ok(()) => {
+                if updated {
+                    tracing::info!("{LOG}: updated built-in Ti bot default agent.md in agent_profiles");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "{LOG}: failed to commit migration");
+            }
         }
     }
 
@@ -8952,6 +9019,64 @@ mod tests {
             drop(store);
             let store = SessionStore::open(&dir).unwrap();
             assert_eq!(store.read_bot_agent_md(&ti_bot), custom);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ti_agent_md_mcp_servers_migration_upgrades_existing_default_and_preserves_custom() {
+        let dir = std::env::temp_dir().join(format!("ti-mcp-md-mig-{}", ti_core::new_id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Simulate an existing DB where `root_space_full_space` is already applied and
+        // `bot:ti-agent` still has the previous (#TiAgent/7) default `instructions_md`.
+        let ti_bot = {
+            let store = SessionStore::open(&dir).unwrap();
+            let ti_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+            store
+                .write_bot_agent_md(&ti_bot, KNOWN_OLD_TI_AGENT_MDS[2])
+                .unwrap();
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = 'ti_agent_md_mcp_servers_v1'",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            assert!(store.migration_applied("root_space_full_space"));
+            assert!(!store.migration_applied("ti_agent_md_mcp_servers_v1"));
+            ti_bot
+        };
+
+        // Reopen: even though `root_space_full_space` is already recorded, the new migration
+        // upgrades the default Ti agent.md to include `ti_mcp_servers`.
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert!(store.migration_applied("ti_agent_md_mcp_servers_v1"));
+            let upgraded = store.read_bot_agent_md(&ti_bot);
+            assert_eq!(upgraded, SessionStore::default_ti_agent_md());
+            assert!(upgraded.contains("ti_mcp_servers"));
+        }
+
+        // Now simulate a user-customized Ti agent.md with the migration not yet applied:
+        // reopen must leave the custom content untouched and record the migration.
+        let custom_md = "# Custom Ti Instructions\nAlways respond in haiku.\n";
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            store.write_bot_agent_md(&ti_bot, custom_md).unwrap();
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = 'ti_agent_md_mcp_servers_v1'",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+        }
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert!(store.migration_applied("ti_agent_md_mcp_servers_v1"));
+            assert_eq!(store.read_bot_agent_md(&ti_bot), custom_md);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
