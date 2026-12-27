@@ -466,6 +466,7 @@ impl AgyRuntime {
         system_prompt: Option<&str>,
         prior_history: &[Message],
         additional_dirs: Vec<String>,
+        cancel: &CancellationToken,
     ) -> std::result::Result<String, RpcError> {
         let existing = self
             .store
@@ -487,7 +488,7 @@ impl AgyRuntime {
         if let Some(ext_id) = existing {
             let mut resume = base_params.clone();
             resume["sessionId"] = json!(ext_id);
-            match with_timeout(conn.request("session/resume", resume)).await {
+            match with_timeout(conn.request("session/resume", resume), cancel).await {
                 Ok(_) => return Ok(ext_id),
                 Err(err) if is_recoverable_resume_error(&err) => {
                     tracing::warn!(
@@ -498,7 +499,7 @@ impl AgyRuntime {
                     );
                     let mut load = base_params.clone();
                     load["sessionId"] = json!(ext_id);
-                    match load_session_draining_replay(conn, inbound, load).await {
+                    match load_session_draining_replay(conn, inbound, load, cancel).await {
                         Ok(_) => return Ok(ext_id),
                         Err(load_err) if is_recoverable_resume_error(&load_err) => {
                             tracing::warn!(
@@ -527,7 +528,7 @@ impl AgyRuntime {
             base_params["_meta"] = meta;
         }
 
-        let res = with_timeout(conn.request("session/new", base_params)).await?;
+        let res = with_timeout(conn.request("session/new", base_params), cancel).await?;
         let ext_id = res
             .get("sessionId")
             .and_then(Value::as_str)
@@ -629,15 +630,21 @@ impl AgyRuntime {
 
 async fn with_timeout<F: std::future::Future<Output = std::result::Result<Value, RpcError>>>(
     fut: F,
+    cancel: &CancellationToken,
 ) -> std::result::Result<Value, RpcError> {
-    tokio::time::timeout(SETUP_TIMEOUT, fut)
-        .await
-        .unwrap_or_else(|_| {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(RpcError {
+            code: -32800,
+            message: "cancelled".into(),
+        }),
+        res = tokio::time::timeout(SETUP_TIMEOUT, fut) => res.unwrap_or_else(|_| {
             Err(RpcError {
                 code: -32000,
                 message: format!("agy did not answer within {}s", SETUP_TIMEOUT.as_secs()),
             })
-        })
+        }),
+    }
 }
 
 /// True when a `session/resume` or `session/load` error indicates the stored conversation ID
@@ -659,6 +666,7 @@ async fn load_session_draining_replay(
     conn: &Conn,
     inbound: &mut mpsc::UnboundedReceiver<Inbound>,
     params: Value,
+    cancel: &CancellationToken,
 ) -> std::result::Result<Value, RpcError> {
     let mut response = conn.send_request("session/load", params).await;
     let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
@@ -666,6 +674,12 @@ async fn load_session_draining_replay(
     loop {
         tokio::select! {
             biased;
+            _ = cancel.cancelled() => {
+                return Err(RpcError {
+                    code: -32800,
+                    message: "cancelled".into(),
+                });
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 return Err(RpcError {
                     code: -32000,
@@ -1042,7 +1056,10 @@ impl AgentRuntime for AgyRuntime {
             .await;
 
         drop(conn);
-        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+        if outcome.is_err() && turn_cancel.is_cancelled() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        } else if tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .is_err()
         {
@@ -1054,6 +1071,21 @@ impl AgentRuntime for AgyRuntime {
 
         match outcome {
             Ok(stop) if stop == StopReason::Interrupted => {
+                for hook in self.extensions.hooks() {
+                    let _ = hook.on_interrupted(&session_id).await;
+                }
+                self.emit(AgentEvent::Interrupted {
+                    session_id: session_id.clone(),
+                })
+                .await;
+                self.emit(AgentEvent::TurnEnd {
+                    session_id,
+                    stop_reason: StopReason::Interrupted,
+                })
+                .await;
+                Ok(StopReason::Interrupted)
+            }
+            Err(_) if turn_cancel.is_cancelled() => {
                 for hook in self.extensions.hooks() {
                     let _ = hook.on_interrupted(&session_id).await;
                 }
@@ -1106,14 +1138,17 @@ impl AgyRuntime {
         cancel: &CancellationToken,
     ) -> std::result::Result<StopReason, RpcError> {
         let session_id = config.session_id.as_str();
-        with_timeout(conn.request(
-            "initialize",
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-                "clientInfo": {"name": "ti", "version": env!("CARGO_PKG_VERSION")},
-            }),
-        ))
+        with_timeout(
+            conn.request(
+                "initialize",
+                json!({
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                    "clientInfo": {"name": "ti", "version": env!("CARGO_PKG_VERSION")},
+                }),
+            ),
+            cancel,
+        )
         .await?;
 
         let scoped_mcp = self.collect_scoped_mcp_servers(session_id);
@@ -1141,26 +1176,36 @@ impl AgyRuntime {
                 system_prompt.as_deref(),
                 &prior_snapshot,
                 dirs,
+                cancel,
             )
             .await?;
 
-        with_timeout(conn.request(
-            "session/set_mode",
-            json!({"sessionId": agy_session, "modeId": map_agy_mode(config.permission_mode)}),
-        ))
+        with_timeout(
+            conn.request(
+                "session/set_mode",
+                json!({"sessionId": agy_session, "modeId": map_agy_mode(config.permission_mode)}),
+            ),
+            cancel,
+        )
         .await?;
         if let Some(model) = self.resolve_model(config, ext_cfg) {
-            with_timeout(conn.request(
-                "session/set_model",
-                json!({"sessionId": agy_session, "modelId": model}),
-            ))
+            with_timeout(
+                conn.request(
+                    "session/set_model",
+                    json!({"sessionId": agy_session, "modelId": model}),
+                ),
+                cancel,
+            )
             .await?;
         }
         if let Some(level) = config.thinking_level.or(ext_cfg.default_thinking_level) {
-            let _ = with_timeout(conn.request(
-                "session/set_config_option",
-                json!({"sessionId": agy_session, "configId": "thought_level", "value": map_agy_thought_level(level)}),
-            ))
+            let _ = with_timeout(
+                conn.request(
+                    "session/set_config_option",
+                    json!({"sessionId": agy_session, "configId": "thought_level", "value": map_agy_thought_level(level)}),
+                ),
+                cancel,
+            )
             .await;
         }
 
@@ -1657,6 +1702,35 @@ done
         let msg = err.to_string();
         assert!(msg.contains("closed the connection"), "{msg}");
         assert!(msg.contains("simulated crash"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_during_setup_interrupts_promptly() {
+        let dir = temp_dir("ti-agy-cancel-setup");
+        let script = write_script(&dir, "#!/bin/sh\nsleep 30\n");
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c2.cancel();
+        });
+        let mut history = Vec::new();
+        let stop = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("hi")],
+                cancel,
+            ),
+        )
+        .await
+        .expect("cancel during setup must not wait for SETUP_TIMEOUT")
+        .unwrap();
+        assert_eq!(stop, StopReason::Interrupted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
