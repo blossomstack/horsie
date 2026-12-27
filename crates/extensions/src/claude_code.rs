@@ -141,7 +141,12 @@ impl ClaudeCodeRuntime {
     }
 
     /// Keeps `cli` alive after its turn, watched until it wakes up, exits, or idles past `max_idle`.
-    fn park(&self, session_id: &str, cli: LiveCli, max_idle: Duration) {
+    fn park(&self, session_id: &str, cli: LiveCli, config: &AgentRunConfig, max_idle: Duration) {
+        if let Some(bridge) = &cli.mcp_bridge {
+            let mut parked_cfg = config.clone();
+            parked_cfg.unattended = true;
+            bridge.set_turn(&parked_cfg, &CancellationToken::new());
+        }
         let stop = CancellationToken::new();
         let woken = Arc::new(AtomicBool::new(false));
         let woken_grace = self.timings.lock().expect("timings poisoned").woken_grace;
@@ -1357,7 +1362,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
                 Message::assistant(vec![ContentBlock::Text { text: note }]),
             )
             .await;
-            self.park(&session_id, cli, ext_cfg.background_task_timeout());
+            self.park(&session_id, cli, config, ext_cfg.background_task_timeout());
             self.emit(AgentEvent::TurnEnd {
                 session_id,
                 stop_reason: final_stop_reason.clone(),
@@ -3714,6 +3719,235 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-gate-1",
         assert_eq!(res["edit_settings"]["code"], 2);
         assert_eq!(res["bash_sqlite"]["code"], 2);
         assert_eq!(res["write_bot_mem"]["code"], 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parked_cli_blocks_always_ask_calls_as_unattended_until_next_attended_turn() {
+        use std::sync::atomic::AtomicUsize;
+        use ti_core::{Tool, ToolDefinition, ToolRisk};
+
+        struct DestructiveTiTool {
+            runs: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Tool for DestructiveTiTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "ti_spaces".to_string(),
+                    description: "Destructive Ti spaces tool".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": { "action": { "type": "string" } }
+                    }),
+                }
+            }
+
+            fn risk(&self) -> ToolRisk {
+                ToolRisk::Mutating
+            }
+
+            fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+                (call.arguments.get("action").and_then(Value::as_str) == Some("delete"))
+                    .then(|| "deleting a space needs user confirmation".to_string())
+            }
+
+            async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolResult::text(call.id.clone(), "ti_spaces", "deleted"))
+            }
+        }
+
+        let dir = make_temp_dir("ti-cc-parked-unattended");
+        let parked_ready = dir.join("parked_ready");
+        let takeover_ready = dir.join("takeover_ready");
+        let parked_result = dir.join("parked_result.json");
+        let attended_result = dir.join("attended_result.json");
+        let body = format!(
+            r#"
+import urllib.request
+
+args = sys.argv[1:]
+mcp_cfg_path = args[args.index("--mcp-config") + 1]
+with open(mcp_cfg_path) as f:
+    ti_srv = json.load(f)["mcpServers"]["ti"]
+url = ti_srv["url"]
+auth = ti_srv["headers"]["Authorization"]
+
+def mcp_call(req_id, name, arguments):
+    req_body = json.dumps({{
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "tools/call",
+        "params": {{"name": name, "arguments": arguments}},
+    }}).encode()
+    req = urllib.request.Request(
+        url,
+        data=req_body,
+        headers={{"Content-Type": "application/json", "Authorization": auth}},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode())
+
+def wait_file(path):
+    deadline = time.time() + 10.0
+    while not os.path.exists(path):
+        if time.time() > deadline:
+            raise RuntimeError(f"timed out waiting for {{path}}")
+        time.sleep(0.02)
+
+read_user()
+state("running")
+emit({{"type": "system", "subtype": "init", "session_id": "cc-parked-unattended"}})
+tasks(1)
+say("STARTED")
+state("idle")
+
+# Wait until the Rust test confirms the CLI is parked, then call an always-ask tool while parked.
+wait_file({parked_ready:?})
+res_parked = mcp_call(1, "ti_spaces", {{"action": "delete"}})
+with open({parked_result:?}, "w") as f:
+    json.dump(res_parked, f)
+
+# Now wake up for the next turn and wait for the test's attended turn to take over.
+emit({{"type": "system", "subtype": "task_notification", "task_id": "t0", "status": "completed"}})
+tasks(0)
+state("running")
+wait_file({takeover_ready:?})
+res_attended = mcp_call(2, "ti_spaces", {{"action": "delete"}})
+with open({attended_result:?}, "w") as f:
+    json.dump(res_attended, f)
+say("DONE")
+state("idle")
+for _ in sys.stdin:
+    pass
+"#,
+        );
+        let bin = write_fake_cli(&dir, "fake-claude-parked-unattended.py", &body);
+        let store = SessionStore::open(&dir).expect("open store");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(DestructiveTiTool {
+            runs: runs.clone(),
+        }));
+        let extensions = ExtensionHost::new(tools, ProviderRegistry::new());
+        extensions
+            .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+            .expect("register session store ext");
+
+        let session = store
+            .create_session_in_space(
+                &store.list_user_spaces().unwrap()[0].id,
+                Some("parked unattended test".to_string()),
+                RUNTIME_CLAUDE_CODE,
+                "sonnet",
+            )
+            .expect("create session");
+
+        let bin_str = bin.to_string_lossy().to_string();
+        let resolver: ExternalAgentConfigResolver = Arc::new(move || ExternalAgentConfig {
+            enabled: true,
+            binary_path: bin_str.clone(),
+            default_model: Some("sonnet".to_string()),
+            default_thinking_level: None,
+            models: vec!["sonnet".to_string()],
+            extra_args: Vec::new(),
+            background_task_timeout_secs: None,
+        });
+
+        let agent = Agent::new(extensions);
+        let runtime = ClaudeCodeRuntime::new(store.clone(), agent.clone(), resolver);
+        let mut wakeups = wakeup_channel(&runtime);
+        let mut agent_events = agent.subscribe();
+        let mut rt_events = runtime.event_sender().subscribe();
+
+        let mut cfg = make_run_config(&session.id, &dir);
+        cfg.permission_mode = PermissionMode::FullAuto;
+        cfg.unattended = false;
+
+        // Turn 1: attended turn that ends with a background task still running (CLI is parked).
+        let stop = run_turn(&runtime, &cfg, vec![Message::user_text("Start a task")]).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(is_parked(&runtime, &session.id), "CLI must be parked");
+
+        // Trigger the always-ask bridged call while the CLI is parked.
+        std::fs::write(&parked_ready, "go").expect("write parked_ready");
+        let woken = next_parked_event(&mut wakeups).await;
+        assert_eq!(woken, (session.id.clone(), ParkedCliEvent::Woke));
+
+        let parked_res: Value =
+            serde_json::from_str(&std::fs::read_to_string(&parked_result).unwrap()).unwrap();
+        assert_eq!(parked_res["result"]["isError"], true, "{parked_res}");
+        let parked_text = parked_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            parked_text.starts_with("Blocked in unattended/subagent mode"),
+            "expected unattended block while parked, got: {parked_text}"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let mut saw_parked_approval = false;
+        while let Ok(ev) = agent_events.try_recv() {
+            if matches!(ev, AgentEvent::ApprovalRequested { .. }) {
+                saw_parked_approval = true;
+            }
+        }
+        assert!(
+            !saw_parked_approval,
+            "no approval request should be emitted while parked"
+        );
+
+        // Turn 2: attended turn takes over the woken CLI; normal approval behavior must resume.
+        let approval_broker = agent.approval_broker.clone();
+        let approver = tokio::spawn(async move {
+            let req = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let AgentEvent::ApprovalRequested { request } =
+                        agent_events.recv().await.expect("agent events")
+                    {
+                        break request;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for attended ti_spaces approval");
+            assert_eq!(req.tool_name, "ti_spaces");
+            assert!(approval_broker.submit(&req.id, ApprovalDecision::AllowOnce));
+        });
+
+        let turn2_rt = runtime.clone();
+        let turn2_cfg = cfg.clone();
+        let turn2 = tokio::spawn(async move { run_turn(&turn2_rt, &turn2_cfg, Vec::new()).await });
+
+        // Wait until Turn 2 has started (and restored the attended config on the bridge).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let AgentEvent::TurnStart { .. } = rt_events.recv().await.expect("rt events") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Turn 2 started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&takeover_ready, "go").expect("write takeover_ready");
+
+        let stop2 = turn2.await.expect("turn 2 task");
+        assert_eq!(stop2, StopReason::EndTurn);
+        approver.await.expect("approver task");
+
+        let attended_res: Value =
+            serde_json::from_str(&std::fs::read_to_string(&attended_result).unwrap()).unwrap();
+        assert_ne!(attended_res["result"]["isError"], true, "{attended_res}");
+        assert_eq!(
+            attended_res["result"]["content"][0]["text"].as_str(),
+            Some("deleted")
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

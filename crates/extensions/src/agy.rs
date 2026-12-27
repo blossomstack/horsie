@@ -426,6 +426,7 @@ impl AgyRuntime {
         &self,
         session_id: &str,
         proc: LiveAgyProcess,
+        config: &AgentRunConfig,
         turn_cancel: &CancellationToken,
     ) {
         if turn_cancel.is_cancelled() {
@@ -447,6 +448,11 @@ impl AgyRuntime {
                 drop(guard);
                 proc.kill().await;
                 return;
+            }
+            if let Some(bridge) = &proc.bridge {
+                let mut parked_cfg = config.clone();
+                parked_cfg.unattended = true;
+                bridge.set_turn(&parked_cfg, &CancellationToken::new());
             }
             let task = tokio::spawn(watch_idle_agy(
                 pool_weak,
@@ -1437,7 +1443,8 @@ impl AgentRuntime for AgyRuntime {
                 self.finish_interrupted(&session_id).await
             }
             Ok(stop) => {
-                self.park_kept_alive(&session_id, proc, &turn_cancel).await;
+                self.park_kept_alive(&session_id, proc, config, &turn_cancel)
+                    .await;
                 self.emit(AgentEvent::TurnEnd {
                     session_id,
                     stop_reason: stop.clone(),
