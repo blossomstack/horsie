@@ -793,8 +793,16 @@ async fn client_provider_configs_mask_keys_and_edit_through_the_server() {
         .await
         .unwrap();
     assert!(!raw.contains("sk-secret"), "API key leaked: {raw}");
+    let stored = handle
+        .state
+        .store
+        .get_server_setting("app_settings")
+        .unwrap()
+        .expect("app_settings row in SQLite");
+    assert!(stored.contains("sk-secret"));
+    // Legacy settings.json on disk is left untouched as backup.
     let on_disk = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
-    assert!(on_disk.contains("sk-secret"));
+    assert!(!on_disk.contains("sk-secret"));
 
     let anthropic = client.add_provider_model("anthropic", "claude-x").await.unwrap();
     assert_eq!(anthropic.models, vec!["claude-sonnet-4-5", "claude-x"]);

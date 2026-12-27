@@ -9,8 +9,9 @@ use ti_providers::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
+use ti_extensions::{SERVER_SETTINGS_KEY, SessionStore};
 use tokio::sync::broadcast;
 
 pub const DEFAULT_ARCHIVE_RETENTION_DAYS: u32 = 30;
@@ -39,7 +40,8 @@ fn default_max_subagents_per_session() -> usize {
     DEFAULT_MAX_SUBAGENTS_PER_SESSION
 }
 
-/// The server's `<data_dir>/settings.json`; desktop-only preferences live in the app's own file.
+/// Server-wide settings persisted in SQLite (`server_settings` table); desktop-only preferences
+/// live in the app's own local file (`app-settings.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerSettings {
     #[serde(default = "default_theme")]
@@ -97,33 +99,41 @@ impl Default for ServerSettings {
 }
 
 impl ServerSettings {
-    pub fn file_path(data_dir: &Path) -> PathBuf {
-        data_dir.join("settings.json")
-    }
-
-    pub fn load(data_dir: &Path) -> Self {
-        let path = Self::file_path(data_dir);
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
-                return parsed;
+    pub fn load(store: &SessionStore) -> Self {
+        match store.get_server_setting(SERVER_SETTINGS_KEY) {
+            Ok(Some(raw)) => match serde_json::from_str::<Self>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to parse server_settings row from SQLite; falling back to defaults"
+                    );
+                    Self::default()
+                }
+            },
+            Ok(None) => Self::default(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to read server_settings from SQLite; falling back to defaults"
+                );
+                Self::default()
             }
         }
-        Self::default()
     }
 
-    pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(data_dir)?;
-        let path = Self::file_path(data_dir);
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::other(e))?;
-        std::fs::write(path, json)
+    pub fn save(&self, store: &SessionStore) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        store
+            .set_server_setting(SERVER_SETTINGS_KEY, &json)
+            .map_err(std::io::Error::other)
     }
 }
 
-/// The one owner of a data dir's settings: every read comes from memory and every mutation
-/// persists, refreshes the live providers, and announces `SettingsUpdated`.
+/// The one owner of a server's settings: every read comes from memory and every mutation
+/// persists to SQLite, refreshes the live providers, and announces `SettingsUpdated`.
 pub struct SettingsService {
-    data_dir: PathBuf,
+    store: Arc<SessionStore>,
     current: RwLock<ServerSettings>,
     // Serializes read-modify-persist so concurrent writers never drop each other's change.
     writer: Mutex<()>,
@@ -136,16 +146,17 @@ pub struct SettingsService {
 }
 
 impl SettingsService {
-    /// Loads `<data_dir>/settings.json` and registers the configured providers into `registry`.
+    /// Loads server settings from SQLite (`store`) and registers the configured providers into
+    /// `registry`.
     pub fn load(
-        data_dir: PathBuf,
+        store: Arc<SessionStore>,
         registry: Arc<ProviderRegistry>,
         changes: broadcast::Sender<TiStateChange>,
     ) -> Arc<Self> {
-        let settings = ServerSettings::load(&data_dir);
+        let settings = ServerSettings::load(&store);
         registry.register(Arc::new(DemoProvider::new()));
         let service = Arc::new(Self {
-            data_dir,
+            store,
             vertex: Arc::new(VertexProvider::new(settings.vertex.clone())),
             openai: Arc::new(OpenAiCompatibleProvider::new(settings.openai.clone())),
             anthropic: Arc::new(AnthropicProvider::new(settings.anthropic.clone())),
@@ -160,7 +171,7 @@ impl SettingsService {
     }
 
     pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+        self.store.data_dir()
     }
 
     pub fn get(&self) -> ServerSettings {
@@ -171,12 +182,12 @@ impl SettingsService {
         f(&self.current.read().expect("settings lock poisoned"))
     }
 
-    /// Applies `f`, persists, refreshes providers, and emits `SettingsUpdated`.
+    /// Applies `f`, persists to SQLite, refreshes providers, and emits `SettingsUpdated`.
     pub fn update(&self, f: impl FnOnce(&mut ServerSettings)) -> std::io::Result<ServerSettings> {
         let _writer = self.writer.lock().expect("settings writer poisoned");
         let mut next = self.get();
         f(&mut next);
-        next.save(&self.data_dir)?;
+        next.save(&self.store)?;
         *self.current.write().expect("settings lock poisoned") = next.clone();
         self.sync_providers(&next);
         let _ = self.changes.send(TiStateChange::SettingsUpdated);

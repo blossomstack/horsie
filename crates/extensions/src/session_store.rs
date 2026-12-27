@@ -128,6 +128,19 @@ const NOTIFICATION_DEVICES_SCHEMA: &str = "
         ON notification_devices(platform);
 ";
 
+/// Key in `server_settings` holding the serialized `ServerSettings` JSON object.
+pub const SERVER_SETTINGS_KEY: &str = "app_settings";
+
+const SERVER_SETTINGS_SCHEMA_MIGRATION: &str = "server_settings_schema";
+const SERVER_SETTINGS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS server_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+";
+const SERVER_SETTINGS_IMPORT_MIGRATION: &str = "server_settings_v1";
+
 /// A registered push-notification device (iOS / macOS) stored in SQLite.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NotificationDeviceRecord {
@@ -437,6 +450,36 @@ impl SessionStore {
         }
         Ok(out)
     }
+
+    /// Reads a JSON value from `server_settings` by key.
+    pub fn get_server_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT value_json FROM server_settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| AgentError::Storage(format!("get server setting '{key}': {e}")))
+    }
+
+    /// Inserts or updates a JSON value in `server_settings` inside an immediate write transaction.
+    pub fn set_server_setting(&self, key: &str, value_json: &str) -> Result<()> {
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin set server setting '{key}': {e}")))?;
+        tx.execute(
+            "INSERT INTO server_settings (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+            params![key, value_json, Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| AgentError::Storage(format!("set server setting '{key}': {e}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit set server setting '{key}': {e}")))
+    }
 }
 
 fn row_to_notification_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationDeviceRecord> {
@@ -649,6 +692,11 @@ impl SessionStore {
             &mut conn,
             NOTIFICATION_DEVICES_MIGRATION,
             NOTIFICATION_DEVICES_SCHEMA,
+        )?;
+        run_schema_migration(
+            &mut conn,
+            SERVER_SETTINGS_SCHEMA_MIGRATION,
+            SERVER_SETTINGS_SCHEMA,
         )?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
@@ -985,6 +1033,7 @@ impl SessionStore {
         }
 
         store.migrate_space_bots_to_maintainer();
+        store.migrate_server_settings_from_json();
 
         Ok(store)
     }
@@ -1195,6 +1244,79 @@ impl SessionStore {
         }
         if !failed {
             self.record_migration(MIGRATION);
+        }
+    }
+
+    /// One-time idempotent import of legacy `<data_dir>/settings.json` into the SQLite
+    /// `server_settings` table (#TiAgent/75). Leaves `settings.json` untouched on disk as backup
+    /// and records [`SERVER_SETTINGS_IMPORT_MIGRATION`] in `migrations` atomically via `write_tx`.
+    fn migrate_server_settings_from_json(&self) {
+        const LOG: &str = "server settings migration";
+        if self.migration_applied(SERVER_SETTINGS_IMPORT_MIGRATION) {
+            return;
+        }
+        let path = self.data_dir.join("settings.json");
+        let json_to_import: Option<String> = match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(val) if val.is_object() => Some(raw),
+                Ok(_) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "{LOG}: legacy settings.json is not a JSON object; skipping import and using defaults"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "{LOG}: failed to parse legacy settings.json; skipping import and using defaults"
+                    );
+                    None
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "{LOG}: failed to read legacy settings.json; will retry on next startup"
+                );
+                return;
+            }
+        };
+
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let now = Utc::now().to_rfc3339();
+        let res: rusqlite::Result<usize> = (|| {
+            let tx = write_tx(&mut conn)?;
+            let inserted = if let Some(ref raw) = json_to_import {
+                tx.execute(
+                    "INSERT OR IGNORE INTO server_settings (key, value_json, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![SERVER_SETTINGS_KEY, raw, &now],
+                )?
+            } else {
+                0
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+                params![SERVER_SETTINGS_IMPORT_MIGRATION, &now],
+            )?;
+            tx.commit()?;
+            Ok(inserted)
+        })();
+        match res {
+            Ok(inserted) if inserted > 0 => {
+                tracing::info!(
+                    path = %path.display(),
+                    "{LOG}: imported legacy settings.json into SQLite (original file left untouched as backup)"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "{LOG}: failed to commit migration");
+            }
         }
     }
 
@@ -8392,6 +8514,92 @@ mod tests {
                 .unwrap()
         );
         assert!(store.list_notification_devices().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_settings_fresh_db_and_crud() {
+        let dir = std::env::temp_dir().join(format!("ti-srv-settings-fresh-{}", ti_core::new_id()));
+        let store = SessionStore::open(&dir).unwrap();
+        assert!(store.migration_applied(SERVER_SETTINGS_SCHEMA_MIGRATION));
+        assert!(store.migration_applied(SERVER_SETTINGS_IMPORT_MIGRATION));
+        assert_eq!(store.get_server_setting(SERVER_SETTINGS_KEY).unwrap(), None);
+        assert!(!dir.join("settings.json").exists());
+
+        store
+            .set_server_setting(SERVER_SETTINGS_KEY, r#"{"theme":"light"}"#)
+            .unwrap();
+        assert_eq!(
+            store.get_server_setting(SERVER_SETTINGS_KEY).unwrap().as_deref(),
+            Some(r#"{"theme":"light"}"#)
+        );
+
+        // Overwrite updates in place; persists across reopen without creating settings.json.
+        store
+            .set_server_setting(SERVER_SETTINGS_KEY, r#"{"theme":"dark","archive_retention_days":14}"#)
+            .unwrap();
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_server_setting(SERVER_SETTINGS_KEY).unwrap().as_deref(),
+            Some(r#"{"theme":"dark","archive_retention_days":14}"#)
+        );
+        assert!(!dir.join("settings.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_settings_one_time_migration_from_json_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("ti-srv-settings-mig-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_path = dir.join("settings.json");
+        let legacy_json = r#"{"theme":"light","archive_retention_days":7}"#;
+        std::fs::write(&legacy_path, legacy_json).unwrap();
+
+        let store = SessionStore::open(&dir).unwrap();
+        assert!(store.migration_applied(SERVER_SETTINGS_IMPORT_MIGRATION));
+        assert_eq!(
+            store.get_server_setting(SERVER_SETTINGS_KEY).unwrap().as_deref(),
+            Some(legacy_json)
+        );
+        // Legacy file must remain untouched on disk as backup.
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy_json);
+
+        // Update settings in SQLite; reopening must NOT re-import stale settings.json.
+        let updated_json = r#"{"theme":"dark","archive_retention_days":21}"#;
+        store
+            .set_server_setting(SERVER_SETTINGS_KEY, updated_json)
+            .unwrap();
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_server_setting(SERVER_SETTINGS_KEY).unwrap().as_deref(),
+            Some(updated_json)
+        );
+        // Backup file is still untouched.
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy_json);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_settings_migration_skips_invalid_json_and_preserves_file() {
+        let dir = std::env::temp_dir().join(format!("ti-srv-settings-bad-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_path = dir.join("settings.json");
+        std::fs::write(&legacy_path, "{not valid json").unwrap();
+
+        let store = SessionStore::open(&dir).unwrap();
+        assert!(store.migration_applied(SERVER_SETTINGS_IMPORT_MIGRATION));
+        assert_eq!(store.get_server_setting(SERVER_SETTINGS_KEY).unwrap(), None);
+        assert_eq!(
+            std::fs::read_to_string(&legacy_path).unwrap(),
+            "{not valid json"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

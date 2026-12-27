@@ -166,7 +166,7 @@ fn main() {
 
     let (state_changes_tx, _) = tokio::sync::broadcast::channel::<TiStateChange>(64);
     let server_settings =
-        SettingsService::load(data_dir.clone(), providers.clone(), state_changes_tx.clone());
+        SettingsService::load(store.clone(), providers.clone(), state_changes_tx.clone());
     let _ = store
         .purge_expired_archived_sessions(server_settings.read(|s| s.archive_retention_days));
 

@@ -933,7 +933,7 @@ mod tests {
                 .expect("ensure root Ti bot");
             let (changes_tx, changes_rx) = broadcast::channel(64);
             let providers = ProviderRegistry::new();
-            let settings = SettingsService::load(dir.0.clone(), providers.clone(), changes_tx.clone());
+            let settings = SettingsService::load(store.clone(), providers.clone(), changes_tx.clone());
             let admin = TiAdminContext::new(store.clone(), settings, changes_tx);
             let tools = ToolRegistry::new();
             let host = ExtensionHost::new(tools, providers);

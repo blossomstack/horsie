@@ -133,13 +133,18 @@ async fn tool_change_is_visible_over_http_and_survives_a_later_patch() {
     assert_eq!(patched.thinking_level, ThinkingLevel::High);
     assert_eq!(patched.archive_retention_days, 9);
 
-    let on_disk: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(data.0.join("settings.json")).expect("settings.json"),
-    )
-    .expect("settings.json parses");
-    assert_eq!(on_disk["theme"], "light");
-    assert_eq!(on_disk["thinking_level"], "high");
-    assert_eq!(on_disk["archive_retention_days"], 9);
+    // Settings are persisted in SQLite (`server_settings`) and never written to `settings.json`.
+    assert!(!data.0.join("settings.json").exists());
+    let stored_raw = state
+        .store
+        .get_server_setting(ti_extensions::SERVER_SETTINGS_KEY)
+        .expect("read server_settings")
+        .expect("app_settings row exists");
+    let stored: serde_json::Value =
+        serde_json::from_str(&stored_raw).expect("server_settings JSON parses");
+    assert_eq!(stored["theme"], "light");
+    assert_eq!(stored["thinking_level"], "high");
+    assert_eq!(stored["archive_retention_days"], 9);
 
     handle.shutdown().await.expect("shutdown");
 }
@@ -215,4 +220,123 @@ async fn provider_configured_by_tool_is_usable_without_restart() {
     assert!(state.providers.get("anthropic").is_err());
 
     handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn fresh_db_defaults_and_round_trip_across_restart_without_settings_json() {
+    let data = TempDir::new("ti-settings-restart");
+    let handle = start(&data).await;
+
+    let initial = get_settings(&handle).await;
+    assert_eq!(initial.theme, "dark");
+    assert_eq!(initial.thinking_level, ThinkingLevel::Medium);
+    assert_eq!(initial.archive_retention_days, 30);
+    assert!(!data.0.join("settings.json").exists());
+
+    let req = UpdateSettingsRequest::new(
+        Some("light".to_string()),
+        Some(ThinkingLevel::High),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(12),
+        None,
+        None,
+    );
+    let updated: Settings = reqwest::Client::new()
+        .patch(format!("{}/api/v1/settings", handle.base_url()))
+        .bearer_auth(TOKEN)
+        .json(&req)
+        .send()
+        .await
+        .expect("PATCH /settings")
+        .json()
+        .await
+        .expect("settings json");
+    assert_eq!(updated.theme, "light");
+    assert_eq!(updated.thinking_level, ThinkingLevel::High);
+    assert_eq!(updated.archive_retention_days, 12);
+    assert!(!data.0.join("settings.json").exists());
+
+    handle.shutdown().await.expect("shutdown");
+
+    // Restart server on the same data_dir: settings come back from SQLite, still no settings.json.
+    let restarted = start(&data).await;
+    let reloaded = get_settings(&restarted).await;
+    assert_eq!(reloaded.theme, "light");
+    assert_eq!(reloaded.thinking_level, ThinkingLevel::High);
+    assert_eq!(reloaded.archive_retention_days, 12);
+    assert!(!data.0.join("settings.json").exists());
+
+    restarted.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn migrates_legacy_settings_json_once_and_does_not_overwrite_db_on_restart() {
+    let data = TempDir::new("ti-settings-migrate");
+    let legacy_path = data.0.join("settings.json");
+    let legacy_json = json!({
+        "theme": "light",
+        "thinking_level": "high",
+        "archive_retention_days": 15
+    })
+    .to_string();
+    std::fs::write(&legacy_path, &legacy_json).expect("seed legacy settings.json");
+
+    let handle = start(&data).await;
+    let migrated = get_settings(&handle).await;
+    assert_eq!(migrated.theme, "light");
+    assert_eq!(migrated.thinking_level, ThinkingLevel::High);
+    assert_eq!(migrated.archive_retention_days, 15);
+    assert_eq!(
+        std::fs::read_to_string(&legacy_path).expect("legacy backup"),
+        legacy_json
+    );
+
+    // Mutate settings in DB via HTTP PATCH.
+    let req = UpdateSettingsRequest::new(
+        Some("dark".to_string()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(45),
+        None,
+        None,
+    );
+    let patched: Settings = reqwest::Client::new()
+        .patch(format!("{}/api/v1/settings", handle.base_url()))
+        .bearer_auth(TOKEN)
+        .json(&req)
+        .send()
+        .await
+        .expect("PATCH /settings")
+        .json()
+        .await
+        .expect("settings json");
+    assert_eq!(patched.theme, "dark");
+    assert_eq!(patched.archive_retention_days, 45);
+    handle.shutdown().await.expect("shutdown");
+
+    // Restart: stale settings.json on disk must NOT overwrite the updated DB row,
+    // and settings.json itself must remain untouched as backup.
+    let restarted = start(&data).await;
+    let reloaded = get_settings(&restarted).await;
+    assert_eq!(reloaded.theme, "dark");
+    assert_eq!(reloaded.thinking_level, ThinkingLevel::High);
+    assert_eq!(reloaded.archive_retention_days, 45);
+    assert_eq!(
+        std::fs::read_to_string(&legacy_path).expect("legacy backup unchanged"),
+        legacy_json
+    );
+
+    restarted.shutdown().await.expect("shutdown");
 }

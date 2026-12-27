@@ -83,9 +83,9 @@ pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
 pub use session_store::{
     BOT_MEMORY_INDEX_FILENAME, BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, FIRST_SPACE_NAME,
     IssueLabelError, NotificationDeviceRecord, ROOT_SPACE_ID, ROOT_SPACE_NAME,
-    RunningSessionsProbe, SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension,
-    ensure_custom_plugins_dir, extract_issue_numbers, new_space_id, space_bot_id,
-    space_bot_session_id,
+    RunningSessionsProbe, SERVER_SETTINGS_KEY, SPACE_MEMORY_INDEX_FILENAME, SessionStore,
+    SessionStoreExtension, ensure_custom_plugins_dir, extract_issue_numbers, new_space_id,
+    space_bot_id, space_bot_session_id,
 };
 pub use skills::{
     DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,
