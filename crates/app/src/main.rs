@@ -290,6 +290,30 @@ fn main() {
                 }
             })
             .detach();
+            // SIGTERM (e.g. from the deploy script) takes the normal quit path, so the server
+            // shuts down gracefully. Not needed for correctness: in-flight bot wake-ups are
+            // reconciled at the next start.
+            #[cfg(unix)]
+            {
+                let (term_tx, term_rx) = futures::channel::oneshot::channel::<()>();
+                runtime.spawn(async move {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    if let Ok(mut sig) = signal(SignalKind::terminate()) {
+                        sig.recv().await;
+                        tracing::info!("SIGTERM received; quitting");
+                        let _ = term_tx.send(());
+                    }
+                });
+                cx.spawn(async move |cx| {
+                    if term_rx.await.is_ok() {
+                        let _ = cx.update(|cx| {
+                            system_tray::mark_allow_quit();
+                            cx.quit();
+                        });
+                    }
+                })
+                .detach();
+            }
             #[cfg(target_os = "macos")]
             set_macos_dock_icon();
             let tray_rx = system_tray::init_system_tray(

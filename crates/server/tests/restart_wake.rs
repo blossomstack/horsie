@@ -10,13 +10,16 @@ use ti_extensions::scheduler::{ScheduleKind, ScheduledTask};
 use ti_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
 
-/// A Claude Code CLI: each stdin message gets one turn. With `HANG` in its directory the turn
-/// never ends (a bot mid-turn); with `LIMIT` it fails like a hit usage limit; otherwise it
-/// answers `ok`.
+/// A Claude Code CLI: each stdin message gets one turn. A message containing `long task` takes
+/// 3 s and always succeeds. Otherwise, with `HANG` in its directory the turn never ends (a bot
+/// mid-turn); with `LIMIT` it fails like a hit usage limit; else it answers `ok`. Its pids go to
+/// `pids.log`.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "pids.log"), "a") as f:
+    f.write("%d\n" % os.getpid())
 
 def emit(obj):
     print(json.dumps(obj), flush=True)
@@ -29,10 +32,12 @@ for line in sys.stdin:
     emit({"type": "user", "isReplay": True, "message": msg})
     state("running")
     emit({"type": "system", "subtype": "init", "session_id": "fake-cc-restart"})
-    if os.path.exists(os.path.join(HERE, "HANG")):
+    if "long task" in json.dumps(msg):
+        time.sleep(3)
+    elif os.path.exists(os.path.join(HERE, "HANG")):
         while True:
             time.sleep(1)
-    if os.path.exists(os.path.join(HERE, "LIMIT")):
+    if os.path.exists(os.path.join(HERE, "LIMIT")) and "long task" not in json.dumps(msg):
         text = "You've hit your 5-hour limit"
         emit({"type": "assistant", "message": {"id": "m%d" % time.time_ns(),
               "content": [{"type": "text", "text": text}]}})
@@ -166,7 +171,7 @@ async fn restart_mid_turn_wakes_the_maintainer_and_schedules_fire_again() {
     std::fs::write(bin.0.join("HANG"), "").unwrap();
     first
         .state
-        .send_or_queue_message(&bot.session_id, "long task".into(), None, false)
+        .send_or_queue_message(&bot.session_id, "work".into(), None, false)
         .unwrap();
     wait_for("the bot turn to start", 10, || {
         first.state.is_session_running(&bot.session_id)
@@ -290,4 +295,198 @@ async fn failed_wake_up_turn_is_delivered_again() {
     assert!(stored.notified_at.is_some());
 
     handle.shutdown().await.expect("shutdown");
+}
+
+/// Number of user prompts in the bot's transcript that mention `needle`, and how many of those
+/// the bot answered with `ok`.
+fn prompts_mentioning(handle: &ServerHandle, bot: &BotMeta, needle: &str) -> (usize, usize) {
+    let t = transcript(handle, &bot.session_id);
+    let mut total = 0;
+    let mut answered = 0;
+    for (i, (role, text)) in t.iter().enumerate() {
+        if *role == Role::User && text.contains(needle) {
+            total += 1;
+            if t.get(i + 1)
+                .is_some_and(|(r, a)| *r == Role::Assistant && a == "ok")
+            {
+                answered += 1;
+            }
+        }
+    }
+    (total, answered)
+}
+
+fn enqueue_urgent(store: &ti_extensions::SessionStore, bot: &BotMeta, title: &str) -> String {
+    store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "session_event",
+            "session_failed",
+            InboxSeverity::Urgent,
+            title,
+            "It failed.",
+            "{}",
+        )
+        .unwrap()
+        .expect("enqueued")
+        .id
+}
+
+/// B1: an event that arrives while the bot is mid-turn is steered into that turn; the turn
+/// then fails (usage limit), and the event is delivered again once the limit lifts.
+#[tokio::test]
+async fn injected_wake_whose_turn_fails_is_retried() {
+    let data = TempDir::new("ti-wake-injected-data");
+    let bin = TempDir::new("ti-wake-injected-bin");
+    let handle = start(&data.0).await;
+    handle.state.set_wake_retry_base(Duration::from_millis(200));
+    use_fake_claude(&handle, &bin.0);
+    let bot = space_bot(&handle);
+    std::fs::write(bin.0.join("LIMIT"), "").unwrap();
+
+    handle
+        .state
+        .send_or_queue_message(&bot.session_id, "long task".into(), None, false)
+        .unwrap();
+    wait_for("the bot turn to start", 10, || {
+        handle.state.is_session_running(&bot.session_id)
+    })
+    .await;
+    let id = enqueue_urgent(&handle.state.store, &bot, "Delegated");
+    let msg = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&bot.id, true, 10)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == id)
+        .unwrap();
+    handle.state.deliver_bot_inbox_event(Some(msg));
+
+    // Steered into the running turn, which then fails on the usage limit.
+    wait_for("the injected wake-up to fail", 15, || {
+        let t = transcript(&handle, &bot.session_id);
+        t.iter().any(|(r, x)| *r == Role::User && x.contains(&id))
+            && t.last().is_some_and(|(_, x)| x.contains("5-hour limit"))
+            && !handle.state.is_session_running(&bot.session_id)
+    })
+    .await;
+    assert_eq!(prompts_mentioning(&handle, &bot, &id), (1, 0));
+
+    std::fs::remove_file(bin.0.join("LIMIT")).unwrap();
+    wait_for("the event to be delivered again", 20, || {
+        prompts_mentioning(&handle, &bot, &id).1 == 1
+            && !handle.state.is_session_running(&bot.session_id)
+            && handle
+                .state
+                .store
+                .in_flight_bot_inbox_prompts(&bot.id)
+                .unwrap()
+                .is_empty()
+    })
+    .await;
+    let t = transcript(&handle, &bot.session_id);
+    assert!(
+        t.iter().any(|(_, x)| x.contains("Delivered again")),
+        "the retry says it's a redelivery"
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+/// B2: `kill -9` of a server mid-delivery (a wake-up turn hanging, another wake-up queued).
+/// The next server on the same data dir delivers each event exactly once.
+#[tokio::test]
+async fn kill_9_mid_delivery_redelivers_each_event_once_after_restart() {
+    let data = TempDir::new("ti-wake-kill-data");
+    let bin = TempDir::new("ti-wake-kill-bin");
+
+    // Set up a maintainer that runs on the fake CLI.
+    let setup = start(&data.0).await;
+    use_fake_claude(&setup, &bin.0);
+    let bot = space_bot(&setup);
+    setup.shutdown().await.expect("shutdown");
+
+    // A real `ti-server` process: its `app_started` wake-up hangs mid-turn, and an event that
+    // arrives meanwhile is queued behind it.
+    std::fs::write(bin.0.join("HANG"), "").unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ti-server"))
+        .args(["--bind", "127.0.0.1:0", "--token", "kill-test"])
+        .arg("--data-dir")
+        .arg(&data.0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn ti-server");
+    let store = ti_extensions::SessionStore::open(&data.0).unwrap();
+    let started_id = {
+        let mut id = None;
+        for _ in 0..100 {
+            id = store
+                .list_bot_inbox_messages(&bot.id, true, 10)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.event_type == "app_started")
+                .map(|m| m.id);
+            if id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        id.expect("app_started enqueued by the child server")
+    };
+    wait_for("the app_started wake-up to hang in the CLI", 15, || {
+        std::fs::read_to_string(bin.0.join("pids.log")).is_ok()
+    })
+    .await;
+    let queued_id = enqueue_urgent(&store, &bot, "Queued");
+    wait_for("the second wake-up to be queued", 15, || {
+        store
+            .pending_message_ids(&bot.session_id)
+            .is_ok_and(|p| p.len() == 1)
+    })
+    .await;
+    assert_eq!(store.in_flight_bot_inbox_prompts(&bot.id).unwrap().len(), 2);
+
+    child.kill().expect("kill -9");
+    child.wait().unwrap();
+    for pid in std::fs::read_to_string(bin.0.join("pids.log"))
+        .unwrap()
+        .lines()
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status();
+    }
+    drop(store);
+
+    // Restart in-process with a working CLI.
+    std::fs::remove_file(bin.0.join("HANG")).unwrap();
+    let second = start(&data.0).await;
+    wait_for("both events delivered", 20, || {
+        prompts_mentioning(&second, &bot, &started_id).1 == 1
+            && prompts_mentioning(&second, &bot, &queued_id).1 == 1
+    })
+    .await;
+    // Give a duplicate time to show up: none does.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(prompts_mentioning(&second, &bot, &started_id).1, 1);
+    // The queued prompt was dropped at startup, so the event went out once, in a fresh prompt.
+    assert_eq!(prompts_mentioning(&second, &bot, &queued_id), (1, 1));
+    assert!(
+        second
+            .state
+            .store
+            .pending_message_ids(&bot.session_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        second
+            .state
+            .store
+            .in_flight_bot_inbox_prompts(&bot.id)
+            .unwrap()
+            .is_empty()
+    );
+    second.shutdown().await.expect("shutdown");
 }

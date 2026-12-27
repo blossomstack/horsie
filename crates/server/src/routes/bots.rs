@@ -166,6 +166,7 @@ pub async fn pause_bot(
     tracing::info!(bot_id = %bot_id, reason = "api", "pausing bot");
     state.interrupt_session(&bot.session_id);
     let _ = state.store.clear_pending_messages(&bot.session_id);
+    state.reset_bot_wake_deliveries(&bot.id);
     state.store.set_bot_paused(&bot_id, true, Utc::now())?;
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
     state.emit_bot_updated(&updated);
