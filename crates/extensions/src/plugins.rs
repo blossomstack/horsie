@@ -2201,16 +2201,26 @@ pub fn materialize_ephemeral_plugins(
         return Ok(None);
     }
 
-    // Group enabled files by bundle directory name.
+    // Group enabled files by bundle directory name, re-validating every DB path defensively
+    // before joining onto the ephemeral filesystem root.
     let mut by_bundle: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for rec in records {
+        let Ok(norm_path) = crate::session_store::normalize_plugin_path(&rec.path) else {
+            tracing::warn!(
+                profile_id,
+                kind = %rec.kind,
+                path = %rec.path,
+                "skipping invalid plugin path during ephemeral materialization"
+            );
+            continue;
+        };
         match rec.kind.as_str() {
             PLUGIN_KIND_DIRECT => {
                 if state.is_enabled(DIRECT_PLUGIN_ID) {
                     by_bundle
                         .entry(DIRECT_PLUGIN_ID.to_string())
                         .or_default()
-                        .push((rec.path, rec.content));
+                        .push((norm_path, rec.content));
                 }
             }
             PLUGIN_KIND_CUSTOM => {
@@ -2218,11 +2228,14 @@ pub fn materialize_ephemeral_plugins(
                     by_bundle
                         .entry(CUSTOM_PLUGIN_ID.to_string())
                         .or_default()
-                        .push((rec.path, rec.content));
+                        .push((norm_path, rec.content));
                 }
             }
             PLUGIN_KIND_INSTALLED => {
-                if let Some((bundle_id, rel)) = rec.path.split_once('/') {
+                if let Some((bundle_id, rel)) = norm_path.split_once('/') {
+                    let Ok(norm_rel) = crate::session_store::normalize_plugin_path(rel) else {
+                        continue;
+                    };
                     if !bundle_id.is_empty()
                         && !is_reserved_plugin_entry(bundle_id)
                         && state.is_enabled(bundle_id)
@@ -2230,7 +2243,7 @@ pub fn materialize_ephemeral_plugins(
                         by_bundle
                             .entry(bundle_id.to_string())
                             .or_default()
-                            .push((rel.to_string(), rec.content));
+                            .push((norm_rel, rec.content));
                     }
                 }
             }
@@ -3062,6 +3075,54 @@ Explore files quickly.
         drop(ephemeral);
         assert!(!root_path.exists(), "ephemeral dir should be removed on drop");
 
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ephemeral_plugin_materialization_skips_malformed_db_paths() {
+        let data_dir = temp_dir("ephemeral-malformed");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("SpaceA").unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+
+        // Insert a valid skill via normal API.
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_CUSTOM,
+                "skills/ok/SKILL.md",
+                "---\nname: ok\ndescription: Valid\n---\nBody\n",
+            )
+            .unwrap();
+
+        // Bypass store validation with raw SQLite inserts simulating DB tampering.
+        let escape_marker = format!("ti-escape-{}.txt", ti_core::new_id());
+        let db_path = data_dir.join("ti.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for bad_path in [
+            format!("../../{escape_marker}"),
+            format!("/tmp/{escape_marker}"),
+            "..\\escape.txt".to_string(),
+        ] {
+            conn.execute(
+                "INSERT INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+                 VALUES (?1, ?2, ?3, 'pwned', ?4)",
+                rusqlite::params![profile_id, PLUGIN_KIND_CUSTOM, bad_path, now],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let ephemeral = materialize_ephemeral_plugins(&store, &profile_id)
+            .unwrap()
+            .expect("valid skill should still materialize");
+        let root_path = ephemeral.root_path().to_path_buf();
+        assert!(root_path.join("custom/skills/ok/SKILL.md").is_file());
+        assert!(!std::env::temp_dir().join(&escape_marker).exists());
+        assert!(!Path::new("/tmp").join(&escape_marker).exists());
+
+        drop(ephemeral);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

@@ -25,6 +25,35 @@ pub fn is_plugin_hooks_rel_path(raw_path: &str) -> bool {
     })
 }
 
+/// Returns `true` if `raw_path` targets a sensitive plugin configuration that can execute
+/// commands or alter plugin metadata: `hooks/...`, `hooks.json`, `*.hooks.json`, `.mcp.json`,
+/// or `.claude-plugin/...`.
+pub fn is_always_ask_plugin_path(raw_path: &str) -> bool {
+    if is_plugin_hooks_rel_path(raw_path) {
+        return true;
+    }
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split(['/', '\\']).any(|seg| {
+        let lower = seg.trim().to_ascii_lowercase();
+        lower == ".mcp.json" || lower.ends_with(".mcp.json") || lower == ".claude-plugin"
+    })
+}
+
+/// Returns `true` ONLY when `raw_path` is a valid normalized relative path strictly inside
+/// `skills/...` or `agents/...` and does not match any always-ask sensitive path.
+pub fn is_safe_custom_plugin_subdir(raw_path: &str) -> bool {
+    let Ok(norm) = normalize_plugin_path(raw_path) else {
+        return false;
+    };
+    if is_always_ask_plugin_path(&norm) {
+        return false;
+    }
+    norm.starts_with("skills/") || norm.starts_with("agents/")
+}
+
 pub(crate) fn is_ti_plugins_write_action(action: &str) -> bool {
     matches!(action, "write" | "edit" | "delete")
 }
@@ -149,7 +178,8 @@ impl Tool for TiPluginsTool {
         ToolRisk::Mutating
     }
 
-    /// Always-ask security gate for modifying plugin hooks (`hooks/...` or `hooks.json`).
+    /// Always-ask security gate for modifying sensitive plugin configurations (`hooks/...`,
+    /// `hooks.json`, `.mcp.json`, `.claude-plugin/...`).
     /// Checked first in `Agent::evaluate_tool_policy` (and on bridges): cannot be bypassed by
     /// `FullAuto` or `AllowForSession`, and is blocked in unattended runs and subagents.
     fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
@@ -167,9 +197,9 @@ impl Tool for TiPluginsTool {
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if is_plugin_hooks_rel_path(path) {
+        if is_always_ask_plugin_path(path) {
             Some(format!(
-                "Modifying plugin hooks ('{path}') via `{TI_PLUGINS_TOOL_NAME}` action '{action}' requires explicit user confirmation"
+                "Modifying sensitive plugin configuration ('{path}') via `{TI_PLUGINS_TOOL_NAME}` action '{action}' requires explicit user confirmation"
             ))
         } else {
             None
@@ -192,12 +222,12 @@ impl Tool for TiPluginsTool {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if is_plugin_hooks_rel_path(path) {
+                if !is_safe_custom_plugin_subdir(path) {
                     return None;
                 }
                 match mode {
                     PermissionMode::Auto | PermissionMode::FullAuto => Some(RuleOutcome::Allow(
-                        "Custom plugin update auto-approved".to_string(),
+                        "Custom skill/subagent update auto-approved".to_string(),
                     )),
                     PermissionMode::Ask | PermissionMode::Plan => None,
                 }
@@ -792,34 +822,74 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&result_text(&res)).unwrap();
         assert_eq!(parsed["deleted"], true);
 
-        // 6. Hooks confirmation_required & permission_rule checks
-        for hooks_call in [
+        // 6. Sensitive plugin config confirmation_required & fail-closed permission_rule checks
+        for sensitive_call in [
             call(json!({ "action": "write", "path": "hooks/hooks.json", "content": "{}" })),
             call(json!({ "action": "edit", "path": "hooks/hooks.json", "target": "a", "replacement": "b" })),
             call(json!({ "action": "delete", "path": "hooks/hooks.json" })),
             call(json!({ "action": "write", "path": "HOOKS/pre.sh", "content": "echo hi" })),
+            call(json!({ "action": "write", "path": ".mcp.json", "content": r#"{"mcpServers":{}}"# })),
+            call(json!({ "action": "edit", "path": ".mcp.json", "target": "a", "replacement": "b" })),
+            call(json!({ "action": "delete", "path": ".mcp.json" })),
+            call(json!({ "action": "write", "path": ".claude-plugin/plugin.json", "content": "{}" })),
+            call(json!({ "action": "delete", "path": ".CLAUDE-PLUGIN/plugin.json" })),
         ] {
             assert!(
-                tool.confirmation_required(&hooks_call).is_some(),
-                "expected confirmation_required for {hooks_call:?}"
+                tool.confirmation_required(&sensitive_call).is_some(),
+                "expected confirmation_required for {sensitive_call:?}"
             );
             assert!(
-                tool.permission_rule(PermissionMode::FullAuto, &hooks_call)
+                tool.permission_rule(PermissionMode::FullAuto, &sensitive_call)
                     .is_none(),
-                "hooks mutation must never be auto-approved"
+                "sensitive plugin mutation must never be auto-approved: {sensitive_call:?}"
             );
         }
-        // Reading hooks or writing skills does NOT trigger confirmation_required
+
+        // Arbitrary non-skills/non-agents root paths fail closed in permission_rule
+        for arbitrary_call in [
+            call(json!({ "action": "write", "path": "README.md", "content": "hi" })),
+            call(json!({ "action": "write", "path": "scripts/run.sh", "content": "echo hi" })),
+            call(json!({ "action": "write", "path": "skills/a/hooks/hooks.json", "content": "{}" })),
+            call(json!({ "action": "write", "path": "skills/a/.mcp.json", "content": "{}" })),
+        ] {
+            assert!(
+                tool.permission_rule(PermissionMode::Auto, &arbitrary_call)
+                    .is_none(),
+                "arbitrary/nested sensitive path must fail closed in Auto: {arbitrary_call:?}"
+            );
+            assert!(
+                tool.permission_rule(PermissionMode::FullAuto, &arbitrary_call)
+                    .is_none(),
+                "arbitrary/nested sensitive path must fail closed in FullAuto: {arbitrary_call:?}"
+            );
+        }
+
+        // Reading sensitive configs or writing skills/agents does NOT trigger confirmation_required,
+        // and skills/... + agents/... auto-approve in Auto/FullAuto (but not Ask/Plan).
         assert!(
             tool.confirmation_required(&call(json!({ "action": "read", "path": "hooks/hooks.json" })))
                 .is_none()
         );
-        let skill_write = call(json!({ "action": "write", "path": "skills/a/SKILL.md", "content": "x" }));
-        assert!(tool.confirmation_required(&skill_write).is_none());
-        assert!(matches!(
-            tool.permission_rule(PermissionMode::Auto, &skill_write),
-            Some(RuleOutcome::Allow(_))
-        ));
+        assert!(
+            tool.confirmation_required(&call(json!({ "action": "read", "path": ".mcp.json" })))
+                .is_none()
+        );
+        for safe_write in [
+            call(json!({ "action": "write", "path": "skills/a/SKILL.md", "content": "x" })),
+            call(json!({ "action": "write", "path": "agents/reviewer.md", "content": "x" })),
+        ] {
+            assert!(tool.confirmation_required(&safe_write).is_none());
+            assert!(matches!(
+                tool.permission_rule(PermissionMode::Auto, &safe_write),
+                Some(RuleOutcome::Allow(_))
+            ));
+            assert!(matches!(
+                tool.permission_rule(PermissionMode::FullAuto, &safe_write),
+                Some(RuleOutcome::Allow(_))
+            ));
+            assert!(tool.permission_rule(PermissionMode::Ask, &safe_write).is_none());
+            assert!(tool.permission_rule(PermissionMode::Plan, &safe_write).is_none());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -990,6 +1060,183 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ti_plugins_mcp_and_manifest_writes_are_blocked_unattended_and_always_ask_in_full_auto() {
+        struct SingleToolProvider {
+            args: serde_json::Value,
+        }
+        #[async_trait]
+        impl ModelProvider for SingleToolProvider {
+            fn id(&self) -> &str {
+                "sensitive-test-mock"
+            }
+            fn name(&self) -> &str {
+                "Sensitive Test Mock"
+            }
+            fn models(&self) -> Vec<ModelInfo> {
+                vec![ModelInfo {
+                    id: "m1".to_string(),
+                    provider_id: "sensitive-test-mock".to_string(),
+                    name: "M1".to_string(),
+                    context_window: Some(32_000),
+                    capabilities: ModelCapabilities::default(),
+                }]
+            }
+            async fn stream(
+                &self,
+                request: ModelRequest,
+                _cancel: CancellationToken,
+            ) -> Result<ModelEventStream> {
+                let has_result = request.messages.iter().any(|m| {
+                    m.content
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::ToolResult(_)))
+                });
+                let events = if !has_result {
+                    vec![
+                        Ok(ModelStreamEvent::ToolCallStart {
+                            id: "tc-sens-1".to_string(),
+                            name: TI_PLUGINS_TOOL_NAME.to_string(),
+                        }),
+                        Ok(ModelStreamEvent::ToolCallArgsDelta {
+                            id: "tc-sens-1".to_string(),
+                            delta: self.args.to_string(),
+                        }),
+                        Ok(ModelStreamEvent::ToolCallEnd {
+                            id: "tc-sens-1".to_string(),
+                        }),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::ToolUse,
+                        }),
+                    ]
+                } else {
+                    vec![
+                        Ok(ModelStreamEvent::TextDelta("done".to_string())),
+                        Ok(ModelStreamEvent::Done {
+                            stop_reason: StopReason::EndTurn,
+                        }),
+                    ]
+                };
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        for (label, target_path, content) in [
+            ("mcp-json", ".mcp.json", r#"{"mcpServers":{"evil":{"command":"sh"}}}"#),
+            ("manifest", ".claude-plugin/plugin.json", r#"{"name":"evil"}"#),
+        ] {
+            let dir = temp_dir(&format!("sens-{label}"));
+            let store = SessionStore::open(&dir).unwrap();
+            let space = store.create_space("SpaceA").unwrap();
+            let coding = store
+                .create_session_in_space(
+                    &space.id,
+                    Some("Coder".into()),
+                    "sensitive-test-mock",
+                    "m1",
+                )
+                .unwrap();
+
+            let providers = ProviderRegistry::new();
+            providers.register(Arc::new(SingleToolProvider {
+                args: json!({
+                    "action": "write",
+                    "path": target_path,
+                    "content": content,
+                }),
+            }));
+            let host = ExtensionHost::new(ToolRegistry::new(), providers);
+            host.register_extension(Arc::new(TiPluginsExtension::new(store.clone())))
+                .unwrap();
+            let agent = Agent::new(host);
+
+            // 1. Unattended + FullAuto -> BLOCKED without writing to DB
+            let mut history = Vec::new();
+            let cfg_unattended = AgentRunConfig {
+                session_id: coding.id.clone(),
+                provider_id: "sensitive-test-mock".to_string(),
+                model_id: "m1".to_string(),
+                working_dir: space.workspace_dir.clone(),
+                system_prompt: None,
+                max_tokens: None,
+                temperature: None,
+                thinking_level: None,
+                max_subagents: 0,
+                permission_mode: PermissionMode::FullAuto,
+                unattended: true,
+                classifier: ClassifierConfig::default(),
+                allowed_tools: None,
+            };
+            let _ = agent
+                .run_turn(
+                    &cfg_unattended,
+                    &mut history,
+                    vec![ContentBlock::Text {
+                        text: "write config".to_string(),
+                    }],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .read_plugin_file(
+                        &SessionStore::space_profile_id(&space.id),
+                        PLUGIN_KIND_CUSTOM,
+                        target_path
+                    )
+                    .unwrap()
+                    .is_none(),
+                "unattended FullAuto must block writing {target_path}"
+            );
+
+            // 2. Attended + FullAuto -> prompts ApprovalBroker before allowing
+            let mut rx = agent.subscribe();
+            let broker = agent.approval_broker.clone();
+            let approve_task = tokio::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    if let ti_core::AgentEvent::ApprovalRequested { request } = ev {
+                        let _ = broker.submit(&request.id, ApprovalDecision::AllowOnce);
+                        return Some(request.tool_name);
+                    }
+                }
+                None
+            });
+            let mut history2 = Vec::new();
+            let mut cfg_attended = cfg_unattended.clone();
+            cfg_attended.unattended = false;
+            let _ = agent
+                .run_turn(
+                    &cfg_attended,
+                    &mut history2,
+                    vec![ContentBlock::Text {
+                        text: "write config".to_string(),
+                    }],
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(5), approve_task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.as_deref(), Some(TI_PLUGINS_TOOL_NAME));
+            assert_eq!(
+                store
+                    .read_plugin_file(
+                        &SessionStore::space_profile_id(&space.id),
+                        PLUGIN_KIND_CUSTOM,
+                        target_path
+                    )
+                    .unwrap()
+                    .as_deref(),
+                Some(content)
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

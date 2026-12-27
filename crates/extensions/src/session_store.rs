@@ -1828,7 +1828,7 @@ impl SessionStore {
 
         for (bot_id, bot_dir) in bots {
             let profile_id = Self::bot_profile_id(&bot_id);
-            let plugins_root = if bot_dir.join("plugins").is_dir() {
+            let plugins_root = if is_real_dir(&bot_dir.join("plugins")) {
                 bot_dir.join("plugins")
             } else {
                 self.bot_plugins_dir(&bot_id)
@@ -8372,13 +8372,20 @@ pub fn collect_plugin_text_files(root: &Path, path_prefix: Option<&str>) -> Vec<
             }
         }
     }
-    if !root.is_dir() {
+    if !is_real_dir(root) {
         return Vec::new();
     }
     let mut out = Vec::new();
     walk(root, root, path_prefix, &mut out);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// Returns `true` iff `path` is a real directory (not a symlink).
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
 }
 
 /// Imports a single `<plugins_dir>` (state JSON + custom + direct + installed bundles) into
@@ -8389,7 +8396,7 @@ fn import_disk_plugins_dir_into_tx(
     plugins_root: &Path,
     now_str: &str,
 ) -> Result<()> {
-    if !plugins_root.is_dir() {
+    if !is_real_dir(plugins_root) {
         return Ok(());
     }
 
@@ -11384,6 +11391,65 @@ mod tests {
         assert!(store.get_plugin_state(&space_profile).unwrap().is_none());
         assert!(store.list_plugin_files(&maintainer_profile, None).unwrap().is_empty());
         assert!(store.get_plugin_state(&maintainer_profile).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_plugins_v1_skips_symlinked_plugins_root_dir() {
+        let dir = std::env::temp_dir().join(format!("ti-plugins-symlink-root-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("SymlinkSpace").unwrap();
+        let space_profile = SessionStore::space_profile_id(&space.id);
+
+        {
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = ?1",
+                params![AGENT_PLUGINS_MIGRATION],
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        // Create an outside directory with plugin files and symlink `<space_dir>/plugins` -> outside.
+        let outside = dir.join("outside-plugins");
+        std::fs::create_dir_all(outside.join("custom/skills/escape")).unwrap();
+        std::fs::write(
+            outside.join("plugins_state.json"),
+            r#"{"disabled":["custom"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("custom/skills/escape/SKILL.md"),
+            "---\nname: escape\ndescription: Should not import\n---\nSecret\n",
+        )
+        .unwrap();
+
+        let space_plugins = dir.join("spaces").join(&space.id).join("plugins");
+        if space_plugins.exists() {
+            let _ = std::fs::remove_dir_all(&space_plugins);
+        }
+        std::fs::create_dir_all(space_plugins.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &space_plugins).unwrap();
+
+        let store2 = SessionStore::open(&dir).unwrap();
+        assert!(store2.migration_applied(AGENT_PLUGINS_MIGRATION));
+        assert!(
+            store2
+                .list_plugin_files(&space_profile, None)
+                .unwrap()
+                .is_empty(),
+            "symlinked plugins/ root must not be followed during migration"
+        );
+        assert!(
+            store2.get_plugin_state(&space_profile).unwrap().is_none(),
+            "symlinked plugins/ root state must not be imported"
+        );
+        // collect_plugin_text_files also refuses symlinked roots directly.
+        assert!(collect_plugin_text_files(&space_plugins, None).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
