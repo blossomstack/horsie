@@ -6,10 +6,14 @@ use ti_core::{
     SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use ti_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, SessionStore,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CustomMcpServerConfig, McpManager,
+    McpServerSnapshot, McpServerStatus, McpTransportConfig, ROOT_SPACE_ID, SessionStore,
+    mcp_bot_scope_id, mcp_space_scope_id, remove_custom_mcp_server,
+    set_custom_mcp_server_enabled, upsert_custom_mcp_server, validate_mcp_http_url,
 };
 use ti_providers::detect_adc_status;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use tokio::sync::broadcast;
@@ -132,6 +136,7 @@ pub struct TiAdminContext {
     session_status_probe: std::sync::RwLock<Option<SessionStatusProbe>>,
     session_stopper: std::sync::RwLock<Option<SessionStopper>>,
     server_state: std::sync::RwLock<Option<Weak<ServerState>>>,
+    mcp_manager: std::sync::RwLock<Option<Arc<McpManager>>>,
 }
 
 impl TiAdminContext {
@@ -149,6 +154,7 @@ impl TiAdminContext {
             session_status_probe: std::sync::RwLock::new(None),
             session_stopper: std::sync::RwLock::new(None),
             server_state: std::sync::RwLock::new(None),
+            mcp_manager: std::sync::RwLock::new(None),
         })
     }
 
@@ -229,6 +235,28 @@ impl TiAdminContext {
             .expect("server_state rwlock poisoned")
             .as_ref()
             .and_then(Weak::upgrade)
+    }
+
+    pub fn set_mcp_manager(&self, mcp_manager: Arc<McpManager>) {
+        *self
+            .mcp_manager
+            .write()
+            .expect("mcp_manager rwlock poisoned") = Some(mcp_manager);
+    }
+
+    /// Returns the live [`McpManager`] from the bound [`ServerState`], or a lazily initialized
+    /// fallback manager for isolated unit tests.
+    pub fn mcp_manager(&self) -> Arc<McpManager> {
+        if let Some(state) = self.server_state() {
+            return state.mcp_manager.clone();
+        }
+        let mut guard = self
+            .mcp_manager
+            .write()
+            .expect("mcp_manager rwlock poisoned");
+        guard
+            .get_or_insert_with(|| McpManager::new(self.store.clone()))
+            .clone()
     }
 
     pub(crate) async fn cancel_sessions(&self, session_ids: Vec<String>) {
@@ -395,6 +423,7 @@ fn destructive_ti_action(call: &ToolCall) -> Option<String> {
         "ti_spaces" | "ti_bots" | "ti_sessions" => action == "delete",
         "ti_models" => action == "remove",
         "ti_providers" => action == "update",
+        "ti_mcp_servers" => matches!(action, "upsert" | "remove" | "set_enabled"),
         "ti_settings" => {
             action == "update"
                 && call.arguments.as_object().is_some_and(|args| {
@@ -2235,6 +2264,594 @@ impl Tool for TiSessionsTool {
 }
 
 // ============================================================================
+// 7. ti_mcp_servers
+// ============================================================================
+
+pub const TI_MCP_SERVERS_TOOL_NAME: &str = "ti_mcp_servers";
+
+enum McpScopeTarget {
+    Space {
+        space_id: String,
+        scope_id: String,
+        plugins_dir: PathBuf,
+    },
+    Bot {
+        bot_id: String,
+        space_id: String,
+        scope_id: String,
+        plugins_dir: PathBuf,
+    },
+}
+
+impl McpScopeTarget {
+    fn scope_id(&self) -> &str {
+        match self {
+            Self::Space { scope_id, .. } | Self::Bot { scope_id, .. } => scope_id,
+        }
+    }
+
+    fn plugins_dir(&self) -> &std::path::Path {
+        match self {
+            Self::Space { plugins_dir, .. } | Self::Bot { plugins_dir, .. } => plugins_dir,
+        }
+    }
+
+    fn summary_json(&self) -> Value {
+        match self {
+            Self::Space {
+                space_id, scope_id, ..
+            } => json!({
+                "kind": "space",
+                "space_id": space_id,
+                "scope_id": scope_id,
+            }),
+            Self::Bot {
+                bot_id,
+                space_id,
+                scope_id,
+                ..
+            } => json!({
+                "kind": "bot",
+                "bot_id": bot_id,
+                "space_id": space_id,
+                "scope_id": scope_id,
+            }),
+        }
+    }
+
+    fn emit_updated(&self, admin: &TiAdminContext) {
+        match self {
+            Self::Space { space_id, .. } => {
+                if let Some(state) = admin.server_state() {
+                    state.emit_spaces_updated(Some(space_id.clone()));
+                }
+                admin.emit(TiStateChange::SpacesUpdated);
+            }
+            Self::Bot {
+                bot_id, space_id, ..
+            } => {
+                if let Some(state) = admin.server_state() {
+                    state.emit_bots_updated(Some(space_id.clone()), Some(bot_id.clone()));
+                }
+                admin.emit(TiStateChange::BotsUpdated);
+            }
+        }
+    }
+}
+
+fn resolve_mcp_scope_target(
+    store: &SessionStore,
+    args: &Value,
+) -> std::result::Result<McpScopeTarget, String> {
+    let raw_space = args.get("space_id").filter(|v| !v.is_null());
+    let raw_bot = args.get("bot_id").filter(|v| !v.is_null());
+
+    match (raw_space, raw_bot) {
+        (Some(_), Some(_)) => {
+            return Err("Provide exactly one of 'space_id' or 'bot_id', not both.".to_string());
+        }
+        (None, None) => {
+            return Err("Provide exactly one of 'space_id' or 'bot_id'.".to_string());
+        }
+        (Some(val), None) => {
+            let space_id = val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "'space_id' must be a non-empty string.".to_string())?;
+            let space = store
+                .get_space(space_id)
+                .map_err(|e| format!("Failed to look up space '{space_id}': {e}"))?
+                .ok_or_else(|| format!("Space '{space_id}' not found."))?;
+            let scope_id = mcp_space_scope_id(&space.id);
+            let plugins_dir = store.space_plugins_dir(&space.id);
+            Ok(McpScopeTarget::Space {
+                space_id: space.id,
+                scope_id,
+                plugins_dir,
+            })
+        }
+        (None, Some(val)) => {
+            let bot_id = val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "'bot_id' must be a non-empty string.".to_string())?;
+            let bot = store
+                .get_bot(bot_id)
+                .map_err(|e| format!("Failed to look up bot '{bot_id}': {e}"))?
+                .ok_or_else(|| format!("Bot '{bot_id}' not found."))?;
+            let scope_id = mcp_bot_scope_id(&bot.id);
+            let plugins_dir = store.bot_plugins_dir(&bot.id);
+            Ok(McpScopeTarget::Bot {
+                bot_id: bot.id,
+                space_id: bot.space_id,
+                scope_id,
+                plugins_dir,
+            })
+        }
+    }
+}
+
+fn parse_string_map(
+    args: &Value,
+    field: &str,
+) -> std::result::Result<BTreeMap<String, String>, String> {
+    let Some(raw) = args.get(field).filter(|v| !v.is_null()) else {
+        return Ok(BTreeMap::new());
+    };
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| format!("Invalid '{field}': expected a JSON object of string values."))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("Invalid '{field}': key must not be empty."));
+        }
+        let val = v.as_str().ok_or_else(|| {
+            // Never echo secret values in error messages.
+            format!("Invalid '{field}': value for key '{key}' must be a string.")
+        })?;
+        out.insert(key.to_string(), val.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_string_array(args: &Value, field: &str) -> std::result::Result<Vec<String>, String> {
+    let Some(raw) = args.get(field).filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| format!("Invalid '{field}': expected an array of strings."))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("Invalid '{field}': element at index {idx} must be a string."))?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn mcp_snapshot_to_json(snap: &McpServerSnapshot) -> Value {
+    let (status, error) = match &snap.status {
+        McpServerStatus::Connected => ("connected", None),
+        McpServerStatus::Stopped => ("stopped", None),
+        McpServerStatus::Error(err) => ("error", Some(err.as_str())),
+    };
+    let mut obj = json!({
+        "name": snap.name,
+        "transport": snap.transport_kind,
+        "detail": snap.transport_detail,
+        "plugin_id": snap.plugin_id,
+        "enabled": snap.enabled,
+        "status": status,
+        "tools": snap.tool_names,
+    });
+    if let Some(err) = error {
+        obj["error"] = json!(err);
+    }
+    obj
+}
+
+struct TiMcpServersTool {
+    admin: Arc<TiAdminContext>,
+}
+
+#[async_trait]
+impl Tool for TiMcpServersTool {
+    /// Mutating MCP server actions (`upsert`, `remove`, `set_enabled`) are always-ask via
+    /// [`destructive_ti_action`]: confirmed with the user for every call, in every permission
+    /// mode, and blocked in unattended runs. `list` and `reload` do not require confirmation.
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: TI_MCP_SERVERS_TOOL_NAME.to_string(),
+            description: "Manage MCP servers configured for any space or bot: list, upsert (HTTP/Streamable HTTP or stdio), remove, set_enabled, or reload live connections. Pass exactly one of 'space_id' or 'bot_id'.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "upsert", "remove", "set_enabled", "reload"],
+                        "description": "Operation to perform on the target space or bot MCP servers."
+                    },
+                    "space_id": {
+                        "type": "string",
+                        "description": "Target space ID (mutually exclusive with 'bot_id'; provide exactly one)."
+                    },
+                    "bot_id": {
+                        "type": "string",
+                        "description": "Target bot ID (mutually exclusive with 'space_id'; provide exactly one)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "MCP server name (required for 'upsert', 'remove', and 'set_enabled')."
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "For 'upsert' (HTTP / Streamable HTTP transport): endpoint URL starting with http:// or https://. Mutually exclusive with 'command'."
+                    },
+                    "headers": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "For 'upsert' with 'url': optional HTTP headers map (values are never echoed in tool output)."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "For 'upsert' (stdio transport): executable command to spawn. Mutually exclusive with 'url'."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For 'upsert' with 'command': optional command-line arguments."
+                    },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "For 'upsert' with 'command': optional environment variables map (values are never echoed in tool output)."
+                    },
+                    "disabled": {
+                        "type": "boolean",
+                        "description": "For 'upsert': whether the server starts disabled (default: false)."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "For 'set_enabled': true to enable the server, false to disable it."
+                    }
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+        let Some(action) = call
+            .arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(ToolResult::error(
+                &call.id,
+                &call.name,
+                "Missing required 'action' parameter. Expected 'list', 'upsert', 'remove', 'set_enabled', or 'reload'.",
+            ));
+        };
+
+        if !matches!(action, "list" | "upsert" | "remove" | "set_enabled" | "reload") {
+            return Ok(ToolResult::error(
+                &call.id,
+                &call.name,
+                format!(
+                    "Unsupported action '{action}'. Expected 'list', 'upsert', 'remove', 'set_enabled', or 'reload'."
+                ),
+            ));
+        }
+
+        let target = match resolve_mcp_scope_target(&self.admin.store, &call.arguments) {
+            Ok(t) => t,
+            Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+        };
+
+        let mcp_manager = self.admin.mcp_manager();
+
+        match action {
+            "list" => {
+                let snapshots = mcp_manager
+                    .scope_snapshots(target.scope_id(), target.plugins_dir())
+                    .await;
+                let servers: Vec<Value> = snapshots.iter().map(mcp_snapshot_to_json).collect();
+                let out = json!({
+                    "scope": target.summary_json(),
+                    "servers": servers,
+                });
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&out).unwrap_or_default(),
+                ))
+            }
+            "reload" => {
+                let snapshots = mcp_manager
+                    .reload_scope(target.scope_id(), target.plugins_dir())
+                    .await;
+                target.emit_updated(&self.admin);
+                let servers: Vec<Value> = snapshots.iter().map(mcp_snapshot_to_json).collect();
+                let out = json!({
+                    "ok": true,
+                    "action": "reload",
+                    "scope": target.summary_json(),
+                    "servers": servers,
+                });
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&out).unwrap_or_default(),
+                ))
+            }
+            "upsert" => {
+                let Some(name) = call
+                    .arguments
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'name' parameter.",
+                    ));
+                };
+
+                let raw_url = call.arguments.get("url").filter(|v| !v.is_null());
+                let raw_cmd = call.arguments.get("command").filter(|v| !v.is_null());
+
+                let disabled = match call.arguments.get("disabled").filter(|v| !v.is_null()) {
+                    None => false,
+                    Some(v) => match v.as_bool() {
+                        Some(b) => b,
+                        None => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Invalid 'disabled' parameter: expected a boolean.",
+                            ));
+                        }
+                    },
+                };
+
+                let headers = match parse_string_map(&call.arguments, "headers") {
+                    Ok(h) => h,
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+                };
+                let args = match parse_string_array(&call.arguments, "args") {
+                    Ok(a) => a,
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+                };
+                let env = match parse_string_map(&call.arguments, "env") {
+                    Ok(e) => e,
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+                };
+
+                let transport = match (raw_url, raw_cmd) {
+                    (Some(_), Some(_)) => {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            "Provide either 'url' (HTTP) or 'command' (stdio), not both.",
+                        ));
+                    }
+                    (None, None) => {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            "Provide either 'url' (HTTP) or 'command' (stdio).",
+                        ));
+                    }
+                    (Some(url_val), None) => {
+                        let Some(raw_url_str) = url_val.as_str() else {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Invalid 'url' parameter: expected a string.",
+                            ));
+                        };
+                        let url = match validate_mcp_http_url(raw_url_str) {
+                            Ok(u) => u,
+                            Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+                        };
+                        if !args.is_empty() || !env.is_empty() {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "'args' and 'env' are only valid for stdio ('command') MCP servers.",
+                            ));
+                        }
+                        McpTransportConfig::Http { url, headers }
+                    }
+                    (None, Some(cmd_val)) => {
+                        let Some(cmd_str) = cmd_val
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Invalid 'command' parameter: expected a non-empty string.",
+                            ));
+                        };
+                        if !headers.is_empty() {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "'headers' is only valid for HTTP ('url') MCP servers.",
+                            ));
+                        }
+                        McpTransportConfig::Stdio {
+                            command: cmd_str.to_string(),
+                            args,
+                            env,
+                        }
+                    }
+                };
+
+                let outcome = match upsert_custom_mcp_server(
+                    &self.admin.store,
+                    target.scope_id(),
+                    name,
+                    &CustomMcpServerConfig {
+                        transport,
+                        disabled,
+                    },
+                ) {
+                    Ok(o) => o,
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+                };
+
+                let snapshots = mcp_manager
+                    .reload_scope(target.scope_id(), target.plugins_dir())
+                    .await;
+                target.emit_updated(&self.admin);
+
+                let servers: Vec<Value> = snapshots.iter().map(mcp_snapshot_to_json).collect();
+                let mut out = json!({
+                    "ok": true,
+                    "action": "upsert",
+                    "name": name,
+                    "scope": target.summary_json(),
+                    "servers": servers,
+                });
+                if outcome.shadowed_by_direct {
+                    out["shadowed_by_direct"] = json!(true);
+                    out["warning"] = json!(format!(
+                        "MCP server '{name}' is also defined in 'direct' .mcp.json, which shadows 'custom'."
+                    ));
+                }
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&out).unwrap_or_default(),
+                ))
+            }
+            "remove" => {
+                let Some(name) = call
+                    .arguments
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'name' parameter.",
+                    ));
+                };
+
+                let outcome =
+                    match remove_custom_mcp_server(&self.admin.store, target.scope_id(), name) {
+                        Ok(o) => o,
+                        Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+                    };
+
+                let snapshots = mcp_manager
+                    .reload_scope(target.scope_id(), target.plugins_dir())
+                    .await;
+                target.emit_updated(&self.admin);
+
+                let servers: Vec<Value> = snapshots.iter().map(mcp_snapshot_to_json).collect();
+                let mut out = json!({
+                    "ok": true,
+                    "action": "remove",
+                    "name": name,
+                    "scope": target.summary_json(),
+                    "servers": servers,
+                });
+                if outcome.shadowed_by_direct {
+                    out["shadowed_by_direct"] = json!(true);
+                    out["warning"] = json!(format!(
+                        "MCP server '{name}' is still defined in 'direct' .mcp.json and remains active."
+                    ));
+                }
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&out).unwrap_or_default(),
+                ))
+            }
+            "set_enabled" => {
+                let Some(name) = call
+                    .arguments
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'name' parameter.",
+                    ));
+                };
+                let Some(enabled) = call.arguments.get("enabled").and_then(|v| v.as_bool()) else {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing or invalid required boolean 'enabled' parameter.",
+                    ));
+                };
+
+                let outcome = match set_custom_mcp_server_enabled(
+                    &self.admin.store,
+                    target.scope_id(),
+                    name,
+                    enabled,
+                ) {
+                    Ok(o) => o,
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
+                };
+
+                let snapshots = mcp_manager
+                    .reload_scope(target.scope_id(), target.plugins_dir())
+                    .await;
+                target.emit_updated(&self.admin);
+
+                let servers: Vec<Value> = snapshots.iter().map(mcp_snapshot_to_json).collect();
+                let mut out = json!({
+                    "ok": true,
+                    "action": "set_enabled",
+                    "name": name,
+                    "enabled": enabled,
+                    "scope": target.summary_json(),
+                    "servers": servers,
+                });
+                if outcome.shadowed_by_direct {
+                    out["shadowed_by_direct"] = json!(true);
+                    out["warning"] = json!(format!(
+                        "MCP server '{name}' is also defined in 'direct' .mcp.json, which shadows 'custom'."
+                    ));
+                }
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&out).unwrap_or_default(),
+                ))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+// ============================================================================
 // Extension registration
 // ============================================================================
 
@@ -2275,6 +2892,9 @@ impl Extension for TiAdminExtension {
             admin: self.admin.clone(),
         }));
         ctx.register_tool(Arc::new(TiSessionsTool {
+            admin: self.admin.clone(),
+        }));
+        ctx.register_tool(Arc::new(TiMcpServersTool {
             admin: self.admin.clone(),
         }));
         Ok(())
@@ -2318,6 +2938,18 @@ mod tests {
                 "ti_settings",
                 json!({ "action": "update", "theme": "dark" }),
             ),
+            ti_call(
+                "ti_mcp_servers",
+                json!({ "action": "upsert", "space_id": "x", "name": "s", "url": "https://example.com/mcp" }),
+            ),
+            ti_call(
+                "ti_mcp_servers",
+                json!({ "action": "remove", "space_id": "x", "name": "s" }),
+            ),
+            ti_call(
+                "ti_mcp_servers",
+                json!({ "action": "set_enabled", "space_id": "x", "name": "s", "enabled": false }),
+            ),
         ];
         let tool_for = |name: &str| host.tools.get(name).unwrap();
         for call in &destructive {
@@ -2345,6 +2977,8 @@ mod tests {
             ti_call("ti_models", json!({ "action": "add", "provider_id": "openai" })),
             ti_call("ti_bots", json!({ "action": "pause", "bot_id": "x" })),
             ti_call("ti_sessions", json!({ "action": "archive", "session_id": "x" })),
+            ti_call("ti_mcp_servers", json!({ "action": "list", "space_id": "x" })),
+            ti_call("ti_mcp_servers", json!({ "action": "reload", "space_id": "x" })),
         ];
         for call in &harmless {
             assert_eq!(
@@ -2819,6 +3453,422 @@ mod tests {
         assert_eq!(u_body["bot"]["target"]["type"], "pi");
         assert_eq!(u_body["bot"]["target"]["model"], "pi-fast");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ti_mcp_servers_gate_hook_allows_ti_bot_and_blocks_all_other_sessions() {
+        let (dir, admin, host) = make_test_ctx("mcp-gate");
+        let hooks = host.hooks();
+        assert_eq!(hooks.len(), 1);
+        let hook = &hooks[0];
+
+        let space = admin.store.create_space("GateSpace").unwrap();
+        let maintainer = admin
+            .store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        let coding = admin
+            .store
+            .create_session_in_space(&space.id, Some("Code".into()), "openai", "gpt-4.1")
+            .unwrap();
+
+        let check_visibility = |session_id: &str| {
+            let hook = hook.clone();
+            let defs = host.tools.definitions();
+            let session_id = session_id.to_string();
+            async move {
+                let mut req = ModelRequest {
+                    model: "m".to_string(),
+                    system_prompt: None,
+                    messages: vec![],
+                    tools: defs,
+                    max_tokens: None,
+                    temperature: None,
+                    thinking_level: None,
+                    provider_options: Default::default(),
+                };
+                hook.before_model_request(&session_id, &mut req)
+                    .await
+                    .unwrap();
+                req.tools
+                    .iter()
+                    .any(|t| t.name == TI_MCP_SERVERS_TOOL_NAME)
+            }
+        };
+
+        let check_call = |session_id: &str| {
+            let hook = hook.clone();
+            let session_id = session_id.to_string();
+            async move {
+                let mut call = ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({ "action": "list", "space_id": "any" }),
+                );
+                hook.before_tool_call(&session_id, &mut call).await.unwrap()
+            }
+        };
+
+        // Built-in Ti bot: visible & allowed.
+        assert!(check_visibility(BUILTIN_TI_SESSION_ID).await);
+        assert_eq!(
+            check_call(BUILTIN_TI_SESSION_ID).await,
+            HookAction::Continue
+        );
+
+        // Space maintainer bot: hidden & blocked.
+        assert!(!check_visibility(&maintainer.session_id).await);
+        assert!(matches!(
+            check_call(&maintainer.session_id).await,
+            HookAction::Block(_)
+        ));
+
+        // Coding session: hidden & blocked.
+        assert!(!check_visibility(&coding.id).await);
+        assert!(matches!(
+            check_call(&coding.id).await,
+            HookAction::Block(_)
+        ));
+
+        // Orphan / unknown session: hidden & blocked.
+        assert!(!check_visibility("orphan-session-id").await);
+        assert!(matches!(
+            check_call("orphan-session-id").await,
+            HookAction::Block(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ti_mcp_servers_space_and_bot_crud_redaction_shadowing_and_validation() {
+        let (dir, admin, host) = make_test_ctx("mcp-crud");
+        let mut rx = admin.changes_tx.subscribe();
+        let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
+        let tool = host.tools.get(TI_MCP_SERVERS_TOOL_NAME).unwrap();
+
+        let space = admin.store.create_space("BrowserSpace").unwrap();
+        let bot = admin
+            .store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+
+        // Validation: missing target, both targets, unknown space/bot.
+        for bad_args in [
+            json!({ "action": "list" }),
+            json!({ "action": "list", "space_id": space.id, "bot_id": bot.id }),
+            json!({ "action": "list", "space_id": "nonexistent-space" }),
+            json!({ "action": "list", "bot_id": "nonexistent-bot" }),
+            json!({ "action": "upsert", "space_id": space.id, "name": "s" }),
+            json!({
+                "action": "upsert",
+                "space_id": space.id,
+                "name": "s",
+                "url": "https://example.com/mcp",
+                "command": "echo"
+            }),
+            json!({
+                "action": "upsert",
+                "space_id": space.id,
+                "name": "s",
+                "url": "ftp://example.com/mcp"
+            }),
+            json!({
+                "action": "upsert",
+                "space_id": space.id,
+                "name": "s",
+                "url": "https://example.com/mcp",
+                "env": { "K": "V" }
+            }),
+            json!({
+                "action": "upsert",
+                "space_id": space.id,
+                "name": "s",
+                "command": "echo",
+                "headers": { "X-Test": "1" }
+            }),
+        ] {
+            let res = tool
+                .execute(&ti_call(TI_MCP_SERVERS_TOOL_NAME, bad_args), &tctx)
+                .await
+                .unwrap();
+            assert!(res.is_error, "expected error, got: {}", res.text_summary());
+        }
+
+        // Write a tiny mock Python stdio MCP server so live reload connects cleanly without network.
+        let mock_script = dir.join("mock_mcp.py");
+        std::fs::write(
+            &mock_script,
+            r#"import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    if rid is None:
+        continue
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0.1"}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"ping","description":"Ping tool","inputSchema":{"type":"object"}}]}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"not found"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let http_secret = "Bearer SUPER_SECRET_HTTP_TOKEN_999";
+        let env_secret = "SUPER_SECRET_ENV_VALUE_888";
+
+        // 1. Space upsert (HTTP, disabled so reload doesn't hit network).
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({
+                        "action": "upsert",
+                        "space_id": space.id,
+                        "name": "browserd",
+                        "url": "https://browserd.example.com/mcp",
+                        "headers": { "Authorization": http_secret },
+                        "disabled": true
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        let text = res.text_summary();
+        assert!(!text.contains(http_secret), "HTTP header secret leaked: {text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(body["servers"][0]["name"], "browserd");
+        assert_eq!(body["servers"][0]["transport"], "http");
+        assert_eq!(body["servers"][0]["detail"], "https://browserd.example.com/mcp");
+        assert_eq!(body["servers"][0]["enabled"], false);
+        assert_eq!(body["servers"][0]["status"], "stopped");
+
+        // Verify SpacesUpdated was emitted.
+        let mut saw_spaces = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TiStateChange::SpacesUpdated) {
+                saw_spaces = true;
+            }
+        }
+        assert!(saw_spaces, "expected TiStateChange::SpacesUpdated");
+
+        // 2. Space upsert (stdio, enabled — connects live to mock_mcp.py).
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({
+                        "action": "upsert",
+                        "space_id": space.id,
+                        "name": "local-mock",
+                        "command": "python3",
+                        "args": ["-u", mock_script.to_string_lossy()],
+                        "env": { "SECRET_KEY": env_secret }
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        let text = res.text_summary();
+        assert!(!text.contains(env_secret), "stdio env secret leaked: {text}");
+        assert!(!text.contains(http_secret), "HTTP header secret leaked: {text}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let servers = body["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2, "sibling server must be preserved");
+        let mock_srv = servers.iter().find(|s| s["name"] == "local-mock").unwrap();
+        assert_eq!(mock_srv["transport"], "stdio");
+        assert_eq!(mock_srv["enabled"], true);
+        assert_eq!(mock_srv["status"], "connected");
+        assert_eq!(mock_srv["tools"], json!(["mcp__local-mock__ping"]));
+
+        // 3. Space list: verify redaction & both servers present.
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({ "action": "list", "space_id": space.id }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        let text = res.text_summary();
+        assert!(!text.contains(http_secret));
+        assert!(!text.contains(env_secret));
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["servers"].as_array().unwrap().len(), 2);
+
+        // 4. Space set_enabled: disable local-mock, then re-enable.
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({
+                        "action": "set_enabled",
+                        "space_id": space.id,
+                        "name": "local-mock",
+                        "enabled": false
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        let body: Value = serde_json::from_str(&res.text_summary()).unwrap();
+        let mock_srv = body["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "local-mock")
+            .unwrap();
+        assert_eq!(mock_srv["enabled"], false);
+        assert_eq!(mock_srv["status"], "stopped");
+
+        // 5. Space reload.
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({ "action": "reload", "space_id": space.id }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+
+        // 6. Direct shadowing warning.
+        admin
+            .store
+            .write_plugin_file(
+                &SessionStore::space_profile_id(&space.id),
+                ti_extensions::PLUGIN_KIND_DIRECT,
+                ti_extensions::MCP_CONFIG_FILENAME,
+                r#"{"mcpServers":{"browserd":{"url":"https://direct.example.com/mcp","disabled":true}}}"#,
+            )
+            .unwrap();
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({
+                        "action": "upsert",
+                        "space_id": space.id,
+                        "name": "browserd",
+                        "url": "https://custom.example.com/mcp",
+                        "disabled": true
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        let body: Value = serde_json::from_str(&res.text_summary()).unwrap();
+        assert_eq!(body["shadowed_by_direct"], true);
+        assert!(body["warning"].as_str().unwrap_or("").contains("direct"));
+
+        // 7. Space remove local-mock (preserves browserd).
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({
+                        "action": "remove",
+                        "space_id": space.id,
+                        "name": "local-mock"
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        let body: Value = serde_json::from_str(&res.text_summary()).unwrap();
+        assert!(
+            body["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["name"] != "local-mock")
+        );
+
+        // 8. Bot scope: upsert, list, set_enabled, reload, remove + BotsUpdated event.
+        while rx.try_recv().is_ok() {}
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({
+                        "action": "upsert",
+                        "bot_id": bot.id,
+                        "name": "bot-mcp",
+                        "url": "https://bot.example.com/mcp",
+                        "headers": { "X-Bot-Secret": "bot-secret-777" },
+                        "disabled": true
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        assert!(!res.text_summary().contains("bot-secret-777"));
+
+        let mut saw_bots = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TiStateChange::BotsUpdated) {
+                saw_bots = true;
+            }
+        }
+        assert!(saw_bots, "expected TiStateChange::BotsUpdated");
+
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({ "action": "list", "bot_id": bot.id }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        let body: Value = serde_json::from_str(&res.text_summary()).unwrap();
+        assert_eq!(body["scope"]["kind"], "bot");
+        assert_eq!(body["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(body["servers"][0]["name"], "bot-mcp");
+
+        let res = tool
+            .execute(
+                &ti_call(
+                    TI_MCP_SERVERS_TOOL_NAME,
+                    json!({ "action": "remove", "bot_id": bot.id, "name": "bot-mcp" }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", res.text_summary());
+        let body: Value = serde_json::from_str(&res.text_summary()).unwrap();
+        assert!(body["servers"].as_array().unwrap().is_empty());
+
+        admin.mcp_manager().stop_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

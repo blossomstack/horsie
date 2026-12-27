@@ -441,6 +441,20 @@ const KNOWN_OLD_TI_AGENT_MDS: &[&str] = &[
      - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
      - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
      Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n",
+    // #TiAgent/7 to #TiAgent/79 (before `ti_mcp_servers` was added).
+    "# Ti Agent (Built-in Root Assistant)\n\n\
+     You are Ti Agent, the built-in assistant that runs this Ti Agent server. You maintain the root space \"Ti\" \
+     like any space maintainer (its issues board, coding sessions, space memory, and inbox), and you also have \
+     server-wide management tools no other bot has:\n\
+     - `ti_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
+     - `ti_spaces`: list, create, update defaults, switch, or delete spaces.\n\
+     - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
+     - `ti_models`: list, add, or remove candidate models on any provider.\n\
+     - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
+     - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
+     Each space's own maintainer bot owns that space: work in other spaces goes through them. \
+     Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings) \
+     always ask the user for confirmation first.\n",
 ];
 
 /// The root space's name ([`ROOT_SPACE_NAME`], "Ti") is reserved, case-insensitively: a user
@@ -1231,6 +1245,7 @@ impl SessionStore {
 
         store.migrate_agent_profiles_v1()?;
         store.migrate_root_space_to_full_space();
+        store.migrate_ti_agent_md_mcp_servers_v1();
         store.migrate_agent_memory_files_v1()?;
         store.migrate_agent_plugins_v1()?;
         store.warn_on_reserved_space_name_clash();
@@ -1933,6 +1948,72 @@ impl SessionStore {
         }
         if !failed {
             self.record_migration(MIGRATION);
+        }
+    }
+
+    /// One-time upgrade of the built-in Ti bot's default `instructions_md` in `agent_profiles`
+    /// to document `ti_mcp_servers` (#TiAgent/79). Only updates when the current stored content
+    /// is empty or matches one of [`KNOWN_OLD_TI_AGENT_MDS`]; user-customized instructions are
+    /// never modified. Recorded in `migrations` inside the same `write_tx`.
+    fn migrate_ti_agent_md_mcp_servers_v1(&self) {
+        const MIGRATION: &str = "ti_agent_md_mcp_servers_v1";
+        const LOG: &str = "ti agent.md mcp_servers upgrade";
+        if self.migration_applied(MIGRATION) {
+            return;
+        }
+        let profile_id = Self::bot_profile_id(BUILTIN_TI_BOT_ID);
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = match write_tx(&mut conn) {
+            Ok(tx) => tx,
+            Err(err) => {
+                tracing::warn!(error = %err, "{LOG}: failed to start transaction");
+                return;
+            }
+        };
+        let existing: Option<String> = match tx
+            .query_row(
+                "SELECT instructions_md FROM agent_profiles WHERE id = ?1",
+                params![profile_id],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(val) => val,
+            Err(err) => {
+                tracing::warn!(error = %err, "{LOG}: failed to read Ti bot profile");
+                return;
+            }
+        };
+        let mut updated = false;
+        if let Some(current) = existing {
+            if current.trim().is_empty() || KNOWN_OLD_TI_AGENT_MDS.contains(&current.as_str()) {
+                if let Err(err) = tx.execute(
+                    "UPDATE agent_profiles SET instructions_md = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![Self::default_ti_agent_md(), now_str, profile_id],
+                ) {
+                    tracing::warn!(error = %err, "{LOG}: failed to update Ti bot instructions_md");
+                    return;
+                }
+                updated = true;
+            }
+        }
+        if let Err(err) = tx.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![MIGRATION, now_str],
+        ) {
+            tracing::warn!(error = %err, "{LOG}: failed to record migration");
+            return;
+        }
+        match tx.commit() {
+            Ok(()) => {
+                if updated {
+                    tracing::info!("{LOG}: updated built-in Ti bot default agent.md in agent_profiles");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "{LOG}: failed to commit migration");
+            }
         }
     }
 
@@ -3255,6 +3336,57 @@ impl SessionStore {
             AgentError::Storage(format!("failed to commit write_plugin_file: {e}"))
         })?;
         Ok(())
+    }
+
+    /// Atomically reads, transforms, and writes a single plugin file in SQLite
+    /// (`agent_plugin_files`) inside a single `BEGIN IMMEDIATE` (`write_tx`) transaction.
+    pub fn update_plugin_file<F, T>(
+        &self,
+        profile_id: &str,
+        kind: &str,
+        path: &str,
+        f: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Option<&str>) -> std::result::Result<(String, T), String>,
+    {
+        let normalized_kind = normalize_plugin_kind(kind)?;
+        let normalized_path = normalize_plugin_path(path)?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start update_plugin_file tx: {e}"))
+        })?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT content FROM agent_plugin_files WHERE profile_id = ?1 AND kind = ?2 AND path = ?3",
+                params![profile_id, normalized_kind, normalized_path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "failed to read plugin file '{profile_id}/{normalized_kind}/{normalized_path}': {e}"
+                ))
+            })?;
+        let (new_content, out) = f(existing.as_deref()).map_err(AgentError::Storage)?;
+        tx.execute(
+            "INSERT INTO agent_plugin_files (profile_id, kind, path, content, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(profile_id, kind, path) DO UPDATE SET
+                 content = excluded.content,
+                 updated_at = excluded.updated_at",
+            params![profile_id, normalized_kind, normalized_path, new_content, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to write plugin file '{profile_id}/{normalized_kind}/{normalized_path}': {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit update_plugin_file: {e}"))
+        })?;
+        Ok(out)
     }
 
     /// Atomically upserts a batch of `(path, content)` plugin files for `(profile_id, kind)`.
@@ -5436,10 +5568,11 @@ impl SessionStore {
          - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
          - `ti_models`: list, add, or remove candidate models on any provider.\n\
          - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
-         - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
+         - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\
+         - `ti_mcp_servers`: list, add/update, enable/disable, remove, or reload MCP servers for any space or bot.\n\n\
          Each space's own maintainer bot owns that space: work in other spaces goes through them. \
-         Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings) \
-         always ask the user for confirmation first.\n"
+         Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings; \
+         modifying MCP servers) always ask the user for confirmation first.\n"
     }
 
     /// The maintainer bot of `space_id`: the built-in Ti bot for the root space.
@@ -8886,6 +9019,64 @@ mod tests {
             drop(store);
             let store = SessionStore::open(&dir).unwrap();
             assert_eq!(store.read_bot_agent_md(&ti_bot), custom);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ti_agent_md_mcp_servers_migration_upgrades_existing_default_and_preserves_custom() {
+        let dir = std::env::temp_dir().join(format!("ti-mcp-md-mig-{}", ti_core::new_id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Simulate an existing DB where `root_space_full_space` is already applied and
+        // `bot:ti-agent` still has the previous (#TiAgent/7) default `instructions_md`.
+        let ti_bot = {
+            let store = SessionStore::open(&dir).unwrap();
+            let ti_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+            store
+                .write_bot_agent_md(&ti_bot, KNOWN_OLD_TI_AGENT_MDS[2])
+                .unwrap();
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = 'ti_agent_md_mcp_servers_v1'",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            assert!(store.migration_applied("root_space_full_space"));
+            assert!(!store.migration_applied("ti_agent_md_mcp_servers_v1"));
+            ti_bot
+        };
+
+        // Reopen: even though `root_space_full_space` is already recorded, the new migration
+        // upgrades the default Ti agent.md to include `ti_mcp_servers`.
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert!(store.migration_applied("ti_agent_md_mcp_servers_v1"));
+            let upgraded = store.read_bot_agent_md(&ti_bot);
+            assert_eq!(upgraded, SessionStore::default_ti_agent_md());
+            assert!(upgraded.contains("ti_mcp_servers"));
+        }
+
+        // Now simulate a user-customized Ti agent.md with the migration not yet applied:
+        // reopen must leave the custom content untouched and record the migration.
+        let custom_md = "# Custom Ti Instructions\nAlways respond in haiku.\n";
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            store.write_bot_agent_md(&ti_bot, custom_md).unwrap();
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = 'ti_agent_md_mcp_servers_v1'",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+        }
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert!(store.migration_applied("ti_agent_md_mcp_servers_v1"));
+            assert_eq!(store.read_bot_agent_md(&ti_bot), custom_md);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

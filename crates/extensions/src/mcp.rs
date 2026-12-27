@@ -406,6 +406,388 @@ pub fn discover_mcp_servers_from_store(
 }
 
 // ============================================================================
+// DB `.mcp.json` Mutation Helpers (`kind = "custom"`, `path = ".mcp.json"`)
+// ============================================================================
+
+/// Configuration for upserting an MCP server entry in DB-backed `custom` `.mcp.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomMcpServerConfig {
+    pub transport: McpTransportConfig,
+    pub disabled: bool,
+}
+
+/// Outcome returned by DB `.mcp.json` mutation helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpConfigMutationOutcome {
+    /// True when `kind = "direct"` `.mcp.json` also defines a server with the same `name`,
+    /// which shadows `kind = "custom"` during MCP discovery (`Direct > Custom > Installed`).
+    pub shadowed_by_direct: bool,
+}
+
+/// Validates an HTTP / Streamable HTTP MCP endpoint URL (`http://` or `https://`).
+pub fn validate_mcp_http_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("MCP HTTP 'url' must not be empty.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "Invalid MCP HTTP 'url': must not contain whitespace or control characters."
+                .to_string(),
+        );
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|err| format!("Invalid MCP HTTP 'url': {err}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Invalid MCP HTTP 'url' scheme '{other}': must be 'http://' or 'https://'."
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("Invalid MCP HTTP 'url': missing host.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parses an existing `kind = "custom"` `.mcp.json` document into its root JSON object,
+/// requiring that `mcpServers` exists and is a JSON object.
+/// If `existing` is `None`, returns a fresh `{ "mcpServers": {} }` object.
+fn parse_custom_mcp_root(
+    existing: Option<&str>,
+) -> std::result::Result<serde_json::Map<String, Value>, String> {
+    let Some(raw) = existing else {
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "mcpServers".to_string(),
+            Value::Object(serde_json::Map::new()),
+        );
+        return Ok(root);
+    };
+
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|err| format!("Existing custom .mcp.json is malformed JSON: {err}"))?;
+    let root = match val {
+        Value::Object(map) => map,
+        _ => {
+            return Err("Existing custom .mcp.json must be a JSON object.".to_string());
+        }
+    };
+    match root.get("mcpServers") {
+        Some(Value::Object(_)) => Ok(root),
+        Some(_) => Err("Existing custom .mcp.json 'mcpServers' must be a JSON object.".to_string()),
+        None => Err("Existing custom .mcp.json is missing required 'mcpServers' object.".to_string()),
+    }
+}
+
+fn serialize_custom_mcp_root(root: &serde_json::Map<String, Value>) -> std::result::Result<String, String> {
+    let mut out = serde_json::to_string_pretty(&Value::Object(root.clone()))
+        .map_err(|err| format!("Failed to serialize custom .mcp.json: {err}"))?;
+    out.push('\n');
+    Ok(out)
+}
+
+fn build_custom_mcp_entry_json(
+    config: &CustomMcpServerConfig,
+) -> std::result::Result<Value, String> {
+    let mut obj = serde_json::Map::new();
+    match &config.transport {
+        McpTransportConfig::Http { url, headers } => {
+            let valid_url = validate_mcp_http_url(url)?;
+            obj.insert("url".to_string(), Value::String(valid_url));
+            if !headers.is_empty() {
+                let mut hdr_map = serde_json::Map::new();
+                for (k, v) in headers {
+                    let key = k.trim();
+                    if key.is_empty() {
+                        return Err("MCP HTTP header name must not be empty.".to_string());
+                    }
+                    hdr_map.insert(key.to_string(), Value::String(v.clone()));
+                }
+                obj.insert("headers".to_string(), Value::Object(hdr_map));
+            }
+        }
+        McpTransportConfig::Stdio { command, args, env } => {
+            let cmd = command.trim();
+            if cmd.is_empty() {
+                return Err("MCP stdio 'command' must not be empty.".to_string());
+            }
+            obj.insert("command".to_string(), Value::String(cmd.to_string()));
+            if !args.is_empty() {
+                obj.insert(
+                    "args".to_string(),
+                    Value::Array(args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if !env.is_empty() {
+                let mut env_map = serde_json::Map::new();
+                for (k, v) in env {
+                    let key = k.trim();
+                    if key.is_empty() {
+                        return Err("MCP stdio env variable name must not be empty.".to_string());
+                    }
+                    env_map.insert(key.to_string(), Value::String(v.clone()));
+                }
+                obj.insert("env".to_string(), Value::Object(env_map));
+            }
+        }
+    }
+    if config.disabled {
+        obj.insert("disabled".to_string(), Value::Bool(true));
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Returns `true` if `profile_id` has a `kind = "direct"` `.mcp.json` entry with the given `name`,
+/// which shadows any `kind = "custom"` entry of the same name.
+pub fn is_mcp_server_shadowed_by_direct(
+    store: &SessionStore,
+    profile_id: &str,
+    name: &str,
+) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(Some(raw)) = store.read_plugin_file(profile_id, PLUGIN_KIND_DIRECT, MCP_CONFIG_FILENAME)
+    else {
+        return false;
+    };
+    match parse_mcp_json(
+        &raw,
+        Path::new("."),
+        Path::new(MCP_CONFIG_FILENAME),
+        DIRECT_PLUGIN_ID,
+        true,
+    ) {
+        Ok(servers) => servers.iter().any(|s| s.name == trimmed),
+        Err(_) => false,
+    }
+}
+
+/// Returns the owning `plugin_id` if `name` exists in a non-`custom` `.mcp.json` for `profile_id`.
+fn find_non_custom_mcp_owner(
+    store: &SessionStore,
+    profile_id: &str,
+    name: &str,
+) -> Option<String> {
+    let discovered = discover_mcp_servers_from_store(store, profile_id, Path::new("."), true);
+    discovered
+        .into_iter()
+        .find(|s| s.name == name && s.plugin_id != CUSTOM_PLUGIN_ID)
+        .map(|s| s.plugin_id)
+}
+
+/// Reads all entries from `kind = "custom"`, `path = ".mcp.json"` for `profile_id`.
+/// Returns an empty map if no custom `.mcp.json` exists yet; fails on malformed JSON or
+/// missing/non-object `mcpServers`.
+pub fn read_custom_mcp_servers(
+    store: &SessionStore,
+    profile_id: &str,
+) -> std::result::Result<BTreeMap<String, Value>, String> {
+    let existing = store
+        .read_plugin_file(profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME)
+        .map_err(|e| format!("Failed to read custom .mcp.json: {e}"))?;
+    let root = parse_custom_mcp_root(existing.as_deref())?;
+    let servers = root
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    Ok(servers.into_iter().collect())
+}
+
+/// Atomically adds or updates a named MCP server entry in `kind = "custom"`, `path = ".mcp.json"`
+/// for `profile_id`, preserving all other entries in `mcpServers`.
+pub fn upsert_custom_mcp_server(
+    store: &SessionStore,
+    profile_id: &str,
+    name: &str,
+    config: &CustomMcpServerConfig,
+) -> std::result::Result<McpConfigMutationOutcome, String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("MCP server 'name' must not be empty.".to_string());
+    }
+    let entry_json = build_custom_mcp_entry_json(config)?;
+
+    store
+        .update_plugin_file(
+            profile_id,
+            PLUGIN_KIND_CUSTOM,
+            MCP_CONFIG_FILENAME,
+            |existing| {
+                let mut root = parse_custom_mcp_root(existing)?;
+                let servers = root
+                    .get_mut("mcpServers")
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| {
+                        "Existing custom .mcp.json 'mcpServers' must be a JSON object.".to_string()
+                    })?;
+                servers.insert(trimmed_name.to_string(), entry_json);
+                let serialized = serialize_custom_mcp_root(&root)?;
+                Ok((serialized, ()))
+            },
+        )
+        .map_err(|e| match e {
+            AgentError::Storage(msg) => msg,
+            other => other.to_string(),
+        })?;
+
+    let shadowed_by_direct = is_mcp_server_shadowed_by_direct(store, profile_id, trimmed_name);
+    Ok(McpConfigMutationOutcome { shadowed_by_direct })
+}
+
+/// Atomically removes a named MCP server entry from `kind = "custom"`, `path = ".mcp.json"`
+/// for `profile_id`, preserving all other entries in `mcpServers`.
+pub fn remove_custom_mcp_server(
+    store: &SessionStore,
+    profile_id: &str,
+    name: &str,
+) -> std::result::Result<McpConfigMutationOutcome, String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("MCP server 'name' must not be empty.".to_string());
+    }
+
+    let existing = store
+        .read_plugin_file(profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME)
+        .map_err(|e| format!("Failed to read custom .mcp.json: {e}"))?;
+    if existing.is_none() {
+        if let Some(owner) = find_non_custom_mcp_owner(store, profile_id, trimmed_name) {
+            return Err(format!(
+                "MCP server '{trimmed_name}' is defined in plugin '{owner}' (not 'custom') and cannot be removed here."
+            ));
+        }
+        return Err(format!(
+            "MCP server '{trimmed_name}' not found in custom .mcp.json."
+        ));
+    }
+
+    let mut missing = false;
+    let update_res = store.update_plugin_file(
+        profile_id,
+        PLUGIN_KIND_CUSTOM,
+        MCP_CONFIG_FILENAME,
+        |existing| {
+            let mut root = parse_custom_mcp_root(existing)?;
+            let servers = root
+                .get_mut("mcpServers")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| {
+                    "Existing custom .mcp.json 'mcpServers' must be a JSON object.".to_string()
+                })?;
+            if servers.remove(trimmed_name).is_none() {
+                missing = true;
+                return Err(format!(
+                    "MCP server '{trimmed_name}' not found in custom .mcp.json."
+                ));
+            }
+            let serialized = serialize_custom_mcp_root(&root)?;
+            Ok((serialized, ()))
+        },
+    );
+
+    if let Err(err) = update_res {
+        if missing {
+            if let Some(owner) = find_non_custom_mcp_owner(store, profile_id, trimmed_name) {
+                return Err(format!(
+                    "MCP server '{trimmed_name}' is defined in plugin '{owner}' (not 'custom') and cannot be removed here."
+                ));
+            }
+        }
+        return Err(match err {
+            AgentError::Storage(msg) => msg,
+            other => other.to_string(),
+        });
+    }
+
+    let shadowed_by_direct = is_mcp_server_shadowed_by_direct(store, profile_id, trimmed_name);
+    Ok(McpConfigMutationOutcome { shadowed_by_direct })
+}
+
+/// Atomically sets `disabled = !enabled` on a named MCP server entry in `kind = "custom"`,
+/// `path = ".mcp.json"` for `profile_id`, preserving all other entries and fields.
+pub fn set_custom_mcp_server_enabled(
+    store: &SessionStore,
+    profile_id: &str,
+    name: &str,
+    enabled: bool,
+) -> std::result::Result<McpConfigMutationOutcome, String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("MCP server 'name' must not be empty.".to_string());
+    }
+
+    let existing = store
+        .read_plugin_file(profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME)
+        .map_err(|e| format!("Failed to read custom .mcp.json: {e}"))?;
+    if existing.is_none() {
+        if let Some(owner) = find_non_custom_mcp_owner(store, profile_id, trimmed_name) {
+            return Err(format!(
+                "MCP server '{trimmed_name}' is defined in plugin '{owner}' (not 'custom') and cannot be toggled here."
+            ));
+        }
+        return Err(format!(
+            "MCP server '{trimmed_name}' not found in custom .mcp.json."
+        ));
+    }
+
+    let mut missing = false;
+    let update_res = store.update_plugin_file(
+        profile_id,
+        PLUGIN_KIND_CUSTOM,
+        MCP_CONFIG_FILENAME,
+        |existing| {
+            let mut root = parse_custom_mcp_root(existing)?;
+            let servers = root
+                .get_mut("mcpServers")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| {
+                    "Existing custom .mcp.json 'mcpServers' must be a JSON object.".to_string()
+                })?;
+            let Some(entry_val) = servers.get_mut(trimmed_name) else {
+                missing = true;
+                return Err(format!(
+                    "MCP server '{trimmed_name}' not found in custom .mcp.json."
+                ));
+            };
+            let entry_obj = entry_val.as_object_mut().ok_or_else(|| {
+                format!(
+                    "MCP server '{trimmed_name}' in custom .mcp.json is not a JSON object."
+                )
+            })?;
+            if enabled {
+                entry_obj.remove("disabled");
+            } else {
+                entry_obj.insert("disabled".to_string(), Value::Bool(true));
+            }
+            let serialized = serialize_custom_mcp_root(&root)?;
+            Ok((serialized, ()))
+        },
+    );
+
+    if let Err(err) = update_res {
+        if missing {
+            if let Some(owner) = find_non_custom_mcp_owner(store, profile_id, trimmed_name) {
+                return Err(format!(
+                    "MCP server '{trimmed_name}' is defined in plugin '{owner}' (not 'custom') and cannot be toggled here."
+                ));
+            }
+        }
+        return Err(match err {
+            AgentError::Storage(msg) => msg,
+            other => other.to_string(),
+        });
+    }
+
+    let shadowed_by_direct = is_mcp_server_shadowed_by_direct(store, profile_id, trimmed_name);
+    Ok(McpConfigMutationOutcome { shadowed_by_direct })
+}
+
+// ============================================================================
 // Tool Name Sanitization & Namespacing
 // ============================================================================
 
@@ -1934,5 +2316,186 @@ for raw in sys.stdin:
         }
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn custom_mcp_db_helpers_upsert_toggle_remove_and_preserve_siblings() {
+        let data_dir = temp_dir("db-helpers");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("McpSpace").unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+
+        // Initially empty.
+        assert!(read_custom_mcp_servers(&store, &profile_id).unwrap().is_empty());
+
+        // Upsert an HTTP server with headers.
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer secret-123".to_string());
+        let outcome = upsert_custom_mcp_server(
+            &store,
+            &profile_id,
+            "browserd",
+            &CustomMcpServerConfig {
+                transport: McpTransportConfig::Http {
+                    url: "https://example.com/mcp".to_string(),
+                    headers,
+                },
+                disabled: false,
+            },
+        )
+        .unwrap();
+        assert!(!outcome.shadowed_by_direct);
+
+        // Upsert a sibling stdio server.
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_string(), "tok-xyz".to_string());
+        upsert_custom_mcp_server(
+            &store,
+            &profile_id,
+            "local-fs",
+            &CustomMcpServerConfig {
+                transport: McpTransportConfig::Stdio {
+                    command: "npx".to_string(),
+                    args: vec!["-y".to_string(), "@modelcontextprotocol/server-filesystem".to_string()],
+                    env,
+                },
+                disabled: true,
+            },
+        )
+        .unwrap();
+
+        let entries = read_custom_mcp_servers(&store, &profile_id).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries["browserd"]["url"], "https://example.com/mcp");
+        assert_eq!(entries["browserd"]["headers"]["Authorization"], "Bearer secret-123");
+        assert!(entries["browserd"].get("disabled").is_none());
+        assert_eq!(entries["local-fs"]["command"], "npx");
+        assert_eq!(entries["local-fs"]["disabled"], true);
+
+        // Toggle enabled on local-fs (disabled: true -> enabled: true) and browserd (disabled: true).
+        set_custom_mcp_server_enabled(&store, &profile_id, "local-fs", true).unwrap();
+        set_custom_mcp_server_enabled(&store, &profile_id, "browserd", false).unwrap();
+        let entries = read_custom_mcp_servers(&store, &profile_id).unwrap();
+        assert!(entries["local-fs"].get("disabled").is_none());
+        assert_eq!(entries["browserd"]["disabled"], true);
+
+        // Remove browserd, preserving local-fs.
+        remove_custom_mcp_server(&store, &profile_id, "browserd").unwrap();
+        let entries = read_custom_mcp_servers(&store, &profile_id).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key("local-fs"));
+
+        // Removing a nonexistent entry fails cleanly.
+        let err = remove_custom_mcp_server(&store, &profile_id, "missing").unwrap_err();
+        assert!(err.contains("not found"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn custom_mcp_db_helpers_reject_malformed_json_without_overwriting() {
+        let data_dir = temp_dir("malformed");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("BadJson").unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+
+        for bad in [
+            "{ not valid json",
+            "[]",
+            "{}",
+            r#"{"mcpServers": "not-an-object"}"#,
+        ] {
+            store
+                .write_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME, bad)
+                .unwrap();
+
+            assert!(read_custom_mcp_servers(&store, &profile_id).is_err());
+            let err = upsert_custom_mcp_server(
+                &store,
+                &profile_id,
+                "srv",
+                &CustomMcpServerConfig {
+                    transport: McpTransportConfig::Http {
+                        url: "https://example.com/mcp".to_string(),
+                        headers: BTreeMap::new(),
+                    },
+                    disabled: false,
+                },
+            )
+            .unwrap_err();
+            assert!(!err.is_empty());
+
+            // Must NOT overwrite the malformed content.
+            let stored = store
+                .read_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored, bad);
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn custom_mcp_db_helpers_detect_direct_shadowing_and_non_custom_owners() {
+        let data_dir = temp_dir("shadowing");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("ShadowSpace").unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_DIRECT,
+                MCP_CONFIG_FILENAME,
+                r#"{"mcpServers":{"shared":{"url":"https://direct.example.com/mcp"}}}"#,
+            )
+            .unwrap();
+
+        // Trying to remove or toggle an entry that only lives in 'direct' reports its owner.
+        let rm_err = remove_custom_mcp_server(&store, &profile_id, "shared").unwrap_err();
+        assert!(rm_err.contains("direct"), "unexpected err: {rm_err}");
+        let toggle_err =
+            set_custom_mcp_server_enabled(&store, &profile_id, "shared", false).unwrap_err();
+        assert!(toggle_err.contains("direct"), "unexpected err: {toggle_err}");
+
+        // Upserting the same name into 'custom' succeeds but reports shadowed_by_direct = true.
+        let outcome = upsert_custom_mcp_server(
+            &store,
+            &profile_id,
+            "shared",
+            &CustomMcpServerConfig {
+                transport: McpTransportConfig::Http {
+                    url: "https://custom.example.com/mcp".to_string(),
+                    headers: BTreeMap::new(),
+                },
+                disabled: false,
+            },
+        )
+        .unwrap();
+        assert!(outcome.shadowed_by_direct);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn validate_mcp_http_url_accepts_http_https_and_rejects_others() {
+        assert_eq!(
+            validate_mcp_http_url("  https://mcp.example.com/v1  ").unwrap(),
+            "https://mcp.example.com/v1"
+        );
+        assert_eq!(
+            validate_mcp_http_url("http://127.0.0.1:8080/mcp").unwrap(),
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert!(validate_mcp_http_url("").is_err());
+        assert!(validate_mcp_http_url("ftp://example.com/mcp").is_err());
+        assert!(validate_mcp_http_url("javascript:alert(1)").is_err());
+        assert!(validate_mcp_http_url("not a url").is_err());
+        assert!(validate_mcp_http_url("https://example.com/mcp path").is_err());
+        assert!(validate_mcp_http_url("https://example.com/\tmcp").is_err());
+        assert!(validate_mcp_http_url("https://example.com/\nmcp").is_err());
+        assert!(validate_mcp_http_url("https://example.com/\rmcp").is_err());
+        assert!(validate_mcp_http_url("https://example.com/\u{0000}mcp").is_err());
     }
 }
