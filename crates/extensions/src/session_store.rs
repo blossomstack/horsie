@@ -4243,22 +4243,66 @@ impl SessionStore {
 
     /// Drops a bot's wake-up prompts that are still queued for `session_id` and puts their
     /// events back to undelivered (for clearing the queue without interrupting the turn).
+    /// Runs atomically in a single `IMMEDIATE` write transaction so callers cannot observe
+    /// a prompt removed from `pending_messages` while still marked in flight.
     /// Returns how many events went back.
     pub fn requeue_queued_bot_inbox_deliveries(
         &self,
         bot_id: &str,
         session_id: &str,
     ) -> Result<usize> {
-        let queued = self.pending_message_ids(session_id)?;
-        let prompts: Vec<String> = self
-            .in_flight_bot_inbox_prompts(bot_id)?
-            .into_iter()
-            .filter(|p| queued.contains(p))
-            .collect();
-        for p in &prompts {
-            self.remove_pending_message(p)?;
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| AgentError::Storage(e.to_string()))?;
+        let prompts: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT DISTINCT d.prompt_message_id
+                     FROM bot_inbox_deliveries d
+                     JOIN pending_messages p ON p.id = d.prompt_message_id
+                     WHERE d.bot_id = ?1
+                       AND d.prompt_message_id IS NOT NULL
+                       AND p.session_id = ?2",
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![bot_id, session_id], |r| r.get::<_, String>(0))
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| AgentError::Storage(e.to_string()))?
+        };
+        let mut reset = 0usize;
+        for prompt_id in &prompts {
+            tx.execute(
+                "DELETE FROM pending_messages WHERE id = ?1",
+                params![prompt_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            reset += tx
+                .execute(
+                    "UPDATE bot_inbox_messages SET notified_at = NULL
+                     WHERE acked_at IS NULL AND id IN (
+                         SELECT inbox_id FROM bot_inbox_deliveries
+                         WHERE bot_id = ?1 AND prompt_message_id = ?2)",
+                    params![bot_id, prompt_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.execute(
+                "UPDATE bot_inbox_deliveries SET prompt_message_id = NULL
+                 WHERE bot_id = ?1 AND prompt_message_id = ?2",
+                params![bot_id, prompt_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
         }
-        self.finish_bot_inbox_delivery(bot_id, &prompts, false)
+        // Acked events need no redelivery bookkeeping.
+        tx.execute(
+            "DELETE FROM bot_inbox_deliveries WHERE bot_id = ?1 AND inbox_id IN (
+                 SELECT id FROM bot_inbox_messages WHERE bot_id = ?1 AND acked_at IS NOT NULL)",
+            params![bot_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(reset)
     }
 
     /// Ids of the messages queued for `session_id`.
