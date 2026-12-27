@@ -275,9 +275,17 @@ impl ClaudeCodeRuntime {
         };
 
         let mcp_bridge = if !prepared.bridge_tools.is_empty() {
-            // Claude Code's own permission mode decides the calls, except always-ask ones
-            // (destructive `ti_*` actions), which Ti confirms with the user in every mode.
-            let policy = BridgePolicy::confirmations_only(self.agent.clone(), config.clone());
+            // Ti's own MCP bridge tools (`mcp__ti__*`) are pre-allowed via `--allowedTools` so
+            // Claude Code forwards them to `LocalMcpBridge` instead of denying them in Ask/dontAsk
+            // mode. Ti's full `BridgePolicy` (matching `AgyRuntime` and `PiAgentRuntime`) enforces
+            // permissions inside the bridge: read-only tools run in Ask/Plan mode, mutating tools
+            // require approval in Ask mode, and always-ask destructive `ti_*` actions confirm
+            // every time and are blocked when unattended.
+            let policy = BridgePolicy::new(
+                self.agent.clone(),
+                config.clone(),
+                prior_history.to_vec(),
+            );
             Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy)).await?)
         } else {
             None
@@ -784,6 +792,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             stdin,
             stdout: stdout_lines,
             buffered,
+            mcp_bridge,
             tool_names_by_id,
             external_id: persisted_external_id,
             idle: idle_tracker,
@@ -1148,15 +1157,11 @@ impl AgentRuntime for ClaudeCodeRuntime {
                                     &format!("AskUserQuestion failed: {err}"),
                                 ),
                             }
-                        } else if tool_name == "mcp__ti__ask_user"
-                            || self.bridged_call_confirmed_by_ti(tool_name, &input)
-                        {
-                            // An always-ask bridged call (destructive `ti_*` action) is confirmed
-                            // by Ti's bridge, once per call; Claude Code asking too would make the
-                            // user approve the same call twice.
-                            // Auto-allow Ti Agent's bridged read-only `ask_user` MCP tool so it
-                            // executes via `LocalMcpBridge` -> `AskUserTool` -> `QuestionBroker`
-                            // without prompting the user for permission first.
+                        } else if is_bridged_ti_tool(mcp_bridge.as_ref(), tool_name) {
+                            // All bridged Ti MCP tools (`mcp__ti__*`) are authorized by Ti's
+                            // full `BridgePolicy` inside `LocalMcpBridge`. Allowing them here
+                            // avoids double prompts and prevents Claude Code from denying
+                            // read-only Ti tools before they reach the bridge.
                             build_control_response_success(
                                 request_id,
                                 json!({
@@ -1749,24 +1754,6 @@ impl ClaudeCodeRuntime {
         }))
     }
 
-    /// True for a bridged Ti tool call that Ti's bridge confirms with the user itself
-    /// ([`ti_core::Tool::confirmation_required`]).
-    fn bridged_call_confirmed_by_ti(&self, tool_name: &str, input: &Value) -> bool {
-        let Some(name) = tool_name.strip_prefix("mcp__ti__") else {
-            return false;
-        };
-        let Ok(tool) = self.extensions.tools.get(name) else {
-            return false;
-        };
-        tool.confirmation_required(&ToolCall {
-            id: String::new(),
-            name: name.to_string(),
-            arguments: input.clone(),
-            provider_meta: Default::default(),
-        })
-        .is_some()
-    }
-
     async fn handle_tool_approval(
         &self,
         session_id: &str,
@@ -1816,13 +1803,24 @@ impl ClaudeCodeRuntime {
     }
 }
 
-/// Claude Code's permission mode judges ti's tools like any other; only `ask_user` is
-/// pre-allowed, since it just routes a question back to the user.
+/// Pre-allows Ti's own MCP bridge tools (`mcp__ti__*`) in Claude Code so Claude Code
+/// forwards them to `LocalMcpBridge` instead of denying them in Ask/dontAsk mode.
+/// Ti's full [`BridgePolicy`] enforces permissions inside the bridge; non-Ti tools
+/// (`Bash`, `Edit`, `Write`, other MCP servers) remain governed by Claude Code's mode.
 fn bridge_allowed_tools(tool_names: &[String]) -> Option<String> {
-    tool_names
-        .iter()
-        .any(|n| n == "ask_user")
-        .then(|| "mcp__ti__ask_user".to_string())
+    (!tool_names.is_empty()).then(|| "mcp__ti__*".to_string())
+}
+
+/// True when `tool_name` refers to a tool served by the session's [`LocalMcpBridge`]
+/// (`mcp__ti__<name>`).
+fn is_bridged_ti_tool(bridge: Option<&LocalMcpBridge>, tool_name: &str) -> bool {
+    let Some(bridge) = bridge else {
+        return false;
+    };
+    let Some(name) = tool_name.strip_prefix("mcp__ti__") else {
+        return false;
+    };
+    bridge.tool_names().iter().any(|t| t == name)
 }
 
 pub fn map_permission_mode(mode: PermissionMode, unattended: bool) -> &'static str {
@@ -2100,13 +2098,19 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn only_ask_user_is_pre_allowed() {
-        let names: Vec<String> = ["ask_user", "space_issues", "computer_control"]
+    fn all_ti_bridge_tools_are_pre_allowed_and_not_native_tools() {
+        let names: Vec<String> = ["ask_user", "space_issues", "ti_spaces"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(bridge_allowed_tools(&names).as_deref(), Some("mcp__ti__ask_user"));
-        assert_eq!(bridge_allowed_tools(&names[1..]), None);
+        let allowed = bridge_allowed_tools(&names);
+        assert_eq!(allowed.as_deref(), Some("mcp__ti__*"));
+        assert_eq!(bridge_allowed_tools(&names[1..]).as_deref(), Some("mcp__ti__*"));
+        assert_eq!(bridge_allowed_tools(&[]), None);
+        let allowed_str = allowed.unwrap();
+        assert!(!allowed_str.contains("Bash"));
+        assert!(!allowed_str.contains("Edit"));
+        assert!(!allowed_str.contains("Write"));
     }
 
     #[test]
@@ -3208,6 +3212,304 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-eff-1","
             !dirs.contains(&global_att_dir),
             "global attachments dir must never be exposed in collect_additional_dirs, got: {dirs:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_code_ask_mode_pre_allows_ti_mcp_and_enforces_full_bridge_policy() {
+        use std::sync::atomic::AtomicUsize;
+        use ti_core::{Tool, ToolDefinition, ToolRisk};
+
+        struct ProbeReadTool {
+            runs: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Tool for ProbeReadTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "ti_read_probe".to_string(),
+                    description: "Read-only Ti probe tool".to_string(),
+                    input_schema: json!({ "type": "object" }),
+                }
+            }
+
+            fn risk(&self) -> ToolRisk {
+                ToolRisk::ReadOnly
+            }
+
+            async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolResult::text(call.id.clone(), "ti_read_probe", "read-ok"))
+            }
+        }
+
+        struct DestructiveTiTool {
+            runs: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Tool for DestructiveTiTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "ti_spaces".to_string(),
+                    description: "Destructive Ti spaces tool".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": { "action": { "type": "string" } }
+                    }),
+                }
+            }
+
+            fn risk(&self) -> ToolRisk {
+                ToolRisk::Mutating
+            }
+
+            fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+                (call.arguments.get("action").and_then(Value::as_str) == Some("delete"))
+                    .then(|| "deleting a space needs user confirmation".to_string())
+            }
+
+            async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolResult::text(call.id.clone(), "ti_spaces", "deleted"))
+            }
+        }
+
+        let dir = make_temp_dir("ti-cc-ask-mcp");
+        let args_log = dir.join("args.json");
+        let results_log = dir.join("results.json");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys, urllib.request
+
+args = sys.argv[1:]
+with open({args_log:?}, "w") as f:
+    json.dump(args, f)
+
+mcp_cfg_path = args[args.index("--mcp-config") + 1]
+with open(mcp_cfg_path) as f:
+    mcp_cfg = json.load(f)
+ti_srv = mcp_cfg["mcpServers"]["ti"]
+url = ti_srv["url"]
+auth = ti_srv["headers"]["Authorization"]
+
+def mcp_call(req_id, name, arguments):
+    body = json.dumps({{
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "tools/call",
+        "params": {{"name": name, "arguments": arguments}},
+    }}).encode()
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={{"Content-Type": "application/json", "Authorization": auth}},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode())
+
+_ = sys.stdin.readline()
+print(json.dumps({{"type":"system","subtype":"init","session_id":"cc-ask-1","model":"claude-sonnet"}}), flush=True)
+
+read_res = mcp_call(1, "ti_read_probe", {{}})
+del1_res = mcp_call(2, "ti_spaces", {{"action": "delete"}})
+del2_res = None
+bash_control = None
+
+if "--permission-mode" in args and args[args.index("--permission-mode") + 1] == "manual":
+    del2_res = mcp_call(3, "ti_spaces", {{"action": "delete"}})
+    # Non-Ti tool (Bash) must still go through Claude Code's approval control request.
+    print(json.dumps({{
+        "type": "control_request",
+        "request_id": "req-bash-1",
+        "request": {{
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {{"command": "rm -rf /tmp/nope"}}
+        }}
+    }}), flush=True)
+    ctrl_line = sys.stdin.readline()
+    bash_control = json.loads(ctrl_line)
+
+with open({results_log:?}, "w") as f:
+    json.dump({{
+        "read": read_res,
+        "del1": del1_res,
+        "del2": del2_res,
+        "bash_control": bash_control,
+    }}, f)
+
+print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ask-1","stop_reason":"end_turn","is_error":False,"result":"done"}}), flush=True)
+"#
+        );
+        let mock_bin = write_executable_script(&dir, "mock-claude-ask.py", &script);
+
+        let store = SessionStore::open(&dir).expect("open store");
+        let read_runs = Arc::new(AtomicUsize::new(0));
+        let destructive_runs = Arc::new(AtomicUsize::new(0));
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(ProbeReadTool {
+            runs: read_runs.clone(),
+        }));
+        tools.register(Arc::new(DestructiveTiTool {
+            runs: destructive_runs.clone(),
+        }));
+        let extensions = ExtensionHost::new(tools, ProviderRegistry::new());
+        extensions
+            .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+            .expect("register session store ext");
+
+        let session = store
+            .create_session_in_space(
+                &store.list_user_spaces().unwrap()[0].id,
+                Some("CC Ask Mode Test".to_string()),
+                RUNTIME_CLAUDE_CODE,
+                "sonnet",
+            )
+            .expect("create session");
+
+        let bin_str = mock_bin.to_string_lossy().to_string();
+        let resolver: ExternalAgentConfigResolver = Arc::new(move || ExternalAgentConfig {
+            enabled: true,
+            binary_path: bin_str.clone(),
+            default_model: Some("sonnet".to_string()),
+            default_thinking_level: None,
+            models: vec!["sonnet".to_string()],
+            extra_args: Vec::new(),
+            background_task_timeout_secs: None,
+        });
+
+        let agent = Agent::new(extensions);
+        let runtime = ClaudeCodeRuntime::new(store.clone(), agent.clone(), resolver);
+
+        // --- 1. Attended Ask mode (`--permission-mode manual` + `--allowedTools mcp__ti__*`) ---
+        let mut agent_events = agent.subscribe();
+        let mut rt_events = runtime.event_sender().subscribe();
+        let approval_broker = agent.approval_broker.clone();
+
+        let approver = tokio::spawn(async move {
+            // First destructive call: approve with AllowForSession.
+            let req1 = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let AgentEvent::ApprovalRequested { request } =
+                        agent_events.recv().await.expect("agent events")
+                    {
+                        break request;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for first ti_spaces approval");
+            assert_eq!(req1.tool_name, "ti_spaces");
+            assert!(approval_broker.submit(&req1.id, ApprovalDecision::AllowForSession));
+
+            // Second destructive call: must STILL ask (always-ask ignores AllowForSession); deny.
+            let req2 = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let AgentEvent::ApprovalRequested { request } =
+                        agent_events.recv().await.expect("agent events")
+                    {
+                        break request;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for second ti_spaces approval");
+            assert_eq!(req2.tool_name, "ti_spaces");
+            assert!(approval_broker.submit(&req2.id, ApprovalDecision::Deny("no delete".into())));
+
+            // Non-Ti Bash control request arrives on runtime events; deny it.
+            let bash_req = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let AgentEvent::ApprovalRequested { request } =
+                        rt_events.recv().await.expect("runtime events")
+                    {
+                        break request;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for Bash approval");
+            assert_eq!(bash_req.tool_name, "Bash");
+            assert!(
+                approval_broker.submit(&bash_req.id, ApprovalDecision::Deny("bash blocked".into()))
+            );
+        });
+
+        let mut cfg = make_run_config(&session.id, &dir);
+        cfg.permission_mode = PermissionMode::Ask;
+        cfg.unattended = false;
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("check ask mode")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("attended Ask turn succeeds");
+        assert_eq!(stop, StopReason::EndTurn);
+        approver.await.expect("approver task");
+
+        let args: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&args_log).unwrap()).unwrap();
+        let perm_idx = args.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(args[perm_idx + 1], "manual");
+        let allowed_idx = args.iter().position(|a| a == "--allowedTools").unwrap();
+        assert_eq!(args[allowed_idx + 1], "mcp__ti__*");
+        assert!(!args.iter().any(|a| a == "Bash" || a == "Edit" || a == "Write" || a == "*"));
+
+        let res: Value =
+            serde_json::from_str(&std::fs::read_to_string(&results_log).unwrap()).unwrap();
+        assert_eq!(res["read"]["result"]["isError"], false);
+        assert_eq!(res["read"]["result"]["content"][0]["text"], "read-ok");
+        assert_eq!(res["del1"]["result"]["isError"], false);
+        assert_eq!(res["del1"]["result"]["content"][0]["text"], "deleted");
+        assert_eq!(res["del2"]["result"]["isError"], true);
+        assert_eq!(
+            res["bash_control"]["response"]["response"]["behavior"],
+            "deny"
+        );
+        assert_eq!(read_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(destructive_runs.load(Ordering::SeqCst), 1);
+
+        // --- 2. Unattended Ask mode (`--permission-mode dontAsk` + `--allowedTools mcp__ti__*`) ---
+        cfg.unattended = true;
+        let stop2 = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("check unattended ask mode")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("unattended Ask turn succeeds");
+        assert_eq!(stop2, StopReason::EndTurn);
+
+        let args2: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&args_log).unwrap()).unwrap();
+        let perm_idx2 = args2.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(args2[perm_idx2 + 1], "dontAsk");
+        let allowed_idx2 = args2.iter().position(|a| a == "--allowedTools").unwrap();
+        assert_eq!(args2[allowed_idx2 + 1], "mcp__ti__*");
+
+        let res2: Value =
+            serde_json::from_str(&std::fs::read_to_string(&results_log).unwrap()).unwrap();
+        assert_eq!(res2["read"]["result"]["isError"], false);
+        assert_eq!(res2["del1"]["result"]["isError"], true);
+        let del1_msg = res2["del1"]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            del1_msg.starts_with("Blocked in unattended/subagent mode"),
+            "expected unattended block, got: {del1_msg}"
+        );
+        assert_eq!(read_runs.load(Ordering::SeqCst), 2);
+        assert_eq!(destructive_runs.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

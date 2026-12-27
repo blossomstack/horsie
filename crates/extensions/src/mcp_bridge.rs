@@ -115,12 +115,14 @@ struct BridgeState {
 
 /// Ti's per-call permission decision for bridged calls.
 ///
-/// - [`BridgePolicy::new`] (Pi): the native agent's full policy. The external CLI is told to
-///   allow all bridged tools, so this is the only gate.
-/// - [`BridgePolicy::confirmations_only`] (Claude Code): the CLI's own permission mode decides
-///   most calls, but calls a tool marks as always-ask ([`Tool::confirmation_required`], e.g.
-///   destructive server-wide `ti_*` actions) still need the user's confirmation through Ti,
-///   whatever the CLI's mode (`bypassPermissions` included).
+/// - [`BridgePolicy::new`] (Claude Code, Pi, Agy): the native agent's full policy. The external
+///   CLI is told to allow Ti's bridged tools (`mcp__ti__*`), so this is the single gate:
+///   read-only tools run cleanly in Ask/Plan mode, mutating tools prompt via Ti's
+///   `ApprovalBroker` in Ask mode, and always-ask destructive `ti_*` actions confirm every time
+///   and are blocked when unattended.
+/// - [`BridgePolicy::confirmations_only`]: only the always-ask gate
+///   ([`Tool::confirmation_required`]); everything else is left to the external runtime's own
+///   permission system.
 pub struct BridgePolicy {
     agent: Arc<Agent>,
     /// The turn the bridged calls belong to. A Claude Code CLI can outlive its turn (parked
@@ -1588,5 +1590,103 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 0);
 
         bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_bridge_policy_ask_mode_allows_readonly_and_gates_destructive_ti_tools() {
+        let ro_runs = Arc::new(AtomicUsize::new(0));
+        let mut_runs = Arc::new(AtomicUsize::new(0));
+        let dest_runs = Arc::new(AtomicUsize::new(0));
+
+        let ro_tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "ti_server_status",
+            risk: ToolRisk::ReadOnly,
+            rule: None,
+            confirm: None,
+            runs: ro_runs.clone(),
+        });
+        let mut_tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "ti_settings",
+            risk: ToolRisk::Mutating,
+            rule: None,
+            confirm: None,
+            runs: mut_runs.clone(),
+        });
+        let dest_tool = always_ask_tool(&dest_runs);
+
+        // Attended Ask mode: read-only runs without approval; mutating and destructive gate via ApprovalBroker.
+        let (agent, policy) = make_policy("sess-ask-full", PermissionMode::Ask, false);
+        let mut events = agent.subscribe();
+        let bridge = Arc::new(
+            LocalMcpBridge::start(
+                vec![ro_tool, mut_tool, dest_tool],
+                make_tool_ctx("sess-ask-full"),
+                Some(policy),
+            )
+            .await
+            .expect("bridge starts"),
+        );
+
+        // 1. Read-only tool runs cleanly without asking.
+        let resp = call_tool(&bridge, "ti_server_status", json!({})).await;
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(ro_runs.load(Ordering::SeqCst), 1);
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, AgentEvent::ApprovalRequested { .. }),
+                "read-only tool must not prompt in Ask mode"
+            );
+        }
+
+        // 2. Ordinary mutating tool asks in Ask mode; AllowForSession covers a second call.
+        let b = bridge.clone();
+        let call = tokio::spawn(async move {
+            call_tool(&b, "ti_settings", json!({ "action": "update" })).await
+        });
+        let req = next_approval(&mut events).await;
+        assert_eq!(req.tool_name, "ti_settings");
+        assert!(agent.approval_broker.submit(&req.id, ApprovalDecision::AllowForSession));
+        let resp = call.await.expect("join");
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(mut_runs.load(Ordering::SeqCst), 1);
+
+        let resp2 = call_tool(&bridge, "ti_settings", json!({ "action": "update" })).await;
+        assert_eq!(resp2["result"]["isError"], false);
+        assert_eq!(mut_runs.load(Ordering::SeqCst), 2);
+
+        // 3. Destructive always-ask `ti_*` tool asks every time, even after AllowForSession.
+        for _ in 0..2 {
+            let b = bridge.clone();
+            let call = tokio::spawn(async move {
+                call_tool(&b, "ti_spaces", json!({ "action": "delete", "space_id": "s1" })).await
+            });
+            let req = next_approval(&mut events).await;
+            assert_eq!(req.tool_name, "ti_spaces");
+            assert!(agent.approval_broker.submit(&req.id, ApprovalDecision::AllowForSession));
+            let resp = call.await.expect("join");
+            assert_eq!(resp["result"]["isError"], false);
+        }
+        assert_eq!(dest_runs.load(Ordering::SeqCst), 2);
+
+        // 4. Switch to unattended Ask mode via set_turn: read-only still works, destructive blocked.
+        bridge.set_turn(
+            &make_run_config("sess-ask-full", PermissionMode::Ask, true),
+            &CancellationToken::new(),
+        );
+        let ro_unattended = call_tool(&bridge, "ti_server_status", json!({})).await;
+        assert_eq!(ro_unattended["result"]["isError"], false);
+        assert_eq!(ro_runs.load(Ordering::SeqCst), 2);
+
+        let dest_unattended =
+            call_tool(&bridge, "ti_spaces", json!({ "action": "delete", "space_id": "s1" })).await;
+        assert_eq!(dest_unattended["result"]["isError"], true);
+        let msg = dest_unattended["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            msg.starts_with("Blocked in unattended/subagent mode"),
+            "expected unattended block, got: {msg}"
+        );
+        assert_eq!(dest_runs.load(Ordering::SeqCst), 2);
     }
 }
