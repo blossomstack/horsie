@@ -2,7 +2,7 @@ use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, discover_local_claude_models, parse_claude_version, resolve_cli_binary,
     run_cli_capture,
 };
-use crate::mcp_bridge::{LocalMcpBridge, prepare_bridge_context};
+use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::plugins::discover_plugins;
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
@@ -66,6 +66,8 @@ struct KeepAliveTimings {
 /// External [`AgentRuntime`] backed by the locally installed `claude` CLI (`stream-json`).
 pub struct ClaudeCodeRuntime {
     store: Arc<SessionStore>,
+    /// Confirms always-ask bridged calls ([`ti_core::Tool::confirmation_required`]).
+    agent: Arc<Agent>,
     extensions: Arc<ExtensionHost>,
     question_broker: Arc<QuestionBroker>,
     approval_broker: Arc<ApprovalBroker>,
@@ -89,6 +91,7 @@ impl ClaudeCodeRuntime {
         let (events, _) = broadcast::channel(2048);
         Arc::new_cyclic(|me| Self {
             store,
+            agent: agent.clone(),
             extensions: agent.extensions.clone(),
             question_broker: agent.question_broker.clone(),
             approval_broker: agent.approval_broker.clone(),
@@ -263,8 +266,10 @@ impl ClaudeCodeRuntime {
         };
 
         let mcp_bridge = if !prepared.bridge_tools.is_empty() {
-            // Claude Code's own permission mode decides every call; ti adds no rules.
-            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, None).await?)
+            // Claude Code's own permission mode decides the calls, except always-ask ones
+            // (destructive `ti_*` actions), which Ti confirms with the user in every mode.
+            let policy = BridgePolicy::confirmations_only(self.agent.clone(), config.clone());
+            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy)).await?)
         } else {
             None
         };

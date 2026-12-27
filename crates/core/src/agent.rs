@@ -744,6 +744,89 @@ impl Agent {
     /// about to run, exactly as a native turn would: `before_tool_call` hooks, then the
     /// permission policy, asking the user through the approval broker when needed.
     /// `Ok(None)` allows it, `Ok(Some(msg))` refuses it, `Err(Interrupted)` on cancel.
+    /// The always-ask gate alone ([`Tool::confirmation_required`]), for an external runtime
+    /// whose own permission system decides everything else (Claude Code). `Ok(None)`: allowed.
+    pub async fn confirm_external_tool_call(
+        &self,
+        config: &AgentRunConfig,
+        call: &ToolCall,
+        tool: &dyn Tool,
+        denials: &mut PolicyDenials,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>> {
+        let Some(reason) = tool.confirmation_required(call) else {
+            return Ok(None);
+        };
+        self.confirm_every_time(
+            config,
+            call,
+            reason,
+            false,
+            &mut denials.consecutive,
+            &mut denials.total,
+            cancel,
+        )
+        .await
+    }
+
+    /// Asks the user about this one call (see [`Tool::confirmation_required`]): no session
+    /// allowance is consulted or recorded, and runs that cannot ask are blocked.
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_every_time(
+        &self,
+        config: &AgentRunConfig,
+        call: &ToolCall,
+        reason: String,
+        is_subagent: bool,
+        consecutive_denials: &mut usize,
+        total_denials: &mut usize,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>> {
+        let plan = config.permission_mode == PermissionMode::Plan;
+        let interactive = !config.unattended && !is_subagent;
+        let verdict = if plan {
+            PolicyVerdict::Deny
+        } else {
+            PolicyVerdict::AskUser
+        };
+        self.emit(AgentEvent::ToolPolicyEvaluated {
+            session_id: config.session_id.clone(),
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            source: PolicyDecisionSource::Rule,
+            verdict,
+            reason: reason.clone(),
+        })
+        .await;
+        if plan {
+            *consecutive_denials += 1;
+            *total_denials += 1;
+            return Ok(Some(format!(
+                "Tool '{}' is blocked in Plan (read-only) mode: {reason}",
+                call.name
+            )));
+        }
+        if !interactive {
+            *consecutive_denials += 1;
+            *total_denials += 1;
+            return Ok(Some(format!(
+                "Blocked in unattended/subagent mode (requires user approval): {reason}. \
+                 Ask the user with `ask_user` in an attended turn first."
+            )));
+        }
+        self.request_user_approval(
+            config,
+            call,
+            reason,
+            PolicyDecisionSource::Rule,
+            false,
+            consecutive_denials,
+            total_denials,
+            cancel,
+        )
+        .await
+    }
+
     pub async fn authorize_external_tool_call(
         &self,
         config: &AgentRunConfig,
@@ -817,6 +900,21 @@ impl Agent {
         // the inherited policy on every inner tool call they make.
         if call.name == "ask_user" || call.name == SUBAGENT_TOOL_NAME {
             return Ok(None);
+        }
+
+        // Always-ask calls come first: no mode, rule or session allowance skips them.
+        if let Some(reason) = tool.confirmation_required(call) {
+            return self
+                .confirm_every_time(
+                    config,
+                    call,
+                    reason,
+                    is_subagent,
+                    consecutive_denials,
+                    total_denials,
+                    cancel,
+                )
+                .await;
         }
 
         let space_ctx = self.resolve_space_policy(&config.session_id);
@@ -967,6 +1065,33 @@ impl Agent {
         total_denials: &mut usize,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
+        self.request_user_approval(
+            config,
+            call,
+            reason,
+            source,
+            true,
+            consecutive_denials,
+            total_denials,
+            cancel,
+        )
+        .await
+    }
+
+    /// Asks the user to approve `call`. With `allow_session_allowance` false, an "Allow for
+    /// this session" answer approves this call only and is not remembered.
+    #[allow(clippy::too_many_arguments)]
+    async fn request_user_approval(
+        &self,
+        config: &AgentRunConfig,
+        call: &ToolCall,
+        reason: String,
+        source: PolicyDecisionSource,
+        allow_session_allowance: bool,
+        consecutive_denials: &mut usize,
+        total_denials: &mut usize,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>> {
         let req = ApprovalRequest {
             id: new_id(),
             session_id: config.session_id.clone(),
@@ -987,8 +1112,10 @@ impl Agent {
             }
             ApprovalDecision::AllowForSession => {
                 *consecutive_denials = 0;
-                self.approval_broker
-                    .record_session_allowance(&config.session_id, call);
+                if allow_session_allowance {
+                    self.approval_broker
+                        .record_session_allowance(&config.session_id, call);
+                }
                 Ok(None)
             }
             ApprovalDecision::Deny(user_reason) => {
@@ -1770,6 +1897,144 @@ mod tests {
 
         assert_eq!(run(false).await, 0);
         assert_eq!(run(true).await, 1);
+    }
+
+    /// Always asks the user (like a destructive `ti_*` action), whatever the mode.
+    struct AlwaysAskBashTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for AlwaysAskBashTool {
+        fn confirmation_required(&self, _call: &ToolCall) -> Option<String> {
+            Some("destructive server-wide change".to_string())
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "bash".to_string(),
+                description: "always-ask bash".to_string(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text(&call.id, &call.name, "ok"))
+        }
+    }
+
+    fn always_ask_agent(execs: &Arc<AtomicUsize>) -> Arc<Agent> {
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(AlwaysAskBashTool {
+            executions: execs.clone(),
+        }));
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(ScriptedAgentProvider {
+            id: "main".to_string(),
+            step: AtomicUsize::new(0),
+            commands: vec!["rm -rf build".to_string()],
+        }));
+        Agent::new(ExtensionHost::new(tools, providers))
+    }
+
+    fn always_ask_config(session_id: &str, unattended: bool) -> AgentRunConfig {
+        AgentRunConfig {
+            session_id: session_id.to_string(),
+            provider_id: "main".to_string(),
+            model_id: "m1".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::FullAuto,
+            unattended,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        }
+    }
+
+    fn rm_call() -> ToolCall {
+        ToolCall {
+            id: "c".to_string(),
+            name: "bash".to_string(),
+            arguments: json!({"command": "rm -rf build"}),
+            provider_meta: Default::default(),
+        }
+    }
+
+    /// Review blocker 2: an "Allow for this session" on record never covers an always-ask
+    /// call, and an unattended Full Auto turn is blocked instead of running it.
+    #[tokio::test]
+    async fn always_ask_ignores_session_allowance_and_blocks_unattended_turns() {
+        let execs = Arc::new(AtomicUsize::new(0));
+        let agent = always_ask_agent(&execs);
+        agent
+            .approval_broker
+            .record_session_allowance("sess-wake", &rm_call());
+        let mut history = Vec::new();
+        agent
+            .run_turn(
+                &always_ask_config("sess-wake", true),
+                &mut history,
+                vec![ContentBlock::Text {
+                    text: "clean".to_string(),
+                }],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(execs.load(Ordering::SeqCst), 0);
+    }
+
+    /// In an attended Full Auto turn the user is asked, and answering "Allow for this session"
+    /// approves that call only: nothing is remembered for the next one.
+    #[tokio::test]
+    async fn always_ask_asks_in_full_auto_and_never_remembers_the_answer() {
+        let execs = Arc::new(AtomicUsize::new(0));
+        let agent = always_ask_agent(&execs);
+        let mut events = agent.subscribe();
+        let turn = {
+            let agent = agent.clone();
+            tokio::spawn(async move {
+                let mut history = Vec::new();
+                agent
+                    .run_turn(
+                        &always_ask_config("sess-attended", false),
+                        &mut history,
+                        vec![ContentBlock::Text {
+                            text: "clean".to_string(),
+                        }],
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let AgentEvent::ApprovalRequested { request } = events.recv().await.unwrap() {
+                    break request;
+                }
+            }
+        })
+        .await
+        .expect("approval requested");
+        assert_eq!(execs.load(Ordering::SeqCst), 0);
+        assert!(
+            agent
+                .approval_broker
+                .submit(&request.id, ApprovalDecision::AllowForSession)
+        );
+        turn.await.unwrap();
+        assert_eq!(execs.load(Ordering::SeqCst), 1);
+        assert!(
+            !agent
+                .approval_broker
+                .is_allowed_for_session("sess-attended", &rm_call())
+        );
     }
 
     #[tokio::test]

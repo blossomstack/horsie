@@ -1937,7 +1937,8 @@ mod tests {
     async fn space_issues_resolves_numbers_space_refs_and_uuids() {
         let (data_dir, work_dir, store, host, _rx) = make_test_env("issue-nums");
 
-        let space_a = store.create_space("Ti").unwrap();
+        // Space A is the root space ("Ti"), maintained by the Ti bot.
+        let space_a = store.get_space(ti_extensions::ROOT_SPACE_ID).unwrap().unwrap();
         let space_b = store.create_space("OtherSpace").unwrap();
         let bot_a = store
             .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)

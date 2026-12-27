@@ -108,16 +108,23 @@ struct BridgeState {
     mcp_session_id: String,
     tools: BTreeMap<String, Arc<dyn Tool>>,
     tool_ctx: ToolContext,
-    /// `None`: the runtime's own permission system already decided the call (Claude Code).
+    /// `None`: no Ti gate at all (tests only); every runtime passes a policy.
     policy: Option<BridgePolicy>,
 }
 
-/// The native agent's per-call permission decision, applied to every bridged call: the
-/// external CLI is told to allow all bridged tools, so this is the only gate.
+/// Ti's per-call permission decision for bridged calls.
+///
+/// - [`BridgePolicy::new`] (Pi): the native agent's full policy. The external CLI is told to
+///   allow all bridged tools, so this is the only gate.
+/// - [`BridgePolicy::confirmations_only`] (Claude Code): the CLI's own permission mode decides
+///   most calls, but calls a tool marks as always-ask ([`Tool::confirmation_required`], e.g.
+///   destructive server-wide `ti_*` actions) still need the user's confirmation through Ti,
+///   whatever the CLI's mode (`bypassPermissions` included).
 pub struct BridgePolicy {
     agent: Arc<Agent>,
     config: AgentRunConfig,
     history: Vec<Message>,
+    confirmations_only: bool,
     // Held across a decision so calls are judged one at a time, as in a native turn.
     denials: tokio::sync::Mutex<PolicyDenials>,
 }
@@ -128,6 +135,19 @@ impl BridgePolicy {
             agent,
             config,
             history,
+            confirmations_only: false,
+            denials: tokio::sync::Mutex::new(PolicyDenials::default()),
+        }
+    }
+
+    /// Only the always-ask gate ([`Tool::confirmation_required`]); everything else is left to
+    /// the external runtime's own permission system.
+    pub fn confirmations_only(agent: Arc<Agent>, config: AgentRunConfig) -> Self {
+        Self {
+            agent,
+            config,
+            history: Vec::new(),
+            confirmations_only: true,
             denials: tokio::sync::Mutex::new(PolicyDenials::default()),
         }
     }
@@ -139,18 +159,23 @@ impl BridgePolicy {
         cancel: CancellationToken,
     ) -> Option<String> {
         let mut denials = self.denials.lock().await;
-        match self
-            .agent
-            .authorize_external_tool_call(
-                &self.config,
-                &self.history,
-                call,
-                tool,
-                &mut denials,
-                cancel,
-            )
-            .await
-        {
+        let verdict = if self.confirmations_only {
+            self.agent
+                .confirm_external_tool_call(&self.config, call, tool, &mut denials, cancel)
+                .await
+        } else {
+            self.agent
+                .authorize_external_tool_call(
+                    &self.config,
+                    &self.history,
+                    call,
+                    tool,
+                    &mut denials,
+                    cancel,
+                )
+                .await
+        };
+        match verdict {
             Ok(verdict) => verdict,
             Err(AgentError::Interrupted) => Some("Tool call cancelled.".to_string()),
             Err(err) => Some(err.to_string()),
@@ -831,6 +856,8 @@ mod tests {
         name: &'static str,
         risk: ToolRisk,
         rule: Option<fn() -> RuleOutcome>,
+        /// Stands in for `confirmation_required` (always-ask, e.g. a destructive `ti_*` call).
+        confirm: Option<&'static str>,
         runs: Arc<AtomicUsize>,
     }
 
@@ -852,6 +879,10 @@ mod tests {
             self.rule.map(|r| r())
         }
 
+        fn confirmation_required(&self, _call: &ToolCall) -> Option<String> {
+            self.confirm.map(str::to_string)
+        }
+
         async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
             self.runs.fetch_add(1, Ordering::SeqCst);
             Ok(ToolResult::text(call.id.clone(), self.name, "ran"))
@@ -863,6 +894,7 @@ mod tests {
             name: "computer_control",
             risk: ToolRisk::HighRisk,
             rule: Some(|| RuleOutcome::AskUser("input actions need approval".to_string())),
+            confirm: None,
             runs: runs.clone(),
         })
     }
@@ -881,16 +913,126 @@ mod tests {
         .expect("timed out waiting for ApprovalRequested")
     }
 
+    fn always_ask_tool(runs: &Arc<AtomicUsize>) -> Arc<dyn Tool> {
+        Arc::new(GatedTool {
+            name: "ti_spaces",
+            risk: ToolRisk::Mutating,
+            rule: None,
+            confirm: Some("deleting a space needs the user's confirmation"),
+            runs: runs.clone(),
+        })
+    }
+
+    fn claude_code_policy(
+        session_id: &str,
+        mode: PermissionMode,
+        unattended: bool,
+    ) -> (Arc<Agent>, BridgePolicy) {
+        let agent = Agent::new(ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new()));
+        let policy = BridgePolicy::confirmations_only(
+            agent.clone(),
+            make_run_config(session_id, mode, unattended),
+        );
+        (agent, policy)
+    }
+
     #[tokio::test]
-    async fn bridge_without_policy_leaves_the_decision_to_the_runtime() {
+    async fn claude_code_bridge_leaves_ordinary_calls_to_the_runtime() {
         // Claude Code already applied its own permission mode before calling.
         let runs = Arc::new(AtomicUsize::new(0));
-        let bridge = LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-cc"), None)
+        let (_agent, policy) = claude_code_policy("sess-cc", PermissionMode::Ask, false);
+        let bridge = LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-cc"), Some(policy))
             .await
             .expect("bridge starts");
         let resp = call_tool(&bridge, "computer_control", json!({})).await;
         assert_eq!(resp["result"]["isError"], false);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+        bridge.shutdown().await;
+    }
+
+    /// Review blocker 1: a Claude Code session in Full Auto (`bypassPermissions`) must still
+    /// confirm always-ask calls with the user through Ti, and each call is asked on its own:
+    /// "Allow for this session" approves only that call.
+    #[tokio::test]
+    async fn claude_code_bridge_confirms_always_ask_calls_in_full_auto() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (agent, policy) = claude_code_policy("sess-cc-full", PermissionMode::FullAuto, false);
+        let mut events = agent.subscribe();
+        let bridge = Arc::new(
+            LocalMcpBridge::start(vec![always_ask_tool(&runs)], make_tool_ctx("sess-cc-full"), Some(policy))
+                .await
+                .expect("bridge starts"),
+        );
+
+        for _ in 0..2 {
+            let b = bridge.clone();
+            let call = tokio::spawn(async move {
+                call_tool(&b, "ti_spaces", json!({ "action": "delete", "space_id": "x" })).await
+            });
+            let request = next_approval(&mut events).await;
+            assert_eq!(request.tool_name, "ti_spaces");
+            assert!(agent.approval_broker.submit(&request.id, ApprovalDecision::AllowForSession));
+            let resp = call.await.expect("join");
+            assert_eq!(resp["result"]["isError"], false);
+        }
+        // Both calls were asked: the first "Allow for this session" did not cover the second.
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        let b = bridge.clone();
+        let call = tokio::spawn(async move {
+            call_tool(&b, "ti_spaces", json!({ "action": "delete", "space_id": "y" })).await
+        });
+        let request = next_approval(&mut events).await;
+        assert!(agent.approval_broker.submit(&request.id, ApprovalDecision::Deny(String::new())));
+        let resp = call.await.expect("join");
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Review blockers 1 and 2: an unattended Claude Code turn (inbox wake, schedule) in Full
+    /// Auto is blocked on always-ask calls, even with a session allowance on record.
+    #[tokio::test]
+    async fn claude_code_bridge_blocks_unattended_always_ask_calls_despite_allowance() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (agent, policy) = claude_code_policy("sess-cc-wake", PermissionMode::FullAuto, true);
+        let call = ToolCall {
+            id: "c".into(),
+            name: "ti_spaces".into(),
+            arguments: json!({ "action": "delete", "space_id": "x" }),
+            provider_meta: Default::default(),
+        };
+        agent.approval_broker.record_session_allowance("sess-cc-wake", &call);
+        let bridge =
+            LocalMcpBridge::start(vec![always_ask_tool(&runs)], make_tool_ctx("sess-cc-wake"), Some(policy))
+                .await
+                .expect("bridge starts");
+        let resp = call_tool(&bridge, "ti_spaces", json!({ "action": "delete", "space_id": "x" })).await;
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Blocked in unattended/subagent mode"), "{text}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        bridge.shutdown().await;
+    }
+
+    /// The Pi bridge (full native policy) applies the same always-ask gate.
+    #[tokio::test]
+    async fn pi_bridge_blocks_unattended_always_ask_calls_despite_allowance() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (agent, policy) = make_policy("sess-pi-wake", PermissionMode::FullAuto, true);
+        let call = ToolCall {
+            id: "c".into(),
+            name: "ti_spaces".into(),
+            arguments: json!({ "action": "delete", "space_id": "x" }),
+            provider_meta: Default::default(),
+        };
+        agent.approval_broker.record_session_allowance("sess-pi-wake", &call);
+        let bridge =
+            LocalMcpBridge::start(vec![always_ask_tool(&runs)], make_tool_ctx("sess-pi-wake"), Some(policy))
+                .await
+                .expect("bridge starts");
+        let resp = call_tool(&bridge, "ti_spaces", json!({ "action": "delete", "space_id": "x" })).await;
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
         bridge.shutdown().await;
     }
 
@@ -961,6 +1103,7 @@ mod tests {
             name: "space_notes",
             risk: ToolRisk::ReadOnly,
             rule: None,
+            confirm: None,
             runs: runs.clone(),
         });
         let bridge = LocalMcpBridge::start(vec![tool], make_tool_ctx("sess-allowed"), Some(policy))

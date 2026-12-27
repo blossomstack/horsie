@@ -104,9 +104,13 @@ fn read_for_migration(path: &Path, what: &str) -> Option<String> {
     }
 }
 
-/// The Ti bot's default `agent.md` before #TiAgent/7, replaced by
-/// `SessionStore::migrate_root_space_to_full_space` when a bot still has it unchanged.
-const LEGACY_TI_AGENT_MD: &str = "# Ti Agent (Built-in Root Assistant)\n\n\
+/// Every default `agent.md` the Ti bot was ever created with before #TiAgent/7, newest first.
+/// `SessionStore::migrate_root_space_to_full_space` replaces a file that still matches one of
+/// them exactly; any other content is the user's and is left alone. Add the old text here
+/// whenever `default_ti_agent_md` changes.
+const KNOWN_OLD_TI_AGENT_MDS: &[&str] = &[
+    // #21 (one workspace per space) to #TiAgent/7.
+    "# Ti Agent (Built-in Root Assistant)\n\n\
      You are Ti Agent, the built-in system assistant living in the hidden root space.\n\
      You have dedicated management tools to inspect and configure Ti Agent itself:\n\
      - `ti_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
@@ -115,7 +119,32 @@ const LEGACY_TI_AGENT_MD: &str = "# Ti Agent (Built-in Root Assistant)\n\n\
      - `ti_models`: list, add, or remove candidate models on any provider.\n\
      - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
      - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
-     Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n";
+     Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n",
+    // The Jarvis → Ti rename (the data dir moved to `~/.ti` then) to #21: lists the removed
+    // `ti_projects` tool.
+    "# Ti Agent (Built-in Root Assistant)\n\n\
+     You are Ti Agent, the built-in system assistant living in the hidden root space.\n\
+     You have dedicated management tools to inspect and configure Ti Agent itself:\n\
+     - `ti_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
+     - `ti_spaces`: list, create, update defaults, switch, or delete spaces.\n\
+     - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
+     - `ti_models`: list, add, or remove candidate models on any provider.\n\
+     - `ti_projects`: list, add, or delete projects.\n\
+     - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
+     - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\n\
+     Be concise, proactive, and confirm destructive actions (like deleting spaces, bots, or sessions) with `ask_user` if the user's intent is ambiguous.\n",
+];
+
+/// The root space's name ([`ROOT_SPACE_NAME`], "Ti") is reserved, case-insensitively: a user
+/// space with it would make `#Ti/N` references and name lookups ambiguous.
+fn check_space_name_not_reserved(name: &str) -> Result<()> {
+    if name.trim().eq_ignore_ascii_case(ROOT_SPACE_NAME) {
+        return Err(AgentError::Storage(format!(
+            "The space name \"{ROOT_SPACE_NAME}\" is reserved for the root space"
+        )));
+    }
+    Ok(())
+}
 
 const SPACE_ID_LEN: usize = 8;
 const SPACE_ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -666,8 +695,9 @@ impl SessionStore {
     /// - the root space's name `"Root"` becomes [`ROOT_SPACE_NAME`] (it is used in issue
     ///   references, `#Ti/N`; the root space could not be renamed before, so this is never a
     ///   user's choice);
-    /// - the Ti bot's `agent.md`, when it is exactly the old default template, becomes the
-    ///   current one (which describes its maintainer role).
+    /// - the Ti bot's `agent.md`, when it is exactly one of the old default templates
+    ///   ([`KNOWN_OLD_TI_AGENT_MDS`]), becomes the current one (which describes its maintainer
+    ///   role).
     ///
     /// The workspace folder and space memory are created by the startup loop that runs for every
     /// space. Recorded in the `migrations` table once it completes without errors.
@@ -693,12 +723,27 @@ impl SessionStore {
                     failed = true;
                 }
             }
+            // The name is reserved from now on, but a user space may already have it. It is the
+            // user's choice, so it is kept; `#Ti/N` references stay ambiguous until renamed.
+            let clash: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM spaces WHERE id != ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
+                    params![ROOT_SPACE_ID, ROOT_SPACE_NAME],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(space_id) = clash {
+                tracing::warn!(
+                    space_id,
+                    "{LOG}: a user space is named \"{ROOT_SPACE_NAME}\", the root space's reserved name; rename it so `#{ROOT_SPACE_NAME}/N` references are unambiguous"
+                );
+            }
         }
         match self.get_bot(BUILTIN_TI_BOT_ID) {
             Ok(Some(bot)) => {
                 let agent_md_path = bot.bot_dir.join("agent.md");
                 if let Some(content) = read_for_migration(&agent_md_path, LOG) {
-                    if content == LEGACY_TI_AGENT_MD {
+                    if KNOWN_OLD_TI_AGENT_MDS.contains(&content.as_str()) {
                         match write_file_atomically(&agent_md_path, Self::default_ti_agent_md()) {
                             Ok(()) => tracing::info!(
                                 path = %agent_md_path.display(),
@@ -982,6 +1027,7 @@ impl SessionStore {
         if name.is_empty() {
             return Err(AgentError::Storage("Space name cannot be empty".to_string()));
         }
+        check_space_name_not_reserved(&name)?;
         let now = Utc::now();
         let id = {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
@@ -1017,6 +1063,7 @@ impl SessionStore {
         if name.is_empty() {
             return Err(AgentError::Storage("Space name cannot be empty".to_string()));
         }
+        check_space_name_not_reserved(&name)?;
         let updated = {
             let conn = self.db.lock().expect("sqlite mutex poisoned");
             conn.execute(
@@ -5374,7 +5421,8 @@ mod tests {
         let ti_bot = {
             let store = SessionStore::open(&dir).unwrap();
             let ti_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
-            std::fs::write(ti_bot.bot_dir.join("agent.md"), LEGACY_TI_AGENT_MD).unwrap();
+            // The oldest known default (it lists the removed `ti_projects` tool).
+            std::fs::write(ti_bot.bot_dir.join("agent.md"), KNOWN_OLD_TI_AGENT_MDS[1]).unwrap();
             let conn = store.db.lock().unwrap();
             conn.execute(
                 "UPDATE spaces SET name = 'Root' WHERE id = ?1",
@@ -5401,18 +5449,18 @@ mod tests {
             assert!(store.migration_applied("root_space_full_space"));
 
             // The user edits the Ti bot's agent.md back to the old text afterwards.
-            std::fs::write(ti_bot.bot_dir.join("agent.md"), LEGACY_TI_AGENT_MD).unwrap();
+            std::fs::write(ti_bot.bot_dir.join("agent.md"), KNOWN_OLD_TI_AGENT_MDS[0]).unwrap();
         }
 
         // A second start leaves user choices alone.
         let store = SessionStore::open(&dir).unwrap();
-        assert_eq!(read(ti_bot.bot_dir.join("agent.md")), LEGACY_TI_AGENT_MD);
+        assert_eq!(read(ti_bot.bot_dir.join("agent.md")), KNOWN_OLD_TI_AGENT_MDS[0]);
         drop(store);
 
         // A customized agent.md is never replaced.
         {
             let store = SessionStore::open(&dir).unwrap();
-            let custom = format!("{LEGACY_TI_AGENT_MD}Always answer in French.\n");
+            let custom = format!("{}Always answer in French.\n", KNOWN_OLD_TI_AGENT_MDS[0]);
             std::fs::write(ti_bot.bot_dir.join("agent.md"), &custom).unwrap();
             store
                 .db
@@ -5421,7 +5469,7 @@ mod tests {
                 .execute("DELETE FROM migrations", [])
                 .unwrap();
             drop(store);
-            let store = SessionStore::open(&dir).unwrap();
+            let _store = SessionStore::open(&dir).unwrap();
             assert_eq!(read(ti_bot.bot_dir.join("agent.md")), custom);
         }
 
@@ -6166,7 +6214,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = SessionStore::open(&dir).unwrap();
 
-        let space_a = store.create_space("Ti").unwrap();
+        // The root space ("Ti"): `Ti#N` / `#Ti/N` references link to its issues.
+        let space_a = store.get_space(ROOT_SPACE_ID).unwrap().unwrap();
         let space_b = store.create_space("Other").unwrap();
 
         let issue_a1 = store
@@ -6264,16 +6313,8 @@ mod tests {
         );
 
         // 6. Explicit `link_issue_to_session` (e.g. Send to Space Bot) + `is_bot` flag.
-        let bot = store
-            .create_bot(
-                &space_a.id,
-                "Space Maintainer",
-                "🤖",
-                "Manage space",
-                Some(ti_core::AgentTarget::native("demo", "demo-v1")),
-                ThinkingLevel::Off,
-            )
-            .unwrap();
+        // The root space's maintainer is the Ti bot.
+        let bot = store.ensure_space_bot(&space_a.id, ThinkingLevel::Off).unwrap();
         assert!(store
             .link_issue_to_session(&issue_a2.id, &bot.session_id, None, "send_to_bot", Some("Deep jump"))
             .unwrap());
@@ -6394,7 +6435,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = SessionStore::open(&dir).unwrap();
 
-        let space = store.create_space("Ti").unwrap();
+        let space = store.get_space(ROOT_SPACE_ID).unwrap().unwrap();
         let issue = store
             .create_issue(&space.id, "Chronological audit", "", IssueStatus::Todo, None)
             .unwrap();

@@ -1,9 +1,8 @@
 use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
 use ti_core::{
-    AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest,
-    PermissionMode, Result, SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition,
-    ToolResult, policy::RuleOutcome,
+    AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result,
+    SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use ti_extensions::{
     BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, SessionStore,
@@ -220,17 +219,6 @@ fn destructive_ti_action(call: &ToolCall) -> Option<String> {
     })
 }
 
-/// Tier-1 permission rule shared by the `ti_*` tools: destructive server-wide actions
-/// ([`destructive_ti_action`]) always ask the user, in every mode but Plan (which blocks
-/// them as mutations). Full Auto does not skip the question, and unattended runs (inbox
-/// wakes, schedules) are blocked, so the bot has to get the user's go-ahead with `ask_user`.
-/// Everything else follows the generic rules.
-fn ti_permission_rule(mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
-    if mode == PermissionMode::Plan {
-        return None;
-    }
-    destructive_ti_action(call).map(RuleOutcome::AskUser)
-}
 
 // ============================================================================
 // Gate Hook: restrict all `ti_*` management tools to the built-in Ti Agent bot
@@ -280,8 +268,13 @@ struct TiSettingsTool {
 
 #[async_trait]
 impl Tool for TiSettingsTool {
-    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
-        ti_permission_rule(mode, call)
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -472,8 +465,13 @@ struct TiSpacesTool {
 
 #[async_trait]
 impl Tool for TiSpacesTool {
-    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
-        ti_permission_rule(mode, call)
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -799,8 +797,13 @@ struct TiProvidersTool {
 
 #[async_trait]
 impl Tool for TiProvidersTool {
-    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
-        ti_permission_rule(mode, call)
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -1012,8 +1015,13 @@ struct TiModelsTool {
 
 #[async_trait]
 impl Tool for TiModelsTool {
-    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
-        ti_permission_rule(mode, call)
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -1162,8 +1170,13 @@ struct TiBotsTool {
 
 #[async_trait]
 impl Tool for TiBotsTool {
-    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
-        ti_permission_rule(mode, call)
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -1590,8 +1603,13 @@ struct TiSessionsTool {
 
 #[async_trait]
 impl Tool for TiSessionsTool {
-    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
-        ti_permission_rule(mode, call)
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -1925,6 +1943,7 @@ mod tests {
 
     #[test]
     fn destructive_server_wide_actions_always_ask_the_user() {
+        let (dir, _admin, host) = make_test_ctx("always-ask");
         let destructive = [
             ti_call("ti_spaces", json!({ "action": "delete", "space_id": "x" })),
             ti_call("ti_bots", json!({ "action": "delete", "bot_id": "x" })),
@@ -1945,17 +1964,20 @@ mod tests {
                 json!({ "action": "update", "theme": "dark" }),
             ),
         ];
+        let tool_for = |name: &str| host.tools.get(name).unwrap();
         for call in &destructive {
-            for mode in [PermissionMode::Ask, PermissionMode::Auto, PermissionMode::FullAuto] {
-                assert!(
-                    matches!(ti_permission_rule(mode, call), Some(RuleOutcome::AskUser(_))),
-                    "{} {} in {mode:?}",
-                    call.name,
-                    call.arguments
-                );
-            }
-            // Plan mode blocks mutations through the generic rules.
-            assert_eq!(ti_permission_rule(PermissionMode::Plan, call), None);
+            assert!(
+                tool_for(&call.name).confirmation_required(call).is_some(),
+                "{} {}",
+                call.name,
+                call.arguments
+            );
+            // No tool-level rule: the always-ask gate is the only special case.
+            assert!(
+                tool_for(&call.name)
+                    .permission_rule(ti_core::PermissionMode::FullAuto, call)
+                    .is_none()
+            );
         }
 
         let harmless = [
@@ -1971,7 +1993,7 @@ mod tests {
         ];
         for call in &harmless {
             assert_eq!(
-                ti_permission_rule(PermissionMode::FullAuto, call),
+                tool_for(&call.name).confirmation_required(call),
                 None,
                 "{} {}",
                 call.name,
@@ -1984,6 +2006,7 @@ mod tests {
             ti_core::ApprovalBroker::allowance_key(&harmless[0]),
             ti_core::ApprovalBroker::allowance_key(&destructive[0])
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn make_test_ctx(tag: &str) -> (PathBuf, Arc<TiAdminContext>, Arc<ExtensionHost>) {

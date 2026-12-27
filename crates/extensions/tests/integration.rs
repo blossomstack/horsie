@@ -1101,6 +1101,13 @@ fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
 
     // It can be neither renamed nor deleted, and the last user space still cannot be deleted.
     assert!(store.rename_space(ROOT_SPACE_ID, "Hacked").is_err());
+
+    // Its name is reserved, case-insensitively, so `#Ti/N` stays unambiguous.
+    assert!(store.create_space("Ti").is_err());
+    assert!(store.create_space(" ti ").is_err());
+    assert!(store.rename_space(&user_spaces[0].id, "TI").is_err());
+    let tiny = store.create_space("Tiny").unwrap();
+    store.delete_space(&tiny.id).unwrap();
     assert!(store.delete_space(ROOT_SPACE_ID).is_err());
     assert!(store.delete_space(&user_spaces[0].id).is_err());
 
