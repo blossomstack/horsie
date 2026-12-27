@@ -5372,7 +5372,7 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let session = store
             .create_session_in_space(
-                &store.list_spaces().unwrap()[0].id,
+                &store.list_user_spaces().unwrap()[0].id,
                 None,
                 "vertex",
                 "gemini-2.5-pro",

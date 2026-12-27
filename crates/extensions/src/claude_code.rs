@@ -2078,7 +2078,7 @@ mod tests {
 
         let session = store
             .create_session_in_space(
-                &store.list_spaces().unwrap()[0].id,
+                &store.list_user_spaces().unwrap()[0].id,
                 Some("CC Test".to_string()),
                 RUNTIME_CLAUDE_CODE,
                 "sonnet",

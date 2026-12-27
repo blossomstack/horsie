@@ -1,11 +1,12 @@
 use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
 use ti_core::{
-    AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, SpaceMeta, ThinkingLevel, Tool,
-    ToolCall, ToolContext, ToolDefinition, ToolResult,
+    AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest,
+    PermissionMode, Result, SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext,
+    ToolDefinition, ToolResult, policy::RuleOutcome,
 };
 use ti_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, SessionStore,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, SessionStore,
 };
 use ti_providers::detect_adc_status;
 use serde_json::{Value, json};
@@ -116,9 +117,6 @@ impl TiAdminContext {
 
     fn resolve_target_space_id(&self, requested: Option<&str>) -> std::result::Result<String, String> {
         if let Some(id) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-            if id == ROOT_SPACE_ID {
-                return Err("Cannot target the hidden root space directly.".to_string());
-            }
             if let Ok(Some(space)) = self.store.get_space(id) {
                 return Ok(space.id);
             }
@@ -136,14 +134,12 @@ impl TiAdminContext {
         let settings = self.load_settings();
         if let Some(last) = settings.last_space_id {
             if let Ok(Some(_)) = self.store.get_space(&last) {
-                if last != ROOT_SPACE_ID {
-                    return Ok(last);
-                }
+                return Ok(last);
             }
         }
         let spaces = self
             .store
-            .list_spaces()
+            .list_user_spaces()
             .map_err(|e| format!("Failed to list spaces: {e}"))?;
         spaces
             .first()
@@ -186,6 +182,54 @@ fn mask_secret(secret: &Option<String>) -> Value {
             json!({ "set": true, "hint": format!("****{tail}") })
         }
     }
+}
+
+// ============================================================================
+// Confirmation for destructive server-wide actions
+// ============================================================================
+
+/// Why a `ti_*` call is a destructive server-wide action, or `None` when it is not: deleting a
+/// space, bot, or session, removing a candidate model, changing a provider's configuration
+/// (keys included), or changing app settings (switching the active space alone is harmless).
+fn destructive_ti_action(call: &ToolCall) -> Option<String> {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let destructive = match call.name.as_str() {
+        "ti_spaces" | "ti_bots" | "ti_sessions" => action == "delete",
+        "ti_models" => action == "remove",
+        "ti_providers" => action == "update",
+        "ti_settings" => {
+            action == "update"
+                && call.arguments.as_object().is_some_and(|args| {
+                    args.iter().any(|(key, value)| {
+                        !matches!(key.as_str(), "action" | "active_space_id") && !value.is_null()
+                    })
+                })
+        }
+        _ => false,
+    };
+    destructive.then(|| {
+        format!(
+            "'{}' action '{action}' is a destructive server-wide change and needs the user's confirmation",
+            call.name
+        )
+    })
+}
+
+/// Tier-1 permission rule shared by the `ti_*` tools: destructive server-wide actions
+/// ([`destructive_ti_action`]) always ask the user, in every mode but Plan (which blocks
+/// them as mutations). Full Auto does not skip the question, and unattended runs (inbox
+/// wakes, schedules) are blocked, so the bot has to get the user's go-ahead with `ask_user`.
+/// Everything else follows the generic rules.
+fn ti_permission_rule(mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
+    if mode == PermissionMode::Plan {
+        return None;
+    }
+    destructive_ti_action(call).map(RuleOutcome::AskUser)
 }
 
 // ============================================================================
@@ -236,6 +280,10 @@ struct TiSettingsTool {
 
 #[async_trait]
 impl Tool for TiSettingsTool {
+    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
+        ti_permission_rule(mode, call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_settings".to_string(),
@@ -424,6 +472,10 @@ struct TiSpacesTool {
 
 #[async_trait]
 impl Tool for TiSpacesTool {
+    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
+        ti_permission_rule(mode, call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_spaces".to_string(),
@@ -487,6 +539,7 @@ impl Tool for TiSpacesTool {
                         json!({
                             "id": s.id,
                             "name": s.name,
+                            "is_root": s.is_root(),
                             "active": is_active,
                             "default_target": s.default_target,
                             "default_thinking_level": s.default_thinking_level.map(thinking_level_str),
@@ -746,6 +799,10 @@ struct TiProvidersTool {
 
 #[async_trait]
 impl Tool for TiProvidersTool {
+    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
+        ti_permission_rule(mode, call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_providers".to_string(),
@@ -955,6 +1012,10 @@ struct TiModelsTool {
 
 #[async_trait]
 impl Tool for TiModelsTool {
+    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
+        ti_permission_rule(mode, call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_models".to_string(),
@@ -1101,6 +1162,10 @@ struct TiBotsTool {
 
 #[async_trait]
 impl Tool for TiBotsTool {
+    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
+        ti_permission_rule(mode, call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_bots".to_string(),
@@ -1362,7 +1427,7 @@ impl Tool for TiBotsTool {
                 };
 
                 if action == "open" {
-                    if bot.space_id == ROOT_SPACE_ID {
+                    if bot.id == BUILTIN_TI_BOT_ID {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
@@ -1525,6 +1590,10 @@ struct TiSessionsTool {
 
 #[async_trait]
 impl Tool for TiSessionsTool {
+    fn permission_rule(&self, mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
+        ti_permission_rule(mode, call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_sessions".to_string(),
@@ -1595,9 +1664,6 @@ impl Tool for TiSessionsTool {
                         .store
                         .list_sessions()
                         .unwrap_or_default()
-                        .into_iter()
-                        .filter(|s| s.space_id != ROOT_SPACE_ID)
-                        .collect()
                 };
 
                 let items: Vec<Value> = sessions
@@ -1735,17 +1801,8 @@ impl Tool for TiSessionsTool {
 
                 match action {
                     "open" => {
-                        // Root-space sessions have no visible space; show them in the current one.
-                        let target_space = if sess.space_id == ROOT_SPACE_ID {
-                            match self.admin.resolve_target_space_id(None) {
-                                Ok(id) => id,
-                                Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
-                            }
-                        } else {
-                            sess.space_id.clone()
-                        };
                         self.admin.emit(TiStateChange::OpenSession {
-                            space_id: target_space,
+                            space_id: sess.space_id.clone(),
                             session_id: sess.id.clone(),
                         });
                         Ok(ToolResult::text(
@@ -2117,7 +2174,7 @@ mod tests {
         let mut rx = admin.changes_tx.subscribe();
         let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
         let sessions_tool = host.tools.get("ti_sessions").unwrap();
-        let space_id = admin.store.list_spaces().unwrap()[0].id.clone();
+        let space_id = admin.store.list_user_spaces().unwrap()[0].id.clone();
 
         let s_archive = admin
             .store

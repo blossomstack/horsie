@@ -6,7 +6,7 @@ use ti_core::{
     IssueStatus, Message, ModelRequest, Result, Role, SessionMeta, StopReason, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{ROOT_SPACE_ID, ScheduledTask, SessionStore};
+use ti_extensions::{ScheduledTask, SessionStore};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -196,7 +196,8 @@ pub fn claim_due_digest_wakeups(store: &SessionStore, now: DateTime<Utc>) -> Vec
 
 /// Enqueues a space coding session lifecycle event into that space's Space Maintainer bot inbox.
 ///
-/// Skips bot sessions, subagent sessions (`parent_session_id.is_some()`), and root-space sessions.
+/// Skips bot sessions and subagent sessions (`parent_session_id.is_some()`). Root-space sessions
+/// go to the root space's maintainer, the built-in Ti bot.
 pub fn enqueue_space_session_event(
     store: &SessionStore,
     session: &SessionMeta,
@@ -207,7 +208,6 @@ pub fn enqueue_space_session_event(
     extra_metadata: Value,
 ) -> Option<InboxMessage> {
     if session.parent_session_id.is_some()
-        || session.space_id == ROOT_SPACE_ID
         || store
             .get_bot_by_session_id(&session.id)
             .ok()
@@ -425,9 +425,6 @@ pub fn enqueue_space_issue_event(
     body: &str,
     extra_metadata: Value,
 ) -> Option<InboxMessage> {
-    if issue.space_id == ROOT_SPACE_ID {
-        return None;
-    }
     let bot = store.get_space_bot(&issue.space_id).ok().flatten()?;
     if bot.paused {
         return None;
@@ -578,7 +575,7 @@ pub fn enqueue_issue_reordered(
     issue: &IssueMeta,
     from_position: i64,
 ) -> Option<InboxMessage> {
-    if from_position == issue.position || issue.space_id == ROOT_SPACE_ID {
+    if from_position == issue.position {
         return None;
     }
     let bot = store.get_space_bot(&issue.space_id).ok().flatten()?;
@@ -714,8 +711,8 @@ impl AppStartedMetadata {
 /// Enqueues an `app_started` inbox event to every Space Maintainer Bot's inbox so bots can
 /// immediately resume pending work on Ti Agent startup.
 ///
-/// Only targets Space Maintainer Bots (visible spaces returned by `store.list_spaces()`, never the
-/// hidden root space / built-in Ti Agent bot).
+/// Targets every space's maintainer bot (`store.list_spaces()`), the root space's built-in Ti bot
+/// included.
 ///
 /// Uses `InboxSeverity::Urgent` so bots wake immediately under default `BotInboxSettings`
 /// (`immediate_min_severity = Urgent`), while respecting each bot's `muted_event_types`
@@ -737,9 +734,6 @@ pub fn enqueue_app_started_events(
 
     let mut enqueued = Vec::new();
     for space in spaces {
-        if space.id == ROOT_SPACE_ID {
-            continue;
-        }
         let Ok(Some(bot)) = store.get_space_bot(&space.id) else {
             continue;
         };
@@ -1817,7 +1811,7 @@ mod tests {
             .ensure_builtin_ti_bot(ThinkingLevel::Medium)
             .unwrap();
         let default_bot = store
-            .ensure_space_bot(&store.list_spaces().unwrap()[0].id, ThinkingLevel::Medium)
+            .ensure_space_bot(&store.list_user_spaces().unwrap()[0].id, ThinkingLevel::Medium)
             .unwrap();
         let space_a = store.create_space("Alpha").unwrap();
         let bot_a = store

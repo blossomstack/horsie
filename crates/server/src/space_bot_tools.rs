@@ -6,17 +6,18 @@ use ti_core::{
     IssueComment, IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, SessionMeta, Tool,
     ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
-use ti_extensions::{ROOT_SPACE_ID, SessionStore};
+use ti_extensions::SessionStore;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The space maintainer bot behind `session_id`, if it is one. Every space has exactly one,
+/// the root space included (the built-in Ti bot); legacy extra bots in the root space are not
+/// maintainers and get no space tools.
 fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
     let bot = store.get_bot_by_session_id(session_id).ok().flatten()?;
-    if bot.space_id == ROOT_SPACE_ID {
-        return None;
-    }
-    Some(bot)
+    let maintainer = store.get_space_bot(&bot.space_id).ok().flatten()?;
+    (maintainer.id == bot.id).then_some(bot)
 }
 
 enum SpaceIssueCaller {
@@ -60,10 +61,11 @@ fn resolve_space_caller(store: &SessionStore, session_id: &str) -> Option<SpaceI
     if let Some(bot) = resolve_space_bot(store, session_id) {
         return Some(SpaceIssueCaller::Bot(bot));
     }
-    let session = store.get_session(session_id).ok().flatten()?;
-    if session.space_id == ROOT_SPACE_ID {
+    if store.get_bot_by_session_id(session_id).ok().flatten().is_some() {
+        // A bot that is not its space's maintainer.
         return None;
     }
+    let session = store.get_session(session_id).ok().flatten()?;
     Some(SpaceIssueCaller::Session(session))
 }
 
@@ -157,11 +159,11 @@ impl Hook for SpaceBotGateHook {
                 t.name != SUBAGENT_TOOL_NAME && t.name != "bash_output" && t.name != "bash_stop"
             });
         } else if resolve_space_caller(&self.store, session_id).is_some() {
-            // Regular coding sessions in a non-root space get `space_issues`,
+            // Regular coding sessions (in any space, the root space included) get `space_issues`,
             // while `space_sessions` remains strictly reserved for Space Maintainer bots.
             request.tools.retain(|t| t.name != "space_sessions");
         } else {
-            // Root Ti Agent bot and non-space sessions do not get space tools.
+            // Non-maintainer bots and sessions outside any space do not get space tools.
             request.tools.retain(|t| !is_space_tool_name(&t.name));
         }
         Ok(HookAction::Continue)

@@ -1510,7 +1510,7 @@ mod tests {
 
         let meta = store
             .create_session_with_target(
-                &store.list_spaces().unwrap()[0].id,
+                &store.list_user_spaces().unwrap()[0].id,
                 Some("Pi Test".to_string()),
                 AgentTarget::Pi {
                     model: model.clone(),

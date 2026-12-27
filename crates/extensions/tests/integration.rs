@@ -315,7 +315,7 @@ fn test_spaces_sessions_and_workspaces() {
         .unwrap();
     assert_eq!(sess.space_id, work.id);
     assert_eq!(store.list_sessions_in_space(&work.id).unwrap().len(), 1);
-    let first_space_id = store.list_spaces().unwrap()[0].id.clone();
+    let first_space_id = store.list_user_spaces().unwrap()[0].id.clone();
     assert_eq!(store.list_sessions_in_space(&first_space_id).unwrap().len(), 0);
 
     // Deleting Work space removes it cleanly
@@ -1429,7 +1429,7 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
     let store = SessionStore::open(&dir).unwrap();
 
     // The first-run space should automatically get <data_dir>/spaces/<id>/memory/index.md
-    let first_space_id = store.list_spaces().unwrap()[0].id.clone();
+    let first_space_id = store.list_user_spaces().unwrap()[0].id.clone();
     let default_index = store.space_memory_index_path(&first_space_id);
     assert_eq!(
         default_index,

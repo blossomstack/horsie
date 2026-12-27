@@ -30,6 +30,16 @@ impl ApprovalBroker {
                 .unwrap_or("")
                 .trim();
             format!("bash:{cmd}")
+        } else if call.name.starts_with("ti_") {
+            // Server-wide Ti tools are approved per action, so allowing `ti_spaces` `list` for
+            // the session never covers a later `delete`.
+            let action = call
+                .arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            format!("tool:{}:{action}", call.name)
         } else {
             format!("tool:{}", call.name)
         }
