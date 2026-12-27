@@ -695,6 +695,11 @@ impl Tool for TiSpacesTool {
                         "type": "string",
                         "enum": ["off", "low", "medium", "high"],
                         "description": "Default thinking level for the space."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional tags for grouping and filtering the space (lowercased, deduplicated, <= 32 chars/tag, <= 20 tags/space; pass [] to clear on update_defaults)."
                     }
                 },
                 "required": ["action"]
@@ -738,6 +743,7 @@ impl Tool for TiSpacesTool {
                             "workspace_dir": s.workspace_dir.to_string_lossy(),
                             "computer_control_enabled": s.computer_control_enabled,
                             "computer_control_allowed_apps": s.computer_control_allowed_apps,
+                            "tags": s.tags,
                             "memory_dir": memory_dir.to_string_lossy(),
                             "memory_index_path": memory_index_path.to_string_lossy(),
                             "created_at": s.created_at.to_rfc3339(),
@@ -765,8 +771,42 @@ impl Tool for TiSpacesTool {
                         "Missing required 'name' parameter.",
                     ));
                 }
+                let requested_tags: Option<Vec<String>> = match call.arguments.get("tags") {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => match serde_json::from_value::<Vec<String>>(raw.clone()) {
+                        Ok(list) => match ti_core::normalize_space_tags(&list) {
+                            Ok(normalized) => Some(normalized),
+                            Err(e) => {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    format!("Invalid tags: {e}"),
+                                ));
+                            }
+                        },
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Invalid tags: {e}"),
+                            ));
+                        }
+                    },
+                };
                 match self.admin.store.create_space(name) {
-                    Ok(space) => {
+                    Ok(mut space) => {
+                        if let Some(tags) = requested_tags {
+                            match self.admin.store.set_space_tags(&space.id, &tags) {
+                                Ok(updated) => space = updated,
+                                Err(e) => {
+                                    return Ok(ToolResult::error(
+                                        &call.id,
+                                        &call.name,
+                                        format!("Failed to set space tags: {e}"),
+                                    ));
+                                }
+                            }
+                        }
                         let settings = self.admin.load_settings();
                         let space_bot = self
                             .admin
@@ -785,6 +825,7 @@ impl Tool for TiSpacesTool {
                                 "space": {
                                     "id": space.id,
                                     "name": space.name,
+                                    "tags": space.tags,
                                     "memory_dir": memory_dir.to_string_lossy(),
                                     "memory_index_path": memory_index_path.to_string_lossy(),
                                     "workspace_dir": space.workspace_dir.to_string_lossy(),
@@ -839,6 +880,7 @@ impl Tool for TiSpacesTool {
                                 "space": {
                                     "id": space.id,
                                     "name": space.name,
+                                    "tags": space.tags,
                                     "created_at": space.created_at.to_rfc3339(),
                                 }
                             }))
@@ -900,6 +942,29 @@ impl Tool for TiSpacesTool {
                     _ => existing.default_thinking_level,
                 };
 
+                let requested_tags: Option<Vec<String>> = match call.arguments.get("tags") {
+                    None => None,
+                    Some(raw) => match serde_json::from_value::<Vec<String>>(raw.clone()) {
+                        Ok(list) => match ti_core::normalize_space_tags(&list) {
+                            Ok(normalized) => Some(normalized),
+                            Err(e) => {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    format!("Invalid tags: {e}"),
+                                ));
+                            }
+                        },
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Invalid tags: {e}"),
+                            ));
+                        }
+                    },
+                };
+
                 if let Err(e) = self.admin.store.update_space_defaults(
                     &space_id,
                     default_target.as_ref(),
@@ -911,6 +976,20 @@ impl Tool for TiSpacesTool {
                         format!("Failed to update space defaults: {e}"),
                     ));
                 }
+                let final_tags = if let Some(tags) = requested_tags {
+                    match self.admin.store.set_space_tags(&space_id, &tags) {
+                        Ok(updated) => updated.tags,
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to update space tags: {e}"),
+                            ));
+                        }
+                    }
+                } else {
+                    existing.tags
+                };
                 self.admin.emit(TiStateChange::SpacesUpdated);
                 Ok(ToolResult::text(
                     &call.id,
@@ -920,6 +999,7 @@ impl Tool for TiSpacesTool {
                         "space_id": space_id,
                         "default_target": default_target,
                         "default_thinking_level": default_thinking_level.map(thinking_level_str),
+                        "tags": final_tags,
                     }))
                     .unwrap_or_default(),
                 ))

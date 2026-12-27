@@ -1637,6 +1637,8 @@ pub struct TiApp {
     global_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     global_default_ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     space_default_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
+    space_tag_input: Entity<InputState>,
+    space_tag_error: Option<String>,
     space_computer_control_apps_input: Entity<InputState>,
     computer_control_permissions: ComputerControlPermissions,
     computer_control_permission_prompt_open: bool,
@@ -2401,6 +2403,8 @@ impl TiApp {
         });
         let space_default_thinking_select =
             cx.new(|cx| SelectState::new(thinking_opts.clone(), None, window, cx));
+        let space_tag_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add tag (e.g. work, ios)"));
         let space_computer_control_apps_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("e.g. Ti Agent, Safari (empty = all apps)")
@@ -2795,6 +2799,15 @@ impl TiApp {
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.commit_rename_space(window, cx);
+                }
+            },
+        );
+        let sub_space_tag_input = cx.subscribe_in(
+            &space_tag_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_active_space_tag(window, cx);
                 }
             },
         );
@@ -3480,6 +3493,8 @@ impl TiApp {
             global_default_model_select,
             global_default_ext_model_select,
             space_default_thinking_select,
+            space_tag_input,
+            space_tag_error: None,
             space_computer_control_apps_input,
             computer_control_permissions: check_computer_control_permissions(),
             computer_control_permission_prompt_open: false,
@@ -3594,6 +3609,7 @@ impl TiApp {
                 sub_space,
                 sub_new_space,
                 sub_rename_space,
+                sub_space_tag_input,
                 sub_sp_def_thinking,
                 sub_ns_model,
                 sub_new_issue,
@@ -4308,6 +4324,65 @@ impl TiApp {
             });
         self.computer_control_permissions = check_computer_control_permissions();
         self.computer_control_permission_prompt_open = false;
+        self.space_tag_error = None;
+    }
+
+    fn save_active_space_tags(&mut self, tags: Vec<String>, cx: &mut Context<Self>) -> bool {
+        let normalized = match ti_core::normalize_space_tags(&tags) {
+            Ok(n) => n,
+            Err(err) => {
+                self.space_tag_error = Some(err);
+                cx.notify();
+                return false;
+            }
+        };
+        let Some(ref client) = self.server_client else {
+            self.space_tag_error = Some("Not connected to a ti-server.".to_string());
+            cx.notify();
+            return false;
+        };
+        let req = UpdateSpaceRequest::new(None, None, None, None, None, Some(normalized));
+        match self
+            .runtime
+            .block_on(client.update_space(&self.active_space_id, &req))
+        {
+            Ok(updated) => {
+                let meta = from_api_space(updated);
+                if let Some(slot) = self.spaces.iter_mut().find(|s| s.id == meta.id) {
+                    *slot = meta;
+                }
+                self.space_tag_error = None;
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.space_tag_error = Some(err.to_string());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn add_active_space_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.space_tag_input.read(cx).value().to_string();
+        let mut tags = self
+            .active_space()
+            .map(|s| s.tags.clone())
+            .unwrap_or_default();
+        tags.push(raw);
+        if self.save_active_space_tags(tags, cx) {
+            self.space_tag_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn remove_active_space_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let mut tags = self
+            .active_space()
+            .map(|s| s.tags.clone())
+            .unwrap_or_default();
+        tags.retain(|t| t != tag);
+        self.save_active_space_tags(tags, cx);
     }
 
     /// Saves the active space's default target (`None` clears it) and default thinking level.
@@ -4324,6 +4399,7 @@ impl TiApp {
                 default_thinking_level.map(to_api_thinking_level),
                 Some(default_target.is_none()),
                 Some(default_thinking_level.is_none()),
+                None,
             );
             if let Ok(updated) = self
                 .runtime
@@ -5298,7 +5374,7 @@ impl TiApp {
         }
         let created_space = self.server_client.as_ref().and_then(|client| {
             self.runtime
-                .block_on(client.create_space(&CreateSpaceRequest::new(name.clone())))
+                .block_on(client.create_space(&CreateSpaceRequest::new(name.clone(), None)))
                 .ok()
                 .map(from_api_space)
         });
@@ -5345,7 +5421,7 @@ impl TiApp {
         let Some(ref client) = self.server_client else {
             return;
         };
-        let req = UpdateSpaceRequest::new(Some(name), None, None, None, None);
+        let req = UpdateSpaceRequest::new(Some(name), None, None, None, None, None);
         match self.runtime.block_on(client.update_space(&space_id, &req)) {
             Ok(space) => {
                 self.renaming_space_id = None;
@@ -13650,6 +13726,11 @@ impl TiApp {
             .active_space()
             .map(|s| s.workspace_dir.display().to_string())
             .unwrap_or_default();
+        let active_space_tags = self
+            .active_space()
+            .map(|s| s.tags.clone())
+            .unwrap_or_default();
+        let space_tag_error = self.space_tag_error.clone();
 
         div()
             .w_full()
@@ -13813,6 +13894,97 @@ impl TiApp {
                                         })),
                                 ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Tags"),
+                            )
+                            .when(!active_space_tags.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(active_space_tags.into_iter().map(|tag| {
+                                            let tag_for_remove = tag.clone();
+                                            let chip_id =
+                                                SharedString::from(format!("space-tag-remove-{tag}"));
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(tag),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(chip_id)
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .hover(|s| s.text_color(theme.foreground))
+                                                        .child("×")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.remove_active_space_tag(
+                                                                &tag_for_remove,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.space_tag_input).xsmall()),
+                                    )
+                                    .child(
+                                        Button::new("add-space-tag")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Add")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_active_space_tag(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .when_some(space_tag_error, |el, err| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cc_missing_color)
+                                        .child(err),
+                                )
+                            }),
                     )
                     .when(show_cc_section, |el| el.child(
                         div()

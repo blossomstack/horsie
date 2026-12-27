@@ -107,6 +107,7 @@ pub fn to_api_space(v: &SpaceMeta) -> spaces::Space {
         v.computer_control_allowed_apps.clone(),
         v.workspace_dir.to_string_lossy().into_owned(),
         v.is_root().then_some(true),
+        Some(v.tags.clone()),
     )
 }
 

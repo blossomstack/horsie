@@ -975,6 +975,52 @@ pub const ROOT_SPACE_ID: &str = "__ti_root__";
 /// Display name of the root space, used in issue references (`#Ti/N`).
 pub const ROOT_SPACE_NAME: &str = "Ti";
 
+/// Maximum length (in Unicode characters) of a single space tag.
+pub const MAX_SPACE_TAG_CHARS: usize = 32;
+
+/// Maximum number of tags allowed on a single space.
+pub const MAX_SPACE_TAGS: usize = 20;
+
+/// Normalize and validate a list of user-defined space tags.
+///
+/// Each tag is trimmed, checked for control characters and emptiness, lowercased,
+/// collapsed across internal whitespace runs, length-capped (`<= 32` chars), and
+/// deduplicated case-insensitively while preserving first-seen order. The total
+/// count of unique tags is capped at [`MAX_SPACE_TAGS`] (`<= 20`).
+pub fn normalize_space_tags(tags: &[String]) -> std::result::Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(tags.len().min(MAX_SPACE_TAGS));
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Space tag cannot be empty".to_string());
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(format!(
+                "Space tag '{trimmed}' contains invalid control characters"
+            ));
+        }
+        let normalized = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if normalized.chars().count() > MAX_SPACE_TAG_CHARS {
+            return Err(format!(
+                "Space tag '{normalized}' exceeds maximum length of {MAX_SPACE_TAG_CHARS} characters"
+            ));
+        }
+        if !out.contains(&normalized) {
+            if out.len() >= MAX_SPACE_TAGS {
+                return Err(format!(
+                    "A space can have at most {MAX_SPACE_TAGS} tags"
+                ));
+            }
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
 /// Space index row persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceMeta {
@@ -991,6 +1037,9 @@ pub struct SpaceMeta {
     /// Optional case-insensitive app name substrings restricting `computer_control` (empty = all apps).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computer_control_allowed_apps: Vec<String>,
+    /// Optional user-defined tags for grouping and filtering spaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// `<data_dir>/workspaces/<id>`: the cwd of every session and bot in the space. Derived, never stored.
     pub workspace_dir: PathBuf,
 }
@@ -2161,5 +2210,48 @@ mod issue_label_tests {
         assert_eq!(LabelMatch::parse("x"), None);
         assert_eq!(IssueStatus::parse("In-Progress"), Some(IssueStatus::InProgress));
         assert_eq!(IssueStatus::parse("blocked"), None);
+    }
+
+    #[test]
+    fn normalize_space_tags_validates_and_deduplicates() {
+        let input: Vec<String> = vec![
+            "  Work ".into(),
+            "iOS  App".into(),
+            "work".into(),
+            "IOS app".into(),
+            "Rust".into(),
+        ];
+        assert_eq!(
+            normalize_space_tags(&input).unwrap(),
+            vec!["work", "ios app", "rust"]
+        );
+
+        assert!(normalize_space_tags(&[]).unwrap().is_empty());
+        assert!(normalize_space_tags(&["   ".into()]).is_err());
+        assert!(normalize_space_tags(&["bad\ntag".into()]).is_err());
+        assert!(normalize_space_tags(&["bad\ttag".into()]).is_err());
+        assert!(normalize_space_tags(&["bad\0tag".into()]).is_err());
+
+        let exact_max = "a".repeat(MAX_SPACE_TAG_CHARS);
+        assert_eq!(
+            normalize_space_tags(&[exact_max.clone()]).unwrap(),
+            vec![exact_max]
+        );
+        let too_long = "a".repeat(MAX_SPACE_TAG_CHARS + 1);
+        assert!(normalize_space_tags(&[too_long]).is_err());
+
+        let at_limit: Vec<String> = (0..MAX_SPACE_TAGS).map(|i| format!("tag-{i}")).collect();
+        assert_eq!(normalize_space_tags(&at_limit).unwrap().len(), MAX_SPACE_TAGS);
+
+        let mut dup_at_limit = at_limit.clone();
+        dup_at_limit.push("TAG-0".into());
+        assert_eq!(
+            normalize_space_tags(&dup_at_limit).unwrap().len(),
+            MAX_SPACE_TAGS
+        );
+
+        let mut over_limit = at_limit;
+        over_limit.push("one-too-many".into());
+        assert!(normalize_space_tags(&over_limit).is_err());
     }
 }

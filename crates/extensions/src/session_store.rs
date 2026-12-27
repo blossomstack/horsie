@@ -309,6 +309,7 @@ impl SessionStore {
                 hidden INTEGER NOT NULL DEFAULT 0,
                 computer_control_enabled INTEGER NOT NULL DEFAULT 0,
                 computer_control_allowed_apps TEXT NOT NULL DEFAULT '[]',
+                tags_json TEXT NOT NULL DEFAULT '[]',
                 next_issue_number INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS sessions (
@@ -470,6 +471,10 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE spaces ADD COLUMN computer_control_allowed_apps TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE spaces ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
         let _ = conn.execute(
@@ -1093,7 +1098,7 @@ impl SessionStore {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps
+                "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps, tags_json
                  FROM spaces
                  ORDER BY (id = ?1) DESC, created_at ASC",
             )
@@ -1114,6 +1119,8 @@ impl SessionStore {
                 let allowed_apps_json: String = row.get(6)?;
                 let computer_control_allowed_apps: Vec<String> =
                     serde_json::from_str(&allowed_apps_json).unwrap_or_default();
+                let tags_json: String = row.get(7)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                 let id: String = row.get(0)?;
                 Ok(SpaceMeta {
                     workspace_dir: workspaces_dir.join(&id),
@@ -1128,6 +1135,7 @@ impl SessionStore {
                     default_thinking_level,
                     computer_control_enabled: cc_enabled != 0,
                     computer_control_allowed_apps,
+                    tags,
                 })
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -1172,6 +1180,7 @@ impl SessionStore {
             default_thinking_level: None,
             computer_control_enabled: false,
             computer_control_allowed_apps: Vec::new(),
+            tags: Vec::new(),
             workspace_dir,
         })
     }
@@ -1310,12 +1319,31 @@ impl SessionStore {
             .ok_or_else(|| AgentError::Storage(format!("Space '{space_id}' not found")))
     }
 
+    pub fn set_space_tags(&self, space_id: &str, tags: &[String]) -> Result<SpaceMeta> {
+        let normalized = ti_core::normalize_space_tags(tags).map_err(AgentError::Other)?;
+        let json_str = serde_json::to_string(&normalized)
+            .map_err(|e| AgentError::Storage(format!("failed to serialize space tags: {e}")))?;
+        let updated = {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            conn.execute(
+                "UPDATE spaces SET tags_json = ?1 WHERE id = ?2",
+                params![json_str, space_id],
+            )
+            .map_err(|e| AgentError::Storage(format!("failed to update space tags: {e}")))?
+        };
+        if updated == 0 {
+            return Err(AgentError::Storage(format!("Space '{space_id}' not found")));
+        }
+        self.get_space(space_id)?
+            .ok_or_else(|| AgentError::Storage(format!("Space '{space_id}' not found")))
+    }
+
     pub fn get_space(&self, space_id: &str) -> Result<Option<SpaceMeta>> {
         let workspaces_dir = &self.workspaces_dir;
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps
+                "SELECT id, name, created_at, default_target_json, default_thinking_level, computer_control_enabled, computer_control_allowed_apps, tags_json
                  FROM spaces WHERE id = ?1",
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -1335,6 +1363,8 @@ impl SessionStore {
                 let allowed_apps_json: String = row.get(6)?;
                 let computer_control_allowed_apps: Vec<String> =
                     serde_json::from_str(&allowed_apps_json).unwrap_or_default();
+                let tags_json: String = row.get(7)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                 let id: String = row.get(0)?;
                 Ok(SpaceMeta {
                     workspace_dir: workspaces_dir.join(&id),
@@ -1349,6 +1379,7 @@ impl SessionStore {
                     default_thinking_level,
                     computer_control_enabled: cc_enabled != 0,
                     computer_control_allowed_apps,
+                    tags,
                 })
             })
             .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -7969,6 +8000,91 @@ mod tests {
         assert!(store.issue_ids_with_label(&ios.id).unwrap().is_empty());
         store.delete_space(&space.id).unwrap();
         assert!(store.list_issue_labels(&space.id).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_tags_migration_and_crud() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ti-store-space-tags-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ti.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE spaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    default_target_json TEXT,
+                    default_thinking_level TEXT,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    computer_control_enabled INTEGER NOT NULL DEFAULT 0,
+                    computer_control_allowed_apps TEXT NOT NULL DEFAULT '[]'
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO spaces (id, name, created_at, hidden) VALUES ('legacy-tags', 'Legacy', ?1, 0)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+
+        // Idempotent migration defaults tags_json to '[]'.
+        let store = SessionStore::open(&dir).unwrap();
+        let legacy = store.get_space("legacy-tags").unwrap().unwrap();
+        assert!(legacy.tags.is_empty());
+
+        let space = store.create_space("Tagged Space").unwrap();
+        assert!(space.tags.is_empty());
+
+        // Root space tags are editable too and never block listing.
+        let root = store
+            .set_space_tags(ROOT_SPACE_ID, &[" System ".into(), "SYSTEM".into()])
+            .unwrap();
+        assert_eq!(root.tags, vec!["system"]);
+
+        // Normalization & dedup on write.
+        let updated = store
+            .set_space_tags(
+                &space.id,
+                &["  Work ".into(), "iOS  App".into(), "WORK".into()],
+            )
+            .unwrap();
+        assert_eq!(updated.tags, vec!["work", "ios app"]);
+
+        // Invalid tags fail cleanly without overwriting existing tags.
+        assert!(store.set_space_tags(&space.id, &["   ".into()]).is_err());
+        assert_eq!(
+            store.get_space(&space.id).unwrap().unwrap().tags,
+            vec!["work", "ios app"]
+        );
+
+        drop(store);
+
+        // Persists across reopen in both get_space and list_spaces.
+        let reopened = SessionStore::open(&dir).unwrap();
+        let fetched = reopened.get_space(&space.id).unwrap().unwrap();
+        assert_eq!(fetched.tags, vec!["work", "ios app"]);
+        assert_eq!(
+            reopened
+                .list_spaces()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == space.id)
+                .unwrap()
+                .tags,
+            vec!["work", "ios app"]
+        );
+
+        // Empty slice clears tags.
+        let cleared = reopened.set_space_tags(&space.id, &[]).unwrap();
+        assert!(cleared.tags.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

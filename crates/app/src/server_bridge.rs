@@ -389,6 +389,7 @@ pub fn from_api_space(v: spaces::Space) -> SpaceMeta {
         default_thinking_level: v.default_thinking_level.map(from_api_thinking_level),
         computer_control_enabled: v.computer_control_enabled,
         computer_control_allowed_apps: v.computer_control_allowed_apps,
+        tags: v.tags.unwrap_or_default(),
         workspace_dir: PathBuf::from(v.workspace_dir),
     }
 }
