@@ -70,6 +70,8 @@ pub struct ServerSettings {
     pub custom_openai: Vec<OpenAiConfig>,
     #[serde(default)]
     pub anthropic: AnthropicConfig,
+    #[serde(default)]
+    pub notifications: crate::notifications::NotificationsConfig,
 }
 
 impl Default for ServerSettings {
@@ -89,6 +91,7 @@ impl Default for ServerSettings {
             openai: OpenAiConfig::default(),
             custom_openai: Vec::new(),
             anthropic: AnthropicConfig::default(),
+            notifications: crate::notifications::NotificationsConfig::default(),
         }
     }
 }

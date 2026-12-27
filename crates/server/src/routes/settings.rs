@@ -1,8 +1,8 @@
 use crate::convert::{
     from_api_agent_target, from_api_classifier_config, from_api_external_agents_config,
-    from_api_permission_mode, from_api_thinking_level, from_api_title_model_config,
-    to_api_mcp_snapshot, to_api_model_info, to_api_plugin_info, to_api_runtime_probe_info,
-    to_api_settings,
+    from_api_notifications_config, from_api_permission_mode, from_api_thinking_level,
+    from_api_title_model_config, to_api_mcp_snapshot, to_api_model_info, to_api_plugin_info,
+    to_api_runtime_probe_info, to_api_settings,
 };
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
@@ -66,6 +66,10 @@ pub async fn update_settings(
             }
             if let Some(max_sub) = req.max_subagents_per_session {
                 guard.max_subagents_per_session = max_sub as usize;
+            }
+            if let Some(notifications) = req.notifications {
+                guard.notifications =
+                    from_api_notifications_config(&notifications, &guard.notifications);
             }
         })
         .map_err(|e| ServerError::internal(format!("failed to save settings: {e}")))?;

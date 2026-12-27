@@ -2,6 +2,7 @@ pub mod bots;
 pub mod events;
 pub mod health;
 pub mod issues;
+pub mod notifications;
 pub mod providers;
 pub mod sessions;
 pub mod settings;
@@ -270,6 +271,19 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         )
         .route("/bots/{bot_id}/mcp", get(settings::list_bot_mcp))
         .route("/bots/{bot_id}/mcp/reload", post(settings::reload_bot_mcp))
+        // 9. Notifications (device registration & test dispatch)
+        .route(
+            "/notifications/devices",
+            get(notifications::list_devices).post(notifications::register_device),
+        )
+        .route(
+            "/notifications/devices/{token}",
+            delete(notifications::delete_device),
+        )
+        .route(
+            "/notifications/test",
+            post(notifications::send_test_notification),
+        )
         .route_layer(middleware::from_fn_with_state(auth, bearer_auth_middleware));
 
     Router::new()

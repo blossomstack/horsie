@@ -3,6 +3,7 @@ package ti.settings;
 use ti.common.AgentTarget;
 use ti.common.PermissionMode;
 use ti.common.ThinkingLevel;
+use ti.notifications.NotificationsConfig;
 
 struct ClassifierConfig {
     #[skip_if_none]
@@ -110,6 +111,8 @@ struct Settings {
     last_space_id: Option<String>,
     archive_retention_days: u32,
     max_subagents_per_session: u64,
+    #[skip_if_none]
+    notifications: Option<NotificationsConfig>,
 }
 
 struct UpdateSettingsRequest {
@@ -136,6 +139,8 @@ struct UpdateSettingsRequest {
     archive_retention_days: Option<u32>,
     #[skip_if_none]
     max_subagents_per_session: Option<u64>,
+    #[skip_if_none]
+    notifications: Option<NotificationsConfig>,
 }
 
 struct ModelInfo {

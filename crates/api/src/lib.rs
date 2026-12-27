@@ -24,12 +24,16 @@ pub mod ti {
     pub mod settings {
         include!(concat!(env!("OUT_DIR"), "/ti/settings/mod.rs"));
     }
+    pub mod notifications {
+        include!(concat!(env!("OUT_DIR"), "/ti/notifications/mod.rs"));
+    }
 }
 
 pub use ti::bots;
 pub use ti::common;
 pub use ti::events;
 pub use ti::issues;
+pub use ti::notifications;
 pub use ti::sessions;
 pub use ti::settings;
 pub use ti::spaces;
@@ -296,6 +300,26 @@ mod tests {
         assert!(
             out_dir
                 .join("ti/settings/ProbeExternalAgentsResponse.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("ti/notifications/NotificationsConfig.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("ti/notifications/NotificationDevice.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("ti/notifications/RegisterDeviceRequest.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("ti/notifications/TestNotificationResponse.swift")
                 .exists()
         );
 

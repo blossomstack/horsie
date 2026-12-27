@@ -897,6 +897,139 @@ pub fn from_api_external_agents_config(
     }
 }
 
+pub fn to_api_notifications_config(
+    v: &crate::notifications::NotificationsConfig,
+) -> ti_api::notifications::NotificationsConfig {
+    let rules = ti_api::notifications::NotificationEventRules::new(
+        v.rules.session_failed,
+        v.rules.session_waiting_for_input,
+        v.rules.session_finished,
+        v.rules.session_finished_delegated_only,
+        v.rules.session_interrupted,
+        v.rules.urgent_inbox,
+    );
+    let space_overrides = v
+        .space_overrides
+        .iter()
+        .map(|o| {
+            ti_api::notifications::SpaceNotificationOverride::new(
+                o.space_id.clone(),
+                o.muted,
+                o.min_severity.map(to_api_inbox_severity),
+            )
+        })
+        .collect();
+    let webhook = v.webhook.as_ref().map(|w| {
+        ti_api::notifications::WebhookChannelConfig::new(
+            w.enabled,
+            w.url.clone(),
+            None,
+            Some(w.secret.as_deref().is_some_and(|s| !s.is_empty())),
+            w.headers
+                .iter()
+                .map(|h| {
+                    ti_api::notifications::NotificationHeader::new(h.name.clone(), h.value.clone())
+                })
+                .collect(),
+        )
+    });
+    let ntfy = v.ntfy.as_ref().map(|n| {
+        ti_api::notifications::NtfyChannelConfig::new(
+            n.enabled,
+            n.server_url.clone(),
+            n.topic.clone(),
+            None,
+            Some(n.token.as_deref().is_some_and(|t| !t.is_empty())),
+        )
+    });
+    let apns = v.apns.as_ref().map(|a| {
+        ti_api::notifications::ApnsChannelConfig::new(
+            a.enabled,
+            a.key_id.clone(),
+            a.team_id.clone(),
+            a.bundle_id.clone(),
+            a.key_path.clone(),
+            a.key_env_var.clone(),
+            a.sandbox,
+        )
+    });
+    ti_api::notifications::NotificationsConfig::new(
+        v.enabled,
+        to_api_inbox_severity(v.min_severity),
+        rules,
+        space_overrides,
+        webhook,
+        ntfy,
+        apns,
+    )
+}
+
+fn merge_write_only_secret(incoming: &Option<String>, existing: &Option<String>) -> Option<String> {
+    match incoming {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s.clone()),
+        None => existing.clone(),
+    }
+}
+
+pub fn from_api_notifications_config(
+    v: &ti_api::notifications::NotificationsConfig,
+    existing: &crate::notifications::NotificationsConfig,
+) -> crate::notifications::NotificationsConfig {
+    let existing_webhook_secret = existing.webhook.as_ref().and_then(|w| w.secret.clone());
+    let existing_ntfy_token = existing.ntfy.as_ref().and_then(|n| n.token.clone());
+
+    crate::notifications::NotificationsConfig {
+        enabled: v.enabled,
+        min_severity: from_api_inbox_severity(v.min_severity.clone()),
+        rules: crate::notifications::NotificationEventRules {
+            session_failed: v.rules.session_failed,
+            session_waiting_for_input: v.rules.session_waiting_for_input,
+            session_finished: v.rules.session_finished,
+            session_finished_delegated_only: v.rules.session_finished_delegated_only,
+            session_interrupted: v.rules.session_interrupted,
+            urgent_inbox: v.rules.urgent_inbox,
+        },
+        space_overrides: v
+            .space_overrides
+            .iter()
+            .map(|o| crate::notifications::SpaceNotificationOverride {
+                space_id: o.space_id.clone(),
+                muted: o.muted,
+                min_severity: o.min_severity.clone().map(from_api_inbox_severity),
+            })
+            .collect(),
+        webhook: v.webhook.as_ref().map(|w| crate::notifications::WebhookChannelConfig {
+            enabled: w.enabled,
+            url: w.url.clone(),
+            secret: merge_write_only_secret(&w.secret, &existing_webhook_secret),
+            headers: w
+                .headers
+                .iter()
+                .map(|h| crate::notifications::NotificationHeader {
+                    name: h.name.clone(),
+                    value: h.value.clone(),
+                })
+                .collect(),
+        }),
+        ntfy: v.ntfy.as_ref().map(|n| crate::notifications::NtfyChannelConfig {
+            enabled: n.enabled,
+            server_url: n.server_url.clone(),
+            topic: n.topic.clone(),
+            token: merge_write_only_secret(&n.token, &existing_ntfy_token),
+        }),
+        apns: v.apns.as_ref().map(|a| crate::notifications::ApnsChannelConfig {
+            enabled: a.enabled,
+            key_id: a.key_id.clone(),
+            team_id: a.team_id.clone(),
+            bundle_id: a.bundle_id.clone(),
+            key_path: a.key_path.clone(),
+            key_env_var: a.key_env_var.clone(),
+            sandbox: a.sandbox,
+        }),
+    }
+}
+
 pub fn to_api_settings(v: &ServerSettings) -> settings::Settings {
     settings::Settings::new(
         v.theme.clone(),
@@ -909,6 +1042,7 @@ pub fn to_api_settings(v: &ServerSettings) -> settings::Settings {
         v.last_space_id.clone(),
         v.archive_retention_days,
         v.max_subagents_per_session as u64,
+        Some(to_api_notifications_config(&v.notifications)),
     )
 }
 

@@ -235,6 +235,7 @@ pub struct ServerState {
     pub agent: Arc<Agent>,
     pub runtimes: Arc<RuntimeRegistry>,
     pub settings: Arc<SettingsService>,
+    pub notifications: Arc<crate::notifications::NotificationDispatcher>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// Whether the currently executing turn for each active session is `unattended` (e.g., a Bot
@@ -515,6 +516,9 @@ impl ServerState {
 
         let claude_code_sign_in = ClaudeCodeSignIn::new(data_dir.clone());
         let agy_sign_in = AgySignIn::new();
+        let notifications =
+            crate::notifications::NotificationDispatcher::new(settings.clone(), store.clone());
+
         let state = Arc::new(Self {
             data_dir,
             started_at: Instant::now(),
@@ -526,6 +530,7 @@ impl ServerState {
             agent,
             runtimes,
             settings,
+            notifications,
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             active_run_unattended,
@@ -1802,6 +1807,8 @@ impl ServerState {
         if sess.archived_at.is_some() {
             return None;
         }
+        self.notifications
+            .dispatch_session_turn_outcome(&sess, &outcome);
         enqueue_session_turn_outcome_with_forwarded(&self.store, &sess, &outcome).delivery_target()
     }
 
@@ -1820,6 +1827,7 @@ impl ServerState {
         if sess.archived_at.is_some() {
             return None;
         }
+        self.notifications.dispatch_waiting_for_input(&sess, &kind);
         enqueue_session_waiting_for_input_with_forwarded(&self.store, &sess, &kind)
             .delivery_target()
     }
@@ -1837,6 +1845,7 @@ impl ServerState {
             .flatten()
             .map(|b| b.space_id)
             .unwrap_or_default();
+        self.notifications.dispatch_urgent_inbox(&space_id, &msg);
         // The event may also have been forwarded to the Ti bot (`oversight::forward_space_event`).
         if space_id != ti_core::ROOT_SPACE_ID {
             if let Ok(Some(ti)) = self.store.get_space_bot(ti_core::ROOT_SPACE_ID) {
