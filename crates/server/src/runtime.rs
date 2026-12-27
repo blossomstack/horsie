@@ -1642,9 +1642,9 @@ impl ServerState {
 
     /// Settles a bot's wake-ups once one of its turns ended. Every in-flight wake-up prompt that
     /// is no longer queued was consumed by this turn, whether it started the turn or was steered
-    /// into it. If the turn finished, its events are delivered. If it failed, they go back to
-    /// undelivered after a backoff step. If it was interrupted, they go back without one (an
-    /// interrupt is not a provider failure).
+    /// into it. If the turn finished, or a user stopped it, its events are delivered. If it
+    /// failed, they go back to undelivered after a backoff step. If shutdown cut it off, they go
+    /// back without one.
     fn settle_session_wakes(&self, session_id: &str, outcome: &SessionTurnOutcome) {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
             return;
@@ -1689,7 +1689,9 @@ impl ServerState {
                     "bot wake-up turn failed; its events will be delivered again"
                 );
             }
-            SessionTurnOutcome::Interrupted => {
+            SessionTurnOutcome::Interrupted if self.shutdown.is_cancelled() => {
+                // Cut off by shutdown: delivered again (startup reconciles this too, if the
+                // process exits before this runs).
                 let requeued = self
                     .store
                     .finish_bot_inbox_delivery(&bot.id, &consumed, false)
@@ -1697,8 +1699,17 @@ impl ServerState {
                 tracing::info!(
                     bot_id = %bot.id,
                     requeued,
-                    shutdown = self.shutdown.is_cancelled(),
-                    "bot wake-up turn interrupted; its events will be delivered again"
+                    "bot wake-up turn cut off by shutdown; its events will be delivered again"
+                );
+            }
+            SessionTurnOutcome::Interrupted => {
+                // A user's Stop: the user has seen the wake-up and chose to stop it, so its
+                // events count as handled. No retry, and the backoff is left as it is.
+                let _ = self.store.finish_bot_inbox_delivery(&bot.id, &consumed, true);
+                tracing::info!(
+                    bot_id = %bot.id,
+                    prompts = consumed.len(),
+                    "bot wake-up turn stopped; its events count as handled"
                 );
             }
         }

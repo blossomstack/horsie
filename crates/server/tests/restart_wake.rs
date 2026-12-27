@@ -490,3 +490,111 @@ async fn kill_9_mid_delivery_redelivers_each_event_once_after_restart() {
     );
     second.shutdown().await.expect("shutdown");
 }
+
+async fn post(handle: &ServerHandle, path: &str) {
+    reqwest::Client::new()
+        .post(format!("{}/api/v1/{path}", handle.base_url()))
+        .bearer_auth("restart-wake-token")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+/// Starts a hung wake-up turn for one urgent event and returns the event id.
+async fn hung_wake(handle: &ServerHandle, bot: &BotMeta) -> String {
+    let id = enqueue_urgent(&handle.state.store, bot, "Hung");
+    let msg = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&bot.id, true, 10)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == id)
+        .unwrap();
+    handle.state.deliver_bot_inbox_event(Some(msg));
+    wait_for("the wake-up turn to hang", 10, || {
+        handle.state.is_session_running(&bot.session_id)
+            && prompts_mentioning(handle, bot, &id).0 == 1
+    })
+    .await;
+    id
+}
+
+/// A user's Stop on a wake-up turn counts its events as handled: no redelivery, no backoff.
+#[tokio::test]
+async fn stopping_a_wake_turn_does_not_redeliver_it() {
+    let data = TempDir::new("ti-wake-stop-data");
+    let bin = TempDir::new("ti-wake-stop-bin");
+    let handle = start(&data.0).await;
+    handle.state.set_wake_retry_base(Duration::from_millis(200));
+    use_fake_claude(&handle, &bin.0);
+    let bot = space_bot(&handle);
+    std::fs::write(bin.0.join("HANG"), "").unwrap();
+    let id = hung_wake(&handle, &bot).await;
+
+    std::fs::remove_file(bin.0.join("HANG")).unwrap();
+    post(&handle, &format!("sessions/{}/interrupt", bot.session_id)).await;
+    wait_for("the turn to stop", 10, || {
+        !handle.state.is_session_running(&bot.session_id)
+    })
+    .await;
+    // Three wake-up ticks (and well past the ~12 s the bug took): nothing is sent again.
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(
+        prompts_mentioning(&handle, &bot, &id).0,
+        1,
+        "redelivered after Stop"
+    );
+    let store = &handle.state.store;
+    assert!(
+        store
+            .in_flight_bot_inbox_prompts(&bot.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_unnotified_bot_inbox_messages(&bot.id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.get_bot_wake_backoff(&bot.id).unwrap().is_none());
+    handle.shutdown().await.expect("shutdown");
+}
+
+/// Pausing a bot mid wake-up turn is not a Stop: its events are delivered again on resume.
+#[tokio::test]
+async fn pausing_a_wake_turn_redelivers_it_on_resume() {
+    let data = TempDir::new("ti-wake-pause-data");
+    let bin = TempDir::new("ti-wake-pause-bin");
+    let handle = start(&data.0).await;
+    use_fake_claude(&handle, &bin.0);
+    let bot = space_bot(&handle);
+    std::fs::write(bin.0.join("HANG"), "").unwrap();
+    let id = hung_wake(&handle, &bot).await;
+
+    std::fs::remove_file(bin.0.join("HANG")).unwrap();
+    post(&handle, &format!("bots/{}/pause", bot.id)).await;
+    wait_for("the turn to stop", 10, || {
+        !handle.state.is_session_running(&bot.session_id)
+    })
+    .await;
+    assert_eq!(
+        handle
+            .state
+            .store
+            .list_unnotified_bot_inbox_messages(&bot.id)
+            .unwrap()
+            .len(),
+        1,
+        "the paused bot's event waits for resume"
+    );
+    post(&handle, &format!("bots/{}/resume", bot.id)).await;
+    wait_for("the event to be delivered after resume", 15, || {
+        prompts_mentioning(&handle, &bot, &id).1 == 1
+    })
+    .await;
+    handle.shutdown().await.expect("shutdown");
+}
