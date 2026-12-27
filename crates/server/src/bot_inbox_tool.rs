@@ -22,6 +22,7 @@ pub const ISSUE_DELETED_EVENT_TYPE: &str = "issue_deleted";
 pub const SESSION_FINISHED_EVENT_TYPE: &str = "session_finished";
 pub const SESSION_FAILED_EVENT_TYPE: &str = "session_failed";
 pub const SESSION_INTERRUPTED_EVENT_TYPE: &str = "session_interrupted";
+pub const SESSION_WAITING_FOR_INPUT_EVENT_TYPE: &str = "session_waiting_for_input";
 
 /// Controls whether wake-up evaluation checks for an immediate threshold breach or a periodic digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,6 +443,184 @@ pub fn enqueue_session_turn_outcome_with_forwarded(
             json!({}),
         ),
     }
+}
+
+/// Maximum length of an approval brief or question prompt embedded in a `session_waiting_for_input`
+/// inbox event.
+pub const SESSION_WAITING_BRIEF_MAX_CHARS: usize = 300;
+
+/// Why a space session is blocked waiting for user input, as reported to the Space Maintainer
+/// bot's inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitingForInputKind {
+    Approval {
+        request_id: String,
+        tool_name: String,
+        reason: String,
+        brief: String,
+    },
+    Question {
+        request_id: String,
+        prompt: String,
+    },
+}
+
+impl WaitingForInputKind {
+    fn request_id(&self) -> &str {
+        match self {
+            Self::Approval { request_id, .. } | Self::Question { request_id, .. } => request_id,
+        }
+    }
+}
+
+fn truncate_waiting_text(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// Extracts a concise human-readable brief from a tool approval's arguments.
+pub fn format_approval_brief(tool_name: &str, arguments: &Value) -> String {
+    for key in ["command", "path", "file_path", "action", "query", "url"] {
+        if let Some(val) = arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return truncate_waiting_text(val, SESSION_WAITING_BRIEF_MAX_CHARS);
+        }
+    }
+    match arguments {
+        Value::Null => tool_name.to_string(),
+        Value::Object(map) if map.is_empty() => tool_name.to_string(),
+        other => truncate_waiting_text(&other.to_string(), SESSION_WAITING_BRIEF_MAX_CHARS),
+    }
+}
+
+fn has_unread_waiting_for_input(
+    store: &SessionStore,
+    bot_id: &str,
+    session_id: &str,
+    request_id: &str,
+) -> bool {
+    let Ok(messages) = store.list_bot_inbox_messages(bot_id, true, 100) else {
+        return false;
+    };
+    messages.into_iter().any(|m| {
+        if m.event_type != SESSION_WAITING_FOR_INPUT_EVENT_TYPE {
+            return false;
+        }
+        serde_json::from_str::<Value>(&m.metadata_json)
+            .ok()
+            .is_some_and(|meta| {
+                meta.get("session_id").and_then(Value::as_str) == Some(session_id)
+                    && meta.get("request_id").and_then(Value::as_str) == Some(request_id)
+            })
+    })
+}
+
+/// Enqueues an `Urgent` `session_waiting_for_input` event for a space session blocked on a tool
+/// approval or `ask_user` question into the Space Maintainer bot's inbox (and forwards to the Ti
+/// bot per [`crate::oversight::forward_space_event`]).
+///
+/// Skips bot sessions, subagent sessions, archived sessions, and the root space (`__ti_root__`).
+/// Deduplicates repeated notifications while an unread event for the same `(session_id,
+/// request_id)` is already queued.
+pub fn enqueue_session_waiting_for_input_with_forwarded(
+    store: &SessionStore,
+    session: &SessionMeta,
+    kind: &WaitingForInputKind,
+) -> EnqueuedSpaceEvent {
+    if session.space_id == ROOT_SPACE_ID
+        || session.archived_at.is_some()
+        || session.parent_session_id.is_some()
+        || store
+            .get_bot_by_session_id(&session.id)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return EnqueuedSpaceEvent::default();
+    }
+
+    let request_id = kind.request_id();
+    let maintainer = store.get_space_bot(&session.space_id).ok().flatten();
+    if let Some(ref bot) = maintainer {
+        if !bot.paused && has_unread_waiting_for_input(store, &bot.id, &session.id, request_id) {
+            return EnqueuedSpaceEvent::default();
+        }
+    }
+    let maintainer_missing_or_paused = maintainer.as_ref().is_none_or(|b| b.paused);
+    if maintainer_missing_or_paused {
+        if let Ok(Some(ti)) = store.get_space_bot(ROOT_SPACE_ID) {
+            if has_unread_waiting_for_input(store, &ti.id, &session.id, request_id) {
+                return EnqueuedSpaceEvent::default();
+            }
+        }
+    }
+
+    let (title, body, extra_metadata) = match kind {
+        WaitingForInputKind::Approval {
+            request_id,
+            tool_name,
+            reason,
+            brief,
+        } => {
+            let trimmed_brief = brief.trim();
+            let body = if trimmed_brief.is_empty() || trimmed_brief == tool_name {
+                format!(
+                    "Session '{}' (id: {}) is blocked waiting for tool approval: `{tool_name}` ({reason}).",
+                    session.title, session.id
+                )
+            } else {
+                format!(
+                    "Session '{}' (id: {}) is blocked waiting for tool approval: `{tool_name}` ({reason}).\n{trimmed_brief}",
+                    session.title, session.id
+                )
+            };
+            (
+                format!("Session waiting for approval: {}", session.title),
+                body,
+                json!({
+                    "kind": "approval",
+                    "request_id": request_id,
+                    "tool_name": tool_name,
+                    "reason": reason,
+                    "brief": trimmed_brief,
+                }),
+            )
+        }
+        WaitingForInputKind::Question { request_id, prompt } => {
+            let trimmed_prompt = truncate_waiting_text(prompt, SESSION_WAITING_BRIEF_MAX_CHARS);
+            (
+                format!("Session waiting for answer: {}", session.title),
+                format!(
+                    "Session '{}' (id: {}) is blocked waiting for an answer to `ask_user`:\n{trimmed_prompt}",
+                    session.title, session.id
+                ),
+                json!({
+                    "kind": "question",
+                    "request_id": request_id,
+                    "prompt": trimmed_prompt,
+                }),
+            )
+        }
+    };
+
+    enqueue_space_session_event_with_forwarded(
+        store,
+        session,
+        SESSION_WAITING_FOR_INPUT_EVENT_TYPE,
+        InboxSeverity::Urgent,
+        &title,
+        &body,
+        extra_metadata,
+    )
 }
 
 /// Enqueues a fired schedule notification into a bot's persistent inbox.
