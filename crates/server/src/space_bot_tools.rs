@@ -1994,7 +1994,7 @@ mod tests {
         let store = SessionStore::open(&data_dir).unwrap();
         let (tx, rx) = broadcast::channel(64);
         let settings = crate::settings::SettingsService::load(
-            data_dir.clone(),
+            store.clone(),
             ProviderRegistry::new(),
             tx.clone(),
         );

@@ -2365,7 +2365,7 @@ mod tests {
         let store = SessionStore::open(&dir).expect("open store");
         let (tx, _) = broadcast::channel(32);
         let providers = ProviderRegistry::new();
-        let settings = SettingsService::load(dir.clone(), providers.clone(), tx.clone());
+        let settings = SettingsService::load(store.clone(), providers.clone(), tx.clone());
         let admin = TiAdminContext::new(store, settings, tx);
         let tools = ToolRegistry::new();
         let host = ExtensionHost::new(tools, providers);
@@ -2610,7 +2610,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!res.is_error);
-        let reloaded = ServerSettings::load(&dir);
+        let reloaded = ServerSettings::load(&admin.store);
         assert_eq!(reloaded.theme, "light");
         assert_eq!(reloaded.thinking_level, ThinkingLevel::High);
 

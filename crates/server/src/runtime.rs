@@ -297,10 +297,9 @@ impl ServerState {
         std::fs::create_dir_all(&data_dir)?;
         let providers = ProviderRegistry::new();
         let (state_changes_tx, state_changes_rx) = broadcast::channel::<TiStateChange>(64);
-        let settings =
-            SettingsService::load(data_dir.clone(), providers.clone(), state_changes_tx.clone());
-
         let store = SessionStore::open(&data_dir)?;
+        let settings =
+            SettingsService::load(store.clone(), providers.clone(), state_changes_tx.clone());
         let metrics: Arc<dyn MetricsStore> = SqliteMetricsStore::open_in_data_dir(&data_dir)?;
         store.set_metrics_store(metrics.clone());
         {
