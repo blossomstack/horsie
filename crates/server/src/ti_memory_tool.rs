@@ -710,4 +710,199 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn ti_memory_bridge_and_admin_gate_matrix() {
+        use crate::ti_tools::TiAdminExtension;
+        use std::collections::BTreeSet;
+        use ti_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
+
+        let dir = temp_dir("bridge-admin-gate");
+        let store = SessionStore::open(&dir).unwrap();
+        let _root_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+        let space = store.create_space("SpaceA").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        let coding = store
+            .create_session_in_space(&space.id, Some("Coder A".into()), "demo", "m")
+            .unwrap();
+
+        let (tx, _) = broadcast::channel(16);
+        let settings = crate::settings::SettingsService::load(
+            store.clone(),
+            ProviderRegistry::new(),
+            tx.clone(),
+        );
+        let admin = TiAdminContext::new(store.clone(), settings, tx);
+        let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        host.register_extension(Arc::new(TiAdminExtension::new(admin.clone())))
+            .unwrap();
+        host.register_extension(Arc::new(SpaceBotExtension::new(admin)))
+            .unwrap();
+        host.register_extension(Arc::new(TiMemoryExtension::new(store.clone())))
+            .unwrap();
+
+        let hooks = host.hooks();
+        let bridge_tool_names = |sid: &str| {
+            let host = &host;
+            let sid = sid.to_string();
+            async move {
+                let prepared = prepare_bridge_context(host, &sid, None, None)
+                    .await
+                    .unwrap();
+                prepared
+                    .bridge_tools
+                    .into_iter()
+                    .map(|t| t.definition().name)
+                    .collect::<BTreeSet<_>>()
+            }
+        };
+        let check_call = |sid: &str, name: &str, args: serde_json::Value| {
+            let hooks = hooks.clone();
+            let sid = sid.to_string();
+            let name = name.to_string();
+            async move {
+                let mut c = ToolCall {
+                    id: ti_core::new_id(),
+                    name,
+                    arguments: args,
+                    provider_meta: Default::default(),
+                };
+                for h in hooks {
+                    if let HookAction::Block(reason) =
+                        h.before_tool_call(&sid, &mut c).await.unwrap()
+                    {
+                        return Err(reason);
+                    }
+                }
+                Ok(())
+            }
+        };
+
+        // 1. Space Maintainer session: ti_memory present & allowed (bot RW, space RO);
+        //    ti_spaces / ti_settings absent & blocked.
+        let maintainer_tools = bridge_tool_names(&bot.session_id).await;
+        assert!(
+            maintainer_tools.contains(TI_MEMORY_TOOL_NAME),
+            "maintainer must see ti_memory, got: {maintainer_tools:?}"
+        );
+        assert!(!maintainer_tools.contains("ti_spaces"));
+        assert!(!maintainer_tools.contains("ti_settings"));
+
+        assert!(
+            check_call(
+                &bot.session_id,
+                TI_MEMORY_TOOL_NAME,
+                json!({ "action": "write", "scope": "bot", "path": "index.md", "content": "hi" })
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            check_call(
+                &bot.session_id,
+                TI_MEMORY_TOOL_NAME,
+                json!({ "action": "read", "scope": "space", "path": "index.md" })
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            check_call(
+                &bot.session_id,
+                TI_MEMORY_TOOL_NAME,
+                json!({ "action": "write", "scope": "space", "path": "index.md", "content": "no" })
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            check_call(&bot.session_id, "ti_spaces", json!({ "action": "list" }))
+                .await
+                .is_err()
+        );
+        assert!(
+            check_call(&bot.session_id, "ti_settings", json!({ "action": "get" }))
+                .await
+                .is_err()
+        );
+
+        // 2. Regular coding session: ti_memory present & allowed (space RW, bot blocked);
+        //    space_sessions / ti_spaces / ti_settings absent & blocked.
+        let coding_tools = bridge_tool_names(&coding.id).await;
+        assert!(
+            coding_tools.contains(TI_MEMORY_TOOL_NAME),
+            "coding session must see ti_memory, got: {coding_tools:?}"
+        );
+        assert!(!coding_tools.contains("space_sessions"));
+        assert!(!coding_tools.contains("ti_spaces"));
+        assert!(!coding_tools.contains("ti_settings"));
+
+        assert!(
+            check_call(
+                &coding.id,
+                TI_MEMORY_TOOL_NAME,
+                json!({ "action": "write", "scope": "space", "path": "index.md", "content": "ok" })
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            check_call(
+                &coding.id,
+                TI_MEMORY_TOOL_NAME,
+                json!({ "action": "read", "scope": "bot", "path": "index.md" })
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            check_call(&coding.id, "space_sessions", json!({ "action": "list" }))
+                .await
+                .is_err()
+        );
+        assert!(
+            check_call(&coding.id, "ti_spaces", json!({ "action": "list" }))
+                .await
+                .is_err()
+        );
+
+        // 3. Root Ti bot (BUILTIN_TI_SESSION_ID): sees both ti_memory and ti_* admin tools.
+        let root_tools = bridge_tool_names(BUILTIN_TI_SESSION_ID).await;
+        assert!(root_tools.contains(TI_MEMORY_TOOL_NAME));
+        assert!(root_tools.contains("ti_spaces"));
+        assert!(root_tools.contains("ti_settings"));
+        assert!(
+            check_call(
+                BUILTIN_TI_SESSION_ID,
+                TI_MEMORY_TOOL_NAME,
+                json!({ "action": "write", "scope": "bot", "path": "index.md", "content": "root" })
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            check_call(BUILTIN_TI_SESSION_ID, "ti_spaces", json!({ "action": "list" }))
+                .await
+                .is_ok()
+        );
+
+        // 4. Session outside any space/bot: does NOT see ti_memory or ti_* admin tools.
+        let orphan_tools = bridge_tool_names("nonexistent-orphan-session").await;
+        assert!(!orphan_tools.contains(TI_MEMORY_TOOL_NAME));
+        assert!(!orphan_tools.contains("ti_spaces"));
+        assert!(!orphan_tools.contains("ti_settings"));
+        assert!(
+            check_call(
+                "nonexistent-orphan-session",
+                TI_MEMORY_TOOL_NAME,
+                json!({ "action": "list" })
+            )
+            .await
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
