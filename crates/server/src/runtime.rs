@@ -1500,27 +1500,46 @@ impl ServerState {
         {
             return Some((vec![m], msg_unattended));
         }
-        if self.resume_or_finish_run(session_id, cancel) {
-            let resume_unattended =
-                matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
-            Some((Vec::new(), resume_unattended))
-        } else {
-            *finished = true;
-            None
+        match self.resume_or_finish_run(session_id, cancel) {
+            RunTransition::Message(m, msg_unattended) => Some((vec![m], msg_unattended)),
+            RunTransition::Resume => {
+                let resume_unattended =
+                    matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
+                Some((Vec::new(), resume_unattended))
+            }
+            RunTransition::Finish => {
+                *finished = true;
+                None
+            }
         }
     }
 
-    /// True when the session's CLI asked for another turn; otherwise ends the run. Done under the
-    /// `active_runs` lock so a wake-up can't slip in as the run exits.
-    fn resume_or_finish_run(&self, session_id: &str, cancel: &CancellationToken) -> bool {
+    /// Decides under the `active_runs` lock whether the run continues (for a queued message or a
+    /// parked-CLI wake-up) or exits. Checking `pending_messages` under the same lock closes the
+    /// race with `send_or_queue_content_message_with_delivery`, which enqueues under `active_runs`
+    /// whenever the session is still running.
+    fn resume_or_finish_run(&self, session_id: &str, cancel: &CancellationToken) -> RunTransition {
         let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+        if !cancel.is_cancelled() && !self.is_draining() {
+            // Preserves `ORDER BY unattended ASC, seq ASC` priority/mode separation from
+            // #TiAgent/23, and runs before consuming `resume_requests` so a parked-CLI wake-up
+            // isn't dropped when a queued message runs first.
+            if let Some((m, msg_unattended)) = self
+                .store
+                .pop_next_pending_message_with_mode(session_id)
+                .ok()
+                .flatten()
+            {
+                return RunTransition::Message(m, msg_unattended);
+            }
+        }
         let resume = self
             .resume_requests
             .lock()
             .expect("resume_requests mutex poisoned")
             .remove(session_id);
-        if resume && !cancel.is_cancelled() {
-            return true;
+        if resume && !cancel.is_cancelled() && !self.is_draining() {
+            return RunTransition::Resume;
         }
         runs.remove(session_id);
         drop(runs);
@@ -1537,7 +1556,7 @@ impl ServerState {
             .expect("last_activity_at mutex poisoned")
             .insert(session_id.to_string(), Utc::now());
         self.run_finished_notify.notify_waiters();
-        false
+        RunTransition::Finish
     }
 
     async fn run_session_loop(
@@ -2601,6 +2620,12 @@ impl ServerState {
 /// Checks whether an interactive user turn (`!unattended`) ended without a substantive assistant
 /// reply (either literal `"No response requested."` or a truly empty turn with no text and no
 /// tool/non-text assistant activity).
+enum RunTransition {
+    Message(Message, bool),
+    Resume,
+    Finish,
+}
+
 fn silent_user_turn_notice(turn_messages: &[Message]) -> Option<(&'static str, &'static str)> {
     let mut last_non_empty_assistant_text: Option<String> = None;
     let mut has_non_text_activity = false;
@@ -2834,5 +2859,124 @@ mod wake_tests {
             }],
         );
         assert_eq!(silent_user_turn_notice(&[user, normal]), None);
+    }
+
+    /// Regression test for #TiAgent/40: a message queued after the unlocked pop returns `None`
+    /// and before `resume_or_finish_run` takes `active_runs` must be picked up immediately under
+    /// the lock instead of stranded when the run exits.
+    #[tokio::test]
+    async fn resume_or_finish_run_picks_up_message_queued_after_empty_pop() {
+        let dir = std::env::temp_dir().join(format!(
+            "ti-pending-race-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = crate::start_server(crate::ServerConfig::local_ephemeral(
+            dir.clone(),
+            Some("pending-race-token".into()),
+        ))
+        .await
+        .expect("start server");
+        let state = handle.state.clone();
+        let space = state.store.create_space("Race").unwrap();
+        let sess = state
+            .store
+            .create_session_in_space(&space.id, Some("Race session".into()), "test", "test-model")
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        state
+            .active_runs
+            .lock()
+            .unwrap()
+            .insert(sess.id.clone(), cancel.clone());
+        state
+            .active_run_unattended
+            .lock()
+            .unwrap()
+            .insert(sess.id.clone(), false);
+
+        // Simulate `next_session_messages`'s unlocked pop returning `None`.
+        assert!(
+            state
+                .store
+                .pop_next_pending_message_with_mode(&sess.id)
+                .unwrap()
+                .is_none()
+        );
+
+        // Race window: an unattended wake-up arrives first, then an interactive user message,
+        // and a parked-CLI resume request is also pending. Both sends see the session in
+        // `active_runs` and enqueue into `pending_messages`.
+        let (_, queued_wake) = state
+            .send_or_queue_content_message_with_id(
+                &sess.id,
+                vec![ContentBlock::Text {
+                    text: "unattended wake".into(),
+                }],
+                None,
+                true,
+                Some("wake-1".into()),
+            )
+            .unwrap();
+        assert!(queued_wake);
+        let (_, queued_user) = state
+            .send_or_queue_content_message_with_id(
+                &sess.id,
+                vec![ContentBlock::Text {
+                    text: "interactive user".into(),
+                }],
+                None,
+                false,
+                Some("user-1".into()),
+            )
+            .unwrap();
+        assert!(queued_user);
+        state
+            .resume_requests
+            .lock()
+            .unwrap()
+            .insert(sess.id.clone());
+
+        // Interactive user message runs first (#TiAgent/23 priority), keeping the run active and
+        // leaving `resume_requests` intact.
+        match state.resume_or_finish_run(&sess.id, &cancel) {
+            RunTransition::Message(msg, unattended) => {
+                assert_eq!(msg.id, "user-1");
+                assert!(!unattended);
+            }
+            RunTransition::Resume => panic!("expected interactive message, got Resume"),
+            RunTransition::Finish => panic!("expected interactive message, got Finish"),
+        }
+        assert!(state.is_session_running(&sess.id));
+
+        // Unattended wake-up runs next with `unattended == true`.
+        match state.resume_or_finish_run(&sess.id, &cancel) {
+            RunTransition::Message(msg, unattended) => {
+                assert_eq!(msg.id, "wake-1");
+                assert!(unattended);
+            }
+            RunTransition::Resume => panic!("expected unattended wake message, got Resume"),
+            RunTransition::Finish => panic!("expected unattended wake message, got Finish"),
+        }
+        assert!(state.is_session_running(&sess.id));
+
+        // Parked-CLI resume request was not lost while pending messages drained.
+        assert!(matches!(
+            state.resume_or_finish_run(&sess.id, &cancel),
+            RunTransition::Resume
+        ));
+        assert!(state.is_session_running(&sess.id));
+
+        // With nothing left, the run finishes and is removed from `active_runs`.
+        assert!(matches!(
+            state.resume_or_finish_run(&sess.id, &cancel),
+            RunTransition::Finish
+        ));
+        assert!(!state.is_session_running(&sess.id));
+
+        // Wait-safe shutdown and cleanup.
+        let _ = handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
