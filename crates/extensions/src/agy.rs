@@ -1500,11 +1500,25 @@ done
         let dir = temp_dir("ti-agy-cancel");
         let script = write_script(&dir, FAKE_AGY);
         let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        let mut events = runtime.event_sender().subscribe();
         let cancel = CancellationToken::new();
         let c2 = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(800)).await;
+        let cancel_task = tokio::spawn(async move {
+            let saw_working = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match events.recv().await {
+                        Ok(AgentEvent::TextDelta { delta, .. }) if delta == "working" => {
+                            return true;
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
             c2.cancel();
+            saw_working
         });
         let mut history = Vec::new();
         let stop = tokio::time::timeout(
@@ -1519,6 +1533,7 @@ done
         .await
         .expect("cancel must not hang")
         .unwrap();
+        assert!(cancel_task.await.unwrap(), "expected 'working' TextDelta before cancel");
         assert_eq!(stop, StopReason::Interrupted);
         assert!(matches!(&history.last().unwrap().content[0], ContentBlock::Text { text } if text == "working"));
         let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
