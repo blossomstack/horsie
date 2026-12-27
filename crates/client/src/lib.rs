@@ -18,10 +18,11 @@ use ti_api::events::{
     BrokerSubmitResponse, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
 use ti_api::issues::{
-    CreateIssueCommentRequest, CreateIssueLinkRequest, CreateIssueRequest, Issue, IssueComment,
-    IssueCommentListResponse, IssueDetail, IssueLinkListResponse, IssueListResponse,
-    IssueSessionLink, MoveIssueRequest, ReorderIssueRequest, SpaceBoardResponse,
-    UpdateIssueRequest,
+    CreateIssueCommentRequest, CreateIssueLabelRequest, CreateIssueLinkRequest, CreateIssueRequest,
+    Issue, IssueComment, IssueCommentListResponse, IssueDetail, IssueLabel,
+    IssueLabelListResponse, IssueLinkListResponse, IssueListResponse, IssueSessionLink,
+    MoveIssueRequest, ReorderIssueRequest, SetIssueLabelsRequest, SpaceBoardResponse,
+    UpdateIssueLabelRequest, UpdateIssueRequest,
 };
 use ti_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
@@ -503,14 +504,70 @@ impl TiClient {
         space_id: &str,
         status: Option<&str>,
     ) -> ClientResult<Vec<Issue>> {
+        self.list_space_issues_filtered(space_id, status, None, None, None)
+            .await
+    }
+
+    pub async fn list_space_issues_filtered(
+        &self,
+        space_id: &str,
+        status: Option<&str>,
+        labels: Option<&str>,
+        label_match: Option<&str>,
+        q: Option<&str>,
+    ) -> ClientResult<Vec<Issue>> {
         let mut query = Vec::new();
         if let Some(st) = status {
             query.push(("status", st));
+        }
+        if let Some(lbls) = labels {
+            query.push(("labels", lbls));
+        }
+        if let Some(lm) = label_match {
+            query.push(("label_match", lm));
+        }
+        if let Some(search) = q {
+            query.push(("q", search));
         }
         let resp: IssueListResponse = self
             .get_json(&["spaces", space_id, "issues"], &query)
             .await?;
         Ok(resp.issues)
+    }
+
+    pub async fn list_space_labels(&self, space_id: &str) -> ClientResult<Vec<IssueLabel>> {
+        let resp: IssueLabelListResponse = self
+            .get_json(&["spaces", space_id, "labels"], &[])
+            .await?;
+        Ok(resp.labels)
+    }
+
+    pub async fn create_space_label(
+        &self,
+        space_id: &str,
+        req: &CreateIssueLabelRequest,
+    ) -> ClientResult<IssueLabel> {
+        self.post_json(&["spaces", space_id, "labels"], req).await
+    }
+
+    pub async fn update_issue_label(
+        &self,
+        label_id: &str,
+        req: &UpdateIssueLabelRequest,
+    ) -> ClientResult<IssueLabel> {
+        self.patch_json(&["labels", label_id], req).await
+    }
+
+    pub async fn delete_issue_label(&self, label_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["labels", label_id]).await
+    }
+
+    pub async fn set_issue_labels(
+        &self,
+        issue_id: &str,
+        req: &SetIssueLabelsRequest,
+    ) -> ClientResult<Issue> {
+        self.put_json(&["issues", issue_id, "labels"], req).await
     }
 
     pub async fn get_space_board(&self, space_id: &str) -> ClientResult<SpaceBoardResponse> {

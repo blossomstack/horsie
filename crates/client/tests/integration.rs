@@ -184,6 +184,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
                 None,
                 None,
                 None,
+                None,
             ),
         )
         .await
@@ -195,6 +196,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
                 "Second issue".into(),
                 None,
                 Some(IssueStatus::Todo),
+                None,
                 None,
                 None,
                 None,
@@ -221,7 +223,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     let updated_issue = client
         .update_issue(
             &issue1.id,
-            &UpdateIssueRequest::new(Some("First issue edited".into()), None, None, None),
+            &UpdateIssueRequest::new(Some("First issue edited".into()), None, None, None, None),
         )
         .await
         .expect("update issue");
@@ -640,6 +642,7 @@ async fn client_composite_endpoints_and_sse_rich_deltas() {
                 Some("Body".into()),
                 Some(IssueStatus::InProgress),
                 Some(bot.id.clone()),
+                None,
                 None,
                 None,
             ),

@@ -7,6 +7,40 @@ enum IssueStatus {
     Done,
 }
 
+struct IssueLabel {
+    id: String,
+    space_id: String,
+    name: String,
+    color: String,
+    description: String,
+    created_at: String,
+}
+
+struct IssueLabelListResponse {
+    labels: Vec<IssueLabel>,
+}
+
+struct CreateIssueLabelRequest {
+    name: String,
+    #[skip_if_none]
+    color: Option<String>,
+    #[skip_if_none]
+    description: Option<String>,
+}
+
+struct UpdateIssueLabelRequest {
+    #[skip_if_none]
+    name: Option<String>,
+    #[skip_if_none]
+    color: Option<String>,
+    #[skip_if_none]
+    description: Option<String>,
+}
+
+struct SetIssueLabelsRequest {
+    labels: Vec<String>,
+}
+
 struct Issue {
     id: String,
     space_id: String,
@@ -20,6 +54,8 @@ struct Issue {
     image_paths: Vec<String>,
     created_at: String,
     updated_at: String,
+    #[skip_if_none]
+    labels: Option<Vec<IssueLabel>>,
 }
 
 struct IssueComment {
@@ -71,6 +107,8 @@ struct CreateIssueRequest {
     /// Have the server replace `title` with a generated one and move the text into the description.
     #[skip_if_none]
     generate_title: Option<bool>,
+    #[skip_if_none]
+    labels: Option<Vec<String>>,
 }
 
 struct UpdateIssueRequest {
@@ -82,6 +120,8 @@ struct UpdateIssueRequest {
     status: Option<IssueStatus>,
     #[skip_if_none]
     assigned_bot_id: Option<String>,
+    #[skip_if_none]
+    labels: Option<Vec<String>>,
 }
 
 struct MoveIssueRequest {
@@ -132,4 +172,6 @@ struct BoardIssueItem {
 struct SpaceBoardResponse {
     space_id: String,
     issues: Vec<BoardIssueItem>,
+    #[skip_if_none]
+    labels: Option<Vec<IssueLabel>>,
 }
