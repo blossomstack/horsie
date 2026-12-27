@@ -886,6 +886,48 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
     assert_eq!(view.bots[0].unread_inbox_count, 2);
     assert_eq!(view.open_issue_count, 1);
     assert!(view.root_bot.is_some());
+    assert_eq!(view.spaces[0].id, ti_extensions::ROOT_SPACE_ID);
+    assert_eq!(view.spaces[0].is_root, Some(true));
+
+    // 1b. The root space has its own view like any space: the Ti bot is its only bot, and
+    // sessions and issues created in it show up there.
+    let root_session = handle
+        .state
+        .store
+        .create_session_in_space(ti_extensions::ROOT_SPACE_ID, None, "openai", "gpt-4o")
+        .unwrap();
+    handle
+        .state
+        .store
+        .create_issue(ti_extensions::ROOT_SPACE_ID, "Root issue", "", ti_core::IssueStatus::Todo, None)
+        .unwrap();
+    let root_view: spaces::SpaceViewResponse = client
+        .get(format!("{base}/api/v1/spaces/{}/view", ti_extensions::ROOT_SPACE_ID))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(root_view.active_space_id, ti_extensions::ROOT_SPACE_ID);
+    assert_eq!(root_view.bots.len(), 1);
+    assert_eq!(root_view.bots[0].bot.id, ti_extensions::BUILTIN_TI_BOT_ID);
+    assert!(root_view.sessions.iter().any(|s| s.id == root_session.id));
+    assert!(root_view.sessions.iter().all(|s| s.id != session.id));
+    assert_eq!(root_view.open_issue_count, 1);
+
+    // An unknown space falls back to the first user space, not the root space.
+    let fallback: spaces::SpaceViewResponse = client
+        .get(format!("{base}/api/v1/spaces/no-such-space/view"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(fallback.active_space_id, ti_extensions::ROOT_SPACE_ID);
 
     // 2. Verify GET /api/v1/spaces/{id}/board composite single-round-trip
     let board: issues::SpaceBoardResponse = client
@@ -996,7 +1038,7 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
 }
 
 #[tokio::test]
-async fn app_started_enqueued_for_unpaused_space_bots_only() {
+async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
     let dir = TempDir::new("app_started_startup");
     let handle = start_server(ServerConfig::local_ephemeral(
         dir.path(),
@@ -1046,6 +1088,11 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
         .store
         .set_bot_paused(&paused_bot.id, true, chrono::Utc::now())
         .expect("pause bot");
+    let ti_bot = handle
+        .state
+        .store
+        .ensure_builtin_ti_bot(ti_core::ThinkingLevel::Off)
+        .expect("ensure Ti bot");
 
     let delivered = handle.state.emit_app_started_events();
 
@@ -1086,12 +1133,12 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
         .expect("list paused inbox");
     assert!(paused_inbox.is_empty());
 
-    // Hidden root space bot must NOT receive app_started
+    // The root space's maintainer, the Ti bot, receives it like any maintainer
     assert!(
-        !delivered
+        delivered
             .iter()
-            .any(|(sid, _)| sid == ti_extensions::ROOT_SPACE_ID),
-        "root space bot must not receive app_started"
+            .any(|(sid, bid)| sid == ti_extensions::ROOT_SPACE_ID && *bid == ti_bot.id),
+        "the Ti bot must receive app_started"
     );
 
     handle.shutdown().await.expect("shutdown");

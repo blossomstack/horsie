@@ -65,8 +65,8 @@ pub use session_context::{
 pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
 pub use session_store::{
     BOT_MEMORY_INDEX_FILENAME, BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, FIRST_SPACE_NAME,
-    ROOT_SPACE_ID, SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension,
-    ensure_custom_plugins_dir, extract_issue_numbers, is_space_bot, new_space_id, space_bot_id,
+    ROOT_SPACE_ID, ROOT_SPACE_NAME, SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension,
+    ensure_custom_plugins_dir, extract_issue_numbers, new_space_id, space_bot_id,
     space_bot_session_id,
 };
 pub use skills::{

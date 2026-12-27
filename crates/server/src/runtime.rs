@@ -23,7 +23,7 @@ use ti_core::{
 };
 use ti_extensions::{
     ClaudeCodeRuntime, ClaudeCodeSignIn, ParkedCliEvent, CoreToolsExtension, McpManager, MetricsExtension, PiAgentRuntime,
-    PluginHooksExtension, SessionContextExtension, ROOT_SPACE_ID, ScheduleExtension, ScheduledTask,
+    PluginHooksExtension, SessionContextExtension, ScheduleExtension, ScheduledTask,
     SessionStore, SessionStoreExtension, SqliteMetricsStore, backfill_metrics_from_session_store,
     resolve_session_subagent_profile,
 };
@@ -1346,7 +1346,7 @@ impl ServerState {
         });
     }
 
-    /// Enqueues an `app_started` inbox event for every non-root, unpaused Space Maintainer Bot
+    /// Enqueues an `app_started` inbox event for every unpaused space maintainer bot (the Ti bot included)
     /// (respecting `muted_event_types` via `enqueue_bot_inbox_message`), emits `BotInboxUpdated`,
     /// and returns the list of `(space_id, bot_id)` pairs that received the event.
     pub fn emit_app_started_events(&self) -> Vec<(String, String)> {
@@ -1370,9 +1370,6 @@ impl ServerState {
 
         let mut delivered = Vec::new();
         for space in spaces {
-            if space.id == ROOT_SPACE_ID {
-                continue;
-            }
             let Ok(Some(bot)) = self.store.get_space_bot(&space.id) else {
                 continue;
             };

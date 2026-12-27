@@ -900,6 +900,20 @@ impl Message {
     }
 }
 
+/// Id of the root space: the space of the built-in Ti bot, which runs the whole server.
+///
+/// The root space is a full space: it has a workspace folder, space memory, an issues board,
+/// coding sessions and a bot inbox like any other space, and the Ti bot is its maintainer.
+/// What sets it apart:
+/// - it always exists: it is created at startup and cannot be renamed or deleted;
+/// - its maintainer (the Ti bot) also gets the server-wide `ti_*` tools, which no other bot has;
+/// - it is listed first and flagged with [`SpaceMeta::is_root`], and does not count as a
+///   "user space" (for example, deleting the last user space is still refused).
+pub const ROOT_SPACE_ID: &str = "__ti_root__";
+
+/// Display name of the root space, used in issue references (`#Ti/N`).
+pub const ROOT_SPACE_NAME: &str = "Ti";
+
 /// Space index row persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceMeta {
@@ -918,6 +932,13 @@ pub struct SpaceMeta {
     pub computer_control_allowed_apps: Vec<String>,
     /// `<data_dir>/workspaces/<id>`: the cwd of every session and bot in the space. Derived, never stored.
     pub workspace_dir: PathBuf,
+}
+
+impl SpaceMeta {
+    /// True for the root space (see [`ROOT_SPACE_ID`]).
+    pub fn is_root(&self) -> bool {
+        self.id == ROOT_SPACE_ID
+    }
 }
 
 /// Session index row persisted in SQLite.

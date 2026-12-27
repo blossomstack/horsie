@@ -15,12 +15,12 @@
 //! - Enable/disable state:
 //!   - `<plugins_dir>/plugins_state.json`
 
+use crate::SessionStore;
 use crate::skills::{
     SkillSource, consume_block_scalar, consume_indented_block, extract_frontmatter_and_body,
     leading_indent, parse_block_scalar_header, parse_inline_scalar, parse_sequence_block,
     scan_skills_in_dir, sorted_subdirs, split_flow_items, split_key_value, unquote_key,
 };
-use crate::{ROOT_SPACE_ID, SessionStore};
 use async_trait::async_trait;
 use ti_core::{
     AgentEvent, Extension, ExtensionContext, Hook, HookAction, Message, Result, Role, SessionMeta,
@@ -580,12 +580,8 @@ pub fn resolve_session_subagent_profile(
         let bot_plugins_dir = store.bot_plugins_dir(&bot.id);
         discover_bot_session_subagents(&bot_plugins_dir)
     } else if let Ok(Some(meta)) = store.get_session(session_id) {
-        if meta.space_id == ROOT_SPACE_ID {
-            Vec::new()
-        } else {
-            let space_plugins_dir = store.space_plugins_dir(&meta.space_id);
-            discover_coding_session_subagents(Some(&space_plugins_dir))
-        }
+        let space_plugins_dir = store.space_plugins_dir(&meta.space_id);
+        discover_coding_session_subagents(Some(&space_plugins_dir))
     } else {
         Vec::new()
     };
@@ -1038,19 +1034,13 @@ impl PluginHooksHook {
                 return Some((self.store.bot_plugins_dir(&bot.id), Some(self.store.workspace_dir(&meta.space_id))));
             }
             if let Ok(Some(parent_meta)) = self.store.get_session(parent_id) {
-                if parent_meta.space_id != ROOT_SPACE_ID {
-                    return Some((
-                        self.store.space_plugins_dir(&parent_meta.space_id),
-                        Some(self.store.workspace_dir(&meta.space_id)),
-                    ));
-                }
-                return None;
+                return Some((
+                    self.store.space_plugins_dir(&parent_meta.space_id),
+                    Some(self.store.workspace_dir(&meta.space_id)),
+                ));
             }
         }
 
-        if meta.space_id == ROOT_SPACE_ID {
-            return None;
-        }
         Some((
             self.store.space_plugins_dir(&meta.space_id),
             Some(self.store.workspace_dir(&meta.space_id)),

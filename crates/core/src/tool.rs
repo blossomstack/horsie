@@ -51,6 +51,14 @@ pub trait Tool: Send + Sync {
     fn permission_rule(&self, _mode: PermissionMode, _call: &ToolCall) -> Option<RuleOutcome> {
         None
     }
+    /// `Some(reason)` when this call must be confirmed by the user **every time**, whatever
+    /// the permission mode (Full Auto included) and whatever runtime runs the session (the
+    /// native agent, or an external CLI through the MCP bridge). It is checked before any other
+    /// rule; "Allow for this session" never covers it (each call is asked on its own), and
+    /// unattended or subagent runs are blocked. Plan mode blocks it as a mutation.
+    fn confirmation_required(&self, _call: &ToolCall) -> Option<String> {
+        None
+    }
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult>;
 }
 

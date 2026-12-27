@@ -203,9 +203,11 @@ pub async fn get_space_view(
     Query(params): Query<SpaceViewQueryParams>,
 ) -> ApiResult<Json<SpaceViewResponse>> {
     let spaces = state.store.list_spaces()?;
+    // An unknown space falls back to the first user space (the root space is listed first, but
+    // is only shown when asked for), then to the root space.
     let active_space_id = if spaces.iter().any(|s| s.id == space_id) {
         space_id
-    } else if let Some(first) = spaces.first() {
+    } else if let Some(first) = spaces.iter().find(|s| !s.is_root()).or(spaces.first()) {
         first.id.clone()
     } else {
         return Err(ServerError::not_found(format!(

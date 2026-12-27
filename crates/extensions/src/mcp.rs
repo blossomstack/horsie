@@ -10,11 +10,11 @@
 //! - **stdio**: `{ "command": "...", "args": [...], "env": {...} }`
 //! - **Streamable HTTP**: `{ "url": "https://...", "headers": {...} }`
 
+use crate::SessionStore;
 use crate::plugins::{
     CUSTOM_PLUGIN_ID, DIRECT_PLUGIN_ID, is_reserved_plugin_entry, load_plugin_state,
 };
 use crate::skills::sorted_subdirs;
-use crate::{ROOT_SPACE_ID, SessionStore};
 use async_trait::async_trait;
 use ti_core::{
     AgentError, ContentBlock, ImageAttachment, Result, SessionToolProvider, Tool, ToolCall,
@@ -1115,19 +1115,13 @@ impl McpManager {
                 ));
             }
             if let Ok(Some(parent_meta)) = self.store.get_session(parent_id) {
-                if parent_meta.space_id != ROOT_SPACE_ID {
-                    return Some((
-                        mcp_space_scope_id(&parent_meta.space_id),
-                        self.store.space_plugins_dir(&parent_meta.space_id),
-                    ));
-                }
-                return None;
+                return Some((
+                    mcp_space_scope_id(&parent_meta.space_id),
+                    self.store.space_plugins_dir(&parent_meta.space_id),
+                ));
             }
         }
 
-        if meta.space_id == ROOT_SPACE_ID {
-            return None;
-        }
         Some((
             mcp_space_scope_id(&meta.space_id),
             self.store.space_plugins_dir(&meta.space_id),

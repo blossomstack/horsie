@@ -1,11 +1,11 @@
 use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
 use ti_core::{
-    AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, SpaceMeta, ThinkingLevel, Tool,
-    ToolCall, ToolContext, ToolDefinition, ToolResult,
+    AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result,
+    SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use ti_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, SessionStore,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, SessionStore,
 };
 use ti_providers::detect_adc_status;
 use serde_json::{Value, json};
@@ -116,9 +116,6 @@ impl TiAdminContext {
 
     fn resolve_target_space_id(&self, requested: Option<&str>) -> std::result::Result<String, String> {
         if let Some(id) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-            if id == ROOT_SPACE_ID {
-                return Err("Cannot target the hidden root space directly.".to_string());
-            }
             if let Ok(Some(space)) = self.store.get_space(id) {
                 return Ok(space.id);
             }
@@ -136,14 +133,12 @@ impl TiAdminContext {
         let settings = self.load_settings();
         if let Some(last) = settings.last_space_id {
             if let Ok(Some(_)) = self.store.get_space(&last) {
-                if last != ROOT_SPACE_ID {
-                    return Ok(last);
-                }
+                return Ok(last);
             }
         }
         let spaces = self
             .store
-            .list_spaces()
+            .list_user_spaces()
             .map_err(|e| format!("Failed to list spaces: {e}"))?;
         spaces
             .first()
@@ -187,6 +182,43 @@ fn mask_secret(secret: &Option<String>) -> Value {
         }
     }
 }
+
+// ============================================================================
+// Confirmation for destructive server-wide actions
+// ============================================================================
+
+/// Why a `ti_*` call is a destructive server-wide action, or `None` when it is not: deleting a
+/// space, bot, or session, removing a candidate model, changing a provider's configuration
+/// (keys included), or changing app settings (switching the active space alone is harmless).
+fn destructive_ti_action(call: &ToolCall) -> Option<String> {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let destructive = match call.name.as_str() {
+        "ti_spaces" | "ti_bots" | "ti_sessions" => action == "delete",
+        "ti_models" => action == "remove",
+        "ti_providers" => action == "update",
+        "ti_settings" => {
+            action == "update"
+                && call.arguments.as_object().is_some_and(|args| {
+                    args.iter().any(|(key, value)| {
+                        !matches!(key.as_str(), "action" | "active_space_id") && !value.is_null()
+                    })
+                })
+        }
+        _ => false,
+    };
+    destructive.then(|| {
+        format!(
+            "'{}' action '{action}' is a destructive server-wide change and needs the user's confirmation",
+            call.name
+        )
+    })
+}
+
 
 // ============================================================================
 // Gate Hook: restrict all `ti_*` management tools to the built-in Ti Agent bot
@@ -236,6 +268,15 @@ struct TiSettingsTool {
 
 #[async_trait]
 impl Tool for TiSettingsTool {
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_settings".to_string(),
@@ -424,6 +465,15 @@ struct TiSpacesTool {
 
 #[async_trait]
 impl Tool for TiSpacesTool {
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_spaces".to_string(),
@@ -487,6 +537,7 @@ impl Tool for TiSpacesTool {
                         json!({
                             "id": s.id,
                             "name": s.name,
+                            "is_root": s.is_root(),
                             "active": is_active,
                             "default_target": s.default_target,
                             "default_thinking_level": s.default_thinking_level.map(thinking_level_str),
@@ -746,6 +797,15 @@ struct TiProvidersTool {
 
 #[async_trait]
 impl Tool for TiProvidersTool {
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_providers".to_string(),
@@ -955,6 +1015,15 @@ struct TiModelsTool {
 
 #[async_trait]
 impl Tool for TiModelsTool {
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_models".to_string(),
@@ -1101,6 +1170,15 @@ struct TiBotsTool {
 
 #[async_trait]
 impl Tool for TiBotsTool {
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_bots".to_string(),
@@ -1362,7 +1440,7 @@ impl Tool for TiBotsTool {
                 };
 
                 if action == "open" {
-                    if bot.space_id == ROOT_SPACE_ID {
+                    if bot.id == BUILTIN_TI_BOT_ID {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
@@ -1531,6 +1609,15 @@ struct TiSessionsTool {
 
 #[async_trait]
 impl Tool for TiSessionsTool {
+    /// Destructive server-wide actions ([`destructive_ti_action`]) are always-ask: confirmed
+    /// with the user for every call, in every permission mode (Full Auto included) and on every
+    /// runtime (native, and Claude Code / Pi through the MCP bridge). Session allowances never
+    /// cover them, and unattended runs (inbox wakes, schedules) are blocked, so the bot has to
+    /// get the user's go-ahead in an attended turn (`ask_user`).
+    fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
+        destructive_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ti_sessions".to_string(),
@@ -1597,13 +1684,7 @@ impl Tool for TiSessionsTool {
                         .list_sessions_in_space(&sid)
                         .unwrap_or_default()
                 } else {
-                    self.admin
-                        .store
-                        .list_sessions()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|s| s.space_id != ROOT_SPACE_ID)
-                        .collect()
+                    self.admin.store.list_sessions().unwrap_or_default()
                 };
 
                 let items: Vec<Value> = sessions
@@ -1741,17 +1822,8 @@ impl Tool for TiSessionsTool {
 
                 match action {
                     "open" => {
-                        // Root-space sessions have no visible space; show them in the current one.
-                        let target_space = if sess.space_id == ROOT_SPACE_ID {
-                            match self.admin.resolve_target_space_id(None) {
-                                Ok(id) => id,
-                                Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e)),
-                            }
-                        } else {
-                            sess.space_id.clone()
-                        };
                         self.admin.emit(TiStateChange::OpenSession {
-                            space_id: target_space,
+                            space_id: sess.space_id.clone(),
                             session_id: sess.id.clone(),
                         });
                         Ok(ToolResult::text(
@@ -1865,6 +1937,83 @@ mod tests {
     use super::*;
     use ti_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
     use tokio_util::sync::CancellationToken;
+
+    fn ti_call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments,
+            provider_meta: Default::default(),
+        }
+    }
+
+    #[test]
+    fn destructive_server_wide_actions_always_ask_the_user() {
+        let (dir, _admin, host) = make_test_ctx("always-ask");
+        let destructive = [
+            ti_call("ti_spaces", json!({ "action": "delete", "space_id": "x" })),
+            ti_call("ti_bots", json!({ "action": "delete", "bot_id": "x" })),
+            ti_call(
+                "ti_sessions",
+                json!({ "action": "delete", "session_id": "x" }),
+            ),
+            ti_call(
+                "ti_models",
+                json!({ "action": "remove", "provider_id": "openai" }),
+            ),
+            ti_call(
+                "ti_providers",
+                json!({ "action": "update", "provider_id": "openai", "api_key": "k" }),
+            ),
+            ti_call(
+                "ti_settings",
+                json!({ "action": "update", "theme": "dark" }),
+            ),
+        ];
+        let tool_for = |name: &str| host.tools.get(name).unwrap();
+        for call in &destructive {
+            assert!(
+                tool_for(&call.name).confirmation_required(call).is_some(),
+                "{} {}",
+                call.name,
+                call.arguments
+            );
+            // No tool-level rule: the always-ask gate is the only special case.
+            assert!(
+                tool_for(&call.name)
+                    .permission_rule(ti_core::PermissionMode::FullAuto, call)
+                    .is_none()
+            );
+        }
+
+        let harmless = [
+            ti_call("ti_spaces", json!({ "action": "list" })),
+            ti_call("ti_spaces", json!({ "action": "create", "name": "New" })),
+            ti_call("ti_spaces", json!({ "action": "switch", "space_id": "x" })),
+            ti_call("ti_settings", json!({ "action": "get" })),
+            ti_call("ti_settings", json!({ "action": "update", "active_space_id": "x" })),
+            ti_call("ti_providers", json!({ "action": "get", "provider_id": "openai" })),
+            ti_call("ti_models", json!({ "action": "add", "provider_id": "openai" })),
+            ti_call("ti_bots", json!({ "action": "pause", "bot_id": "x" })),
+            ti_call("ti_sessions", json!({ "action": "archive", "session_id": "x" })),
+        ];
+        for call in &harmless {
+            assert_eq!(
+                tool_for(&call.name).confirmation_required(call),
+                None,
+                "{} {}",
+                call.name,
+                call.arguments
+            );
+        }
+
+        // Approving one `ti_*` action for the session does not approve the others.
+        assert_ne!(
+            ti_core::ApprovalBroker::allowance_key(&harmless[0]),
+            ti_core::ApprovalBroker::allowance_key(&destructive[0])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn make_test_ctx(tag: &str) -> (PathBuf, Arc<TiAdminContext>, Arc<ExtensionHost>) {
         let dir = std::env::temp_dir().join(format!(
@@ -1982,6 +2131,17 @@ mod tests {
         assert!(!res.is_error, "{}", res.text_summary());
         let parsed: Value = serde_json::from_str(&res.text_summary()).unwrap();
         let space_id = parsed["space"]["id"].as_str().unwrap().to_string();
+
+        // The list shows the root space first, flagged, then the user spaces.
+        let res = spaces_tool
+            .execute(&ti_call("ti_spaces", json!({"action": "list"})), &tctx)
+            .await
+            .unwrap();
+        let listed: Value = serde_json::from_str(&res.text_summary()).unwrap();
+        let listed = listed.get("spaces").unwrap_or(&listed).as_array().unwrap().clone();
+        assert_eq!(listed[0]["id"], ti_extensions::ROOT_SPACE_ID);
+        assert_eq!(listed[0]["is_root"], true);
+        assert!(listed.iter().any(|s| s["id"] == space_id && s["is_root"] == false));
 
         // Rename the space
         let res = spaces_tool
@@ -2123,7 +2283,7 @@ mod tests {
         let mut rx = admin.changes_tx.subscribe();
         let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
         let sessions_tool = host.tools.get("ti_sessions").unwrap();
-        let space_id = admin.store.list_spaces().unwrap()[0].id.clone();
+        let space_id = admin.store.list_user_spaces().unwrap()[0].id.clone();
 
         let s_archive = admin
             .store

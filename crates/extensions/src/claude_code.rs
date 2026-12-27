@@ -2,9 +2,9 @@ use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, discover_local_claude_models, parse_claude_version, resolve_cli_binary,
     run_cli_capture,
 };
-use crate::mcp_bridge::{LocalMcpBridge, prepare_bridge_context};
+use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::plugins::discover_plugins;
-use crate::session_store::{ROOT_SPACE_ID, SessionStore};
+use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use chrono::Utc;
 use ti_core::{
@@ -66,6 +66,8 @@ struct KeepAliveTimings {
 /// External [`AgentRuntime`] backed by the locally installed `claude` CLI (`stream-json`).
 pub struct ClaudeCodeRuntime {
     store: Arc<SessionStore>,
+    /// Confirms always-ask bridged calls ([`ti_core::Tool::confirmation_required`]).
+    agent: Arc<Agent>,
     extensions: Arc<ExtensionHost>,
     question_broker: Arc<QuestionBroker>,
     approval_broker: Arc<ApprovalBroker>,
@@ -89,6 +91,7 @@ impl ClaudeCodeRuntime {
         let (events, _) = broadcast::channel(2048);
         Arc::new_cyclic(|me| Self {
             store,
+            agent: agent.clone(),
             extensions: agent.extensions.clone(),
             question_broker: agent.question_broker.clone(),
             approval_broker: agent.approval_broker.clone(),
@@ -263,8 +266,10 @@ impl ClaudeCodeRuntime {
         };
 
         let mcp_bridge = if !prepared.bridge_tools.is_empty() {
-            // Claude Code's own permission mode decides every call; ti adds no rules.
-            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, None).await?)
+            // Claude Code's own permission mode decides the calls, except always-ask ones
+            // (destructive `ti_*` actions), which Ti confirms with the user in every mode.
+            let policy = BridgePolicy::confirmations_only(self.agent.clone(), config.clone());
+            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy)).await?)
         } else {
             None
         };
@@ -424,9 +429,7 @@ impl ClaudeCodeRuntime {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
 
-        if let Ok(Some(meta)) = self.store.get_session(session_id)
-            && meta.space_id != ROOT_SPACE_ID
-        {
+        if let Ok(Some(meta)) = self.store.get_session(session_id) {
             let space_mem = self.store.space_memory_dir(&meta.space_id);
             if space_mem.is_dir() && seen.insert(space_mem.clone()) {
                 dirs.push(space_mem);
@@ -457,9 +460,7 @@ impl ClaudeCodeRuntime {
             return dirs;
         }
 
-        if let Ok(Some(meta)) = self.store.get_session(session_id)
-            && meta.space_id != ROOT_SPACE_ID
-        {
+        if let Ok(Some(meta)) = self.store.get_session(session_id) {
             let plugins_root = self.store.space_plugins_dir(&meta.space_id);
             for p in discover_plugins(&plugins_root, false) {
                 if !p.is_direct && p.enabled && p.root_dir.is_dir() && seen.insert(p.root_dir.clone()) {
@@ -687,7 +688,13 @@ impl AgentRuntime for ClaudeCodeRuntime {
         }
 
         let mut cli = match parked {
-            Some(cli) => cli,
+            Some(cli) => {
+                // Bridged calls from here on belong to this turn (attended or not, its mode).
+                if let Some(bridge) = &cli.mcp_bridge {
+                    bridge.set_turn(config, &turn_cancel);
+                }
+                cli
+            }
             None => match self
                 .spawn_cli(config, &ext_cfg, &session_id, &turn_cancel)
                 .await
@@ -1104,7 +1111,12 @@ impl AgentRuntime for ClaudeCodeRuntime {
                                     &format!("AskUserQuestion failed: {err}"),
                                 ),
                             }
-                        } else if tool_name == "mcp__ti__ask_user" {
+                        } else if tool_name == "mcp__ti__ask_user"
+                            || self.bridged_call_confirmed_by_ti(tool_name, &input)
+                        {
+                            // An always-ask bridged call (destructive `ti_*` action) is confirmed
+                            // by Ti's bridge, once per call; Claude Code asking too would make the
+                            // user approve the same call twice.
                             // Auto-allow Ti Agent's bridged read-only `ask_user` MCP tool so it
                             // executes via `LocalMcpBridge` -> `AskUserTool` -> `QuestionBroker`
                             // without prompting the user for permission first.
@@ -1700,6 +1712,24 @@ impl ClaudeCodeRuntime {
         }))
     }
 
+    /// True for a bridged Ti tool call that Ti's bridge confirms with the user itself
+    /// ([`ti_core::Tool::confirmation_required`]).
+    fn bridged_call_confirmed_by_ti(&self, tool_name: &str, input: &Value) -> bool {
+        let Some(name) = tool_name.strip_prefix("mcp__ti__") else {
+            return false;
+        };
+        let Ok(tool) = self.extensions.tools.get(name) else {
+            return false;
+        };
+        tool.confirmation_required(&ToolCall {
+            id: String::new(),
+            name: name.to_string(),
+            arguments: input.clone(),
+            provider_meta: Default::default(),
+        })
+        .is_some()
+    }
+
     async fn handle_tool_approval(
         &self,
         session_id: &str,
@@ -2082,7 +2112,7 @@ mod tests {
 
         let session = store
             .create_session_in_space(
-                &store.list_spaces().unwrap()[0].id,
+                &store.list_user_spaces().unwrap()[0].id,
                 Some("CC Test".to_string()),
                 RUNTIME_CLAUDE_CODE,
                 "sonnet",

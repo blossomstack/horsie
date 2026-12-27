@@ -1579,7 +1579,7 @@ pub struct TiApp {
     space_memory_dir: PathBuf,
     space_plugins_dir: PathBuf,
 
-    // Built-in floating Ti Agent root bot (lives in hidden root space)
+    // Built-in floating Ti Agent bot (the root space's maintainer)
     ti_bot: BotMeta,
     ti_panel_open: bool,
     ti_messages: Vec<Message>,
@@ -1590,7 +1590,7 @@ pub struct TiApp {
 
     // Issues + Kanban board (scoped to a space)
     issues: Vec<IssueMeta>,
-    /// Cached `(space_name, issue_numbers)` across all non-root spaces (longest name first)
+    /// Cached `(space_name, issue_numbers)` across all spaces (longest name first)
     /// for cross-space `<SpaceName>#N` Markdown auto-linking without per-frame DB queries.
     all_space_issue_numbers: Vec<(String, HashSet<i64>)>,
     selected_issue_id: Option<String>,
@@ -3980,6 +3980,16 @@ impl TiApp {
         self.spaces.iter().find(|s| s.id == self.active_space_id)
     }
 
+    /// The space to land in when the active one goes away: the first user space, else the root
+    /// space (the server lists the root space first).
+    fn first_user_space_id(&self) -> Option<String> {
+        self.spaces
+            .iter()
+            .find(|s| !s.is_root())
+            .or(self.spaces.first())
+            .map(|s| s.id.clone())
+    }
+
     fn open_active_space_workspace(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.active_space().map(|s| s.workspace_dir.clone()) else {
             return;
@@ -5015,7 +5025,7 @@ impl TiApp {
         self.space_drafts.remove(&space_id);
         self.refresh_spaces();
         if self.active_space_id == space_id {
-            if let Some(first_id) = self.spaces.first().map(|s| s.id.clone()) {
+            if let Some(first_id) = self.first_user_space_id() {
                 self.active_space_id.clear();
                 self.switch_space(first_id, window, cx);
             }
@@ -12201,7 +12211,11 @@ impl TiApp {
 
     fn render_spaces_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let can_delete_space = self.spaces.len() > 1;
+        // The root space (the Ti bot's) can be neither renamed nor deleted, and the last user
+        // space cannot be deleted.
+        let active_is_root = self.active_space().is_some_and(|s| s.is_root());
+        let can_delete_space =
+            !active_is_root && self.spaces.iter().filter(|s| !s.is_root()).count() > 1;
         let active_space_id = self.active_space_id.clone();
         let active_space_name = self
             .active_space()
@@ -12378,20 +12392,22 @@ impl TiApp {
             .flex()
             .items_center()
             .gap_1p5()
-            .child(
-                Button::new("rename-active-space-btn")
-                    .outline()
-                    .small()
-                    .label("Rename")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_rename_space(
-                            sp_id_rename.clone(),
-                            sp_name_rename.clone(),
-                            window,
-                            cx,
-                        );
-                    })),
-            )
+            .when(!active_is_root, |el| {
+                el.child(
+                    Button::new("rename-active-space-btn")
+                        .outline()
+                        .small()
+                        .label("Rename")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_rename_space(
+                                sp_id_rename.clone(),
+                                sp_name_rename.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
             .when(can_delete_space, |el| {
                 el.child(
                     Button::new("delete-active-space-btn")
@@ -14552,13 +14568,10 @@ impl TiApp {
             .iter()
             .map(|bot| {
                 let is_selected = selected_bot_id.as_deref() == Some(bot.id.as_str());
-                let space_name = space_names.get(bot.space_id.as_str()).copied().unwrap_or(
-                    if bot.space_id == ti_extensions::ROOT_SPACE_ID {
-                        "Global"
-                    } else {
-                        "Space"
-                    },
-                );
+                let space_name = space_names
+                    .get(bot.space_id.as_str())
+                    .copied()
+                    .unwrap_or("Space");
                 let bot_id_click = bot.id.clone();
                 let icon_text = if bot.icon.trim().is_empty() {
                     "🤖".to_string()
@@ -14705,13 +14718,10 @@ impl TiApp {
             .into_any_element();
 
         let detail = if let Some(bot) = self.settings_target_bot() {
-            let space_name = space_names.get(bot.space_id.as_str()).copied().unwrap_or(
-                if bot.space_id == ti_extensions::ROOT_SPACE_ID {
-                    "Global"
-                } else {
-                    "Space"
-                },
-            );
+            let space_name = space_names
+                .get(bot.space_id.as_str())
+                .copied()
+                .unwrap_or("Space");
             let is_running = self
                 .session_runs
                 .get(&bot.session_id)
@@ -15863,12 +15873,7 @@ impl TiApp {
             // Agent Target (enum-driven 1-to-1 mirror of AgentTarget)
             .child({
                 let follows_default = bot.target.is_none();
-                // The root Ti bot has no space, so it follows the global default only.
-                let default_label = if bot.space_id == ti_extensions::ROOT_SPACE_ID {
-                    "Global default"
-                } else {
-                    "Space default"
-                };
+                let default_label = "Space default";
                 let effective_target = self.bot_effective_target(bot);
                 let follows_label = match &effective_target {
                     Some(t) => format!("Uses {}", t.display_label()),
@@ -21223,7 +21228,7 @@ impl TiApp {
     }
 
     // ========================================================================
-    // Built-in Floating Ti Agent Root Bot (hidden root space)
+    // Built-in floating Ti Agent bot (the root space's maintainer)
     // ========================================================================
 
     /// Re-reads the server's settings and provider configs; inputs only change where the
@@ -21394,7 +21399,7 @@ impl TiApp {
             TiStateChange::SpacesUpdated => {
                 self.sync_space_select(window, cx);
                 if !self.spaces.iter().any(|s| s.id == self.active_space_id) {
-                    if let Some(first) = self.spaces.first().map(|s| s.id.clone()) {
+                    if let Some(first) = self.first_user_space_id() {
                         self.switch_space(first, window, cx);
                         return;
                     }

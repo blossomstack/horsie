@@ -170,9 +170,16 @@ async fn creating_a_space_needs_only_a_name_and_makes_its_workspace() {
     assert!(workspace.is_dir(), "{} missing", workspace.display());
     assert_eq!(space["workspaceDir"], workspace.to_string_lossy().as_ref());
 
-    // The first-run space is an ordinary one: short id, own workspace.
+    // The root space is listed first; the first-run space is an ordinary one: short id, own
+    // workspace.
     let spaces = api.get("spaces").await;
-    let first = &spaces["spaces"][0];
+    let root = &spaces["spaces"][0];
+    assert_eq!(root["id"], "__ti_root__");
+    assert_eq!(root["isRoot"], true);
+    assert_eq!(root["name"], "Ti");
+    assert!(api.workspace("__ti_root__").is_dir());
+    let first = &spaces["spaces"][1];
+    assert!(first.get("isRoot").is_none());
     let first_id = first["id"].as_str().unwrap();
     assert!(is_short_space_id(first_id), "{first_id}");
     assert!(api.workspace(first_id).is_dir());
