@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 mod app;
 mod computer_control;
+mod drafts;
 mod issue_autocomplete;
 mod quick_switcher;
 mod server_bridge;
