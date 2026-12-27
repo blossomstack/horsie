@@ -1336,6 +1336,18 @@ impl IssueStatus {
         }
     }
 
+    /// Strict parse of `todo` / `in_progress` / `review` / `done` (also `in-progress`,
+    /// `inprogress`), case-insensitive.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "todo" => Some(Self::Todo),
+            "in_progress" | "in-progress" | "inprogress" => Some(Self::InProgress),
+            "review" => Some(Self::Review),
+            "done" => Some(Self::Done),
+            _ => None,
+        }
+    }
+
     pub fn from_str_lossy(s: &str) -> Self {
         match s {
             "in_progress" => Self::InProgress,
@@ -1379,8 +1391,156 @@ pub struct IssueMeta {
     pub assigned_bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_paths: Vec<PathBuf>,
+    /// Labels attached to the issue, sorted by name (case-insensitive).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<IssueLabel>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl IssueMeta {
+    /// Whether the issue carries a label named `name` (case-insensitive).
+    pub fn has_label(&self, name: &str) -> bool {
+        let name = name.trim();
+        self.labels.iter().any(|l| l.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn label_names(&self) -> Vec<String> {
+        self.labels.iter().map(|l| l.name.clone()).collect()
+    }
+}
+
+/// A label that can be attached to issues. Labels belong to a space and their names are
+/// unique within it, compared case-insensitively.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueLabel {
+    pub id: String,
+    pub space_id: String,
+    pub name: String,
+    /// `#rrggbb`.
+    pub color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Longest accepted label name, in characters.
+pub const MAX_ISSUE_LABEL_NAME_CHARS: usize = 50;
+
+/// Palette for automatically assigned label colors.
+const ISSUE_LABEL_PALETTE: [&str; 12] = [
+    "#d73a4a", "#e99695", "#f9a03f", "#e4c441", "#7bc96f", "#2da44e", "#1abc9c", "#0e8a96",
+    "#1d76db", "#5b6ee1", "#8250df", "#c25ab8",
+];
+
+/// Trims a label name and collapses inner whitespace. Rejects empty names, names longer than
+/// [`MAX_ISSUE_LABEL_NAME_CHARS`], and names containing a comma (filters take comma-separated
+/// label lists).
+pub fn normalize_issue_label_name(raw: &str) -> std::result::Result<String, String> {
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("label name cannot be empty".to_string());
+    }
+    if name.contains(',') {
+        return Err(format!("label name '{name}' cannot contain a comma"));
+    }
+    if name.chars().count() > MAX_ISSUE_LABEL_NAME_CHARS {
+        return Err(format!(
+            "label name '{name}' is longer than {MAX_ISSUE_LABEL_NAME_CHARS} characters"
+        ));
+    }
+    Ok(name)
+}
+
+/// Normalizes a label color to lowercase `#rrggbb`. Accepts `rrggbb`, `#rrggbb` and `#rgb`.
+pub fn normalize_issue_label_color(raw: &str) -> Option<String> {
+    let hex = raw.trim().trim_start_matches('#');
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let full: String = match hex.len() {
+        6 => hex.to_string(),
+        3 => hex.chars().flat_map(|c| [c, c]).collect(),
+        _ => return None,
+    };
+    Some(format!("#{}", full.to_ascii_lowercase()))
+}
+
+/// Color for a label created without one: picked from a fixed palette by an FNV-1a hash of
+/// the lowercased name, so a name always gets the same color.
+pub fn default_issue_label_color(name: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.trim().to_lowercase().bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    ISSUE_LABEL_PALETTE[(hash as usize) % ISSUE_LABEL_PALETTE.len()].to_string()
+}
+
+/// How an issue filter matches its label list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelMatch {
+    /// The issue has at least one of the labels.
+    #[default]
+    Any,
+    /// The issue has every label.
+    All,
+}
+
+impl LabelMatch {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "any" | "or" => Some(Self::Any),
+            "all" | "and" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// Filter for issue lists. Empty fields don't filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IssueFilter {
+    /// Keep issues in any of these states.
+    pub statuses: Vec<IssueStatus>,
+    /// Label names, compared case-insensitively.
+    pub labels: Vec<String>,
+    pub label_match: LabelMatch,
+    /// Case-insensitive substring of the title or description, or the issue number
+    /// (`12` or `#12`).
+    pub query: Option<String>,
+}
+
+impl IssueFilter {
+    pub fn is_empty(&self) -> bool {
+        self.statuses.is_empty()
+            && self.labels.is_empty()
+            && self.query.as_deref().is_none_or(|q| q.trim().is_empty())
+    }
+
+    pub fn matches(&self, issue: &IssueMeta) -> bool {
+        if !self.statuses.is_empty() && !self.statuses.contains(&issue.status) {
+            return false;
+        }
+        if !self.labels.is_empty() {
+            let ok = match self.label_match {
+                LabelMatch::Any => self.labels.iter().any(|l| issue.has_label(l)),
+                LabelMatch::All => self.labels.iter().all(|l| issue.has_label(l)),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(q) = self.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            if q.trim_start_matches('#').parse::<i64>().ok() == Some(issue.number) {
+                return true;
+            }
+            let q = q.to_lowercase();
+            return issue.title.to_lowercase().contains(&q)
+                || issue.description.to_lowercase().contains(&q);
+        }
+        true
+    }
 }
 
 /// Persistent comment attached to an issue card.
@@ -1911,5 +2071,95 @@ mod inbox_tests {
         assert!(AGY_STANDARD_MODELS.contains(&"gemini-helium-medium"));
         assert!(!AGY_STANDARD_MODELS.contains(&"gemini-4-helium-high"));
         assert!(!AGY_STANDARD_MODELS.contains(&"gemini-4-helium-medium"));
+    }
+}
+
+#[cfg(test)]
+mod issue_label_tests {
+    use super::*;
+
+    fn issue(number: i64, status: IssueStatus, labels: &[&str]) -> IssueMeta {
+        let now = Utc::now();
+        IssueMeta {
+            id: format!("i{number}"),
+            space_id: "s".into(),
+            number,
+            title: format!("Issue {number}"),
+            description: "Fix the Login flow".into(),
+            status,
+            position: 0,
+            assigned_bot_id: None,
+            image_paths: vec![],
+            labels: labels
+                .iter()
+                .map(|n| IssueLabel {
+                    id: format!("l-{n}"),
+                    space_id: "s".into(),
+                    name: (*n).to_string(),
+                    color: default_issue_label_color(n),
+                    description: String::new(),
+                    created_at: now,
+                })
+                .collect(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn label_name_and_color_normalization() {
+        assert_eq!(normalize_issue_label_name("  user   request ").unwrap(), "user request");
+        assert!(normalize_issue_label_name("   ").is_err());
+        assert!(normalize_issue_label_name("a,b").is_err());
+        assert!(normalize_issue_label_name(&"x".repeat(51)).is_err());
+        assert_eq!(normalize_issue_label_color("ABCDEF").as_deref(), Some("#abcdef"));
+        assert_eq!(normalize_issue_label_color("#0aF").as_deref(), Some("#00aaff"));
+        assert_eq!(normalize_issue_label_color("#12345"), None);
+        assert_eq!(normalize_issue_label_color("red"), None);
+    }
+
+    #[test]
+    fn default_label_color_is_stable_and_case_insensitive() {
+        assert_eq!(default_issue_label_color("bug"), default_issue_label_color(" BUG "));
+        let c = default_issue_label_color("server");
+        assert!(ISSUE_LABEL_PALETTE.contains(&c.as_str()));
+        assert_eq!(default_issue_label_color("server"), c);
+    }
+
+    #[test]
+    fn issue_filter_matches_status_labels_and_query() {
+        let a = issue(1, IssueStatus::Todo, &["bug", "ios"]);
+        let b = issue(2, IssueStatus::Review, &["bug"]);
+        let c = issue(3, IssueStatus::Done, &[]);
+
+        assert!(IssueFilter::default().is_empty());
+        assert!(IssueFilter::default().matches(&c));
+
+        let any = IssueFilter { labels: vec!["IOS".into(), "server".into()], ..Default::default() };
+        assert!(any.matches(&a) && !any.matches(&b) && !any.matches(&c));
+
+        let all = IssueFilter {
+            labels: vec!["bug".into(), "ios".into()],
+            label_match: LabelMatch::All,
+            ..Default::default()
+        };
+        assert!(all.matches(&a) && !all.matches(&b));
+
+        let st = IssueFilter {
+            statuses: vec![IssueStatus::Review, IssueStatus::Done],
+            labels: vec!["bug".into()],
+            ..Default::default()
+        };
+        assert!(!st.matches(&a) && st.matches(&b) && !st.matches(&c));
+
+        let q = IssueFilter { query: Some("login".into()), ..Default::default() };
+        assert!(q.matches(&a));
+        let num = IssueFilter { query: Some("#2".into()), ..Default::default() };
+        assert!(!num.matches(&a) && num.matches(&b));
+
+        assert_eq!(LabelMatch::parse("ALL"), Some(LabelMatch::All));
+        assert_eq!(LabelMatch::parse("x"), None);
+        assert_eq!(IssueStatus::parse("In-Progress"), Some(IssueStatus::InProgress));
+        assert_eq!(IssueStatus::parse("blocked"), None);
     }
 }

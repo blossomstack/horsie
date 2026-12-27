@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use ti_core::{
     ActivityEvent, ActivityKind, AgentError, AgentEvent, AgentTarget, BotInboxSettings, BotMeta,
     BotWorkingHours, ContentBlock, Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity,
-    IssueComment, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, TiLink, Message,
+    IssueComment, IssueLabel, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, TiLink, Message,
     MetricsStore, Result, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta,
     SpacePolicyContext, StopReason, ThinkingLevel, new_id,
 };
@@ -89,6 +89,76 @@ fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+const ISSUE_LABELS_MIGRATION: &str = "issue_labels_schema";
+const ISSUE_LABELS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS issue_labels (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_labels_space_name
+        ON issue_labels(space_id, name COLLATE NOCASE);
+    CREATE TABLE IF NOT EXISTS issue_label_assignments (
+        issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+        label_id TEXT NOT NULL REFERENCES issue_labels(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (issue_id, label_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_issue_label_assignments_label
+        ON issue_label_assignments(label_id);
+";
+
+/// Runs `sql` once per database: in one transaction with its row in the `migrations` table,
+/// so it is either fully applied and recorded, or not at all.
+fn run_schema_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<()> {
+    let applied = conn
+        .query_row("SELECT 1 FROM migrations WHERE name = ?1", params![name], |_| Ok(()))
+        .is_ok();
+    if applied {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| AgentError::Storage(format!("migration {name}: {e}")))?;
+    tx.execute_batch(sql)
+        .map_err(|e| AgentError::Storage(format!("migration {name}: {e}")))?;
+    tx.execute(
+        "INSERT INTO migrations (name, applied_at) VALUES (?1, ?2)",
+        params![name, Utc::now().to_rfc3339()],
+    )
+    .map_err(|e| AgentError::Storage(format!("migration {name}: {e}")))?;
+    tx.commit()
+        .map_err(|e| AgentError::Storage(format!("migration {name}: {e}")))
+}
+
+/// Error from label operations, so callers can tell bad input and conflicts from storage
+/// failures.
+#[derive(Debug, thiserror::Error)]
+pub enum IssueLabelError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Storage(#[from] AgentError),
+}
+
+fn label_write_error(err: rusqlite::Error, name: &str) -> IssueLabelError {
+    match err {
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            IssueLabelError::Conflict(format!("label '{name}' already exists"))
+        }
+        other => IssueLabelError::Storage(AgentError::Storage(other.to_string())),
+    }
 }
 
 /// Reads a file for a startup migration: `None` (silently) when it doesn't exist, `None` with a
@@ -218,7 +288,7 @@ impl SessionStore {
         std::fs::create_dir_all(&attachments_dir)?;
 
         let db_path = data_dir.join("ti.db");
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .map_err(|e| AgentError::Storage(format!("failed to open sqlite db: {e}")))?;
 
         conn.execute_batch(
@@ -388,6 +458,8 @@ impl SessionStore {
             );",
         )
         .map_err(|e| AgentError::Storage(format!("failed to init sqlite schema: {e}")))?;
+
+        run_schema_migration(&mut conn, ISSUE_LABELS_MIGRATION, ISSUE_LABELS_SCHEMA)?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_thinking_level TEXT", []);
@@ -1346,7 +1418,14 @@ impl SessionStore {
             .map_err(|e| AgentError::Storage(e.to_string()))?;
             conn.execute("DELETE FROM bots WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM issue_label_assignments WHERE issue_id IN (SELECT id FROM issues WHERE space_id = ?1)",
+                params![space_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
             conn.execute("DELETE FROM issues WHERE space_id = ?1", params![space_id])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            conn.execute("DELETE FROM issue_labels WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             conn.execute("DELETE FROM sessions WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -4464,6 +4543,7 @@ impl SessionStore {
             position,
             assigned_bot_id: row.get(7)?,
             image_paths,
+            labels: Vec::new(),
             created_at: DateTime::parse_from_rfc3339(&created_str)
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
@@ -4495,7 +4575,7 @@ impl SessionStore {
         Ok(out)
     }
 
-    pub fn get_issue(&self, issue_id: &str) -> Result<Option<IssueMeta>> {
+    fn get_issue_without_labels(&self, issue_id: &str) -> Result<Option<IssueMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
@@ -4514,7 +4594,7 @@ impl SessionStore {
         }
     }
 
-    pub fn get_issue_by_number(&self, space_id: &str, number: i64) -> Result<Option<IssueMeta>> {
+    fn get_issue_by_number_without_labels(&self, space_id: &str, number: i64) -> Result<Option<IssueMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
@@ -4533,7 +4613,7 @@ impl SessionStore {
         }
     }
 
-    pub fn list_all_issues(&self) -> Result<Vec<IssueMeta>> {
+    fn list_all_issues_without_labels(&self) -> Result<Vec<IssueMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
@@ -4552,7 +4632,7 @@ impl SessionStore {
         Ok(out)
     }
 
-    pub fn list_issues_in_space(&self, space_id: &str) -> Result<Vec<IssueMeta>> {
+    fn list_issues_in_space_without_labels(&self, space_id: &str) -> Result<Vec<IssueMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn
             .prepare(
@@ -4570,6 +4650,383 @@ impl SessionStore {
             out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    pub fn get_issue(&self, issue_id: &str) -> Result<Option<IssueMeta>> {
+        let mut issue = self.get_issue_without_labels(issue_id)?;
+        self.attach_issue_labels(issue.as_mut_slice())?;
+        Ok(issue)
+    }
+
+    pub fn get_issue_by_number(&self, space_id: &str, number: i64) -> Result<Option<IssueMeta>> {
+        let mut issue = self.get_issue_by_number_without_labels(space_id, number)?;
+        self.attach_issue_labels(issue.as_mut_slice())?;
+        Ok(issue)
+    }
+
+    pub fn list_all_issues(&self) -> Result<Vec<IssueMeta>> {
+        let mut issues = self.list_all_issues_without_labels()?;
+        self.attach_issue_labels(&mut issues)?;
+        Ok(issues)
+    }
+
+    pub fn list_issues_in_space(&self, space_id: &str) -> Result<Vec<IssueMeta>> {
+        let mut issues = self.list_issues_in_space_without_labels(space_id)?;
+        self.attach_issue_labels(&mut issues)?;
+        Ok(issues)
+    }
+
+    /// Issues in `space_id` that match `filter`, in board order.
+    pub fn list_issues_filtered(
+        &self,
+        space_id: &str,
+        filter: &ti_core::IssueFilter,
+    ) -> Result<Vec<IssueMeta>> {
+        let mut issues = self.list_issues_in_space(space_id)?;
+        issues.retain(|i| filter.matches(i));
+        Ok(issues)
+    }
+
+    // ---- Issue labels ----
+
+    fn row_to_issue_label(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<IssueLabel> {
+        let created_str: String = row.get(offset + 5)?;
+        Ok(IssueLabel {
+            id: row.get(offset)?,
+            space_id: row.get(offset + 1)?,
+            name: row.get(offset + 2)?,
+            color: row.get(offset + 3)?,
+            description: row.get(offset + 4)?,
+            created_at: DateTime::parse_from_rfc3339(&created_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+        })
+    }
+
+    /// Fills `labels` on each issue with one query: by issue for a single issue, by space when
+    /// they share one, otherwise across all spaces.
+    fn attach_issue_labels(&self, issues: &mut [IssueMeta]) -> Result<()> {
+        if issues.is_empty() {
+            return Ok(());
+        }
+        const SELECT: &str = "SELECT a.issue_id, l.id, l.space_id, l.name, l.color, l.description, l.created_at
+             FROM issue_label_assignments a JOIN issue_labels l ON l.id = a.label_id";
+        const ORDER: &str = "ORDER BY l.name COLLATE NOCASE ASC, l.id ASC";
+        let (sql, param): (String, Option<String>) = if issues.len() == 1 {
+            (format!("{SELECT} WHERE a.issue_id = ?1 {ORDER}"), Some(issues[0].id.clone()))
+        } else if issues.iter().all(|i| i.space_id == issues[0].space_id) {
+            (
+                format!("{SELECT} WHERE l.space_id = ?1 {ORDER}"),
+                Some(issues[0].space_id.clone()),
+            )
+        } else {
+            (format!("{SELECT} {ORDER}"), None)
+        };
+        let mut by_issue: HashMap<String, Vec<IssueLabel>> = HashMap::new();
+        {
+            let conn = self.db.lock().expect("sqlite mutex poisoned");
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let map = |r: &rusqlite::Row<'_>| {
+                Ok((r.get::<_, String>(0)?, Self::row_to_issue_label(r, 1)?))
+            };
+            let rows = match &param {
+                Some(p) => stmt.query_map(params![p], map),
+                None => stmt.query_map([], map),
+            }
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            for row in rows {
+                let (issue_id, label) = row.map_err(|e| AgentError::Storage(e.to_string()))?;
+                by_issue.entry(issue_id).or_default().push(label);
+            }
+        }
+        for issue in issues.iter_mut() {
+            issue.labels = by_issue.remove(&issue.id).unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// Labels defined in a space, sorted by name (case-insensitive).
+    pub fn list_issue_labels(&self, space_id: &str) -> Result<Vec<IssueLabel>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, space_id, name, color, description, created_at FROM issue_labels
+                 WHERE space_id = ?1 ORDER BY name COLLATE NOCASE ASC, id ASC",
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![space_id], |r| Self::row_to_issue_label(r, 0))
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| AgentError::Storage(e.to_string()))
+    }
+
+    pub fn get_issue_label(&self, label_id: &str) -> Result<Option<IssueLabel>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        Self::get_issue_label_tx(&conn, label_id)
+    }
+
+    fn get_issue_label_tx(conn: &Connection, label_id: &str) -> Result<Option<IssueLabel>> {
+        match conn.query_row(
+            "SELECT id, space_id, name, color, description, created_at FROM issue_labels WHERE id = ?1",
+            params![label_id],
+            |r| Self::row_to_issue_label(r, 0),
+        ) {
+            Ok(label) => Ok(Some(label)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AgentError::Storage(e.to_string())),
+        }
+    }
+
+    fn find_issue_label_by_name_tx(
+        conn: &Connection,
+        space_id: &str,
+        name: &str,
+    ) -> Result<Option<IssueLabel>> {
+        match conn.query_row(
+            "SELECT id, space_id, name, color, description, created_at FROM issue_labels
+             WHERE space_id = ?1 AND name = ?2 COLLATE NOCASE",
+            params![space_id, name],
+            |r| Self::row_to_issue_label(r, 0),
+        ) {
+            Ok(label) => Ok(Some(label)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AgentError::Storage(e.to_string())),
+        }
+    }
+
+    fn insert_issue_label_tx(
+        conn: &Connection,
+        space_id: &str,
+        name: &str,
+        color: Option<&str>,
+        description: &str,
+    ) -> std::result::Result<IssueLabel, IssueLabelError> {
+        let color = match color.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(raw) => ti_core::normalize_issue_label_color(raw).ok_or_else(|| {
+                IssueLabelError::Invalid(format!("invalid label color '{raw}' (use #rrggbb)"))
+            })?,
+            None => ti_core::default_issue_label_color(name),
+        };
+        let label = IssueLabel {
+            id: new_id(),
+            space_id: space_id.to_string(),
+            name: name.to_string(),
+            color,
+            description: description.trim().to_string(),
+            created_at: Utc::now(),
+        };
+        conn.execute(
+            "INSERT INTO issue_labels (id, space_id, name, color, description, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                label.id,
+                label.space_id,
+                label.name,
+                label.color,
+                label.description,
+                label.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| label_write_error(e, name))?;
+        Ok(label)
+    }
+
+    /// Creates a label in `space_id`. Fails with `Conflict` if the space already has a label
+    /// with that name (case-insensitive). Without a color, one is derived from the name.
+    pub fn create_issue_label(
+        &self,
+        space_id: &str,
+        name: &str,
+        color: Option<&str>,
+        description: Option<&str>,
+    ) -> std::result::Result<IssueLabel, IssueLabelError> {
+        let name = ti_core::normalize_issue_label_name(name).map_err(IssueLabelError::Invalid)?;
+        if self.get_space(space_id)?.is_none() {
+            return Err(IssueLabelError::NotFound(format!("space not found: {space_id}")));
+        }
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        if Self::find_issue_label_by_name_tx(&conn, space_id, &name)?.is_some() {
+            return Err(IssueLabelError::Conflict(format!("label '{name}' already exists")));
+        }
+        Self::insert_issue_label_tx(&conn, space_id, &name, color, description.unwrap_or(""))
+    }
+
+    /// Updates a label's name, color, and/or description. Renaming onto another label's name
+    /// fails with `Conflict`.
+    pub fn update_issue_label(
+        &self,
+        label_id: &str,
+        name: Option<&str>,
+        color: Option<&str>,
+        description: Option<&str>,
+    ) -> std::result::Result<IssueLabel, IssueLabelError> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut label = Self::get_issue_label_tx(&conn, label_id)?
+            .ok_or_else(|| IssueLabelError::NotFound(format!("label not found: {label_id}")))?;
+        if let Some(raw) = name {
+            let name = ti_core::normalize_issue_label_name(raw).map_err(IssueLabelError::Invalid)?;
+            if let Some(other) = Self::find_issue_label_by_name_tx(&conn, &label.space_id, &name)? {
+                if other.id != label.id {
+                    return Err(IssueLabelError::Conflict(format!(
+                        "label '{name}' already exists"
+                    )));
+                }
+            }
+            label.name = name;
+        }
+        if let Some(raw) = color {
+            label.color = ti_core::normalize_issue_label_color(raw).ok_or_else(|| {
+                IssueLabelError::Invalid(format!("invalid label color '{raw}' (use #rrggbb)"))
+            })?;
+        }
+        if let Some(d) = description {
+            label.description = d.trim().to_string();
+        }
+        conn.execute(
+            "UPDATE issue_labels SET name = ?1, color = ?2, description = ?3 WHERE id = ?4",
+            params![label.name, label.color, label.description, label.id],
+        )
+        .map_err(|e| label_write_error(e, &label.name))?;
+        Ok(label)
+    }
+
+    /// Deletes a label and removes it from every issue. Returns the ids of the issues that had it.
+    pub fn delete_issue_label(
+        &self,
+        label_id: &str,
+    ) -> std::result::Result<Vec<String>, IssueLabelError> {
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
+        if Self::get_issue_label_tx(&tx, label_id)?.is_none() {
+            return Err(IssueLabelError::NotFound(format!("label not found: {label_id}")));
+        }
+        let issue_ids = Self::issue_ids_with_label_tx(&tx, label_id)?;
+        tx.execute(
+            "DELETE FROM issue_label_assignments WHERE label_id = ?1",
+            params![label_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM issue_labels WHERE id = ?1", params![label_id])
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(issue_ids)
+    }
+
+    /// Ids of the issues that carry `label_id`.
+    pub fn issue_ids_with_label(&self, label_id: &str) -> Result<Vec<String>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        Self::issue_ids_with_label_tx(&conn, label_id)
+    }
+
+    fn issue_ids_with_label_tx(conn: &Connection, label_id: &str) -> Result<Vec<String>> {
+        let mut stmt = conn
+            .prepare("SELECT issue_id FROM issue_label_assignments WHERE label_id = ?1")
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![label_id], |r| r.get::<_, String>(0))
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| AgentError::Storage(e.to_string()))
+    }
+
+    /// Replaces an issue's labels with `names`, creating labels that don't exist yet in the
+    /// issue's space (with a color derived from the name). Names match existing labels
+    /// case-insensitively; duplicates are ignored. Bumps `updated_at` only when the set changes.
+    /// Returns the refreshed issue.
+    pub fn set_issue_labels(
+        &self,
+        issue_id: &str,
+        names: &[String],
+    ) -> std::result::Result<IssueMeta, IssueLabelError> {
+        let mut normalized: Vec<String> = Vec::new();
+        for raw in names {
+            let name = ti_core::normalize_issue_label_name(raw).map_err(IssueLabelError::Invalid)?;
+            if !normalized.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                normalized.push(name);
+            }
+        }
+        {
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = conn.transaction().map_err(|e| AgentError::Storage(e.to_string()))?;
+            let space_id: String = match tx.query_row(
+                "SELECT space_id FROM issues WHERE id = ?1",
+                params![issue_id],
+                |r| r.get(0),
+            ) {
+                Ok(id) => id,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(IssueLabelError::NotFound(format!("issue not found: {issue_id}")));
+                }
+                Err(e) => return Err(AgentError::Storage(e.to_string()).into()),
+            };
+            let mut label_ids: Vec<String> = Vec::new();
+            for name in &normalized {
+                let label = match Self::find_issue_label_by_name_tx(&tx, &space_id, name)? {
+                    Some(l) => l,
+                    None => Self::insert_issue_label_tx(&tx, &space_id, name, None, "")?,
+                };
+                label_ids.push(label.id);
+            }
+            let current: HashSet<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT label_id FROM issue_label_assignments WHERE issue_id = ?1")
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![issue_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                rows.collect::<rusqlite::Result<HashSet<_>>>()
+                    .map_err(|e| AgentError::Storage(e.to_string()))?
+            };
+            let wanted: HashSet<String> = label_ids.iter().cloned().collect();
+            if current != wanted {
+                let now = Utc::now().to_rfc3339();
+                tx.execute(
+                    "DELETE FROM issue_label_assignments WHERE issue_id = ?1",
+                    params![issue_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+                for label_id in &label_ids {
+                    tx.execute(
+                        "INSERT INTO issue_label_assignments (issue_id, label_id, created_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![issue_id, label_id, now],
+                    )
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                }
+                tx.execute(
+                    "UPDATE issues SET updated_at = ?1 WHERE id = ?2",
+                    params![now, issue_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            }
+            tx.commit().map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        self.get_issue(issue_id)?
+            .ok_or_else(|| IssueLabelError::NotFound(format!("issue not found: {issue_id}")))
+    }
+
+    /// Adds and removes labels by name on top of the issue's current set (see
+    /// [`Self::set_issue_labels`]).
+    pub fn edit_issue_labels(
+        &self,
+        issue_id: &str,
+        add: &[String],
+        remove: &[String],
+    ) -> std::result::Result<IssueMeta, IssueLabelError> {
+        let issue = self
+            .get_issue(issue_id)?
+            .ok_or_else(|| IssueLabelError::NotFound(format!("issue not found: {issue_id}")))?;
+        let remove: Vec<String> = remove.iter().map(|r| r.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        let mut names: Vec<String> = issue
+            .label_names()
+            .into_iter()
+            .filter(|n| !remove.iter().any(|r| r.eq_ignore_ascii_case(n)))
+            .collect();
+        names.extend(add.iter().cloned());
+        self.set_issue_labels(issue_id, &names)
     }
 
     pub fn create_issue(
@@ -4652,6 +5109,7 @@ impl SessionStore {
             position,
             assigned_bot_id: assigned_bot_id.clone(),
             image_paths,
+            labels: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -4932,6 +5390,11 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         tx.execute(
             "DELETE FROM issue_session_links WHERE issue_id = ?1",
+            params![issue_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM issue_label_assignments WHERE issue_id = ?1",
             params![issue_id],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -7309,6 +7772,203 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_labels_crud_assignment_and_filtering() {
+        let dir = std::env::temp_dir().join(format!("ti-issue-labels-{}", new_id()));
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("LabelSpace").unwrap();
+
+        // Migration is recorded and idempotent on re-open.
+        assert!(store.migration_applied(ISSUE_LABELS_MIGRATION));
+        drop(store);
+        let store = SessionStore::open(&dir).unwrap();
+        assert!(store.migration_applied(ISSUE_LABELS_MIGRATION));
+
+        // Create labels (explicit color + auto color).
+        let bug = store
+            .create_issue_label(&space.id, "  bug ", Some("#D73A4A"), Some("Defect"))
+            .unwrap();
+        assert_eq!(bug.name, "bug");
+        assert_eq!(bug.color, "#d73a4a");
+        assert_eq!(bug.description, "Defect");
+
+        let ios = store
+            .create_issue_label(&space.id, "iOS", None, None)
+            .unwrap();
+        assert_eq!(ios.color, ti_core::default_issue_label_color("iOS"));
+
+        // Validation & conflicts.
+        assert!(matches!(
+            store.create_issue_label(&space.id, "BUG", None, None),
+            Err(IssueLabelError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.create_issue_label(&space.id, "a,b", None, None),
+            Err(IssueLabelError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_issue_label(&space.id, "ok", Some("not-a-color"), None),
+            Err(IssueLabelError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_issue_label("missing-space", "ok", None, None),
+            Err(IssueLabelError::NotFound(_))
+        ));
+
+        // Sorted case-insensitively.
+        let alpha = store
+            .create_issue_label(&space.id, "Alpha", Some("0aF"), None)
+            .unwrap();
+        assert_eq!(alpha.color, "#00aaff");
+        let names: Vec<String> = store
+            .list_issue_labels(&space.id)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert_eq!(names, vec!["Alpha", "bug", "iOS"]);
+
+        // Update label (and conflict check).
+        let updated_alpha = store
+            .update_issue_label(&alpha.id, Some("ux"), Some("#112233"), Some("User experience"))
+            .unwrap();
+        assert_eq!(updated_alpha.name, "ux");
+        assert_eq!(updated_alpha.color, "#112233");
+        assert_eq!(updated_alpha.description, "User experience");
+        assert!(matches!(
+            store.update_issue_label(&alpha.id, Some("BUG"), None, None),
+            Err(IssueLabelError::Conflict(_))
+        ));
+
+        // Create issues and assign labels (including auto-creating "server").
+        let i1 = store
+            .create_issue(&space.id, "Crash on login", "iOS app crashes", IssueStatus::Todo, None)
+            .unwrap();
+        let i2 = store
+            .create_issue(&space.id, "API timeout", "Server hangs", IssueStatus::Review, None)
+            .unwrap();
+        let i3 = store
+            .create_issue(&space.id, "Cleanup", "Done work", IssueStatus::Done, None)
+            .unwrap();
+
+        let i1 = store
+            .set_issue_labels(&i1.id, &["BUG".into(), "ios".into(), "bug".into()])
+            .unwrap();
+        assert_eq!(i1.label_names(), vec!["bug", "iOS"]);
+        let i1_updated_at = i1.updated_at;
+
+        // Setting the same labels again is a no-op (does not bump updated_at).
+        let i1_again = store
+            .set_issue_labels(&i1.id, &["iOS".into(), "bug".into()])
+            .unwrap();
+        assert_eq!(i1_again.updated_at, i1_updated_at);
+
+        // Auto-create "server" via set_issue_labels.
+        let i2 = store
+            .set_issue_labels(&i2.id, &["bug".into(), "server".into()])
+            .unwrap();
+        assert_eq!(i2.label_names(), vec!["bug", "server"]);
+        let server_label = store
+            .list_issue_labels(&space.id)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == "server")
+            .expect("auto-created server label");
+        assert_eq!(server_label.color, ti_core::default_issue_label_color("server"));
+
+        // edit_issue_labels adds and removes case-insensitively.
+        let i2 = store
+            .edit_issue_labels(&i2.id, &["UX".into()], &["SERVER".into()])
+            .unwrap();
+        assert_eq!(i2.label_names(), vec!["bug", "ux"]);
+
+        // Read paths hydrate labels.
+        assert_eq!(
+            store.get_issue(&i1.id).unwrap().unwrap().label_names(),
+            vec!["bug", "iOS"]
+        );
+        assert_eq!(
+            store
+                .get_issue_by_number(&space.id, i1.number)
+                .unwrap()
+                .unwrap()
+                .label_names(),
+            vec!["bug", "iOS"]
+        );
+        let listed = store.list_issues_in_space(&space.id).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(
+            listed.iter().find(|i| i.id == i1.id).unwrap().label_names(),
+            vec!["bug", "iOS"]
+        );
+        assert_eq!(
+            listed.iter().find(|i| i.id == i3.id).unwrap().label_names(),
+            Vec::<String>::new()
+        );
+
+        // Filtering by labels (any / all), multi-status, and query.
+        let f_any = ti_core::IssueFilter {
+            labels: vec!["ios".into(), "ux".into()],
+            label_match: ti_core::LabelMatch::Any,
+            ..Default::default()
+        };
+        let ids: Vec<String> = store
+            .list_issues_filtered(&space.id, &f_any)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, vec![i1.id.clone(), i2.id.clone()]);
+
+        let f_all = ti_core::IssueFilter {
+            labels: vec!["bug".into(), "ux".into()],
+            label_match: ti_core::LabelMatch::All,
+            ..Default::default()
+        };
+        let ids: Vec<String> = store
+            .list_issues_filtered(&space.id, &f_all)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, vec![i2.id.clone()]);
+
+        let f_status_query = ti_core::IssueFilter {
+            statuses: vec![IssueStatus::Todo, IssueStatus::Review],
+            query: Some("timeout".into()),
+            ..Default::default()
+        };
+        let ids: Vec<String> = store
+            .list_issues_filtered(&space.id, &f_status_query)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, vec![i2.id.clone()]);
+
+        // Deleting a label returns affected issues and detaches it from them.
+        let affected = store.delete_issue_label(&bug.id).unwrap();
+        assert_eq!(affected.len(), 2);
+        assert!(affected.contains(&i1.id));
+        assert!(affected.contains(&i2.id));
+        assert_eq!(
+            store.get_issue(&i1.id).unwrap().unwrap().label_names(),
+            vec!["iOS"]
+        );
+        assert_eq!(
+            store.get_issue(&i2.id).unwrap().unwrap().label_names(),
+            vec!["ux"]
+        );
+
+        // Deleting an issue cleans up its assignments; deleting space cleans up labels.
+        store.delete_issue(&i1.id).unwrap();
+        assert!(store.issue_ids_with_label(&ios.id).unwrap().is_empty());
+        store.delete_space(&space.id).unwrap();
+        assert!(store.list_issue_labels(&space.id).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

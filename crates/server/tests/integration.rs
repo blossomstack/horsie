@@ -271,6 +271,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             None,
             None,
             None,
+            None,
         ))
         .send()
         .await
@@ -843,6 +844,7 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
             Some(bot.id.clone()),
             None,
             None,
+            None,
         ))
         .send()
         .await
@@ -1309,6 +1311,212 @@ async fn new_session_without_any_default_target_is_rejected() {
     let err: common::ApiError = resp.json().await.unwrap();
     assert_eq!(err.message, "No default model: set one in Settings or for this space.");
     assert!(handle.state.store.list_sessions_in_space(&space_id).unwrap().is_empty());
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn issue_labels_crud_assignment_filtering_and_inbox() {
+    let dir = TempDir::new("ti-srv-issue-labels");
+    let (handle, client, token, space_id) =
+        server_with_space(&dir, serde_json::json!({})).await;
+    let base = handle.base_url();
+
+    // Ensure space maintainer bot exists so we can assert inbox events on label updates.
+    let bot = handle
+        .state
+        .store
+        .ensure_space_bot(&space_id, ti_core::ThinkingLevel::Medium)
+        .unwrap();
+
+    // Create a label explicitly.
+    let resp = client
+        .post(format!("{base}/api/v1/spaces/{space_id}/labels"))
+        .bearer_auth(&token)
+        .json(&issues::CreateIssueLabelRequest::new(
+            "bug".to_string(),
+            Some("#d73a4a".to_string()),
+            Some("Defect".to_string()),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bug: issues::IssueLabel = resp.json().await.unwrap();
+    assert_eq!(bug.name, "bug");
+    assert_eq!(bug.color, "#d73a4a");
+
+    // Duplicate label (case-insensitive) returns 409 Conflict.
+    let dup = client
+        .post(format!("{base}/api/v1/spaces/{space_id}/labels"))
+        .bearer_auth(&token)
+        .json(&issues::CreateIssueLabelRequest::new(
+            "BUG".to_string(),
+            None,
+            None,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // Create two issues with labels (auto-creating 'ios' and 'server').
+    let i1: issues::Issue = client
+        .post(format!("{base}/api/v1/spaces/{space_id}/issues"))
+        .bearer_auth(&token)
+        .json(&issues::CreateIssueRequest::new(
+            "Crash on launch".to_string(),
+            Some("Happens on iOS".to_string()),
+            Some(issues::IssueStatus::Todo),
+            None,
+            None,
+            None,
+            Some(vec!["bug".to_string(), "ios".to_string()]),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let i1_names: Vec<&str> = i1
+        .labels
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(i1_names, vec!["bug", "ios"]);
+
+    let i2: issues::Issue = client
+        .post(format!("{base}/api/v1/spaces/{space_id}/issues"))
+        .bearer_auth(&token)
+        .json(&issues::CreateIssueRequest::new(
+            "Timeout on sync".to_string(),
+            Some("Backend timeout".to_string()),
+            Some(issues::IssueStatus::Review),
+            None,
+            None,
+            None,
+            Some(vec!["bug".to_string(), "server".to_string()]),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Update labels via PUT /issues/{id}/labels -> emits Low issue_updated inbox event.
+    let i1_upd: issues::Issue = client
+        .put(format!("{base}/api/v1/issues/{}/labels", i1.id))
+        .bearer_auth(&token)
+        .json(&issues::SetIssueLabelsRequest::new(vec![
+            "bug".to_string(),
+            "ios".to_string(),
+            "ux".to_string(),
+        ]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(i1_upd.labels.as_deref().unwrap().len(), 3);
+
+    let inbox = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&bot.id, false, 50)
+        .unwrap();
+    assert!(inbox.iter().any(|m| {
+        m.event_type == "issue_updated"
+            && m.severity == ti_core::InboxSeverity::Low
+            && m.body.contains("changed: labels")
+    }));
+
+    // Filter issues by labels (any / all), multi-status, and q.
+    let list_all: issues::IssueListResponse = client
+        .get(format!(
+            "{base}/api/v1/spaces/{space_id}/issues?labels=bug,ux&label_match=all"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_all.issues.len(), 1);
+    assert_eq!(list_all.issues[0].id, i1.id);
+
+    let list_multi: issues::IssueListResponse = client
+        .get(format!(
+            "{base}/api/v1/spaces/{space_id}/issues?status=todo,review&labels=ios,server&q=sync"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_multi.issues.len(), 1);
+    assert_eq!(list_multi.issues[0].id, i2.id);
+
+    // Board includes space labels and supports the same filters.
+    let board: issues::SpaceBoardResponse = client
+        .get(format!("{base}/api/v1/spaces/{space_id}/board?labels=server"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board.issues.len(), 1);
+    assert_eq!(board.issues[0].issue.id, i2.id);
+    assert_eq!(board.labels.as_deref().unwrap().len(), 4); // bug, ios, server, ux
+
+    // Update & delete a label.
+    let renamed: issues::IssueLabel = client
+        .patch(format!("{base}/api/v1/labels/{}", bug.id))
+        .bearer_auth(&token)
+        .json(&issues::UpdateIssueLabelRequest::new(
+            Some("defect".to_string()),
+            Some("#ff0000".to_string()),
+            None,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "defect");
+    assert_eq!(renamed.color, "#ff0000");
+
+    let del_ok: common::OkResponse = client
+        .delete(format!("{base}/api/v1/labels/{}", bug.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(del_ok.ok);
+
+    let labels_after: issues::IssueLabelListResponse = client
+        .get(format!("{base}/api/v1/spaces/{space_id}/labels"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!labels_after.labels.iter().any(|l| l.id == bug.id));
 
     handle.shutdown().await.expect("shutdown");
 }

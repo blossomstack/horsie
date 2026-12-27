@@ -7223,6 +7223,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "ti-core",
  "ti-providers",
  "tokio",

@@ -198,6 +198,52 @@ mod tests {
         assert_eq!(as_file.id, "att-1");
         assert_eq!(as_file.filename, "report.pdf");
         assert_eq!(as_file.size_bytes, 1024);
+
+        // Issue.labels optional backward-compatibility & IssueLabel round-trip
+        let lbl = issues::IssueLabel::new(
+            "lbl-1".to_string(),
+            "space-1".to_string(),
+            "bug".to_string(),
+            "#d73a4a".to_string(),
+            "Defect".to_string(),
+            "2026-12-27T00:00:00Z".to_string(),
+        );
+        let issue_with_labels = issues::Issue::new(
+            "iss-1".to_string(),
+            "space-1".to_string(),
+            1,
+            "Fix bug".to_string(),
+            "".to_string(),
+            issues::IssueStatus::Todo,
+            0,
+            None,
+            vec![],
+            "2026-12-27T00:00:00Z".to_string(),
+            "2026-12-27T00:00:00Z".to_string(),
+            Some(vec![lbl]),
+        );
+        let issue_json = serde_json::to_value(&issue_with_labels).expect("serialize Issue");
+        assert_eq!(issue_json["labels"][0]["name"], "bug");
+        assert_eq!(issue_json["labels"][0]["color"], "#d73a4a");
+        let decoded_issue: issues::Issue =
+            serde_json::from_value(issue_json).expect("deserialize Issue with labels");
+        assert_eq!(decoded_issue, issue_with_labels);
+
+        // Legacy server payload without `labels` must decode cleanly as `None`.
+        let legacy_issue: issues::Issue = serde_json::from_value(serde_json::json!({
+            "id": "iss-legacy",
+            "spaceId": "space-1",
+            "number": 2,
+            "title": "Old server issue",
+            "description": "",
+            "status": "Todo",
+            "position": 0,
+            "imagePaths": [],
+            "createdAt": "2026-12-27T00:00:00Z",
+            "updatedAt": "2026-12-27T00:00:00Z"
+        }))
+        .expect("deserialize legacy Issue without labels");
+        assert_eq!(legacy_issue.labels, None);
     }
 
     #[test]
@@ -241,6 +287,7 @@ mod tests {
                 .exists()
         );
         assert!(out_dir.join("ti/issues/Issue.swift").exists());
+        assert!(out_dir.join("ti/issues/IssueLabel.swift").exists());
         assert!(out_dir.join("ti/issues/SpaceBoardResponse.swift").exists());
         assert!(out_dir.join("ti/bots/Bot.swift").exists());
         assert!(out_dir.join("ti/bots/BotSummary.swift").exists());

@@ -225,6 +225,72 @@ fn issue_comment_to_json(c: &IssueComment) -> serde_json::Value {
     })
 }
 
+fn issue_label_to_json(l: &ti_core::IssueLabel) -> serde_json::Value {
+    json!({
+        "id": l.id,
+        "name": l.name,
+        "color": l.color,
+        "description": l.description,
+    })
+}
+
+fn parse_string_list_arg(
+    val: Option<&serde_json::Value>,
+    field: &str,
+) -> std::result::Result<Option<Vec<String>>, String> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(arr) = val.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return Err(format!("'{field}' must be an array of strings."));
+            };
+            out.push(s.to_string());
+        }
+        return Ok(Some(out));
+    }
+    if let Some(s) = val.as_str() {
+        let out: Vec<String> = s
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(String::from)
+            .collect();
+        return Ok(Some(out));
+    }
+    Err(format!(
+        "'{field}' must be an array of strings or a comma-separated string."
+    ))
+}
+
+fn parse_status_filter_arg(
+    val: Option<&serde_json::Value>,
+) -> std::result::Result<Vec<IssueStatus>, String> {
+    let Some(raw_list) = parse_string_list_arg(val, "status")? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for raw in raw_list {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(st) = IssueStatus::parse(part) else {
+                return Err(
+                    "Invalid status: must be 'todo', 'in_progress', 'review', or 'done'."
+                        .to_string(),
+                );
+            };
+            if !out.contains(&st) {
+                out.push(st);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn canonical_dir(path: &Path) -> PathBuf {
     resolve_path(path, ".")
 }
@@ -1188,13 +1254,13 @@ impl Tool for SpaceIssuesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "space_issues".to_string(),
-            description: "Manage issues on THIS space's Kanban board: list (ordered by position ASC, created_at ASC), get (includes comments), create, update, move status/position (todo, in_progress, review, done), reorder within a column, comment / list_comments, or delete. Always refer to Kanban issues in text using `#<space_name>/<N>` (e.g. `#Ti/50` or `[#Ti/50](ti://issue/Ti/50)`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.".to_string(),
+            description: "Manage issues and labels on THIS space's Kanban board: list (ordered by position ASC, created_at ASC; filterable by status, labels, label_match, and q), get (includes comments and labels), create, update, move status/position (todo, in_progress, review, done), reorder within a column, comment / list_comments, delete, or list_labels / create_label. Labels passed on create/update auto-create with a stable color if they don't exist yet. Always refer to Kanban issues in text using `#<space_name>/<N>` (e.g. `#Ti/50` or `[#Ti/50](ti://issue/Ti/50)`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "get", "create", "update", "move", "reorder", "comment", "list_comments", "delete"]
+                        "enum": ["list", "get", "create", "update", "move", "reorder", "comment", "list_comments", "delete", "list_labels", "create_label"]
                     },
                     "issue_id": {
                         "type": "string",
@@ -1206,16 +1272,50 @@ impl Tool for SpaceIssuesTool {
                     },
                     "description": {
                         "type": "string",
-                        "description": "Issue description / execution plan (optional for create and update)."
+                        "description": "Issue description / execution plan (optional for create and update; also optional description for create_label)."
                     },
                     "body": {
                         "type": "string",
                         "description": "Comment body in Markdown (required for 'comment'; 'comment' is also accepted as an alias)."
                     },
                     "status": {
+                        "description": "Issue status: 'todo', 'in_progress', 'review', or 'done'. For 'list', accepts a single status, comma-separated statuses, or an array of statuses. Initial status for create; new status for update/move/reorder.",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                    "labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Label names. For 'list': filter issues carrying these labels. For 'create'/'update': set the issue's full label list (auto-creates missing labels with a stable color)."
+                    },
+                    "add_labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For 'update': add these label names to the issue's existing labels (auto-creates missing labels)."
+                    },
+                    "remove_labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For 'update': remove these label names from the issue."
+                    },
+                    "label_match": {
                         "type": "string",
-                        "enum": ["todo", "in_progress", "review", "done"],
-                        "description": "Issue status (filter for list, initial status for create, new status for update/move/reorder)."
+                        "enum": ["any", "all"],
+                        "description": "For 'list' with 'labels': match issues with 'any' (default) or 'all' of the requested labels."
+                    },
+                    "q": {
+                        "type": "string",
+                        "description": "For 'list': optional text search over issue title, description, or #number."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Label name (required for 'create_label')."
+                    },
+                    "color": {
+                        "type": "string",
+                        "description": "Optional hex color like '#d73a4a' for 'create_label' (defaults to a stable color derived from the name)."
                     },
                     "position": {
                         "type": "integer",
@@ -1253,28 +1353,114 @@ impl Tool for SpaceIssuesTool {
             .unwrap_or("list");
 
         match action {
+            "list_labels" => {
+                let labels: Vec<_> = self
+                    .admin
+                    .store
+                    .list_issue_labels(&space_id)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(issue_label_to_json)
+                    .collect();
+                Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    serde_json::to_string_pretty(&json!({
+                        "space_id": space_id,
+                        "labels": labels,
+                    }))
+                    .unwrap_or_default(),
+                ))
+            }
+            "create_label" => {
+                let name = call
+                    .arguments
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if name.is_empty() {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Missing required 'name' parameter for create_label.",
+                    ));
+                }
+                let color = call.arguments.get("color").and_then(|v| v.as_str());
+                let description = call.arguments.get("description").and_then(|v| v.as_str());
+                match self
+                    .admin
+                    .store
+                    .create_issue_label(&space_id, name, color, description)
+                {
+                    Ok(label) => {
+                        self.admin.emit(TiStateChange::IssuesUpdated);
+                        Ok(ToolResult::text(
+                            &call.id,
+                            &call.name,
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "label": issue_label_to_json(&label),
+                            }))
+                            .unwrap_or_default(),
+                        ))
+                    }
+                    Err(e) => Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!("Failed to create label: {e}"),
+                    )),
+                }
+            }
             "list" => {
-                let status_filter = match call.arguments.get("status").and_then(|v| v.as_str()) {
-                    Some(raw) => match parse_issue_status(raw) {
-                        Some(st) => Some(st),
+                let statuses = match parse_status_filter_arg(call.arguments.get("status")) {
+                    Ok(s) => s,
+                    Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
+                };
+                let labels = match parse_string_list_arg(call.arguments.get("labels"), "labels") {
+                    Ok(Some(v)) => v,
+                    Ok(None) => Vec::new(),
+                    Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
+                };
+                let label_match = match call
+                    .arguments
+                    .get("label_match")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => match ti_core::LabelMatch::parse(raw) {
+                        Some(m) => m,
                         None => {
                             return Ok(ToolResult::error(
                                 &call.id,
                                 &call.name,
-                                "Invalid status: must be 'todo', 'in_progress', 'review', or 'done'.",
+                                "Invalid label_match: must be 'any' or 'all'.",
                             ));
                         }
                     },
-                    None => None,
+                    None => ti_core::LabelMatch::Any,
+                };
+                let query = call
+                    .arguments
+                    .get("q")
+                    .or_else(|| call.arguments.get("query"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let filter = ti_core::IssueFilter {
+                    statuses,
+                    labels,
+                    label_match,
+                    query,
                 };
                 let issues: Vec<_> = self
                     .admin
                     .store
-                    .list_issues_in_space(&space_id)
+                    .list_issues_filtered(&space_id, &filter)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|i| status_filter.map(|st| i.status == st).unwrap_or(true))
                     .map(|i| {
+                        let lbls: Vec<_> = i.labels.iter().map(issue_label_to_json).collect();
                         json!({
                             "id": i.id,
                             "number": i.number,
@@ -1283,6 +1469,7 @@ impl Tool for SpaceIssuesTool {
                             "description": i.description,
                             "status": i.status.as_str(),
                             "position": i.position,
+                            "labels": lbls,
                             "created_at": i.created_at.to_rfc3339(),
                             "updated_at": i.updated_at.to_rfc3339(),
                         })
@@ -1312,6 +1499,7 @@ impl Tool for SpaceIssuesTool {
                     .iter()
                     .map(issue_comment_to_json)
                     .collect();
+                let lbls: Vec<_> = issue.labels.iter().map(issue_label_to_json).collect();
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
@@ -1326,6 +1514,7 @@ impl Tool for SpaceIssuesTool {
                             "status": issue.status.as_str(),
                             "position": issue.position,
                             "image_paths": issue.image_paths,
+                            "labels": lbls,
                             "created_at": issue.created_at.to_rfc3339(),
                             "updated_at": issue.updated_at.to_rfc3339(),
                             "comments": comments,
@@ -1444,6 +1633,19 @@ impl Tool for SpaceIssuesTool {
                     },
                     None => IssueStatus::Todo,
                 };
+                let requested_labels =
+                    match parse_string_list_arg(call.arguments.get("labels"), "labels") {
+                        Ok(Some(v)) => {
+                            for raw in &v {
+                                if let Err(msg) = ti_core::normalize_issue_label_name(raw) {
+                                    return Ok(ToolResult::error(&call.id, &call.name, msg));
+                                }
+                            }
+                            v
+                        }
+                        Ok(None) => Vec::new(),
+                        Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
+                    };
                 match self.admin.store.create_issue(
                     space_id,
                     title,
@@ -1451,8 +1653,25 @@ impl Tool for SpaceIssuesTool {
                     status,
                     caller.bot_id(),
                 ) {
-                    Ok(issue) => {
+                    Ok(mut issue) => {
+                        if !requested_labels.is_empty() {
+                            match self
+                                .admin
+                                .store
+                                .set_issue_labels(&issue.id, &requested_labels)
+                            {
+                                Ok(updated) => issue = updated,
+                                Err(e) => {
+                                    return Ok(ToolResult::error(
+                                        &call.id,
+                                        &call.name,
+                                        format!("Issue created, but failed to set labels: {e}"),
+                                    ));
+                                }
+                            }
+                        }
                         self.admin.emit(TiStateChange::IssuesUpdated);
+                        let lbls: Vec<_> = issue.labels.iter().map(issue_label_to_json).collect();
                         Ok(ToolResult::text(
                             &call.id,
                             &call.name,
@@ -1466,6 +1685,7 @@ impl Tool for SpaceIssuesTool {
                                     "description": issue.description,
                                     "status": issue.status.as_str(),
                                     "position": issue.position,
+                                    "labels": lbls,
                                 }
                             }))
                             .unwrap_or_default(),
@@ -1570,6 +1790,39 @@ impl Tool for SpaceIssuesTool {
                         ))
                     }
                     "update" => {
+                        let replace_labels =
+                            match parse_string_list_arg(call.arguments.get("labels"), "labels") {
+                                Ok(v) => v,
+                                Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
+                            };
+                        let add_labels = match parse_string_list_arg(
+                            call.arguments.get("add_labels"),
+                            "add_labels",
+                        ) {
+                            Ok(v) => v,
+                            Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
+                        };
+                        let remove_labels = match parse_string_list_arg(
+                            call.arguments.get("remove_labels"),
+                            "remove_labels",
+                        ) {
+                            Ok(v) => v,
+                            Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
+                        };
+                        if let Some(ref lbls) = replace_labels {
+                            for raw in lbls {
+                                if let Err(msg) = ti_core::normalize_issue_label_name(raw) {
+                                    return Ok(ToolResult::error(&call.id, &call.name, msg));
+                                }
+                            }
+                        }
+                        if let Some(ref lbls) = add_labels {
+                            for raw in lbls {
+                                if let Err(msg) = ti_core::normalize_issue_label_name(raw) {
+                                    return Ok(ToolResult::error(&call.id, &call.name, msg));
+                                }
+                            }
+                        }
                         if let Some(t) = call
                             .arguments
                             .get("title")
@@ -1600,28 +1853,51 @@ impl Tool for SpaceIssuesTool {
                                 format!("Failed to update issue: {e}"),
                             ));
                         }
-                        let refreshed_pos = self
+                        if let Some(ref lbls) = replace_labels {
+                            if let Err(e) = self.admin.store.set_issue_labels(&issue.id, lbls) {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    format!("Failed to set issue labels: {e}"),
+                                ));
+                            }
+                        } else if add_labels.is_some() || remove_labels.is_some() {
+                            if let Err(e) = self.admin.store.edit_issue_labels(
+                                &issue.id,
+                                add_labels.as_deref().unwrap_or(&[]),
+                                remove_labels.as_deref().unwrap_or(&[]),
+                            ) {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    format!("Failed to edit issue labels: {e}"),
+                                ));
+                            }
+                        }
+                        let refreshed = self
                             .admin
                             .store
                             .get_issue(&issue.id)
                             .ok()
                             .flatten()
-                            .map(|i| i.position)
-                            .unwrap_or(issue.position);
+                            .unwrap_or(issue);
                         self.admin.emit(TiStateChange::IssuesUpdated);
+                        let lbls: Vec<_> =
+                            refreshed.labels.iter().map(issue_label_to_json).collect();
                         Ok(ToolResult::text(
                             &call.id,
                             &call.name,
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
                                 "issue": {
-                                    "id": issue.id,
-                                    "number": issue.number,
-                                    "ref": format!("#{space_name}/{}", issue.number),
-                                    "title": issue.title,
-                                    "description": issue.description,
-                                    "status": issue.status.as_str(),
-                                    "position": refreshed_pos,
+                                    "id": refreshed.id,
+                                    "number": refreshed.number,
+                                    "ref": format!("#{space_name}/{}", refreshed.number),
+                                    "title": refreshed.title,
+                                    "description": refreshed.description,
+                                    "status": refreshed.status.as_str(),
+                                    "position": refreshed.position,
+                                    "labels": lbls,
                                 }
                             }))
                             .unwrap_or_default(),
@@ -3342,6 +3618,181 @@ mod tests {
         let get_body: serde_json::Value = serde_json::from_str(&result_text(&get_res)).unwrap();
         assert_eq!(get_body["session"]["target"]["type"], "claude_code");
         assert_eq!(get_body["session"]["target"]["model"], "sonnet");
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[tokio::test]
+    async fn space_issues_labels_and_filters() {
+        let (data_dir, work_dir, store, host, _rx) = make_test_env("issue-labels");
+        let space = store.create_space("LabelToolSpace").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        let tctx = tool_ctx(&bot.session_id, work_dir.clone());
+        let tool = host.tools.get("space_issues").unwrap();
+
+        // create_label + list_labels
+        let res = tool
+            .execute(
+                &mk_call(
+                    "lbl-1",
+                    "space_issues",
+                    json!({
+                        "action": "create_label",
+                        "name": "bug",
+                        "color": "#d73a4a",
+                        "description": "Something is broken"
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+        let created_lbl: serde_json::Value = serde_json::from_str(&result_text(&res)).unwrap();
+        assert_eq!(created_lbl["label"]["name"], "bug");
+        assert_eq!(created_lbl["label"]["color"], "#d73a4a");
+
+        // create issue with labels (auto-creates 'ios' with stable color)
+        let res = tool
+            .execute(
+                &mk_call(
+                    "iss-1",
+                    "space_issues",
+                    json!({
+                        "action": "create",
+                        "title": "Login crash",
+                        "status": "todo",
+                        "labels": ["BUG", "ios"]
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+        let iss1: serde_json::Value = serde_json::from_str(&result_text(&res)).unwrap();
+        let iss1_id = iss1["issue"]["id"].as_str().unwrap().to_string();
+        let iss1_labels: Vec<&str> = iss1["issue"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(iss1_labels, vec!["bug", "ios"]);
+
+        // list_labels shows both explicit 'bug' and auto-created 'ios'
+        let res = tool
+            .execute(
+                &mk_call("lbl-list", "space_issues", json!({ "action": "list_labels" })),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+        let lbl_list: serde_json::Value = serde_json::from_str(&result_text(&res)).unwrap();
+        let lbl_names: Vec<&str> = lbl_list["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(lbl_names, vec!["bug", "ios"]);
+        assert_eq!(
+            lbl_list["labels"][1]["color"].as_str().unwrap(),
+            ti_core::default_issue_label_color("ios")
+        );
+
+        // create a second issue in review with 'server'
+        let res = tool
+            .execute(
+                &mk_call(
+                    "iss-2",
+                    "space_issues",
+                    json!({
+                        "action": "create",
+                        "title": "Slow query",
+                        "status": "review",
+                        "labels": ["bug", "server"]
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+
+        // update issue 1 with add_labels / remove_labels
+        let res = tool
+            .execute(
+                &mk_call(
+                    "iss-upd",
+                    "space_issues",
+                    json!({
+                        "action": "update",
+                        "issue_id": iss1_id,
+                        "add_labels": ["ux"],
+                        "remove_labels": ["IOS"]
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+        let upd: serde_json::Value = serde_json::from_str(&result_text(&res)).unwrap();
+        let upd_labels: Vec<&str> = upd["issue"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(upd_labels, vec!["bug", "ux"]);
+
+        // list with labels (all) + multi-status + q
+        let res = tool
+            .execute(
+                &mk_call(
+                    "iss-list-all",
+                    "space_issues",
+                    json!({
+                        "action": "list",
+                        "status": ["todo", "review"],
+                        "labels": ["bug", "server"],
+                        "label_match": "all"
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+        let filtered: serde_json::Value = serde_json::from_str(&result_text(&res)).unwrap();
+        assert_eq!(filtered["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["issues"][0]["title"], "Slow query");
+
+        let res = tool
+            .execute(
+                &mk_call(
+                    "iss-list-any",
+                    "space_issues",
+                    json!({
+                        "action": "list",
+                        "labels": ["ux", "server"],
+                        "label_match": "any",
+                        "q": "crash"
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{}", result_text(&res));
+        let filtered_q: serde_json::Value = serde_json::from_str(&result_text(&res)).unwrap();
+        assert_eq!(filtered_q["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered_q["issues"][0]["title"], "Login crash");
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&work_dir);

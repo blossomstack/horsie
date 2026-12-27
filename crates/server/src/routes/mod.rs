@@ -102,8 +102,16 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             "/approvals/{request_id}/decision",
             post(events::submit_approval_decision),
         )
-        // 6. Kanban Issues
+        // 6. Kanban Issues & Labels
         .route("/spaces/{space_id}/board", get(issues::get_space_board))
+        .route(
+            "/spaces/{space_id}/labels",
+            get(issues::list_space_labels).post(issues::create_space_label),
+        )
+        .route(
+            "/labels/{label_id}",
+            axum::routing::patch(issues::update_issue_label).delete(issues::delete_issue_label),
+        )
         .route(
             "/spaces/{space_id}/issues",
             get(issues::list_space_issues).post(issues::create_space_issue),
@@ -118,6 +126,7 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
                 .patch(issues::update_issue)
                 .delete(issues::delete_issue),
         )
+        .route("/issues/{issue_id}/labels", put(issues::set_issue_labels))
         .route("/issues/{issue_id}/move", post(issues::move_issue))
         .route("/issues/{issue_id}/reorder", post(issues::reorder_issue))
         .route(

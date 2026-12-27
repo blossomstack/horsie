@@ -483,6 +483,17 @@ pub fn from_api_session(v: sessions::Session) -> SessionMeta {
     }
 }
 
+pub fn from_api_issue_label(v: issues::IssueLabel) -> ti_core::IssueLabel {
+    ti_core::IssueLabel {
+        id: v.id,
+        space_id: v.space_id,
+        name: v.name,
+        color: v.color,
+        description: v.description,
+        created_at: parse_dt(&v.created_at),
+    }
+}
+
 pub fn from_api_issue(v: issues::Issue) -> IssueMeta {
     IssueMeta {
         id: v.id,
@@ -494,6 +505,12 @@ pub fn from_api_issue(v: issues::Issue) -> IssueMeta {
         position: v.position,
         assigned_bot_id: v.assigned_bot_id,
         image_paths: v.image_paths.into_iter().map(PathBuf::from).collect(),
+        labels: v
+            .labels
+            .unwrap_or_default()
+            .into_iter()
+            .map(from_api_issue_label)
+            .collect(),
         created_at: parse_dt(&v.created_at),
         updated_at: parse_dt(&v.updated_at),
     }
