@@ -999,6 +999,13 @@ impl Tool for SpaceSessionsTool {
                                 format!("Failed to archive session: {e}"),
                             ));
                         }
+                        tracing::info!(
+                            session_id = %sess.id,
+                            space_id = %sess.space_id,
+                            actor = "space_bot",
+                            message_count = sess.message_count,
+                            "session archived"
+                        );
                         let _ = self.admin.store.drain_pending_messages(&sess.id);
                         self.admin.emit(TiStateChange::CancelSession {
                             session_id: sess.id.clone(),
@@ -1024,6 +1031,13 @@ impl Tool for SpaceSessionsTool {
                                 format!("Failed to delete session: {e}"),
                             ));
                         }
+                        tracing::info!(
+                            session_id = %sess.id,
+                            space_id = %sess.space_id,
+                            actor = "space_bot",
+                            message_count = sess.message_count,
+                            "session deleted"
+                        );
                         let _ = self.admin.store.drain_pending_messages(&sess.id);
                         self.admin.emit(TiStateChange::CancelSession {
                             session_id: sess.id.clone(),
