@@ -377,7 +377,7 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     client.archive_session(&sess.id).await.expect("archive session");
     client.delete_session(&sess.id).await.expect("delete session");
     client.delete_issue(&issue1.id).await.expect("delete issue 1");
-    // Deleting a space's manager bot directly is rejected by store policy; deleting the space cleans it up.
+    // Deleting a space's maintainer bot directly is rejected by store policy; deleting the space cleans it up.
     assert!(client.delete_bot(&bot.id).await.is_err());
     client.delete_space(&space.id).await.expect("delete space");
 

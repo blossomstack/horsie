@@ -2102,9 +2102,9 @@ mod tests {
         };
 
         let messages = vec![
-            make_msg("r1", "Bot resumed: Default Manager (manual)"),
-            make_msg("r2", "Bot resumed: Default Manager (working hours)"),
-            make_msg("r3", "Bot resumed: Default Manager"),
+            make_msg("r1", "Bot resumed: Default Maintainer (manual)"),
+            make_msg("r2", "Bot resumed: Default Maintainer (working hours)"),
+            make_msg("r3", "Bot resumed: Default Maintainer"),
         ];
 
         let prompt = format_coalesced_wakeup(&messages, false);
@@ -2117,17 +2117,17 @@ mod tests {
                 BotInboxSummaryItem {
                     severity: "URGENT".to_string(),
                     event_type: "bot_resumed".to_string(),
-                    key_param: Some("Default Manager (manual)".to_string()),
+                    key_param: Some("Default Maintainer (manual)".to_string()),
                 },
                 BotInboxSummaryItem {
                     severity: "URGENT".to_string(),
                     event_type: "bot_resumed".to_string(),
-                    key_param: Some("Default Manager (working hours)".to_string()),
+                    key_param: Some("Default Maintainer (working hours)".to_string()),
                 },
                 BotInboxSummaryItem {
                     severity: "URGENT".to_string(),
                     event_type: "bot_resumed".to_string(),
-                    key_param: Some("Default Manager".to_string()),
+                    key_param: Some("Default Maintainer".to_string()),
                 },
             ]
         );

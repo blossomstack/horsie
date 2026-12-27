@@ -1312,7 +1312,7 @@ impl Hook for ComputerControlGateHook {
                 .flatten()
                 .is_some()
             {
-                "Space Manager Bots cannot use Computer Control. Delegate desktop/UI tasks to a coding session via `space_sessions`."
+                "Space Maintainer Bots cannot use Computer Control. Delegate desktop/UI tasks to a coding session via `space_sessions`."
             } else {
                 let ctx = self.store.space_policy_for_session(session_id);
                 if ctx.in_space {
@@ -1487,7 +1487,7 @@ impl Tool for ComputerControlTool {
                 .flatten()
                 .is_some()
             {
-                "Space Manager Bots cannot use Computer Control. Delegate desktop/UI tasks to a coding session via `space_sessions`."
+                "Space Maintainer Bots cannot use Computer Control. Delegate desktop/UI tasks to a coding session via `space_sessions`."
             } else {
                 let policy_ctx = self.store.space_policy_for_session(&ctx.session_id);
                 if policy_ctx.in_space {
@@ -4100,7 +4100,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn space_manager_bot_is_blocked_even_when_space_has_computer_control_enabled() {
+    async fn space_maintainer_bot_is_blocked_even_when_space_has_computer_control_enabled() {
         let dir = temp_dir("bot_blocked");
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("CC Bot Test Space").unwrap();
@@ -4161,7 +4161,7 @@ mod tests {
             HookAction::Continue
         ));
 
-        // Space Manager Bot session in the same space MUST NOT have computer_control in tools
+        // Space Maintainer Bot session in the same space MUST NOT have computer_control in tools
         // and MUST be blocked on before_tool_call and execute.
         let mut bot_req = make_req();
         hook.before_model_request(&space_bot.session_id, &mut bot_req)
@@ -4178,7 +4178,7 @@ mod tests {
             .unwrap()
         {
             HookAction::Block(reason) => {
-                assert!(reason.contains("Space Manager Bot"));
+                assert!(reason.contains("Space Maintainer Bot"));
                 assert!(reason.contains("coding session"));
             }
             other => panic!("expected HookAction::Block for space bot, got {other:?}"),
@@ -4195,7 +4195,7 @@ mod tests {
         };
         let res = tool.execute(&call, &bot_ctx).await.unwrap();
         assert!(res.is_error);
-        assert!(res.text_summary().contains("Space Manager Bot"));
+        assert!(res.text_summary().contains("Space Maintainer Bot"));
         assert!(res.text_summary().contains("coding session"));
 
         let _ = std::fs::remove_dir_all(&dir);

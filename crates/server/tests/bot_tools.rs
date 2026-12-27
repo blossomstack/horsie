@@ -225,7 +225,7 @@ async fn run_turn(state: &Arc<ServerState>, session_id: &str, text: &str) -> Age
 }
 
 #[tokio::test]
-async fn manager_bot_follows_the_global_then_the_space_default() {
+async fn maintainer_bot_follows_the_global_then_the_space_default() {
     let data = TempDir::new("ti-srv-bot-follows");
     let handle = server_with_fake_external_agents(&data).await;
     let state = handle.state.clone();

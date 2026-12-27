@@ -4777,7 +4777,7 @@ impl TiApp {
         }
         let req = CreateBotRequest::new(
             space_id.to_string(),
-            "Space Manager".to_string(),
+            "Space Maintainer".to_string(),
             Some("🤖".to_string()),
             None,
             Some(to_api_thinking_level(self.thinking_level)),
@@ -4835,7 +4835,7 @@ impl TiApp {
         self.issue_editing = false;
 
         // Restore the last active bot or session in this space if it still exists;
-        // otherwise default to the space's manager bot.
+        // otherwise default to the space's maintainer bot.
         let saved_space_draft = self.space_drafts.get(&self.active_space_id).cloned();
         let restored_bot = saved_space_draft
             .as_ref()
@@ -9946,7 +9946,7 @@ impl TiApp {
                             ),
                     ),
             )
-            // Pinned Space Manager Bot & Issues entries
+            // Pinned Space Maintainer Bot & Issues entries
             .child(
                 div()
                     .px_2()
@@ -14259,7 +14259,7 @@ impl TiApp {
                                             .text_color(status_color)
                                             .truncate()
                                             .child(format!(
-                                                "{status_text} · Space manager (read-only workspace)"
+                                                "{status_text} · Space maintainer (read-only workspace)"
                                             )),
                                     ),
                             ),
@@ -22713,8 +22713,8 @@ impl TiApp {
         items.push(QuickSwitchItem::new(
             "action:space-bot",
             QuickSwitchKind::Action,
-            "Open Space Manager Bot",
-            "Open this space's dedicated manager bot",
+            "Open Space Maintainer Bot",
+            "Open this space's dedicated maintainer bot",
             false,
             false,
             recency,

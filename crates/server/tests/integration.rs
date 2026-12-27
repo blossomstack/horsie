@@ -330,7 +330,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .bearer_auth(&token)
         .json(&bots::CreateBotRequest::new(
             created_space.id.clone(),
-            "Space Manager".to_string(),
+            "Space Maintainer".to_string(),
             Some("🤖".to_string()),
             Some(common::AgentTarget::Native(common::NativeAgentTarget::new(
                 "demo".to_string(),
@@ -345,7 +345,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .json()
         .await
         .unwrap();
-    assert_eq!(created_bot.name, "Space Manager");
+    assert_eq!(created_bot.name, "Space Maintainer");
     assert!(!created_bot.paused);
 
     let paused_bot: bots::Bot = client
@@ -1016,7 +1016,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
         .store
         .create_bot(
             &active_space.id,
-            "Active Manager",
+            "Active Maintainer",
             "bot",
             "system prompt",
             Some(ti_core::AgentTarget::native("openai", "gpt-4o")),
@@ -1034,7 +1034,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_only() {
         .store
         .create_bot(
             &paused_space.id,
-            "Paused Manager",
+            "Paused Maintainer",
             "bot",
             "system prompt",
             Some(ti_core::AgentTarget::native("openai", "gpt-4o")),

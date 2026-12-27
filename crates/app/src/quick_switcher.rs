@@ -2065,29 +2065,29 @@ mod tests {
                 },
             ),
             QuickSwitchItem::new(
-                "bot-manager",
+                "bot-maintainer",
                 QuickSwitchKind::Bot,
-                "Project Manager",
+                "Project Maintainer",
                 "Ti",
                 false,
                 false,
                 9,
                 QuickSwitchTarget::Bot {
                     space_id: "ti".into(),
-                    bot_id: "b-mgr".into(),
+                    bot_id: "b-maint".into(),
                 },
             ),
             QuickSwitchItem::new(
-                "sess-bot-manager",
+                "sess-bot-maintainer",
                 QuickSwitchKind::Session,
-                "Bot manager prompt tuning",
+                "Bot maintainer prompt tuning",
                 "Ti",
                 false,
                 false,
                 10,
                 QuickSwitchTarget::Session {
                     space_id: "ti".into(),
-                    session_id: "s-bot-mgr".into(),
+                    session_id: "s-bot-maint".into(),
                 },
             ),
             QuickSwitchItem::new(
@@ -2175,11 +2175,11 @@ mod tests {
 
         let bot_res = filter_and_rank_items(&items, "bot");
         assert!(!bot_res.is_empty());
-        assert_eq!(items[bot_res[0]].id, "bot-manager");
+        assert_eq!(items[bot_res[0]].id, "bot-maintainer");
 
-        let bot_mgr_res = filter_and_rank_items(&items, "bot manager");
-        assert!(!bot_mgr_res.is_empty());
-        assert_eq!(items[bot_mgr_res[0]].id, "bot-manager");
+        let bot_maint_res = filter_and_rank_items(&items, "bot maintainer");
+        assert!(!bot_maint_res.is_empty());
+        assert_eq!(items[bot_maint_res[0]].id, "bot-maintainer");
 
         let settings_res = filter_and_rank_items(&items, "settings models");
         assert!(!settings_res.is_empty());

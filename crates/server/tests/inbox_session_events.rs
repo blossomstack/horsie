@@ -1,4 +1,4 @@
-//! Session turns and user issue edits land in the Space Manager bot's inbox, whatever runtime
+//! Session turns and user issue edits land in the Space Maintainer bot's inbox, whatever runtime
 //! ran the turn (#TiAgent/4).
 
 use serde_json::{Value, json};
@@ -73,7 +73,7 @@ async fn start(data: &TempDir, claude_binary: &str) -> ServerHandle {
     .expect("start server")
 }
 
-fn space_with_manager(state: &ServerState) -> (String, BotMeta) {
+fn space_with_maintainer(state: &ServerState) -> (String, BotMeta) {
     let space = state.store.create_space("Inbox").expect("create space");
     let bot = state
         .store
@@ -146,11 +146,11 @@ fn session_lifecycle_events(state: &ServerState, bot: &BotMeta) -> Vec<InboxMess
 }
 
 #[tokio::test]
-async fn native_turns_report_finished_and_failed_to_the_manager() {
+async fn native_turns_report_finished_and_failed_to_the_maintainer() {
     let data = TempDir::new("ti-inbox-native");
     let handle = start(&data, "/nonexistent/ti-test/claude").await;
     let state = handle.state.clone();
-    let (space_id, bot) = space_with_manager(&state);
+    let (space_id, bot) = space_with_maintainer(&state);
 
     let ok = session(&state, &space_id, "Native ok", AgentTarget::native("demo", "demo-1"));
     run_turn(&state, &ok.id, "hello").await;
@@ -187,12 +187,12 @@ async fn native_turns_report_finished_and_failed_to_the_manager() {
 }
 
 #[tokio::test]
-async fn claude_code_turns_report_finished_and_failed_to_the_manager() {
+async fn claude_code_turns_report_finished_and_failed_to_the_maintainer() {
     let data = TempDir::new("ti-inbox-cc");
     let bin = write_fake_claude(&data.0);
     let handle = start(&data, &bin.to_string_lossy()).await;
     let state = handle.state.clone();
-    let (space_id, bot) = space_with_manager(&state);
+    let (space_id, bot) = space_with_maintainer(&state);
 
     let ok = session(&state, &space_id, "CC ok", AgentTarget::claude_code(None));
     run_turn(&state, &ok.id, "open a PR").await;
@@ -266,7 +266,7 @@ async fn interrupts_archives_and_own_turns() {
     let data = TempDir::new("ti-inbox-interrupt");
     let handle = start(&data, "/nonexistent/ti-test/claude").await;
     let state = handle.state.clone();
-    let (space_id, bot) = space_with_manager(&state);
+    let (space_id, bot) = space_with_maintainer(&state);
     let base = handle.base_url();
     let client = reqwest::Client::new();
 
@@ -301,7 +301,7 @@ async fn interrupts_archives_and_own_turns() {
         "user archive must not notify the bot"
     );
 
-    // The manager archiving a running session it delegated is not reported back to it.
+    // The maintainer archiving a running session it delegated is not reported back to it.
     let archived = session(&state, &space_id, "Archived", AgentTarget::native("demo", "demo-1"));
     start_slow_turn(&state, &archived.id).await;
     let tool = state.extensions.tools.get("space_sessions").expect("tool");
@@ -321,7 +321,7 @@ async fn interrupts_archives_and_own_turns() {
         "bot-initiated cancel must not notify the bot"
     );
 
-    // The manager's own turns run but never land in its inbox.
+    // The maintainer's own turns run but never land in its inbox.
     let mut demo_bot = state.store.get_bot(&bot.id).unwrap().unwrap();
     demo_bot.target = Some(AgentTarget::native("demo", "demo-1"));
     state.store.update_bot(&demo_bot).expect("update bot");
@@ -342,11 +342,11 @@ async fn interrupts_archives_and_own_turns() {
 }
 
 #[tokio::test]
-async fn user_issue_edits_reach_the_manager_inbox() {
+async fn user_issue_edits_reach_the_maintainer_inbox() {
     let data = TempDir::new("ti-inbox-issues");
     let handle = start(&data, "/nonexistent/ti-test/claude").await;
     let state = handle.state.clone();
-    let (space_id, bot) = space_with_manager(&state);
+    let (space_id, bot) = space_with_maintainer(&state);
     let base = handle.base_url();
     let client = reqwest::Client::new();
 
@@ -421,7 +421,7 @@ async fn delegated_space_sessions_turn_reports_finished() {
     let data = TempDir::new("ti-inbox-delegated");
     let handle = start(&data, "/nonexistent/ti-test/claude").await;
     let state = handle.state.clone();
-    let (space_id, bot) = space_with_manager(&state);
+    let (space_id, bot) = space_with_maintainer(&state);
 
     let tool = state.extensions.tools.get("space_sessions").expect("tool");
     let call = ToolCall {
@@ -456,18 +456,18 @@ async fn delegated_space_sessions_turn_reports_finished() {
         }
     })
     .await
-    .expect("session_finished reaches the manager");
+    .expect("session_finished reaches the maintainer");
     assert_eq!(finished[0].title, "Session finished: Delegated");
 
     handle.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
-async fn low_events_never_wake_the_manager_on_their_own() {
+async fn low_events_never_wake_the_maintainer_on_their_own() {
     let data = TempDir::new("ti-inbox-low");
     let handle = start(&data, "/nonexistent/ti-test/claude").await;
     let state = handle.state.clone();
-    let (space_id, bot) = space_with_manager(&state);
+    let (space_id, bot) = space_with_maintainer(&state);
     // A 1 s digest: anything that may wake the bot would do so on the next 5 s tick.
     state
         .store

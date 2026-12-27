@@ -578,7 +578,7 @@ impl TiClient {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Space Manager Bots, Inbox & Schedules
+    // 7. Space Maintainer Bots, Inbox & Schedules
     // -------------------------------------------------------------------------
 
     pub async fn list_bots(&self, space_id: Option<&str>) -> ClientResult<Vec<Bot>> {

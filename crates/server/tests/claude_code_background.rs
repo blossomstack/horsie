@@ -232,12 +232,12 @@ impl Api {
     }
 }
 
-/// Bodies of the manager's `session_finished` inbox events about `session_id`.
+/// Bodies of the maintainer's `session_finished` inbox events about `session_id`.
 fn finished_reports(api: &Api, bot_id: &str, session_id: &str) -> Vec<String> {
     reports(api, bot_id, session_id, "session_finished")
 }
 
-/// Bodies of the manager's `event_type` inbox events about `session_id`.
+/// Bodies of the maintainer's `event_type` inbox events about `session_id`.
 fn reports(api: &Api, bot_id: &str, session_id: &str, event_type: &str) -> Vec<String> {
     api.handle
         .state
@@ -304,7 +304,7 @@ async fn background_task_keeps_the_cli_and_its_finish_runs_a_new_turn() {
 }
 
 #[tokio::test]
-async fn wake_up_turn_reports_a_second_session_finished_to_the_manager() {
+async fn wake_up_turn_reports_a_second_session_finished_to_the_maintainer() {
     let data = TempDir::new("ti-cc-bg-inbox-data");
     let bin = TempDir::new("ti-cc-bg-inbox-bin");
     let api = Api::start(&data.0).await;
@@ -316,7 +316,7 @@ async fn wake_up_turn_reports_a_second_session_finished_to_the_manager() {
         .state
         .store
         .ensure_space_bot(space_id, ThinkingLevel::Medium)
-        .expect("manager bot");
+        .expect("maintainer bot");
     let session_id = api.new_claude_code_session_in(space_id).await;
 
     api.say(&session_id, "start").await;
@@ -384,7 +384,7 @@ async fn server_shutdown_kills_kept_alive_cli() {
     assert!(!process_alive(&pid), "shutdown kills the kept-alive CLI");
 }
 
-/// A space with a manager bot and a Claude Code session whose CLI is parked on a background task.
+/// A space with a maintainer bot and a Claude Code session whose CLI is parked on a background task.
 async fn parked_session(api: &Api, bin_dir: &Path) -> (String, String, String) {
     let space = api.post("spaces", json!({ "name": "Work" })).await;
     let space_id = space["id"].as_str().unwrap().to_string();
@@ -393,7 +393,7 @@ async fn parked_session(api: &Api, bin_dir: &Path) -> (String, String, String) {
         .state
         .store
         .ensure_space_bot(&space_id, ThinkingLevel::Medium)
-        .expect("manager bot");
+        .expect("maintainer bot");
     let session_id = api.new_claude_code_session_in(&space_id).await;
     api.say(&session_id, "start").await;
     api.wait_idle_with_last(&session_id, NOTE).await;
@@ -505,7 +505,7 @@ async fn wake_up_after_the_target_changed_runs_no_other_runtime() {
 }
 
 #[tokio::test]
-async fn kept_alive_cli_stopping_on_its_own_is_reported_to_the_manager() {
+async fn kept_alive_cli_stopping_on_its_own_is_reported_to_the_maintainer() {
     // Idle cap reached.
     {
         let data = TempDir::new("ti-cc-bg-cap-data");

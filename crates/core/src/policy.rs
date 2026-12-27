@@ -470,7 +470,7 @@ fn is_safe_simple_command(cmd: &str, working_dir: &Path) -> bool {
 }
 
 /// Returns `true` if `raw_cmd` is a strictly read-only shell command suitable for
-/// read-only agents (such as Space Manager Bots). Rejects pipes, redirection, subshells,
+/// read-only agents (such as Space Maintainer Bots). Rejects pipes, redirection, subshells,
 /// mutating flags, and build/test runners that execute arbitrary code or write artifacts.
 pub fn is_read_only_bash_command(raw_cmd: &str, working_dir: &Path) -> bool {
     let trimmed = raw_cmd.trim();
