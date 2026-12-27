@@ -1,3 +1,4 @@
+use crate::drafts::DraftStore;
 use crate::issue_autocomplete::{
     IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
     detect_issue_autocomplete_trigger, filter_and_rank_issue_candidates, truncate_issue_title,
@@ -1664,6 +1665,8 @@ pub struct TiApp {
     pending_attachments: Vec<PendingAttachment>,
     session_drafts: HashMap<String, SessionDraft>,
     space_drafts: HashMap<String, SpaceDraft>,
+    local_drafts: DraftStore,
+    draft_flush_generation: u64,
     model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
     permission_mode_select: Entity<SelectState<Vec<PermissionModeOption>>>,
@@ -2991,6 +2994,7 @@ impl TiApp {
                         show_main_windows();
                     }
                     TrayCommand::Quit => {
+                        app.flush_drafts_now();
                         ti_core::remove_pid_file(&app.data_dir, std::process::id());
                         mark_allow_quit();
                         cx.quit();
@@ -3031,6 +3035,7 @@ impl TiApp {
                             data_dir = %app.data_dir.display(),
                             "graceful shutdown requested and no active turns running; exiting"
                         );
+                        app.flush_drafts_now();
                         ti_core::clear_graceful_shutdown_request(&app.data_dir);
                         ti_core::remove_pid_file(&app.data_dir, std::process::id());
                         mark_allow_quit();
@@ -3061,6 +3066,7 @@ impl TiApp {
             window,
             |this, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
+                    this.sync_active_composer_draft_to_store(cx);
                     this.refresh_issue_autocomplete(IssueAutocompleteTarget::MainComposer, cx);
                 }
                 InputEvent::Blur => {
@@ -3079,6 +3085,7 @@ impl TiApp {
             window,
             |this, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
+                    this.sync_ti_composer_draft_to_store(cx);
                     this.refresh_issue_autocomplete(IssueAutocompleteTarget::TiComposer, cx);
                 }
                 InputEvent::Blur => {
@@ -3318,6 +3325,7 @@ impl TiApp {
             .map(|b| b.id.clone())
             .collect();
 
+        let local_drafts = DraftStore::load(&data_dir);
         let mut app = Self {
             data_dir,
             window_title,
@@ -3459,6 +3467,8 @@ impl TiApp {
             pending_attachments: Vec::new(),
             session_drafts: HashMap::new(),
             space_drafts: HashMap::new(),
+            local_drafts,
+            draft_flush_generation: 0,
             model_select,
             thinking_select,
             permission_mode_select,
@@ -3577,6 +3587,8 @@ impl TiApp {
         app.probe_external_agents(window, cx);
         app.refresh_active_bot_schedules();
         app.refresh_active_bot_inbox();
+        app.load_active_session_draft(window, cx);
+        app.load_ti_composer_draft(window, cx);
         app
     }
 
@@ -4890,29 +4902,153 @@ impl TiApp {
         });
     }
 
-    fn save_active_session_draft(&mut self, cx: &Context<Self>) {
+    fn flush_drafts_now(&mut self) {
+        if let Err(err) = self.local_drafts.flush_if_dirty() {
+            tracing::warn!(error = %err, "failed to persist ui drafts");
+        }
+    }
+
+    fn schedule_draft_flush(&mut self, cx: &mut Context<Self>) {
+        self.draft_flush_generation = self.draft_flush_generation.wrapping_add(1);
+        let generation = self.draft_flush_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |app, _cx| {
+                if app.draft_flush_generation == generation {
+                    app.flush_drafts_now();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_active_composer_draft_to_store(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session.as_ref().map(|s| s.id.clone()) else {
             return;
         };
+        let raw_text = self.composer_input.read(cx).value().to_string();
+        if self.local_drafts.set(session_id, raw_text) {
+            self.schedule_draft_flush(cx);
+        }
+    }
+
+    fn sync_ti_composer_draft_to_store(&mut self, cx: &mut Context<Self>) {
+        let ti_sid = self.ti_bot.session_id.clone();
+        let raw_text = self.ti_composer_input.read(cx).value().to_string();
+        if self.local_drafts.set(ti_sid, raw_text) {
+            self.schedule_draft_flush(cx);
+        }
+    }
+
+    fn load_ti_composer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .local_drafts
+            .get(&self.ti_bot.session_id)
+            .unwrap_or("")
+            .to_string();
+        self.ti_composer_input
+            .update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+
+    fn clear_session_draft_if_matches(
+        &mut self,
+        session_id: &str,
+        sent_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sent_text.is_empty() {
+            return;
+        }
+        let is_active = self
+            .active_session
+            .as_ref()
+            .map(|s| s.id == session_id)
+            .unwrap_or(false);
+        if is_active && self.composer_input.read(cx).value().to_string() == sent_text {
+            self.composer_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if let Some(draft) = self.session_drafts.get_mut(session_id) {
+            if draft.composer_text == sent_text {
+                draft.composer_text.clear();
+            }
+            if draft.is_empty() {
+                self.session_drafts.remove(session_id);
+            }
+        }
+        if self
+            .local_drafts
+            .get(session_id)
+            .is_some_and(|saved| saved == sent_text)
+            && self.local_drafts.remove(session_id)
+        {
+            self.schedule_draft_flush(cx);
+        }
+    }
+
+    fn clear_ti_composer_draft_if_matches(
+        &mut self,
+        sent_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sent_text.is_empty() {
+            return;
+        }
+        let ti_sid = self.ti_bot.session_id.clone();
+        if self.ti_composer_input.read(cx).value().to_string() == sent_text {
+            self.ti_composer_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if self
+            .local_drafts
+            .get(&ti_sid)
+            .is_some_and(|saved| saved == sent_text)
+            && self.local_drafts.remove(&ti_sid)
+        {
+            self.schedule_draft_flush(cx);
+        }
+    }
+
+    fn save_active_session_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.as_ref().map(|s| s.id.clone()) else {
+            return;
+        };
+        let composer_text = self.composer_input.read(cx).value().to_string();
         let draft = SessionDraft {
-            composer_text: self.composer_input.read(cx).value().to_string(),
+            composer_text: composer_text.clone(),
             pending_attachments: self.pending_attachments.clone(),
             question_text: self.question_input.read(cx).value().to_string(),
         };
         if draft.is_empty() {
             self.session_drafts.remove(&session_id);
         } else {
-            self.session_drafts.insert(session_id, draft);
+            self.session_drafts.insert(session_id.clone(), draft);
+        }
+        if self.local_drafts.set(session_id, composer_text) {
+            self.schedule_draft_flush(cx);
         }
     }
 
     fn load_active_session_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self
+        let mut draft = self
             .active_session
             .as_ref()
             .and_then(|s| self.session_drafts.get(&s.id))
             .cloned()
             .unwrap_or_default();
+        if draft.composer_text.is_empty() {
+            if let Some(persisted) = self
+                .active_session
+                .as_ref()
+                .and_then(|s| self.local_drafts.get(&s.id))
+            {
+                draft.composer_text = persisted.to_string();
+            }
+        }
         self.composer_input
             .update(cx, |s, cx| s.set_value(draft.composer_text, window, cx));
         self.pending_attachments = draft.pending_attachments;
@@ -5283,6 +5419,9 @@ impl TiApp {
         }
         self.session_runs.remove(&session_id);
         self.session_drafts.remove(&session_id);
+        if self.local_drafts.remove(&session_id) {
+            self.schedule_draft_flush(cx);
+        }
         if let Some(ref client) = self.server_client {
             let _ = self.runtime.block_on(client.archive_session(&session_id));
         }
@@ -8736,6 +8875,7 @@ impl TiApp {
             session_id,
             vec![Message::new(Role::User, content)],
             false,
+            None,
             cx,
         );
     }
@@ -8747,7 +8887,7 @@ impl TiApp {
         user_messages: Vec<Message>,
         cx: &mut Context<Self>,
     ) {
-        self.start_turn_for_session_inner(session_id, user_messages, false, cx);
+        self.start_turn_for_session_inner(session_id, user_messages, false, None, cx);
     }
 
     fn start_turn_for_session_inner(
@@ -8755,6 +8895,7 @@ impl TiApp {
         session_id: &str,
         user_messages: Vec<Message>,
         _unattended: bool,
+        send_result_tx: Option<futures_mpsc::UnboundedSender<bool>>,
         cx: &mut Context<Self>,
     ) {
         if user_messages.is_empty() {
@@ -8847,6 +8988,9 @@ impl TiApp {
                 );
                 match client.send_message(&sid_req, &req).await {
                     Ok(resp) => {
+                        if let Some(ref res_tx) = send_result_tx {
+                            let _ = res_tx.unbounded_send(true);
+                        }
                         let _ = tx.unbounded_send(OptimisticSendOutcome::Accepted {
                             msg,
                             optimistic_queued,
@@ -8854,6 +8998,9 @@ impl TiApp {
                         });
                     }
                     Err(err) => {
+                        if let Some(ref res_tx) = send_result_tx {
+                            let _ = res_tx.unbounded_send(false);
+                        }
                         tracing::error!(
                             session_id = %sid_req,
                             message_id = %msg.id,
@@ -8928,7 +9075,8 @@ impl TiApp {
         let Some(session) = self.active_session.clone() else {
             return;
         };
-        let text = self.composer_input.read(cx).value().trim().to_string();
+        let raw_text = self.composer_input.read(cx).value().to_string();
+        let text = raw_text.trim().to_string();
         if text.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
@@ -8944,23 +9092,52 @@ impl TiApp {
             }
         }
 
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        // Preserve the draft text in both the composer and local store until the server accepts
+        // the send; clear only on success.
+        if !raw_text.trim().is_empty() && self.local_drafts.set(session.id.clone(), raw_text.clone())
+        {
+            self.schedule_draft_flush(cx);
+        }
         if let Some(draft) = self.session_drafts.get_mut(&session.id) {
-            draft.composer_text.clear();
             draft.pending_attachments.clear();
-            if draft.is_empty() {
-                self.session_drafts.remove(&session.id);
-            }
         }
 
-        self.dispatch_user_content_to_active_session(&session.id, content, window, cx);
+        let (result_tx, mut result_rx) = futures_mpsc::unbounded::<bool>();
+        let sid = session.id.clone();
+        self.dispatch_user_content_to_active_session_with_result(
+            &session.id,
+            content,
+            Some(result_tx),
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(true) = result_rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.clear_session_draft_if_matches(&sid, &raw_text, window, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn dispatch_user_content_to_active_session(
         &mut self,
         session_id: &str,
         content: Vec<ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_user_content_to_active_session_with_result(
+            session_id, content, None, window, cx,
+        );
+    }
+
+    fn dispatch_user_content_to_active_session_with_result(
+        &mut self,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        send_result_tx: Option<futures_mpsc::UnboundedSender<bool>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8984,7 +9161,13 @@ impl TiApp {
             }
         }
 
-        self.start_turn_for_session(session_id, content, cx);
+        self.start_turn_for_session_inner(
+            session_id,
+            vec![Message::new(Role::User, content)],
+            false,
+            send_result_tx,
+            cx,
+        );
     }
 
     fn interrupt_session_by_id(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -22282,6 +22465,9 @@ impl TiApp {
                 }
                 self.session_runs.remove(&session_id);
                 self.session_drafts.remove(&session_id);
+                if self.local_drafts.remove(&session_id) {
+                    self.schedule_draft_flush(cx);
+                }
                 self.refresh_sessions();
                 if cancelling_active {
                     self.active_session = None;
@@ -22352,18 +22538,33 @@ impl TiApp {
     }
 
     fn send_ti_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self
-            .ti_composer_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+        let raw_text = self.ti_composer_input.read(cx).value().to_string();
+        let text = raw_text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.ti_composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.send_ti_prompt(text, cx);
+        let sid = self.ti_bot.session_id.clone();
+        if self.local_drafts.set(sid.clone(), raw_text.clone()) {
+            self.schedule_draft_flush(cx);
+        }
+        let (result_tx, mut result_rx) = futures_mpsc::unbounded::<bool>();
+        self.start_turn_for_session_inner(
+            &sid,
+            vec![Message::new(Role::User, vec![ContentBlock::Text { text }])],
+            false,
+            Some(result_tx),
+            cx,
+        );
+        self.ti_scroll_handle.scroll_to_bottom();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(true) = result_rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.clear_ti_composer_draft_if_matches(&raw_text, window, cx);
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn send_ti_prompt(&mut self, text: String, cx: &mut Context<Self>) {
@@ -24017,6 +24218,12 @@ impl TiApp {
         {
             self.dispatch_user_content_to_active_session(&bot.session_id, content, window, cx);
         }
+    }
+}
+
+impl Drop for TiApp {
+    fn drop(&mut self) {
+        self.flush_drafts_now();
     }
 }
 
