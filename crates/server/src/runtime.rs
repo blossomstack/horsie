@@ -4,7 +4,9 @@ use crate::convert::{
     to_api_thinking_level,
 };
 use crate::bot_inbox_tool::{
-    BotInboxExtension, SessionTurnOutcome, enqueue_session_turn_outcome_with_forwarded,
+    BotInboxExtension, SessionTurnOutcome, WaitingForInputKind,
+    enqueue_session_turn_outcome_with_forwarded,
+    enqueue_session_waiting_for_input_with_forwarded, format_approval_brief,
 };
 use crate::pricing::estimate_turn_cost_usd;
 use crate::server_control::{
@@ -1728,6 +1730,25 @@ impl ServerState {
         enqueue_session_turn_outcome_with_forwarded(&self.store, &sess, &outcome).delivery_target()
     }
 
+    /// Queues an `Urgent` `session_waiting_for_input` event when a space coding session blocks on
+    /// a pending tool approval or `ask_user` question, skipping bot, subagent, archived, and
+    /// root-space sessions. The caller delivers it with [`Self::deliver_bot_inbox_event`].
+    fn record_session_waiting_for_input(
+        &self,
+        session_id: &str,
+        kind: WaitingForInputKind,
+    ) -> Option<ti_core::InboxMessage> {
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        let sess = self.store.get_session(session_id).ok().flatten()?;
+        if sess.archived_at.is_some() {
+            return None;
+        }
+        enqueue_session_waiting_for_input_with_forwarded(&self.store, &sess, &kind)
+            .delivery_target()
+    }
+
     /// Publishes a freshly enqueued inbox event to SSE clients and wakes its bot right away if
     /// the bot's inbox settings call for an immediate wake-up.
     pub fn deliver_bot_inbox_event(self: &Arc<Self>, msg: Option<ti_core::InboxMessage>) {
@@ -1752,6 +1773,7 @@ impl ServerState {
     }
 
     fn spawn_agent_event_bridge(self: &Arc<Self>) {
+        let state = self.clone();
         let mut rx = self.runtimes.subscribe();
         let event_tx = self.event_tx.clone();
         let store = self.store.clone();
@@ -1776,6 +1798,10 @@ impl ServerState {
                                     .map(|s| s.space_id);
                                 let api_ev = to_api_server_event(&ev, space_id);
                                 let _ = event_tx.send(api_ev);
+                                if let Some(kind) = waiting_for_input_kind(&ev) {
+                                    let msg = state.record_session_waiting_for_input(sid, kind);
+                                    state.deliver_bot_inbox_event(msg);
+                                }
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 tracing::warn!(skipped, "SSE agent event bridge lagged");
@@ -2506,6 +2532,22 @@ fn agent_event_session_id(ev: &AgentEvent) -> &str {
         | AgentEvent::Error { session_id, .. } => session_id.as_str(),
         AgentEvent::QuestionAsked { request } => request.session_id.as_str(),
         AgentEvent::ApprovalRequested { request } => request.session_id.as_str(),
+    }
+}
+
+fn waiting_for_input_kind(ev: &AgentEvent) -> Option<WaitingForInputKind> {
+    match ev {
+        AgentEvent::ApprovalRequested { request } => Some(WaitingForInputKind::Approval {
+            request_id: request.id.clone(),
+            tool_name: request.tool_name.clone(),
+            reason: request.reason.clone(),
+            brief: format_approval_brief(&request.tool_name, &request.arguments),
+        }),
+        AgentEvent::QuestionAsked { request } => Some(WaitingForInputKind::Question {
+            request_id: request.id.clone(),
+            prompt: request.prompt.clone(),
+        }),
+        _ => None,
     }
 }
 
