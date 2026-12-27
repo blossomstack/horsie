@@ -1418,6 +1418,11 @@ impl SessionStore {
             .map_err(|e| AgentError::Storage(e.to_string()))?;
             conn.execute("DELETE FROM bots WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM issue_label_assignments WHERE issue_id IN (SELECT id FROM issues WHERE space_id = ?1)",
+                params![space_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
             conn.execute("DELETE FROM issues WHERE space_id = ?1", params![space_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
             conn.execute("DELETE FROM issue_labels WHERE space_id = ?1", params![space_id])
@@ -7767,6 +7772,203 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_labels_crud_assignment_and_filtering() {
+        let dir = std::env::temp_dir().join(format!("ti-issue-labels-{}", new_id()));
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("LabelSpace").unwrap();
+
+        // Migration is recorded and idempotent on re-open.
+        assert!(store.migration_applied(ISSUE_LABELS_MIGRATION));
+        drop(store);
+        let store = SessionStore::open(&dir).unwrap();
+        assert!(store.migration_applied(ISSUE_LABELS_MIGRATION));
+
+        // Create labels (explicit color + auto color).
+        let bug = store
+            .create_issue_label(&space.id, "  bug ", Some("#D73A4A"), Some("Defect"))
+            .unwrap();
+        assert_eq!(bug.name, "bug");
+        assert_eq!(bug.color, "#d73a4a");
+        assert_eq!(bug.description, "Defect");
+
+        let ios = store
+            .create_issue_label(&space.id, "iOS", None, None)
+            .unwrap();
+        assert_eq!(ios.color, ti_core::default_issue_label_color("iOS"));
+
+        // Validation & conflicts.
+        assert!(matches!(
+            store.create_issue_label(&space.id, "BUG", None, None),
+            Err(IssueLabelError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.create_issue_label(&space.id, "a,b", None, None),
+            Err(IssueLabelError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_issue_label(&space.id, "ok", Some("not-a-color"), None),
+            Err(IssueLabelError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.create_issue_label("missing-space", "ok", None, None),
+            Err(IssueLabelError::NotFound(_))
+        ));
+
+        // Sorted case-insensitively.
+        let alpha = store
+            .create_issue_label(&space.id, "Alpha", Some("0aF"), None)
+            .unwrap();
+        assert_eq!(alpha.color, "#00aaff");
+        let names: Vec<String> = store
+            .list_issue_labels(&space.id)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert_eq!(names, vec!["Alpha", "bug", "iOS"]);
+
+        // Update label (and conflict check).
+        let updated_alpha = store
+            .update_issue_label(&alpha.id, Some("ux"), Some("#112233"), Some("User experience"))
+            .unwrap();
+        assert_eq!(updated_alpha.name, "ux");
+        assert_eq!(updated_alpha.color, "#112233");
+        assert_eq!(updated_alpha.description, "User experience");
+        assert!(matches!(
+            store.update_issue_label(&alpha.id, Some("BUG"), None, None),
+            Err(IssueLabelError::Conflict(_))
+        ));
+
+        // Create issues and assign labels (including auto-creating "server").
+        let i1 = store
+            .create_issue(&space.id, "Crash on login", "iOS app crashes", IssueStatus::Todo, None)
+            .unwrap();
+        let i2 = store
+            .create_issue(&space.id, "API timeout", "Server hangs", IssueStatus::Review, None)
+            .unwrap();
+        let i3 = store
+            .create_issue(&space.id, "Cleanup", "Done work", IssueStatus::Done, None)
+            .unwrap();
+
+        let i1 = store
+            .set_issue_labels(&i1.id, &["BUG".into(), "ios".into(), "bug".into()])
+            .unwrap();
+        assert_eq!(i1.label_names(), vec!["bug", "iOS"]);
+        let i1_updated_at = i1.updated_at;
+
+        // Setting the same labels again is a no-op (does not bump updated_at).
+        let i1_again = store
+            .set_issue_labels(&i1.id, &["iOS".into(), "bug".into()])
+            .unwrap();
+        assert_eq!(i1_again.updated_at, i1_updated_at);
+
+        // Auto-create "server" via set_issue_labels.
+        let i2 = store
+            .set_issue_labels(&i2.id, &["bug".into(), "server".into()])
+            .unwrap();
+        assert_eq!(i2.label_names(), vec!["bug", "server"]);
+        let server_label = store
+            .list_issue_labels(&space.id)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.name == "server")
+            .expect("auto-created server label");
+        assert_eq!(server_label.color, ti_core::default_issue_label_color("server"));
+
+        // edit_issue_labels adds and removes case-insensitively.
+        let i2 = store
+            .edit_issue_labels(&i2.id, &["UX".into()], &["SERVER".into()])
+            .unwrap();
+        assert_eq!(i2.label_names(), vec!["bug", "ux"]);
+
+        // Read paths hydrate labels.
+        assert_eq!(
+            store.get_issue(&i1.id).unwrap().unwrap().label_names(),
+            vec!["bug", "iOS"]
+        );
+        assert_eq!(
+            store
+                .get_issue_by_number(&space.id, i1.number)
+                .unwrap()
+                .unwrap()
+                .label_names(),
+            vec!["bug", "iOS"]
+        );
+        let listed = store.list_issues_in_space(&space.id).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(
+            listed.iter().find(|i| i.id == i1.id).unwrap().label_names(),
+            vec!["bug", "iOS"]
+        );
+        assert_eq!(
+            listed.iter().find(|i| i.id == i3.id).unwrap().label_names(),
+            Vec::<String>::new()
+        );
+
+        // Filtering by labels (any / all), multi-status, and query.
+        let f_any = ti_core::IssueFilter {
+            labels: vec!["ios".into(), "ux".into()],
+            label_match: ti_core::LabelMatch::Any,
+            ..Default::default()
+        };
+        let ids: Vec<String> = store
+            .list_issues_filtered(&space.id, &f_any)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, vec![i1.id.clone(), i2.id.clone()]);
+
+        let f_all = ti_core::IssueFilter {
+            labels: vec!["bug".into(), "ux".into()],
+            label_match: ti_core::LabelMatch::All,
+            ..Default::default()
+        };
+        let ids: Vec<String> = store
+            .list_issues_filtered(&space.id, &f_all)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, vec![i2.id.clone()]);
+
+        let f_status_query = ti_core::IssueFilter {
+            statuses: vec![IssueStatus::Todo, IssueStatus::Review],
+            query: Some("timeout".into()),
+            ..Default::default()
+        };
+        let ids: Vec<String> = store
+            .list_issues_filtered(&space.id, &f_status_query)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, vec![i2.id.clone()]);
+
+        // Deleting a label returns affected issues and detaches it from them.
+        let affected = store.delete_issue_label(&bug.id).unwrap();
+        assert_eq!(affected.len(), 2);
+        assert!(affected.contains(&i1.id));
+        assert!(affected.contains(&i2.id));
+        assert_eq!(
+            store.get_issue(&i1.id).unwrap().unwrap().label_names(),
+            vec!["iOS"]
+        );
+        assert_eq!(
+            store.get_issue(&i2.id).unwrap().unwrap().label_names(),
+            vec!["ux"]
+        );
+
+        // Deleting an issue cleans up its assignments; deleting space cleans up labels.
+        store.delete_issue(&i1.id).unwrap();
+        assert!(store.issue_ids_with_label(&ios.id).unwrap().is_empty());
+        store.delete_space(&space.id).unwrap();
+        assert!(store.list_issue_labels(&space.id).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
