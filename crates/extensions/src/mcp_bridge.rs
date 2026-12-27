@@ -1,4 +1,5 @@
 use crate::mcp::MCP_PROTOCOL_VERSION;
+use async_trait::async_trait;
 use ti_core::{
     Agent, AgentError, AgentRunConfig, ContentBlock, ExtensionHost, Message, ModelRequest,
     PolicyDenials, Result, Tool, ToolCall, ToolContext, new_id,
@@ -94,23 +95,42 @@ pub async fn prepare_bridge_context(
 
 /// Lightweight per-turn/per-session loopback HTTP MCP JSON-RPC 2.0 server (`127.0.0.1:0`)
 /// with a random ephemeral bearer token and automatic cleanup on drop.
+///
+/// Optionally also serves a `POST /hook/pre-tool-use` endpoint authenticated with a separate
+/// ephemeral `gate_token` for Claude Code `PreToolUse` security hooks.
 pub struct LocalMcpBridge {
     addr: SocketAddr,
     bearer_token: String,
-    config_path: PathBuf,
+    gate_token: String,
+    config_path: Option<PathBuf>,
     tool_names: Vec<String>,
     shutdown: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
     policy_turn: Option<Arc<std::sync::RwLock<BridgeTurn>>>,
 }
 
+/// Asynchronous evaluator invoked by `POST /hook/pre-tool-use` on [`LocalMcpBridge`].
+///
+/// Returning `Ok(())` allows the tool call; returning `Err(reason)` blocks it with HTTP 403.
+#[async_trait]
+pub trait PreToolUseGate: Send + Sync {
+    async fn evaluate(
+        &self,
+        payload: &Value,
+        turn_config: &AgentRunConfig,
+        cancel: CancellationToken,
+    ) -> std::result::Result<(), String>;
+}
+
 struct BridgeState {
     bearer_token: String,
+    gate_token: String,
     mcp_session_id: String,
     tools: BTreeMap<String, Arc<dyn Tool>>,
     tool_ctx: ToolContext,
     /// `None`: no Ti gate at all (tests only); every runtime passes a policy.
     policy: Option<BridgePolicy>,
+    gate: Option<Arc<dyn PreToolUseGate>>,
 }
 
 /// Ti's per-call permission decision for bridged calls.
@@ -175,6 +195,16 @@ impl BridgePolicy {
         }
     }
 
+    fn current_turn(&self, fallback_cancel: &CancellationToken) -> (AgentRunConfig, CancellationToken) {
+        let turn = self.turn.read().expect("bridge turn lock poisoned");
+        (
+            turn.config.clone(),
+            turn.cancel
+                .clone()
+                .unwrap_or_else(|| fallback_cancel.clone()),
+        )
+    }
+
     async fn authorize(
         &self,
         call: &mut ToolCall,
@@ -231,6 +261,17 @@ impl LocalMcpBridge {
         tool_ctx: ToolContext,
         policy: Option<BridgePolicy>,
     ) -> Result<Self> {
+        Self::start_with_gate(tools, tool_ctx, policy, None).await
+    }
+
+    /// Starts a loopback MCP server with an optional `PreToolUse` gate endpoint at
+    /// `POST /hook/pre-tool-use`.
+    pub async fn start_with_gate(
+        tools: Vec<Arc<dyn Tool>>,
+        tool_ctx: ToolContext,
+        policy: Option<BridgePolicy>,
+        gate: Option<Arc<dyn PreToolUseGate>>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| AgentError::Provider(format!("failed to bind local MCP bridge: {e}")))?;
@@ -239,6 +280,7 @@ impl LocalMcpBridge {
             .map_err(|e| AgentError::Provider(format!("failed to read MCP bridge addr: {e}")))?;
 
         let bearer_token = format!("{}-{}", new_id(), new_id());
+        let gate_token = format!("{}-{}", new_id(), new_id());
         let mcp_session_id = new_id();
 
         let mut tool_map = BTreeMap::new();
@@ -249,16 +291,22 @@ impl LocalMcpBridge {
         let tool_names: Vec<String> = tool_map.keys().cloned().collect();
 
         let url = format!("http://127.0.0.1:{}/mcp", addr.port());
-        let config_path = write_temp_mcp_config(&url, &bearer_token)?;
+        let config_path = if !tool_names.is_empty() || gate.is_none() {
+            Some(write_temp_mcp_config(&url, &bearer_token)?)
+        } else {
+            None
+        };
 
         let shutdown = tool_ctx.cancel.child_token();
         let policy_turn = policy.as_ref().map(|p| p.turn.clone());
         let state = Arc::new(BridgeState {
             bearer_token: bearer_token.clone(),
+            gate_token: gate_token.clone(),
             mcp_session_id,
             tools: tool_map,
             tool_ctx,
             policy,
+            gate,
         });
 
         let accept_shutdown = shutdown.clone();
@@ -291,6 +339,7 @@ impl LocalMcpBridge {
         Ok(Self {
             addr,
             bearer_token,
+            gate_token,
             config_path,
             tool_names,
             shutdown,
@@ -326,8 +375,22 @@ impl LocalMcpBridge {
         &self.bearer_token
     }
 
+    pub fn gate_url(&self) -> String {
+        format!("http://127.0.0.1:{}/hook/pre-tool-use", self.addr.port())
+    }
+
+    pub fn gate_token(&self) -> &str {
+        &self.gate_token
+    }
+
     pub fn config_path(&self) -> &Path {
-        &self.config_path
+        self.config_path
+            .as_deref()
+            .expect("MCP config path requested when no MCP tools were configured")
+    }
+
+    pub fn config_path_opt(&self) -> Option<&Path> {
+        self.config_path.as_deref()
     }
 
     pub fn tool_names(&self) -> &[String] {
@@ -340,7 +403,9 @@ impl LocalMcpBridge {
         if let Some(handle) = self.server_task.take() {
             let _ = handle.await;
         }
-        let _ = std::fs::remove_file(&self.config_path);
+        if let Some(ref path) = self.config_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -350,7 +415,9 @@ impl Drop for LocalMcpBridge {
         if let Some(handle) = self.server_task.take() {
             handle.abort();
         }
-        let _ = std::fs::remove_file(&self.config_path);
+        if let Some(ref path) = self.config_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -390,6 +457,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
     };
 
     let route = path.split('?').next().unwrap_or(&path);
+    if route == "/hook/pre-tool-use" {
+        handle_pre_tool_use_hook(&method, &headers, &body, &state, &mut write_half).await;
+        return;
+    }
     if route != "/mcp" {
         let _ = write_http_response(
             &mut write_half,
@@ -500,6 +571,104 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
                 "application/json",
                 &[("Allow", "POST, DELETE, OPTIONS")],
                 br#"{"error":"method not allowed"}"#,
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_pre_tool_use_hook<W: AsyncWriteExt + Unpin>(
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+    state: &BridgeState,
+    write_half: &mut W,
+) {
+    let Some(ref gate) = state.gate else {
+        let _ = write_http_response(
+            write_half,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            &[],
+            b"PreToolUse gate is not enabled on this bridge.",
+        )
+        .await;
+        return;
+    };
+
+    if method != "POST" {
+        let _ = write_http_response(
+            write_half,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            &[("Allow", "POST")],
+            b"Method not allowed; use POST /hook/pre-tool-use.",
+        )
+        .await;
+        return;
+    }
+
+    let expected_auth = format!("Bearer {}", state.gate_token);
+    let provided_auth = headers.get("authorization").map(String::as_str);
+    if provided_auth != Some(expected_auth.as_str()) {
+        let _ = write_http_response(
+            write_half,
+            "401 Unauthorized",
+            "text/plain; charset=utf-8",
+            &[("WWW-Authenticate", "Bearer")],
+            b"Unauthorized PreToolUse gate request.",
+        )
+        .await;
+        return;
+    }
+
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => {
+            let msg = format!("Invalid PreToolUse hook payload ({err}); blocking tool call.");
+            let _ = write_http_response(
+                write_half,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                &[],
+                msg.as_bytes(),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Some(ref policy) = state.policy else {
+        let _ = write_http_response(
+            write_half,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"PreToolUse gate missing turn policy; blocking tool call.",
+        )
+        .await;
+        return;
+    };
+
+    let (turn_config, cancel) = policy.current_turn(&state.tool_ctx.cancel);
+    match gate.evaluate(&payload, &turn_config, cancel).await {
+        Ok(()) => {
+            let _ = write_http_response(
+                write_half,
+                "200 OK",
+                "application/json",
+                &[],
+                br#"{"ok":true}"#,
+            )
+            .await;
+        }
+        Err(reason) => {
+            let _ = write_http_response(
+                write_half,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                &[],
+                reason.as_bytes(),
             )
             .await;
         }

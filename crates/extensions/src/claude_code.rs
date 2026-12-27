@@ -1,3 +1,4 @@
+use crate::claude_code_gate::{ClaudeCodeGatePluginDir, ClaudeCodePreToolUseGate};
 use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, discover_local_claude_models, parse_claude_version, resolve_cli_binary,
     run_cli_capture,
@@ -274,22 +275,32 @@ impl ClaudeCodeRuntime {
             subagent_executor: None,
         };
 
-        let mcp_bridge = if !prepared.bridge_tools.is_empty() {
-            // Ti's own MCP bridge tools (`mcp__ti__*`) are pre-allowed via `--allowedTools` so
-            // Claude Code forwards them to `LocalMcpBridge` instead of denying them in Ask/dontAsk
-            // mode. Ti's full `BridgePolicy` (matching `AgyRuntime` and `PiAgentRuntime`) enforces
-            // permissions inside the bridge: read-only tools run in Ask/Plan mode, mutating tools
-            // require approval in Ask mode, and always-ask destructive `ti_*` actions confirm
-            // every time and are blocked when unattended.
-            let policy = BridgePolicy::new(
-                self.agent.clone(),
-                config.clone(),
-                prior_history.to_vec(),
-            );
-            Some(LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy)).await?)
-        } else {
-            None
-        };
+        // Always start `LocalMcpBridge` with a Ti-managed `PreToolUse` security gate so
+        // maintainer read-only boundaries and `<data_dir>` write protection are enforced inside
+        // Claude Code CLI (including in `FullAuto` / `bypassPermissions`).
+        //
+        // When `prepared.bridge_tools` is non-empty, the same bridge also serves Ti's MCP tools
+        // (`mcp__ti__*`), which are pre-allowed via `--allowedTools` and authorized inside the
+        // bridge by Ti's full `BridgePolicy`.
+        let gate_dir_path = ClaudeCodeGatePluginDir::allocate_path();
+        let gate = Arc::new(ClaudeCodePreToolUseGate::new(
+            self.store.clone(),
+            self.approval_broker.clone(),
+            self.events.clone(),
+            session_id.to_string(),
+            gate_dir_path.clone(),
+        ));
+        let policy = BridgePolicy::new(
+            self.agent.clone(),
+            config.clone(),
+            prior_history.to_vec(),
+        );
+        let bridge =
+            LocalMcpBridge::start_with_gate(prepared.bridge_tools, tool_ctx, Some(policy), Some(gate))
+                .await?;
+        let gate_plugin_dir =
+            ClaudeCodeGatePluginDir::create_at(gate_dir_path, &bridge.gate_url(), bridge.gate_token())?;
+        let mcp_bridge = Some(bridge);
 
         // Resolve binary path, model, existing external_session_id, memory dirs, plugin dirs.
         let binary = resolve_cli_binary(&ext_cfg.binary_path, "claude")
@@ -364,10 +375,13 @@ impl ClaudeCodeRuntime {
         for dir in self.collect_additional_dirs(session_id) {
             cmd.arg("--add-dir").arg(dir);
         }
+        cmd.arg("--plugin-dir").arg(gate_plugin_dir.path());
         for plugin_dir in self.collect_plugin_dirs(session_id) {
             cmd.arg("--plugin-dir").arg(plugin_dir);
         }
-        if let Some(ref bridge) = mcp_bridge {
+        if let Some(ref bridge) = mcp_bridge
+            && !bridge.tool_names().is_empty()
+        {
             cmd.arg("--mcp-config").arg(bridge.config_path());
             if let Some(allowed) = bridge_allowed_tools(bridge.tool_names()) {
                 cmd.arg("--allowedTools").arg(allowed);
@@ -424,6 +438,7 @@ impl ClaudeCodeRuntime {
             stderr_lines,
             stderr_task,
             mcp_bridge,
+            _gate_plugin_dir: Some(gate_plugin_dir),
             tool_names_by_id: HashMap::new(),
             external_id: existing_external_id,
             idle: IdleTracker::default(),
@@ -1358,6 +1373,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             stderr_lines,
             mut stderr_task,
             mcp_bridge,
+            _gate_plugin_dir,
             ..
         } = cli;
         drop(stdin);
@@ -1375,6 +1391,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
         if let Some(bridge) = mcp_bridge {
             bridge.shutdown().await;
         }
+        drop(_gate_plugin_dir);
         if tokio::time::timeout(Duration::from_millis(250), &mut stderr_task)
             .await
             .is_err()
@@ -1491,6 +1508,7 @@ struct LiveCli {
     stderr_lines: Arc<Mutex<Vec<String>>>,
     stderr_task: JoinHandle<()>,
     mcp_bridge: Option<LocalMcpBridge>,
+    _gate_plugin_dir: Option<ClaudeCodeGatePluginDir>,
     tool_names_by_id: HashMap<String, String>,
     external_id: Option<String>,
     idle: IdleTracker,
@@ -1508,6 +1526,7 @@ impl LiveCli {
         if let Some(bridge) = self.mcp_bridge.take() {
             bridge.shutdown().await;
         }
+        self._gate_plugin_dir.take();
     }
 }
 
@@ -3510,6 +3529,191 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ask-1","
         );
         assert_eq!(read_runs.load(Ordering::SeqCst), 2);
         assert_eq!(destructive_runs.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn full_auto_pre_tool_use_gate_enforces_maintainer_readonly_and_ti_data_dir_protection() {
+        let dir = make_temp_dir("ti-cc-full-auto-gate");
+        let results_log = dir.join("gate-results.json");
+        let plugin_dir_log = dir.join("plugin-dir.txt");
+
+        let store = SessionStore::open(&dir).expect("open store");
+        let space = store.list_user_spaces().unwrap()[0].clone();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Off)
+            .expect("ensure space bot");
+        let coding_session = store
+            .create_session_in_space(
+                &space.id,
+                Some("Coding Session".to_string()),
+                RUNTIME_CLAUDE_CODE,
+                "sonnet",
+            )
+            .expect("create coding session");
+
+        let ws = store.workspace_dir(&space.id);
+        let space_mem = store.space_memory_dir(&space.id);
+        let bot_mem = store.bot_memory_dir(&bot.id);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&space_mem).unwrap();
+        std::fs::create_dir_all(&bot_mem).unwrap();
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+argv = sys.argv[1:]
+plugin_dirs = []
+for i, a in enumerate(argv):
+    if a == "--plugin-dir" and i + 1 < len(argv):
+        plugin_dirs.append(argv[i + 1])
+
+gate_plugin = None
+hook_cmd = None
+matcher = None
+for pdir in plugin_dirs:
+    hpath = os.path.join(pdir, "hooks", "hooks.json")
+    if os.path.isfile(hpath):
+        with open(hpath) as f:
+            data = json.load(f)
+        entries = data.get("hooks", {{}}).get("PreToolUse", [])
+        if entries:
+            gate_plugin = pdir
+            matcher = entries[0].get("matcher", "")
+            hook_cmd = entries[0]["hooks"][0]["command"]
+            break
+
+with open({plugin_dir_log:?}, "w") as f:
+    f.write(gate_plugin or "")
+
+def run_hook(payload):
+    proc = subprocess.run(
+        hook_cmd,
+        shell=True,
+        input=json.dumps(payload).encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return {{"code": proc.returncode, "stderr": proc.stderr.decode("utf-8", errors="replace")}}
+
+_ = sys.stdin.readline()
+
+ws = {ws_str:?}
+space_mem = {space_mem_str:?}
+bot_mem = {bot_mem_str:?}
+ti_db = {ti_db_str:?}
+settings_json = {settings_str:?}
+
+results = {{
+    "perm_mode": argv[argv.index("--permission-mode") + 1] if "--permission-mode" in argv else None,
+    "matcher": matcher,
+    "write_workspace": run_hook({{"tool_name": "Write", "tool_input": {{"file_path": os.path.join(ws, "src/lib.rs")}}, "cwd": ws}}),
+    "write_space_mem": run_hook({{"tool_name": "Write", "tool_input": {{"file_path": os.path.join(space_mem, "index.md")}}, "cwd": ws}}),
+    "write_ti_db": run_hook({{"tool_name": "Write", "tool_input": {{"file_path": ti_db}}, "cwd": ws}}),
+    "edit_settings": run_hook({{"tool_name": "Edit", "tool_input": {{"file_path": settings_json}}, "cwd": ws}}),
+    "bash_sqlite": run_hook({{"tool_name": "Bash", "tool_input": {{"command": f"sqlite3 {{ti_db}} 'DELETE FROM spaces'"}}, "cwd": ws}}),
+    "write_bot_mem": run_hook({{"tool_name": "Write", "tool_input": {{"file_path": os.path.join(bot_mem, "notes.md")}}, "cwd": ws}}),
+}}
+
+with open({results_log:?}, "w") as f:
+    json.dump(results, f)
+
+print(json.dumps({{"type":"system","subtype":"init","session_id":"cc-gate-1","model":"claude-sonnet"}}), flush=True)
+print(json.dumps({{"type":"assistant","message":{{"id":"msg_1","content":[{{"type":"text","text":"done"}}]}}}}) , flush=True)
+print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-gate-1","stop_reason":"end_turn","is_error":False,"result":"done"}}), flush=True)
+"#,
+            ws_str = ws.to_string_lossy().to_string(),
+            space_mem_str = space_mem.to_string_lossy().to_string(),
+            bot_mem_str = bot_mem.to_string_lossy().to_string(),
+            ti_db_str = dir.join("ti.db").to_string_lossy().to_string(),
+            settings_str = dir.join("settings.json").to_string_lossy().to_string(),
+        );
+        let mock_bin = write_executable_script(&dir, "mock-claude-gate.py", &script);
+
+        let extensions = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        extensions
+            .register_extension(Arc::new(SessionStoreExtension::new(store.clone())))
+            .expect("register session store ext");
+        let agent = Agent::new(extensions);
+        let bin_str = mock_bin.to_string_lossy().to_string();
+        let resolver: ExternalAgentConfigResolver = Arc::new(move || ExternalAgentConfig {
+            enabled: true,
+            binary_path: bin_str.clone(),
+            default_model: Some("sonnet".to_string()),
+            default_thinking_level: None,
+            models: vec!["sonnet".to_string()],
+            extra_args: Vec::new(),
+            background_task_timeout_secs: None,
+        });
+        let runtime = ClaudeCodeRuntime::new(store.clone(), agent, resolver);
+
+        // --- 1. Maintainer bot in Full Auto (both attended and unattended) ---
+        for unattended in [false, true] {
+            let mut cfg = make_run_config(&bot.session_id, &ws);
+            cfg.permission_mode = PermissionMode::FullAuto;
+            cfg.unattended = unattended;
+            let mut history = Vec::new();
+            let stop = runtime
+                .run_turn_with_messages(
+                    &cfg,
+                    &mut history,
+                    vec![Message::user_text("check maintainer gate")],
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("maintainer turn succeeds");
+            assert_eq!(stop, StopReason::EndTurn);
+
+            let res: Value =
+                serde_json::from_str(&std::fs::read_to_string(&results_log).unwrap()).unwrap();
+            assert_eq!(res["perm_mode"], "bypassPermissions");
+            assert!(
+                !res["matcher"].as_str().unwrap_or("").contains("mcp__ti__"),
+                "PreToolUse matcher must not intercept mcp__ti__* tools"
+            );
+            assert_eq!(res["write_workspace"]["code"], 2, "unattended={unattended}");
+            assert_eq!(res["write_space_mem"]["code"], 2, "unattended={unattended}");
+            assert_eq!(res["write_ti_db"]["code"], 2, "unattended={unattended}");
+            assert_eq!(res["edit_settings"]["code"], 2, "unattended={unattended}");
+            assert_eq!(res["bash_sqlite"]["code"], 2, "unattended={unattended}");
+            assert_eq!(res["write_bot_mem"]["code"], 0, "unattended={unattended}");
+
+            // Temp gate plugin dir must be cleaned up once the turn exits.
+            let gate_dir_str = std::fs::read_to_string(&plugin_dir_log).unwrap();
+            assert!(!gate_dir_str.is_empty());
+            assert!(
+                !std::path::Path::new(&gate_dir_str).exists(),
+                "ephemeral gate plugin dir should be removed after turn: {gate_dir_str}"
+            );
+        }
+
+        // --- 2. Regular coding session in Full Auto (unattended) ---
+        let mut cfg = make_run_config(&coding_session.id, &ws);
+        cfg.permission_mode = PermissionMode::FullAuto;
+        cfg.unattended = true;
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("check regular session gate")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("coding session turn succeeds");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let res: Value =
+            serde_json::from_str(&std::fs::read_to_string(&results_log).unwrap()).unwrap();
+        assert_eq!(res["perm_mode"], "bypassPermissions");
+        assert_eq!(res["write_workspace"]["code"], 0);
+        assert_eq!(res["write_space_mem"]["code"], 0);
+        assert_eq!(res["write_ti_db"]["code"], 2);
+        assert_eq!(res["edit_settings"]["code"], 2);
+        assert_eq!(res["bash_sqlite"]["code"], 2);
+        assert_eq!(res["write_bot_mem"]["code"], 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

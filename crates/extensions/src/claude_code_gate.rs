@@ -1,0 +1,1466 @@
+//! Ti-managed Claude Code `PreToolUse` security gate.
+//!
+//! Enforces two invariants inside Claude Code CLI sessions (including `FullAuto` /
+//! `bypassPermissions`):
+//!
+//! 1. **Space Maintainer Bot read-only boundary** (including the root Ti bot):
+//!    - Mirrors `SpaceBotGateHook`: file mutations (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`)
+//!      are only allowed inside the bot's own `bot_dir` (`memory/`, `agent.md`, and
+//!      `plugins/custom/{skills,agents}/`; `hooks/` or `hooks.json` still requires explicit user
+//!      approval and is blocked when unattended). Project workspaces, shared space memory,
+//!      `<data_dir>/ti.db`, `<data_dir>/settings.json`, and other bots/spaces are strictly
+//!      read-only / blocked.
+//!    - `Bash` is restricted to strictly read-only commands (`is_read_only_bash_command`),
+//!      background commands are blocked, and cross-space/bot paths are blocked.
+//!    - `Read` / `Glob` / `Grep` are blocked from accessing other spaces or bots.
+//!    - `Agent` / `Task` / `subagent` are blocked (maintainers delegate via `space_sessions`).
+//!
+//! 2. **Ti data directory (`<data_dir>`, e.g. `~/.ti`) write protection for ALL sessions**:
+//!    - Regular coding sessions cannot mutate sensitive Ti state (`<data_dir>/ti.db`,
+//!      `<data_dir>/settings.json`, `<data_dir>/bots/`, other spaces' workspaces/memories, or
+//!      plugin hooks) via `Write`/`Edit`/`MultiEdit`/`NotebookEdit`/`Bash` without explicit user
+//!      approval (blocked immediately in `Plan` or `unattended` mode).
+//!    - A regular coding session's own workspace (`<data_dir>/workspaces/<space_id>`), own space
+//!      memory (`<data_dir>/spaces/<space_id>/memory`), own custom plugin safe subdirs
+//!      (`spaces/<space_id>/plugins/custom/{skills,agents}`), and own session attachments remain
+//!      writable without extra prompts.
+//!
+//! Bridged Ti MCP tools (`mcp__ti__*`) are excluded from this gate because they are already
+//! governed by `LocalMcpBridge` + `BridgePolicy`.
+
+use crate::mcp_bridge::PreToolUseGate;
+use crate::session_store::SessionStore;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use ti_core::policy::{
+    is_plugin_hooks_target, is_read_only_bash_command, is_within_own_custom_plugins_safe_subdir,
+    resolve_path,
+};
+use ti_core::{
+    AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
+    BotMeta, PermissionMode, PolicyDecisionSource, Result, new_id,
+};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+/// Matcher registered in the Ti-managed Claude Code `PreToolUse` plugin `hooks.json`.
+/// Deliberately omits `mcp__ti__*` tools, which are already governed by `LocalMcpBridge`.
+pub const CLAUDE_CODE_GATE_TOOL_MATCHER: &str =
+    "Write|Edit|MultiEdit|NotebookEdit|Bash|Read|Glob|Grep|Agent|Task";
+
+/// Ephemeral `--plugin-dir` containing Ti's `PreToolUse` hook for a single Claude Code CLI.
+/// Removed automatically when dropped.
+pub struct ClaudeCodeGatePluginDir {
+    path: PathBuf,
+}
+
+impl ClaudeCodeGatePluginDir {
+    /// Allocates a unique temp directory path (not yet populated) so its canonical path can be
+    /// passed to [`ClaudeCodePreToolUseGate`] before writing files.
+    pub fn allocate_path() -> PathBuf {
+        std::env::temp_dir().join(format!("ti-cc-gate-{}", new_id()))
+    }
+
+    /// Populates `dir` with `.claude-plugin/plugin.json`, `hooks/hooks.json`, and
+    /// `hooks/pre_tool_use.sh` pointing at `gate_url` with `gate_token`.
+    pub fn create_at(dir: PathBuf, gate_url: &str, gate_token: &str) -> Result<Self> {
+        let plugin_meta_dir = dir.join(".claude-plugin");
+        let hooks_dir = dir.join("hooks");
+        std::fs::create_dir_all(&plugin_meta_dir).map_err(|e| {
+            AgentError::Provider(format!(
+                "failed to create Claude Code gate plugin dir: {e}"
+            ))
+        })?;
+        std::fs::create_dir_all(&hooks_dir).map_err(|e| {
+            AgentError::Provider(format!("failed to create Claude Code gate hooks dir: {e}"))
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&hooks_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let manifest = json!({
+            "name": "ti-gate",
+            "version": "1.0.0",
+            "description": "Ti Agent security and read-only enforcement gate"
+        });
+        let manifest_path = plugin_meta_dir.join("plugin.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+        )
+        .map_err(|e| AgentError::Provider(format!("failed to write gate plugin.json: {e}")))?;
+
+        let script_path = hooks_dir.join("pre_tool_use.sh");
+        let script = build_hook_script(gate_url, gate_token);
+        write_file_with_mode(&script_path, script.as_bytes(), 0o700).map_err(|e| {
+            AgentError::Provider(format!("failed to write gate pre_tool_use.sh: {e}"))
+        })?;
+
+        let quoted_script = shell_single_quote(&script_path.to_string_lossy());
+        let hooks_json = json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": CLAUDE_CODE_GATE_TOOL_MATCHER,
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": quoted_script,
+                                "timeout": 300
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let hooks_path = hooks_dir.join("hooks.json");
+        std::fs::write(
+            &hooks_path,
+            serde_json::to_string_pretty(&hooks_json).unwrap_or_default(),
+        )
+        .map_err(|e| AgentError::Provider(format!("failed to write gate hooks.json: {e}")))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&hooks_path, std::fs::Permissions::from_mode(0o600));
+            let _ =
+                std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(Self { path: dir })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn script_path(&self) -> PathBuf {
+        self.path.join("hooks").join("pre_tool_use.sh")
+    }
+}
+
+impl Drop for ClaudeCodeGatePluginDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_file_with_mode(path: &Path, content: &[u8], _mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(_mode)
+            .open(path)?;
+        f.write_all(content)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn build_hook_script(gate_url: &str, gate_token: &str) -> String {
+    let url = shell_single_quote(gate_url);
+    let token = shell_single_quote(gate_token);
+    format!(
+        r#"#!/bin/sh
+ALLOW=0
+trap 'if [ "$ALLOW" != "1" ]; then exit 2; fi' EXIT
+set -eu
+CURL_BIN=$(command -v curl 2>/dev/null || echo /usr/bin/curl)
+URL={url}
+TOKEN={token}
+RESP=$("$CURL_BIN" -sS --noproxy '*' --max-time 285 \
+  -X POST \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
+  --data-binary @- \
+  -w "\n%{{http_code}}" \
+  "$URL" 2>/dev/null) || {{
+    echo "Ti security gate unavailable; blocking tool call." >&2
+    exit 2
+}}
+HTTP_CODE=$(printf '%s\n' "$RESP" | tail -n 1)
+BODY=$(printf '%s\n' "$RESP" | sed '$d')
+if [ "$HTTP_CODE" = "200" ]; then
+  ALLOW=1
+  exit 0
+fi
+if [ -n "$BODY" ]; then
+  printf '%s\n' "$BODY" >&2
+else
+  echo "Ti security gate blocked tool call (HTTP $HTTP_CODE)." >&2
+fi
+exit 2
+"#
+    )
+}
+
+/// Evaluates Claude Code `PreToolUse` hook payloads against Ti's maintainer read-only and
+/// `<data_dir>` write-protection policies.
+pub struct ClaudeCodePreToolUseGate {
+    store: Arc<SessionStore>,
+    approval_broker: Arc<ApprovalBroker>,
+    events: broadcast::Sender<AgentEvent>,
+    session_id: String,
+    gate_dir: PathBuf,
+}
+
+impl ClaudeCodePreToolUseGate {
+    pub fn new(
+        store: Arc<SessionStore>,
+        approval_broker: Arc<ApprovalBroker>,
+        events: broadcast::Sender<AgentEvent>,
+        session_id: String,
+        gate_dir: PathBuf,
+    ) -> Self {
+        Self {
+            store,
+            approval_broker,
+            events,
+            session_id,
+            gate_dir,
+        }
+    }
+
+    async fn request_approval_or_deny(
+        &self,
+        turn_config: &AgentRunConfig,
+        tool_name: &str,
+        tool_input: &Value,
+        reason: String,
+        cancel: CancellationToken,
+    ) -> std::result::Result<(), String> {
+        if turn_config.permission_mode == PermissionMode::Plan {
+            return Err(format!("Blocked in Plan (read-only) mode: {reason}"));
+        }
+        if turn_config.unattended {
+            return Err(format!(
+                "Blocked in unattended mode (requires user approval): {reason}"
+            ));
+        }
+
+        let req = ApprovalRequest {
+            id: new_id(),
+            session_id: self.session_id.clone(),
+            tool_call_id: new_id(),
+            tool_name: tool_name.to_string(),
+            reason: reason.clone(),
+            arguments: tool_input.clone(),
+            source: PolicyDecisionSource::Rule,
+        };
+
+        match self
+            .approval_broker
+            .request(req, &self.events, cancel)
+            .await
+        {
+            Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession) => Ok(()),
+            Ok(ApprovalDecision::Deny(msg)) => {
+                if msg.trim().is_empty() {
+                    Err(format!("Permission denied by user: {reason}"))
+                } else {
+                    Err(msg)
+                }
+            }
+            Err(AgentError::Interrupted) => Err("Tool call cancelled.".to_string()),
+            Err(err) => Err(format!("Approval failed (blocking tool call): {err}")),
+        }
+    }
+}
+
+#[async_trait]
+impl PreToolUseGate for ClaudeCodePreToolUseGate {
+    async fn evaluate(
+        &self,
+        payload: &Value,
+        turn_config: &AgentRunConfig,
+        cancel: CancellationToken,
+    ) -> std::result::Result<(), String> {
+        let Some(obj) = payload.as_object() else {
+            return Err("Invalid PreToolUse payload: expected JSON object.".to_string());
+        };
+        let Some(tool_name) = obj
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("Invalid PreToolUse payload: missing tool_name.".to_string());
+        };
+
+        // Bridged Ti MCP tools (`mcp__ti__*`) are governed by `LocalMcpBridge` + `BridgePolicy`.
+        if tool_name.starts_with("mcp__ti__") {
+            return Ok(());
+        }
+
+        let tool_input = obj.get("tool_input").unwrap_or(&Value::Null);
+        let effective_cwd = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| turn_config.working_dir.clone());
+
+        let decision = if let Some(bot) = resolve_space_bot(&self.store, &self.session_id) {
+            evaluate_maintainer_tool_call(
+                &self.store,
+                &bot,
+                &self.gate_dir,
+                tool_name,
+                tool_input,
+                &effective_cwd,
+            )
+        } else {
+            evaluate_regular_session_tool_call(
+                &self.store,
+                &self.session_id,
+                &self.gate_dir,
+                tool_name,
+                tool_input,
+                &effective_cwd,
+            )
+        };
+
+        match decision {
+            GateDecision::Allow => Ok(()),
+            GateDecision::Block(reason) => Err(reason),
+            GateDecision::RequireApproval(reason) => {
+                self.request_approval_or_deny(turn_config, tool_name, tool_input, reason, cancel)
+                    .await
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GateDecision {
+    Allow,
+    Block(String),
+    RequireApproval(String),
+}
+
+fn canonical_dir(path: &Path) -> PathBuf {
+    resolve_path(path, ".")
+}
+
+fn is_within_dir(resolved_target: &Path, allowed_dir: &Path) -> bool {
+    let base = canonical_dir(allowed_dir);
+    resolved_target.starts_with(&base)
+}
+
+/// Returns the space maintainer bot behind `session_id`, if it is one (including the root Ti bot).
+pub fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
+    let bot = store.get_bot_by_session_id(session_id).ok().flatten()?;
+    let maintainer = store.get_space_bot(&bot.space_id).ok().flatten()?;
+    (maintainer.id == bot.id).then_some(bot)
+}
+
+fn is_other_space_or_bot_path(store: &SessionStore, bot: &BotMeta, resolved: &Path) -> bool {
+    let spaces_root = canonical_dir(store.spaces_dir());
+    let own_space_dir = canonical_dir(&store.space_dir(&bot.space_id));
+    if resolved.starts_with(&spaces_root) && !resolved.starts_with(&own_space_dir) {
+        return true;
+    }
+    let workspaces_root = canonical_dir(store.workspaces_dir());
+    let own_workspace = canonical_dir(&store.workspace_dir(&bot.space_id));
+    if resolved.starts_with(&workspaces_root) && !resolved.starts_with(&own_workspace) {
+        return true;
+    }
+    let bots_root = canonical_dir(store.bots_dir());
+    let own_bot_dir = canonical_dir(&bot.bot_dir);
+    if resolved.starts_with(&bots_root) && !resolved.starts_with(&own_bot_dir) {
+        return true;
+    }
+    false
+}
+
+fn extract_file_mutation_path(tool_input: &Value) -> Option<&str> {
+    tool_input
+        .get("file_path")
+        .or_else(|| tool_input.get("notebook_path"))
+        .or_else(|| tool_input.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_read_path(tool_input: &Value) -> Option<&str> {
+    tool_input
+        .get("file_path")
+        .or_else(|| tool_input.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn evaluate_maintainer_tool_call(
+    store: &SessionStore,
+    bot: &BotMeta,
+    gate_dir: &Path,
+    tool_name: &str,
+    tool_input: &Value,
+    effective_cwd: &Path,
+) -> GateDecision {
+    let lower = tool_name.to_ascii_lowercase();
+    match lower.as_str() {
+        "agent" | "task" | "subagent" => GateDecision::Block(
+            "Space Maintainer Bot cannot spawn subagents. Delegate tasks to coding sessions using `space_sessions`."
+                .to_string(),
+        ),
+        "write" | "edit" | "multiedit" | "notebookedit" => {
+            let Some(path_str) = extract_file_mutation_path(tool_input) else {
+                return GateDecision::Block(format!(
+                    "Missing target path for '{tool_name}'; blocking tool call."
+                ));
+            };
+            let resolved = resolve_path(effective_cwd, path_str);
+            if is_within_dir(&resolved, gate_dir) {
+                return GateDecision::Block(
+                    "Modifying Ti security gate files is not permitted.".to_string(),
+                );
+            }
+            if !is_within_dir(&resolved, &bot.bot_dir) {
+                return GateDecision::Block(format!(
+                    "Space Maintainer Bot has read-only access to the workspace and space memory, and cannot modify '{}'. \
+                     You may only write to your own bot directory ({}). \
+                     Delegate workspace changes and space memory updates to a coding session via `space_sessions`.",
+                    resolved.display(),
+                    bot.bot_dir.display(),
+                ));
+            }
+            let bot_plugins_dir = store.bot_plugins_dir(&bot.id);
+            let bot_custom_plugins_dir = store.bot_custom_plugins_dir(&bot.id);
+            if is_within_dir(&resolved, &bot_plugins_dir)
+                && !is_within_dir(&resolved, &bot_custom_plugins_dir)
+            {
+                return GateDecision::Block(format!(
+                    "Space Maintainer Bot may only write plugin files inside its own custom plugins directory ({}), not '{}'.",
+                    bot_custom_plugins_dir.display(),
+                    resolved.display(),
+                ));
+            }
+            if is_plugin_hooks_target(&resolved, Some(&bot_custom_plugins_dir), store.data_dir()) {
+                return GateDecision::RequireApproval(format!(
+                    "Modifying plugin hooks requires explicit user confirmation: {}",
+                    resolved.display()
+                ));
+            }
+            GateDecision::Allow
+        }
+        "read" | "glob" | "grep" => {
+            if let Some(path_str) = extract_read_path(tool_input) {
+                let resolved = resolve_path(effective_cwd, path_str);
+                if is_other_space_or_bot_path(store, bot, &resolved) {
+                    return GateDecision::Block(
+                        "Access denied: Space Maintainer Bot cannot read files belonging to other spaces or bots."
+                            .to_string(),
+                    );
+                }
+            }
+            GateDecision::Allow
+        }
+        "bash" => {
+            if tool_input
+                .get("run_in_background")
+                .or_else(|| tool_input.get("background"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return GateDecision::Block(
+                    "Space Maintainer Bot cannot run background shell commands. Delegate execution tasks to a coding session via `space_sessions`."
+                        .to_string(),
+                );
+            }
+            let Some(raw_cmd) = tool_input.get("command").and_then(Value::as_str) else {
+                return GateDecision::Block(
+                    "Missing required argument 'command' for Bash; blocking tool call.".to_string(),
+                );
+            };
+            if !is_read_only_bash_command(raw_cmd, effective_cwd) {
+                return GateDecision::Block(
+                    "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                        .to_string(),
+                );
+            }
+            for token in extract_path_candidates(raw_cmd, store.data_dir()) {
+                let candidate = resolve_path(effective_cwd, &token);
+                if is_other_space_or_bot_path(store, bot, &candidate) {
+                    return GateDecision::Block(
+                        "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
+                            .to_string(),
+                    );
+                }
+            }
+            GateDecision::Allow
+        }
+        _ => GateDecision::Allow,
+    }
+}
+
+/// Evaluates a tool call for a regular coding session (or non-maintainer bot), enforcing
+/// write protection on `<data_dir>` (`~/.ti`).
+fn evaluate_regular_session_tool_call(
+    store: &SessionStore,
+    session_id: &str,
+    gate_dir: &Path,
+    tool_name: &str,
+    tool_input: &Value,
+    effective_cwd: &Path,
+) -> GateDecision {
+    let lower = tool_name.to_ascii_lowercase();
+    match lower.as_str() {
+        "write" | "edit" | "multiedit" | "notebookedit" => {
+            let Some(path_str) = extract_file_mutation_path(tool_input) else {
+                return GateDecision::Block(format!(
+                    "Missing target path for '{tool_name}'; blocking tool call."
+                ));
+            };
+            let resolved = resolve_path(effective_cwd, path_str);
+            if is_within_dir(&resolved, gate_dir) {
+                return GateDecision::Block(
+                    "Modifying Ti security gate files is not permitted.".to_string(),
+                );
+            }
+            if let Some(reason) = check_protected_ti_data_path(store, session_id, &resolved) {
+                return GateDecision::RequireApproval(reason);
+            }
+            GateDecision::Allow
+        }
+        "bash" => {
+            let Some(raw_cmd) = tool_input.get("command").and_then(Value::as_str) else {
+                return GateDecision::Block(
+                    "Missing required argument 'command' for Bash; blocking tool call.".to_string(),
+                );
+            };
+            // Strictly read-only commands cannot mutate Ti state.
+            if is_read_only_bash_command(raw_cmd, effective_cwd) {
+                return GateDecision::Allow;
+            }
+
+            let resolved_cwd = canonical_dir(effective_cwd);
+            if is_within_dir(&resolved_cwd, gate_dir) {
+                return GateDecision::Block(
+                    "Modifying Ti security gate files is not permitted.".to_string(),
+                );
+            }
+            if let Some(reason) = check_protected_ti_data_path(store, session_id, &resolved_cwd) {
+                return GateDecision::RequireApproval(reason);
+            }
+
+            for token in extract_path_candidates(raw_cmd, store.data_dir()) {
+                let candidate = resolve_path(effective_cwd, &token);
+                if is_within_dir(&candidate, gate_dir) {
+                    return GateDecision::Block(
+                        "Modifying Ti security gate files is not permitted.".to_string(),
+                    );
+                }
+                if let Some(reason) = check_protected_ti_data_path(store, session_id, &candidate) {
+                    return GateDecision::RequireApproval(reason);
+                }
+            }
+            GateDecision::Allow
+        }
+        _ => GateDecision::Allow,
+    }
+}
+
+/// Returns `Some(reason)` if `resolved` is a protected path inside Ti's `<data_dir>` that
+/// `session_id` is NOT allowed to mutate without explicit user approval.
+fn check_protected_ti_data_path(
+    store: &SessionStore,
+    session_id: &str,
+    resolved: &Path,
+) -> Option<String> {
+    let data_dir = canonical_dir(store.data_dir());
+    if !resolved.starts_with(&data_dir) {
+        return None;
+    }
+
+    // Non-maintainer bot (e.g., legacy extra bot): may write its own bot_dir (except hooks and
+    // non-custom plugins), and nothing else inside data_dir.
+    if let Ok(Some(bot)) = store.get_bot_by_session_id(session_id) {
+        let bot_custom = store.bot_custom_plugins_dir(&bot.id);
+        if is_plugin_hooks_target(resolved, Some(&bot_custom), store.data_dir()) {
+            return Some(format!(
+                "Modifying plugin hooks in Ti data directory requires approval: {}",
+                resolved.display()
+            ));
+        }
+        let bot_plugins = store.bot_plugins_dir(&bot.id);
+        if is_within_dir(resolved, &bot.bot_dir)
+            && (!is_within_dir(resolved, &bot_plugins)
+                || is_within_own_custom_plugins_safe_subdir(resolved, &bot_custom))
+        {
+            return None;
+        }
+        return Some(format!(
+            "Modifying protected Ti data path '{}' requires explicit user approval.",
+            resolved.display()
+        ));
+    }
+
+    // Regular coding session belonging to a space:
+    if let Ok(Some(meta)) = store.get_session(session_id) {
+        let own_custom = store.space_custom_plugins_dir(&meta.space_id);
+        if is_plugin_hooks_target(resolved, Some(&own_custom), store.data_dir()) {
+            return Some(format!(
+                "Modifying plugin hooks in Ti data directory requires approval: {}",
+                resolved.display()
+            ));
+        }
+
+        // 1. Own workspace (<data_dir>/workspaces/<space_id>/...)
+        let own_workspace = store.workspace_dir(&meta.space_id);
+        if is_within_dir(resolved, &own_workspace) {
+            return None;
+        }
+        // 2. Own space memory (<data_dir>/spaces/<space_id>/memory/...)
+        let own_space_mem = store.space_memory_dir(&meta.space_id);
+        if is_within_dir(resolved, &own_space_mem) {
+            return None;
+        }
+        // 3. Own space custom plugins safe subdirs (skills/, agents/)
+        if is_within_own_custom_plugins_safe_subdir(resolved, &own_custom) {
+            return None;
+        }
+        // 4. Own session attachments (<data_dir>/attachments/<session_id>/...)
+        if !session_id.is_empty()
+            && !session_id.contains('/')
+            && !session_id.contains('\\')
+            && !session_id.contains("..")
+        {
+            let own_attachments = store.session_attachments_dir(session_id);
+            if is_within_dir(resolved, &own_attachments) {
+                return None;
+            }
+        }
+    }
+
+    Some(format!(
+        "Modifying protected Ti data path '{}' requires explicit user approval.",
+        resolved.display()
+    ))
+}
+
+/// Extracts candidate path tokens from a shell command, splitting on whitespace and shell
+/// delimiters and expanding `$HOME` / `${HOME}` / `$TI_DATA_DIR` / `${TI_DATA_DIR}`.
+fn extract_path_candidates(raw_cmd: &str, data_dir: &Path) -> Vec<String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let data_dir_str = data_dir.to_string_lossy();
+    let canon_data_dir = canonical_dir(data_dir);
+    let canon_data_dir_str = canon_data_dir.to_string_lossy();
+
+    let mut out = Vec::new();
+    for raw_tok in raw_cmd.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | ',' | '='
+            )
+    }) {
+        // Strip embedded quotes so `"$HOME"/.ti/settings.json` and `'$HOME'/.ti/settings.json`
+        // stay intact as a single path token before env-var expansion.
+        let unquoted: String = raw_tok
+            .chars()
+            .filter(|&c| c != '"' && c != '\'')
+            .collect();
+        let tok = unquoted.trim();
+        if tok.is_empty() || tok.starts_with('-') {
+            continue;
+        }
+        let expanded = expand_known_env_vars(tok, &home, &data_dir_str);
+        if looks_like_path_token(&expanded, &data_dir_str, &canon_data_dir_str) {
+            out.push(expanded);
+        }
+    }
+
+    // Also catch embedded data_dir paths attached to a short flag (e.g. `-f/path/to/.ti/ti.db`).
+    for needle in [data_dir_str.as_ref(), canon_data_dir_str.as_ref()] {
+        if needle.is_empty() {
+            continue;
+        }
+        let mut search_from = 0;
+        while let Some(idx) = raw_cmd[search_from..].find(needle) {
+            let start = search_from + idx;
+            let rest = &raw_cmd[start..];
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '\'' | '"' | '`' | ','
+                        )
+                })
+                .unwrap_or(rest.len());
+            let candidate = &rest[..end];
+            if !candidate.is_empty() {
+                out.push(candidate.to_string());
+            }
+            search_from = start + end.max(1);
+        }
+    }
+
+    out
+}
+
+fn expand_known_env_vars(tok: &str, home: &str, data_dir: &str) -> String {
+    let mut s = tok.to_string();
+    if !home.is_empty() {
+        s = s.replace("${HOME}", home).replace("$HOME", home);
+    }
+    if !data_dir.is_empty() {
+        s = s
+            .replace("${TI_DATA_DIR}", data_dir)
+            .replace("$TI_DATA_DIR", data_dir);
+    }
+    s
+}
+
+fn looks_like_path_token(tok: &str, data_dir_str: &str, canon_data_dir_str: &str) -> bool {
+    tok.starts_with('/')
+        || tok.starts_with('~')
+        || tok.starts_with("./")
+        || tok.starts_with("../")
+        || tok == ".."
+        || tok.contains('/')
+        || (!data_dir_str.is_empty() && tok.contains(data_dir_str))
+        || (!canon_data_dir_str.is_empty() && tok.contains(canon_data_dir_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge};
+    use crate::session_store::{BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID};
+    use std::process::Stdio;
+    use ti_core::{
+        Agent, ClassifierConfig, ExtensionHost, ProviderRegistry, QuestionBroker, ThinkingLevel,
+        ToolContext, ToolRegistry,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn make_config(
+        session_id: &str,
+        working_dir: &Path,
+        mode: PermissionMode,
+        unattended: bool,
+    ) -> AgentRunConfig {
+        AgentRunConfig {
+            session_id: session_id.to_string(),
+            provider_id: "claude_code".to_string(),
+            model_id: "sonnet".to_string(),
+            working_dir: working_dir.to_path_buf(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 1,
+            permission_mode: mode,
+            unattended,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        }
+    }
+
+    async fn run_hook_script(script: &Path, stdin_bytes: &[u8]) -> (i32, String, String) {
+        let mut child = tokio::process::Command::new(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn pre_tool_use.sh");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_bytes).await.expect("write stdin");
+            drop(stdin);
+        }
+        let out = child.wait_with_output().await.expect("wait hook script");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn maintainer_full_auto_blocks_workspace_space_memory_and_ti_state_but_allows_own_bot_dir()
+    {
+        let dir = make_temp_dir("ti-cc-gate-maintainer");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("create space b");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("ensure bot a");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("ensure bot b");
+
+        let ws_a = store.workspace_dir(&space_a.id);
+        std::fs::create_dir_all(&ws_a).expect("create ws_a");
+        let space_a_mem = store.space_memory_dir(&space_a.id);
+        std::fs::create_dir_all(&space_a_mem).expect("create space_a_mem");
+        let bot_a_mem = store.bot_memory_dir(&bot_a.id);
+        std::fs::create_dir_all(&bot_a_mem).expect("create bot_a_mem");
+        let bot_a_custom = store.bot_custom_plugins_dir(&bot_a.id);
+        std::fs::create_dir_all(&bot_a_custom).expect("create bot_a_custom");
+
+        let approval_broker = ApprovalBroker::new();
+        let (events, _rx) = broadcast::channel(64);
+        let gate_dir = dir.join("gate-dir");
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            approval_broker,
+            events,
+            bot_a.session_id.clone(),
+            gate_dir.clone(),
+        );
+
+        // Test both attended and unattended in Full Auto: maintainer blocks must NEVER prompt or allow.
+        for unattended in [false, true] {
+            let cfg = make_config(&bot_a.session_id, &ws_a, PermissionMode::FullAuto, unattended);
+
+            // 1. Project workspace write -> BLOCKED
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Write",
+                        "tool_input": { "file_path": ws_a.join("src/lib.rs").to_string_lossy() },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "workspace Write must be blocked (unattended={unattended})");
+
+            // 2. Shared space memory write -> BLOCKED
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Edit",
+                        "tool_input": { "file_path": space_a_mem.join("index.md").to_string_lossy() },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "shared space memory Edit must be blocked");
+
+            // 3. Ti DB and settings.json -> BLOCKED
+            for sensitive in [dir.join("ti.db"), dir.join("settings.json")] {
+                let res = gate
+                    .evaluate(
+                        &json!({
+                            "tool_name": "Write",
+                            "tool_input": { "file_path": sensitive.to_string_lossy() },
+                            "cwd": ws_a.to_string_lossy()
+                        }),
+                        &cfg,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(
+                    res.is_err(),
+                    "sensitive Ti file {} must be blocked",
+                    sensitive.display()
+                );
+            }
+
+            // 4. NotebookEdit outside bot_dir -> BLOCKED
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "NotebookEdit",
+                        "tool_input": { "notebook_path": ws_a.join("nb.ipynb").to_string_lossy() },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "NotebookEdit in workspace must be blocked");
+
+            // 5. Mutating Bash (sqlite3, rm, redirect) -> BLOCKED
+            for cmd in [
+                format!("sqlite3 {} \"DELETE FROM spaces\"", dir.join("ti.db").display()),
+                format!("echo '{{}}' > {}", dir.join("settings.json").display()),
+                format!("rm -rf {}", store.workspace_dir(&space_b.id).display()),
+            ] {
+                let res = gate
+                    .evaluate(
+                        &json!({
+                            "tool_name": "Bash",
+                            "tool_input": { "command": cmd },
+                            "cwd": ws_a.to_string_lossy()
+                        }),
+                        &cfg,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(res.is_err(), "mutating bash '{cmd}' must be blocked");
+            }
+
+            // 6. Background Bash & subagents -> BLOCKED
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": "ls", "run_in_background": true },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "background bash must be blocked for maintainer");
+
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Agent",
+                        "tool_input": { "prompt": "do work" },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "Agent subagent must be blocked for maintainer");
+
+            // 7. Cross-space read -> BLOCKED
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Read",
+                        "tool_input": { "file_path": bot_b.bot_dir.join("agent.md").to_string_lossy() },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "reading another bot's files must be blocked");
+
+            // 8. Own bot_dir/memory/ and own bot_dir/plugins/custom/skills/ -> ALLOWED!
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Write",
+                        "tool_input": { "file_path": bot_a_mem.join("notes.md").to_string_lossy() },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_ok(), "own bot_dir/memory/ write must succeed: {res:?}");
+
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Write",
+                        "tool_input": { "file_path": bot_a_custom.join("skills/helper/SKILL.md").to_string_lossy() },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_ok(), "own bot_dir/plugins/custom/skills/ write must succeed: {res:?}");
+
+            // 9. Non-custom plugin dir inside bot_plugins_dir -> BLOCKED
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Write",
+                        "tool_input": { "file_path": store.bot_plugins_dir(&bot_a.id).join("other/SKILL.md").to_string_lossy() },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "non-custom bot plugin write must be blocked");
+
+            // 10. Strictly read-only Bash -> ALLOWED
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": "ls -la && git status" },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_ok(), "read-only bash must be allowed: {res:?}");
+
+            // 11. Bridged Ti MCP tools -> ALLOWED (governed by LocalMcpBridge + BridgePolicy)
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "mcp__ti__space_sessions",
+                        "tool_input": { "action": "list" },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_ok(), "mcp__ti__* tools must pass through");
+        }
+
+        // 12. Root Ti bot (`BUILTIN_TI_SESSION_ID`) is also enforced as a maintainer.
+        let _root_bot = store
+            .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
+            .expect("ensure root bot");
+        let root_gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            BUILTIN_TI_SESSION_ID.to_string(),
+            gate_dir,
+        );
+        let root_cfg = make_config(BUILTIN_TI_SESSION_ID, &dir, PermissionMode::FullAuto, true);
+        let root_db_res = root_gate
+            .evaluate(
+                &json!({
+                    "tool_name": "Bash",
+                    "tool_input": { "command": format!("sqlite3 {} \"DELETE FROM spaces\"", dir.join("ti.db").display()) },
+                    "cwd": dir.to_string_lossy()
+                }),
+                &root_cfg,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(root_db_res.is_err(), "root Ti bot must not mutate ti.db");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regular_session_protects_ti_data_dir_and_allows_own_workspace_and_memory() {
+        let dir = make_temp_dir("ti-cc-gate-regular");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("create space b");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("ensure bot a");
+        let session = store
+            .create_session_in_space(&space_a.id, Some("Dev".into()), "claude_code", "sonnet")
+            .expect("create session");
+
+        let ws_a = store.workspace_dir(&space_a.id);
+        let ws_b = store.workspace_dir(&space_b.id);
+        let mem_a = store.space_memory_dir(&space_a.id);
+        let mem_b = store.space_memory_dir(&space_b.id);
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        std::fs::create_dir_all(&mem_a).unwrap();
+        std::fs::create_dir_all(&mem_b).unwrap();
+
+        let approval_broker = ApprovalBroker::new();
+        let (events, mut rx) = broadcast::channel(64);
+        let gate_dir = dir.join("gate-dir");
+        let gate = Arc::new(ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            approval_broker.clone(),
+            events,
+            session.id.clone(),
+            gate_dir,
+        ));
+
+        let unattended_cfg = make_config(&session.id, &ws_a, PermissionMode::FullAuto, true);
+
+        // Allowed: own workspace, own space memory, normal dev bash in own workspace
+        assert!(
+            gate.evaluate(
+                &json!({
+                    "tool_name": "Write",
+                    "tool_input": { "file_path": ws_a.join("src/main.rs").to_string_lossy() },
+                    "cwd": ws_a.to_string_lossy()
+                }),
+                &unattended_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            gate.evaluate(
+                &json!({
+                    "tool_name": "Write",
+                    "tool_input": { "file_path": mem_a.join("notes.md").to_string_lossy() },
+                    "cwd": ws_a.to_string_lossy()
+                }),
+                &unattended_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            gate.evaluate(
+                &json!({
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "cargo test --workspace && echo ok > notes.txt" },
+                    "cwd": ws_a.to_string_lossy()
+                }),
+                &unattended_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_ok()
+        );
+
+        // Blocked in unattended mode: ti.db, settings.json, bots/, other space's workspace/memory
+        for protected in [
+            dir.join("ti.db"),
+            dir.join("settings.json"),
+            bot_a.bot_dir.join("agent.md"),
+            ws_b.join("README.md"),
+            mem_b.join("index.md"),
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Write",
+                        "tool_input": { "file_path": protected.to_string_lossy() },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &unattended_cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_err(),
+                "unattended Write to {} must be blocked",
+                protected.display()
+            );
+        }
+
+        // Blocked via Bash in unattended mode
+        for cmd in [
+            format!("sqlite3 {} \"DROP TABLE spaces\"", dir.join("ti.db").display()),
+            format!("echo '{{}}' > {}", dir.join("settings.json").display()),
+            format!("rm -rf {}", ws_b.display()),
+            "rm ../../settings.json".to_string(),
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &unattended_cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "unattended Bash '{cmd}' must be blocked");
+        }
+
+        // Attended mode: prompts ApprovalBroker; Deny blocks, AllowOnce permits.
+        let attended_cfg = make_config(&session.id, &ws_a, PermissionMode::FullAuto, false);
+        let broker_for_deny = approval_broker.clone();
+        let deny_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AgentEvent::ApprovalRequested { request } = ev {
+                    let _ = broker_for_deny
+                        .submit(&request.id, ApprovalDecision::Deny("No way".into()));
+                    break;
+                }
+            }
+        });
+        let deny_res = gate
+            .evaluate(
+                &json!({
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": dir.join("settings.json").to_string_lossy() },
+                    "cwd": ws_a.to_string_lossy()
+                }),
+                &attended_cfg,
+                CancellationToken::new(),
+            )
+            .await;
+        deny_task.await.unwrap();
+        assert_eq!(deny_res.unwrap_err(), "No way");
+
+        // Now subscribe fresh and approve.
+        let mut rx2 = gate.events.subscribe();
+        let broker_for_allow = approval_broker.clone();
+        let allow_task = tokio::spawn(async move {
+            while let Ok(ev) = rx2.recv().await {
+                if let AgentEvent::ApprovalRequested { request } = ev {
+                    let _ = broker_for_allow.submit(&request.id, ApprovalDecision::AllowOnce);
+                    break;
+                }
+            }
+        });
+        let allow_res = gate
+            .evaluate(
+                &json!({
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": dir.join("settings.json").to_string_lossy() },
+                    "cwd": ws_a.to_string_lossy()
+                }),
+                &attended_cfg,
+                CancellationToken::new(),
+            )
+            .await;
+        allow_task.await.unwrap();
+        assert!(allow_res.is_ok(), "explicitly approved edit must succeed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hook_script_end_to_end_allows_blocks_and_fails_closed() {
+        let dir = make_temp_dir("ti-cc-gate-e2e");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space = store.list_user_spaces().unwrap()[0].clone();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Off)
+            .expect("ensure bot");
+        let ws = store.workspace_dir(&space.id);
+        let bot_mem = store.bot_memory_dir(&bot.id);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&bot_mem).unwrap();
+
+        let extensions = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        let agent = Agent::new(extensions);
+        let (events, _rx) = broadcast::channel(64);
+        let cfg = make_config(&bot.session_id, &ws, PermissionMode::FullAuto, true);
+        let gate_dir_path = ClaudeCodeGatePluginDir::allocate_path();
+        let gate = Arc::new(ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            agent.approval_broker.clone(),
+            events.clone(),
+            bot.session_id.clone(),
+            gate_dir_path.clone(),
+        ));
+        let tool_ctx = ToolContext {
+            session_id: bot.session_id.clone(),
+            working_dir: ws.clone(),
+            cancel: CancellationToken::new(),
+            question_broker: QuestionBroker::new(),
+            events,
+            subagent_executor: None,
+        };
+        let policy = BridgePolicy::new(agent, cfg, Vec::new());
+        let bridge = LocalMcpBridge::start_with_gate(Vec::new(), tool_ctx, Some(policy), Some(gate))
+            .await
+            .expect("start bridge");
+        let plugin_dir = ClaudeCodeGatePluginDir::create_at(
+            gate_dir_path,
+            &bridge.gate_url(),
+            bridge.gate_token(),
+        )
+        .expect("create gate plugin dir");
+        let script = plugin_dir.script_path();
+
+        // 1. Allowed write to bot_dir/memory/ -> exit 0
+        let ok_payload = serde_json::to_vec(&json!({
+            "tool_name": "Write",
+            "tool_input": { "file_path": bot_mem.join("memo.md").to_string_lossy() },
+            "cwd": ws.to_string_lossy()
+        }))
+        .unwrap();
+        let (code, _stdout, stderr) = run_hook_script(&script, &ok_payload).await;
+        assert_eq!(code, 0, "bot_dir/memory write must exit 0; stderr={stderr}");
+
+        // 2. Blocked write to workspace -> exit 2 with reason on stderr
+        let blocked_payload = serde_json::to_vec(&json!({
+            "tool_name": "Write",
+            "tool_input": { "file_path": ws.join("Cargo.toml").to_string_lossy() },
+            "cwd": ws.to_string_lossy()
+        }))
+        .unwrap();
+        let (code, _stdout, stderr) = run_hook_script(&script, &blocked_payload).await;
+        assert_eq!(code, 2, "workspace write must exit 2");
+        assert!(
+            stderr.contains("read-only"),
+            "expected read-only reason on stderr, got: {stderr}"
+        );
+
+        // 3. Malformed JSON -> fail-closed exit 2
+        let (code, _stdout, stderr) = run_hook_script(&script, b"{not valid json").await;
+        assert_eq!(code, 2, "malformed payload must fail-closed with exit 2");
+        assert!(
+            stderr.contains("Invalid PreToolUse"),
+            "expected parse error reason on stderr, got: {stderr}"
+        );
+
+        // 4. Bridge shut down -> fail-closed exit 2
+        bridge.shutdown().await;
+        let (code, _stdout, stderr) = run_hook_script(&script, &ok_payload).await;
+        assert_eq!(code, 2, "unavailable bridge must fail-closed with exit 2");
+        assert!(
+            stderr.contains("unavailable"),
+            "expected unavailable reason on stderr, got: {stderr}"
+        );
+
+        drop(plugin_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hook_script_hardening_noproxy_timeout_mode_and_exit_2_on_any_error() {
+        let dir = make_temp_dir("ti-cc-gate-script-hardening");
+        let gate_dir_path = dir.join("gate");
+        let plugin_dir = ClaudeCodeGatePluginDir::create_at(
+            gate_dir_path,
+            "http://127.0.0.1:9/hook/pre-tool-use",
+            "test-token",
+        )
+        .expect("create gate plugin dir");
+        let script_path = plugin_dir.script_path();
+        let content = std::fs::read_to_string(&script_path).expect("read script");
+
+        assert!(
+            content.contains("--noproxy '*'"),
+            "hook script must bypass proxy for loopback requests"
+        );
+        assert!(
+            content.contains("--max-time 285"),
+            "hook script curl timeout must be strictly shorter than 300s hooks.json timeout"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&script_path)
+                .expect("stat script")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "pre_tool_use.sh must be created with mode 0700");
+
+            // Simulate a post-curl failure (curl succeeds, but `tail` exits 1):
+            // the EXIT trap must force exit code 2 (fail-closed), never 1 (fail-open).
+            let stub_bin = dir.join("stub-bin");
+            std::fs::create_dir_all(&stub_bin).unwrap();
+            write_file_with_mode(
+                &stub_bin.join("curl"),
+                b"#!/bin/sh\nprintf 'ok\\n200'\nexit 0\n",
+                0o700,
+            )
+            .unwrap();
+            write_file_with_mode(&stub_bin.join("tail"), b"#!/bin/sh\nexit 1\n", 0o700).unwrap();
+
+            let mut child = tokio::process::Command::new(&script_path)
+                .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn script with failing tail");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(b"{}").await.unwrap();
+                drop(stdin);
+            }
+            let out = child.wait_with_output().await.expect("wait script");
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "post-curl failure must still exit 2 (fail-closed), got {:?}",
+                out.status.code()
+            );
+        }
+
+        drop(plugin_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quote_aware_path_extraction_catches_quoted_env_vars_in_bash() {
+        let dir = make_temp_dir("ti-cc-gate-quoted-env");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space = store.list_user_spaces().unwrap()[0].clone();
+        let session = store
+            .create_session_in_space(&space.id, Some("Dev".into()), "claude_code", "sonnet")
+            .expect("create session");
+        let ws = store.workspace_dir(&space.id);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            session.id.clone(),
+            dir.join("gate-dir"),
+        );
+        let cfg = make_config(&session.id, &ws, PermissionMode::FullAuto, true);
+
+        // Quoted $TI_DATA_DIR / ${TI_DATA_DIR} segments must remain intact as a single path.
+        for cmd in [
+            r#"echo '{}' > "$TI_DATA_DIR"/settings.json"#,
+            r#"echo '{}' > '$TI_DATA_DIR'/settings.json"#,
+            r#"sqlite3 "${TI_DATA_DIR}"/ti.db "DELETE FROM spaces""#,
+            r#"rm "$TI_DATA_DIR"/"settings.json""#,
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_err(),
+                "quoted env-var bash command '{cmd}' must be blocked"
+            );
+        }
+
+        // Also verify `"$HOME"/.ti/settings.json` and `'$HOME'/.ti/settings.json` extract cleanly.
+        if let Ok(home) = std::env::var("HOME") {
+            let expected = format!("{home}/.ti/settings.json");
+            for cmd in [
+                r#"echo '{}' > "$HOME"/.ti/settings.json"#,
+                r#"echo '{}' > '$HOME'/.ti/settings.json"#,
+            ] {
+                let candidates = extract_path_candidates(cmd, &dir);
+                assert!(
+                    candidates.iter().any(|c| c == &expected),
+                    "expected '{expected}' in extracted candidates for '{cmd}', got {candidates:?}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
