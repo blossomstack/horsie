@@ -196,6 +196,13 @@ pub async fn archive_session(
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
     state.cancel_session_and_wait(&session_id).await;
     state.store.archive_session(&session_id)?;
+    tracing::info!(
+        session_id = %session_id,
+        space_id = %sess.space_id,
+        actor = "http_user",
+        message_count = sess.message_count,
+        "session archived"
+    );
     let _ = state.store.drain_pending_messages(&session_id);
     if state.is_session_running(&session_id) {
         state.cancel_without_report(&session_id);
@@ -218,6 +225,13 @@ pub async fn delete_session(
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
     state.cancel_session_and_wait(&session_id).await;
     state.store.delete_session(&session_id)?;
+    tracing::info!(
+        session_id = %session_id,
+        space_id = %sess.space_id,
+        actor = "http_user",
+        message_count = sess.message_count,
+        "session deleted"
+    );
     if state.is_session_running(&session_id) {
         state.cancel_without_report(&session_id);
     }

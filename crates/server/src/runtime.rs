@@ -237,6 +237,11 @@ pub struct ServerState {
     pub settings: Arc<SettingsService>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub active_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Whether the currently executing turn for each active session is `unattended` (e.g., a Bot
+    /// Inbox wake-up or scheduled wake-up) vs an interactive user turn (`false`). Used by the
+    /// mid-turn pending-message drainer so wake-ups and real user messages are never merged into
+    /// the same turn.
+    active_run_unattended: Arc<Mutex<HashMap<String, bool>>>,
     /// When the current active turn for a session started.
     turn_started_at: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     /// Most recent live activity timestamp (turn start/end or agent event) per session.
@@ -337,14 +342,6 @@ impl ServerState {
             let profile_store = store.clone();
             agent.set_subagent_profile_resolver(Arc::new(move |session_id, agent_name| {
                 resolve_session_subagent_profile(&profile_store, session_id, agent_name)
-            }));
-        }
-        {
-            let drain_store = store.clone();
-            agent.set_pending_messages_drainer(Arc::new(move |session_id| {
-                drain_store
-                    .drain_pending_messages(session_id)
-                    .unwrap_or_default()
             }));
         }
         agent.set_session_tool_provider(mcp_manager.clone());
@@ -453,6 +450,26 @@ impl ServerState {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(4096);
         let shutdown = CancellationToken::new();
+        let active_run_unattended = Arc::new(Mutex::new(HashMap::new()));
+        let make_drainer = |drain_store: Arc<SessionStore>,
+                            run_unattended: Arc<Mutex<HashMap<String, bool>>>|
+         -> ti_core::PendingMessagesDrainer {
+            Arc::new(move |session_id| {
+                let current_unattended = run_unattended
+                    .lock()
+                    .expect("active_run_unattended mutex poisoned")
+                    .get(session_id)
+                    .copied()
+                    .unwrap_or(false);
+                drain_store
+                    .drain_pending_messages_for_mode(session_id, current_unattended)
+                    .unwrap_or_default()
+            })
+        };
+        agent.set_pending_messages_drainer(make_drainer(
+            store.clone(),
+            active_run_unattended.clone(),
+        ));
         let runtimes = RuntimeRegistry::new();
         runtimes.register(NativeAgentRuntime::new(agent.clone()));
         let cc_runtime = {
@@ -462,12 +479,10 @@ impl ServerState {
                 agent.clone(),
                 Arc::new(move || cc_settings.read(|s| s.external_agents.claude_code.clone())),
             );
-            let drain_store = store.clone();
-            cc_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
-                drain_store
-                    .drain_pending_messages(session_id)
-                    .unwrap_or_default()
-            }));
+            cc_runtime.set_pending_messages_drainer(make_drainer(
+                store.clone(),
+                active_run_unattended.clone(),
+            ));
             runtimes.register(cc_runtime.clone());
             cc_runtime
         };
@@ -478,12 +493,10 @@ impl ServerState {
                 agent.clone(),
                 Arc::new(move || pi_settings.read(|s| s.external_agents.pi.clone())),
             );
-            let drain_store = store.clone();
-            pi_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
-                drain_store
-                    .drain_pending_messages(session_id)
-                    .unwrap_or_default()
-            }));
+            pi_runtime.set_pending_messages_drainer(make_drainer(
+                store.clone(),
+                active_run_unattended.clone(),
+            ));
             runtimes.register(pi_runtime);
         }
         {
@@ -493,12 +506,10 @@ impl ServerState {
                 agent.clone(),
                 Arc::new(move || agy_settings.read(|s| s.external_agents.agy.clone())),
             );
-            let drain_store = store.clone();
-            agy_runtime.set_pending_messages_drainer(Arc::new(move |session_id| {
-                drain_store
-                    .drain_pending_messages(session_id)
-                    .unwrap_or_default()
-            }));
+            agy_runtime.set_pending_messages_drainer(make_drainer(
+                store.clone(),
+                active_run_unattended.clone(),
+            ));
             runtimes.register(agy_runtime);
         }
 
@@ -517,6 +528,7 @@ impl ServerState {
             settings,
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            active_run_unattended,
             turn_started_at: Arc::new(Mutex::new(HashMap::new())),
             last_activity_at: Arc::new(Mutex::new(HashMap::new())),
             run_finished_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1279,32 +1291,48 @@ impl ServerState {
                 anyhow::bail!("server is draining for restart; new turns are temporarily rejected");
             }
             if runs.contains_key(session_id) {
-                self.store.enqueue_pending_message(session_id, &user_msg)?;
-                let waiting_for_input = self
-                    .agent
-                    .question_broker
-                    .pending_for_session(session_id)
-                    .is_some()
-                    || self
+                self.store
+                    .enqueue_pending_message_with_mode(session_id, &user_msg, unattended)?;
+                let running_unattended = self
+                    .active_run_unattended
+                    .lock()
+                    .expect("active_run_unattended mutex poisoned")
+                    .get(session_id)
+                    .copied()
+                    .unwrap_or(false);
+                let delivery = if running_unattended != unattended {
+                    MessageDeliveryMode::Queued
+                } else {
+                    let waiting_for_input = self
                         .agent
-                        .approval_broker
+                        .question_broker
                         .pending_for_session(session_id)
-                        .is_some();
-                let status = SessionStatusSnapshot {
-                    state: if waiting_for_input {
-                        SessionRunState::WaitingForInput
-                    } else {
-                        SessionRunState::Running
-                    },
-                    is_running: true,
-                    current_turn_started_at: None,
-                    last_activity_at: now,
+                        .is_some()
+                        || self
+                            .agent
+                            .approval_broker
+                            .pending_for_session(session_id)
+                            .is_some();
+                    let status = SessionStatusSnapshot {
+                        state: if waiting_for_input {
+                            SessionRunState::WaitingForInput
+                        } else {
+                            SessionRunState::Running
+                        },
+                        is_running: true,
+                        current_turn_started_at: None,
+                        last_activity_at: now,
+                    };
+                    classify_message_delivery(&status, &sess.target)
                 };
-                let delivery = classify_message_delivery(&status, &sess.target);
                 return Ok((message_id, true, delivery));
             }
             let tok = self.shutdown.child_token();
             runs.insert(session_id.to_string(), tok.clone());
+            self.active_run_unattended
+                .lock()
+                .expect("active_run_unattended mutex poisoned")
+                .insert(session_id.to_string(), unattended);
             self.turn_started_at
                 .lock()
                 .expect("turn_started_at mutex poisoned")
@@ -1398,6 +1426,7 @@ impl ServerState {
             tokio::spawn(async move { cc.discard_parked(&sid).await });
             return;
         }
+        let unattended = matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
         let cancel = {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             if self.is_draining() {
@@ -1412,6 +1441,10 @@ impl ServerState {
             }
             let tok = self.shutdown.child_token();
             runs.insert(session_id.to_string(), tok.clone());
+            self.active_run_unattended
+                .lock()
+                .expect("active_run_unattended mutex poisoned")
+                .insert(session_id.to_string(), unattended);
             let now = Utc::now();
             self.turn_started_at
                 .lock()
@@ -1424,7 +1457,6 @@ impl ServerState {
             tok
         };
         self.emit_session_updated(&sess);
-        let unattended = matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
         let state = self.clone();
         let sid = session_id.to_string();
         tokio::spawn(async move {
@@ -1434,32 +1466,39 @@ impl ServerState {
         });
     }
 
-    /// The next queued message, else an empty wake-up turn if one was requested; `None` ends the
-    /// run (and sets `finished`, as the run is then already removed from `active_runs`).
+    /// The next queued message (and its `unattended` flag), else an empty wake-up turn if one was
+    /// requested; `None` ends the run (and sets `finished`, as the run is then already removed
+    /// from `active_runs`).
     fn next_session_messages(
         &self,
         session_id: &str,
         cancel: &CancellationToken,
         finished: &mut bool,
-    ) -> Option<Vec<Message>> {
+    ) -> Option<(Vec<Message>, bool)> {
         if self.is_draining() {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(session_id);
             drop(runs);
+            self.active_run_unattended
+                .lock()
+                .expect("active_run_unattended mutex poisoned")
+                .remove(session_id);
             self.run_finished_notify.notify_waiters();
             *finished = true;
             return None;
         }
-        if let Some(m) = self
+        if let Some((m, msg_unattended)) = self
             .store
-            .pop_next_pending_message(session_id)
+            .pop_next_pending_message_with_mode(session_id)
             .ok()
             .flatten()
         {
-            return Some(vec![m]);
+            return Some((vec![m], msg_unattended));
         }
         if self.resume_or_finish_run(session_id, cancel) {
-            Some(Vec::new())
+            let resume_unattended =
+                matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
+            Some((Vec::new(), resume_unattended))
         } else {
             *finished = true;
             None
@@ -1480,6 +1519,10 @@ impl ServerState {
         }
         runs.remove(session_id);
         drop(runs);
+        self.active_run_unattended
+            .lock()
+            .expect("active_run_unattended mutex poisoned")
+            .remove(session_id);
         self.turn_started_at
             .lock()
             .expect("turn_started_at mutex poisoned")
@@ -1501,17 +1544,21 @@ impl ServerState {
         cancel: CancellationToken,
     ) {
         self.live_run_loops.fetch_add(1, Ordering::SeqCst);
-        let mut next_messages = Some(initial_messages);
+        let mut next_messages = Some((initial_messages, unattended));
         let mut finished = false;
         // Inbox events for finished turns, delivered once the session shows as idle.
         let mut reports = Vec::new();
 
-        while let Some(msgs) = next_messages {
+        while let Some((msgs, turn_unattended)) = next_messages {
             if cancel.is_cancelled() {
                 // A wake-up among `msgs` (popped after a Stop, or at shutdown) never ran.
                 self.settle_session_wakes(&session_id, WakeSettle::Requeue);
                 break;
             }
+            self.active_run_unattended
+                .lock()
+                .expect("active_run_unattended mutex poisoned")
+                .insert(session_id.clone(), turn_unattended);
 
             let Ok(Some(mut sess)) = self.store.get_session(&session_id) else {
                 break;
@@ -1535,10 +1582,10 @@ impl ServerState {
                     let _ = self.event_tx.send(api_ev);
                     next_messages = self
                         .store
-                        .pop_next_pending_message(&session_id)
+                        .pop_next_pending_message_with_mode(&session_id)
                         .ok()
                         .flatten()
-                        .map(|m| vec![m]);
+                        .map(|(m, u)| (vec![m], u));
                     continue;
                 }
             }
@@ -1600,10 +1647,13 @@ impl ServerState {
                 thinking_level: Some(thinking_level),
                 max_subagents,
                 permission_mode,
-                unattended,
+                unattended: turn_unattended,
                 classifier,
                 allowed_tools: None,
             };
+
+            let had_real_user_message = !turn_unattended && !msgs.is_empty();
+            let history_len_before = history.len();
 
             // This turn takes the CLI if it already woke, so an earlier wake-up request is spent.
             self.resume_requests
@@ -1657,6 +1707,27 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
+            if had_real_user_message && matches!(outcome, SessionTurnOutcome::Finished) {
+                if let Some((reason, notice)) =
+                    silent_user_turn_notice(history.get(history_len_before..).unwrap_or(&[]))
+                {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        space_id = %space_id,
+                        reason = %reason,
+                        "interactive user turn ended without a substantive assistant reply"
+                    );
+                    let _ = self.store.record_error(&session_id, notice);
+                    let api_ev = to_api_server_event(
+                        &AgentEvent::Error {
+                            session_id: session_id.clone(),
+                            message: notice.to_string(),
+                        },
+                        Some(space_id.clone()),
+                    );
+                    let _ = self.event_tx.send(api_ev);
+                }
+            }
             reports.extend(self.settle_session_wakes(&session_id, self.wake_settle_for(&outcome)));
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
@@ -1667,6 +1738,10 @@ impl ServerState {
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
             drop(runs);
+            self.active_run_unattended
+                .lock()
+                .expect("active_run_unattended mutex poisoned")
+                .remove(&session_id);
             self.turn_started_at
                 .lock()
                 .expect("turn_started_at mutex poisoned")
@@ -2514,6 +2589,60 @@ impl ServerState {
     }
 }
 
+/// Checks whether an interactive user turn (`!unattended`) ended without a substantive assistant
+/// reply (either literal `"No response requested."` or a truly empty turn with no text and no
+/// tool/non-text assistant activity).
+fn silent_user_turn_notice(turn_messages: &[Message]) -> Option<(&'static str, &'static str)> {
+    let mut last_non_empty_assistant_text: Option<String> = None;
+    let mut has_non_text_activity = false;
+    for msg in turn_messages {
+        if msg.role == Role::Tool {
+            has_non_text_activity = true;
+            continue;
+        }
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        let mut text = String::new();
+        for b in &msg.content {
+            match b {
+                ContentBlock::Text { text: t } => text.push_str(t),
+                ContentBlock::ToolCall(_)
+                | ContentBlock::ToolResult(_)
+                | ContentBlock::Question(_)
+                | ContentBlock::Image(_)
+                | ContentBlock::File(_) => {
+                    has_non_text_activity = true;
+                }
+                ContentBlock::Thinking { .. } | ContentBlock::QuestionAnswer(_) => {}
+            }
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            last_non_empty_assistant_text = Some(trimmed.to_string());
+        }
+    }
+
+    match last_non_empty_assistant_text {
+        None if has_non_text_activity => None,
+        None => Some((
+            "empty_assistant_reply",
+            "The assistant finished without sending a text reply to your message. Your message was received — please retry or re-send if you expected an answer.",
+        )),
+        Some(text) => {
+            let normalized = text.trim().trim_end_matches('.');
+            if normalized.eq_ignore_ascii_case("no response requested") {
+                Some((
+                    "no_response_requested",
+                    "The assistant replied \"No response requested.\" to your message. Your message was received — please retry or re-send if you expected an answer.",
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn agent_event_session_id(ev: &AgentEvent) -> &str {
     match ev {
         AgentEvent::TurnStart { session_id }
@@ -2640,5 +2769,61 @@ mod wake_tests {
         b.metadata_json = r#"{"schedule_id":"s1"}"#.into();
         let (prompt, _) = format_coalesced_wakeup(&[&a, &b], false, false);
         assert!(prompt.contains("Fired 2 times"), "{prompt}");
+    }
+
+    #[test]
+    fn silent_user_turn_notice_allows_tool_only_turns_and_flags_truly_silent_ones() {
+        let user = Message::user_text("run the check");
+        let tool_call = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ti_core::ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "true"}),
+                provider_meta: std::collections::BTreeMap::new(),
+            })],
+        );
+        let tool_result = Message::tool_result(ti_core::ToolResult::text("call_1", "bash", "ok"));
+
+        // Tool-only turn (no text blocks) must NOT false-positive as empty_assistant_reply.
+        assert_eq!(
+            silent_user_turn_notice(&[user.clone(), tool_call.clone(), tool_result.clone()]),
+            None
+        );
+
+        // Truly empty turn (no text and no tool/non-text activity) IS flagged.
+        let thinking_only = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Thinking {
+                text: "hmm".into(),
+                signature: None,
+            }],
+        );
+        assert_eq!(
+            silent_user_turn_notice(&[user.clone(), thinking_only]).map(|(r, _)| r),
+            Some("empty_assistant_reply")
+        );
+
+        // Explicit "No response requested." is still flagged even after tool activity.
+        let no_resp = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "No response requested.".into(),
+            }],
+        );
+        assert_eq!(
+            silent_user_turn_notice(&[user.clone(), tool_call, tool_result, no_resp])
+                .map(|(r, _)| r),
+            Some("no_response_requested")
+        );
+
+        // Normal text reply is not flagged.
+        let normal = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "Done!".into(),
+            }],
+        );
+        assert_eq!(silent_user_turn_notice(&[user, normal]), None);
     }
 }

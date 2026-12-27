@@ -2071,6 +2071,13 @@ impl Tool for TiSessionsTool {
                         self.admin.cancel_session(&sess.id).await;
                         match self.admin.store.archive_session(&sess.id) {
                             Ok(()) => {
+                                tracing::info!(
+                                    session_id = %sess.id,
+                                    space_id = %sess.space_id,
+                                    actor = "ti_bot",
+                                    message_count = sess.message_count,
+                                    "session archived"
+                                );
                                 let _ = self.admin.store.drain_pending_messages(&sess.id);
                                 self.admin.emit(TiStateChange::CancelSession {
                                     session_id: sess.id.clone(),
@@ -2095,6 +2102,13 @@ impl Tool for TiSessionsTool {
                         self.admin.cancel_session(&sess.id).await;
                         match self.admin.store.delete_session(&sess.id) {
                             Ok(()) => {
+                                tracing::info!(
+                                    session_id = %sess.id,
+                                    space_id = %sess.space_id,
+                                    actor = "ti_bot",
+                                    message_count = sess.message_count,
+                                    "session deleted"
+                                );
                                 let _ = self.admin.store.drain_pending_messages(&sess.id);
                                 self.admin.emit(TiStateChange::CancelSession {
                                     session_id: sess.id.clone(),

@@ -263,7 +263,8 @@ impl SessionStore {
                 id TEXT NOT NULL UNIQUE,
                 session_id TEXT NOT NULL,
                 message_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                unattended INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_pending_messages_session ON pending_messages(session_id, seq ASC);
             CREATE TABLE IF NOT EXISTS bots (
@@ -414,6 +415,10 @@ impl SessionStore {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN target_json TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN external_session_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE pending_messages ADD COLUMN unattended INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = conn.execute(
@@ -2260,6 +2265,13 @@ impl SessionStore {
         let mut purged = 0usize;
         for session in expired {
             self.delete_session(&session.id)?;
+            tracing::info!(
+                session_id = %session.id,
+                space_id = %session.space_id,
+                actor = "system",
+                message_count = session.message_count,
+                "expired archived session purged"
+            );
             purged += 1;
         }
         Ok(purged)
@@ -2303,16 +2315,26 @@ impl SessionStore {
     // ---- Pending Messages (persisted across app restarts) ----
 
     pub fn enqueue_pending_message(&self, session_id: &str, message: &Message) -> Result<()> {
+        self.enqueue_pending_message_with_mode(session_id, message, false)
+    }
+
+    pub fn enqueue_pending_message_with_mode(
+        &self,
+        session_id: &str,
+        message: &Message,
+        unattended: bool,
+    ) -> Result<()> {
         let json = serde_json::to_string(message)?;
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT INTO pending_messages (id, session_id, message_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO pending_messages (id, session_id, message_json, created_at, unattended)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 message.id,
                 session_id,
                 json,
-                message.created_at.to_rfc3339()
+                message.created_at.to_rfc3339(),
+                if unattended { 1i64 } else { 0i64 }
             ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to enqueue pending message: {e}")))?;
@@ -2342,25 +2364,104 @@ impl SessionStore {
     }
 
     pub fn pop_next_pending_message(&self, session_id: &str) -> Result<Option<Message>> {
+        Ok(self
+            .pop_next_pending_message_with_mode(session_id)?
+            .map(|(msg, _)| msg))
+    }
+
+    /// Pops the next queued message along with its `unattended` flag.
+    /// Interactive user messages (`unattended = 0`) are always prioritized ahead of queued
+    /// unattended wake-up/notification prompts (`unattended = 1`), preserving FIFO order within
+    /// each class.
+    pub fn pop_next_pending_message_with_mode(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(Message, bool)>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
-        let next: Option<(i64, String)> = conn
+        let next: Option<(i64, String, i64)> = conn
             .query_row(
-                "SELECT seq, message_json FROM pending_messages
+                "SELECT seq, message_json, unattended FROM pending_messages
                  WHERE session_id = ?1
-                 ORDER BY seq ASC
+                 ORDER BY unattended ASC, seq ASC
                  LIMIT 1",
                 params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .ok();
 
-        let Some((seq, raw)) = next else {
+        let Some((seq, raw, unattended)) = next else {
             return Ok(None);
         };
         conn.execute("DELETE FROM pending_messages WHERE seq = ?1", params![seq])
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         let msg = serde_json::from_str::<Message>(&raw)?;
-        Ok(Some(msg))
+        Ok(Some((msg, unattended != 0)))
+    }
+
+    /// Drains queued messages eligible for mid-turn steering into a turn running with `unattended`.
+    ///
+    /// - Never mixes interactive (`unattended = false`) and unattended (`unattended = true`)
+    ///   messages in the same turn.
+    /// - When a wake-up turn (`unattended = true`) is running and any interactive user message is
+    ///   already queued, returns empty so the wake-up finishes promptly and the user message runs
+    ///   as its own interactive turn.
+    pub fn drain_pending_messages_for_mode(
+        &self,
+        session_id: &str,
+        unattended: bool,
+    ) -> Result<Vec<Message>> {
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+
+        if unattended {
+            let has_interactive: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_messages WHERE session_id = ?1 AND unattended = 0)",
+                    params![session_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?
+                != 0;
+            if has_interactive {
+                tx.commit()
+                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                return Ok(Vec::new());
+            }
+        }
+
+        let mode_val = if unattended { 1i64 } else { 0i64 };
+        let mut seqs = Vec::new();
+        let mut out = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT seq, message_json FROM pending_messages
+                     WHERE session_id = ?1 AND unattended = ?2
+                     ORDER BY seq ASC",
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![session_id, mode_val], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            for row in rows {
+                let (seq, raw) = row.map_err(|e| AgentError::Storage(e.to_string()))?;
+                seqs.push(seq);
+                if let Ok(msg) = serde_json::from_str::<Message>(&raw) {
+                    out.push(msg);
+                }
+            }
+        }
+        for seq in seqs {
+            tx.execute("DELETE FROM pending_messages WHERE seq = ?1", params![seq])
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(out)
     }
 
     pub fn drain_pending_messages(&self, session_id: &str) -> Result<Vec<Message>> {
@@ -7090,6 +7191,102 @@ mod tests {
         assert_eq!(store.get_bot(&bot.id).unwrap().unwrap().target, None);
         let backing = store.get_session(&bot.session_id).unwrap().unwrap();
         assert_eq!(backing.target, AgentTarget::pi(None));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_messages_mode_isolation_and_user_priority() {
+        let dir = std::env::temp_dir().join(format!(
+            "ti-pending-mode-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = SessionStore::open(&dir).expect("open store");
+        let space = store.create_space("Work").expect("create space");
+        let sess = store
+            .create_session_in_space(&space.id, Some("Session".to_string()), "anthropic", "claude")
+            .expect("create session");
+
+        let wake1 = Message::user_text("[Bot Inbox Urgent Wake-Up: 1 notification]\n1. wake1");
+        let user1 = Message::user_text("real user message 1");
+        let wake2 = Message::user_text("[Bot Inbox Urgent Wake-Up: 1 notification]\n2. wake2");
+        let user2 = Message::user_text("real user message 2");
+
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &wake1, true)
+            .unwrap();
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &user1, false)
+            .unwrap();
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &wake2, true)
+            .unwrap();
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &user2, false)
+            .unwrap();
+
+        // While a wake-up turn (unattended = true) is running and interactive user messages are
+        // queued, draining for unattended returns nothing so the wake-up finishes ASAP.
+        assert!(
+            store
+                .drain_pending_messages_for_mode(&sess.id, true)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Draining for interactive (unattended = false) returns only user messages in FIFO order,
+        // leaving wake-ups untouched in the queue.
+        let drained_user = store
+            .drain_pending_messages_for_mode(&sess.id, false)
+            .unwrap();
+        assert_eq!(drained_user.len(), 2);
+        assert_eq!(drained_user[0].id, user1.id);
+        assert_eq!(drained_user[1].id, user2.id);
+
+        // Now no interactive messages remain, so draining for unattended returns the two wake-ups.
+        let drained_wake = store
+            .drain_pending_messages_for_mode(&sess.id, true)
+            .unwrap();
+        assert_eq!(drained_wake.len(), 2);
+        assert_eq!(drained_wake[0].id, wake1.id);
+        assert_eq!(drained_wake[1].id, wake2.id);
+
+        // Priority ordering in pop_next_pending_message_with_mode: user messages run before
+        // earlier-queued wake-ups, preserving FIFO within each class.
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &wake1, true)
+            .unwrap();
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &user1, false)
+            .unwrap();
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &user2, false)
+            .unwrap();
+
+        let (p1, u1) = store
+            .pop_next_pending_message_with_mode(&sess.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1.id, user1.id);
+        assert!(!u1);
+        let (p2, u2) = store
+            .pop_next_pending_message_with_mode(&sess.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p2.id, user2.id);
+        assert!(!u2);
+        let (p3, u3) = store
+            .pop_next_pending_message_with_mode(&sess.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p3.id, wake1.id);
+        assert!(u3);
+        assert!(
+            store
+                .pop_next_pending_message_with_mode(&sess.id)
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
