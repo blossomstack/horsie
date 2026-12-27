@@ -210,6 +210,9 @@ pub fn register_engine_extensions(
     extensions.register_extension(Arc::new(crate::ti_memory_tool::TiMemoryExtension::new(
         store.clone(),
     )))?;
+    extensions.register_extension(Arc::new(crate::ti_plugins_tool::TiPluginsExtension::new(
+        store.clone(),
+    )))?;
     extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx.clone())))?;
     extensions.register_extension(Arc::new(ServerControlExtension::new(admin_ctx)))?;
     extensions.register_extension(Arc::new(BotInboxExtension::new(store.clone())))?;

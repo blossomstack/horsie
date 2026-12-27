@@ -2425,28 +2425,42 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
         .unwrap();
     };
 
+    let write_db_skill = |profile_id: &str, kind: &str, path: &str, name: &str, desc: &str, body: &str| {
+        store
+            .write_plugin_file(
+                profile_id,
+                kind,
+                path,
+                &format!("---\nname: {name}\ndescription: {desc}\n---\n\n{body}\n"),
+            )
+            .unwrap();
+    };
+
     // 1. Alpha space plugins: direct `deploy` + Claude Code bundle `claude-pack/skills/space-bundle-skill`
-    let alpha_plugins = store.space_plugins_dir(&alpha.id);
-    write_skill(
-        alpha_plugins.join("skills").join("deploy"),
+    let alpha_profile = SessionStore::space_profile_id(&alpha.id);
+    write_db_skill(
+        &alpha_profile,
+        ti_extensions::PLUGIN_KIND_DIRECT,
+        "skills/deploy/SKILL.md",
         "deploy",
         "Alpha space deploy workflow.",
         "ALPHA_SPACE_DEPLOY_BODY_SECRET",
     );
-    write_skill(
-        alpha_plugins
-            .join("claude-pack")
-            .join("skills")
-            .join("space-bundle-skill"),
+    write_db_skill(
+        &alpha_profile,
+        ti_extensions::PLUGIN_KIND_INSTALLED,
+        "claude-pack/skills/space-bundle-skill/SKILL.md",
         "space-bundle-skill",
         "Bundled space skill from Claude Code plugin.",
         "BUNDLE_BODY_SECRET",
     );
 
     // 2. Beta space plugins: must NOT leak to Alpha coding session or any bot
-    let beta_plugins = store.space_plugins_dir(&beta.id);
-    write_skill(
-        beta_plugins.join("skills").join("beta-only"),
+    let beta_profile = SessionStore::space_profile_id(&beta.id);
+    write_db_skill(
+        &beta_profile,
+        ti_extensions::PLUGIN_KIND_DIRECT,
+        "skills/beta-only/SKILL.md",
         "beta-only",
         "Beta space secret skill.",
         "BETA_BODY_SECRET",
@@ -2468,36 +2482,41 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     );
 
     // 4. Bot A plugins (direct + bundle)
-    let bot_a_plugins = store.bot_plugins_dir(&bot_a.id);
-    write_skill(
-        bot_a_plugins.join("skills").join("bot-a-triage"),
+    let bot_a_profile = SessionStore::bot_profile_id(&bot_a.id);
+    write_db_skill(
+        &bot_a_profile,
+        ti_extensions::PLUGIN_KIND_DIRECT,
+        "skills/bot-a-triage/SKILL.md",
         "bot-a-triage",
         "Triage Alpha backlog issues.",
         "BOT_A_TRIAGE_BODY_SECRET",
     );
-    write_skill(
-        bot_a_plugins
-            .join("ops-pack")
-            .join("skills")
-            .join("bot-a-audit"),
+    write_db_skill(
+        &bot_a_profile,
+        ti_extensions::PLUGIN_KIND_INSTALLED,
+        "ops-pack/skills/bot-a-audit/SKILL.md",
         "bot-a-audit",
         "Audit Alpha space health.",
         "BOT_A_AUDIT_BODY_SECRET",
     );
 
     // 5. Bot B plugins: must NOT leak to Bot A, Root Bot, or Coding Session
-    let bot_b_plugins = store.bot_plugins_dir(&bot_b.id);
-    write_skill(
-        bot_b_plugins.join("skills").join("bot-b-secret"),
+    let bot_b_profile = SessionStore::bot_profile_id(&bot_b.id);
+    write_db_skill(
+        &bot_b_profile,
+        ti_extensions::PLUGIN_KIND_DIRECT,
+        "skills/bot-b-secret/SKILL.md",
         "bot-b-secret",
         "Beta bot private skill.",
         "BOT_B_BODY_SECRET",
     );
 
     // 6. Root Ti Agent Bot plugins: only visible to root Ti Agent bot
-    let root_bot_plugins = store.bot_plugins_dir(&root_bot.id);
-    write_skill(
-        root_bot_plugins.join("skills").join("root-orchestrator"),
+    let root_bot_profile = SessionStore::bot_profile_id(&root_bot.id);
+    write_db_skill(
+        &root_bot_profile,
+        ti_extensions::PLUGIN_KIND_DIRECT,
+        "skills/root-orchestrator/SKILL.md",
         "root-orchestrator",
         "Coordinate cross-space operations.",
         "ROOT_BOT_BODY_SECRET",
@@ -2707,14 +2726,15 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
     let space_a = store.create_space("Space A").unwrap();
     let space_b = store.create_space("Space B").unwrap();
 
-    // Seed an `agents/auditor.md` in Space A's plugins directory
-    let space_a_plugins = store.space_plugins_dir(&space_a.id);
-    std::fs::create_dir_all(space_a_plugins.join("sec-pack/agents")).unwrap();
-    std::fs::write(
-        space_a_plugins.join("sec-pack/agents/auditor.md"),
-        "---\nname: auditor\ndescription: Read-only security auditor\ntools: Read\nmodel: custom-audit-model\n---\n\nYou are the custom AUDITOR_SYSTEM_PROMPT_MARKER.\n",
-    )
-    .unwrap();
+    // Seed an `agents/auditor.md` in Space A's profile (SQLite)
+    store
+        .write_plugin_file(
+            &SessionStore::space_profile_id(&space_a.id),
+            ti_extensions::PLUGIN_KIND_INSTALLED,
+            "sec-pack/agents/auditor.md",
+            "---\nname: auditor\ndescription: Read-only security auditor\ntools: Read\nmodel: custom-audit-model\n---\n\nYou are the custom AUDITOR_SYSTEM_PROMPT_MARKER.\n",
+        )
+        .unwrap();
 
     let captured = Arc::new(Mutex::new(Vec::new()));
     let tools = ToolRegistry::new();
@@ -3020,19 +3040,22 @@ for raw in sys.stdin:
 "#,
     )
     .unwrap();
-    std::fs::write(
-        space_a_plugins.join(".mcp.json"),
-        serde_json::json!({
-            "mcpServers": {
-                "demo": {
-                    "command": "python3",
-                    "args": [script_path.to_string_lossy()]
+    store
+        .write_plugin_file(
+            &SessionStore::space_profile_id(&space_a.id),
+            ti_extensions::PLUGIN_KIND_DIRECT,
+            ".mcp.json",
+            &serde_json::json!({
+                "mcpServers": {
+                    "demo": {
+                        "command": "python3",
+                        "args": [script_path.to_string_lossy()]
+                    }
                 }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+            })
+            .to_string(),
+        )
+        .unwrap();
 
     let sess_a = store
         .create_session_in_space(&space_a.id, None, "mcp-mock", "mock-1")
@@ -3303,28 +3326,40 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
     let bot_alpha_custom = store.bot_custom_plugins_dir(&bot_alpha.id);
     let root_bot_custom = store.bot_custom_plugins_dir(&root_bot.id);
 
-    // 1. Space coding session prompt points exclusively to Alpha's plugins/custom/
+    // 1. Space coding session prompt uses `ti_plugins` scoped to Alpha (no disk path)
     let space_prompt = &prompts[0];
-    assert!(space_prompt.contains("<custom_plugins scope=\"space\""));
-    assert!(space_prompt.contains(&alpha_space_custom.display().to_string()));
+    assert!(space_prompt.contains(&format!(
+        "<custom_plugins scope=\"space\" id=\"{}\"",
+        alpha.id
+    )));
+    assert!(space_prompt.contains("ti_plugins"));
     assert!(space_prompt.contains("skills/<name>/SKILL.md"));
     assert!(space_prompt.contains("agents/<name>.md"));
     assert!(space_prompt.contains("hooks/hooks.json"));
     assert!(space_prompt.contains("explicit user confirmation"));
+    assert!(!space_prompt.contains(&alpha_space_custom.display().to_string()));
     assert!(!space_prompt.contains(&bot_alpha_custom.display().to_string()));
     assert!(!space_prompt.contains(&beta_space_custom.display().to_string()));
 
-    // 2. Space Maintainer Bot prompt points exclusively to Bot Alpha's plugins/custom/
+    // 2. Space Maintainer Bot prompt uses `ti_plugins` scoped to Bot Alpha (no disk path)
     let space_bot_prompt = &prompts[1];
-    assert!(space_bot_prompt.contains("<custom_plugins scope=\"bot\""));
-    assert!(space_bot_prompt.contains(&bot_alpha_custom.display().to_string()));
+    assert!(space_bot_prompt.contains(&format!(
+        "<custom_plugins scope=\"bot\" id=\"{}\"",
+        bot_alpha.id
+    )));
+    assert!(space_bot_prompt.contains("ti_plugins"));
+    assert!(!space_bot_prompt.contains(&bot_alpha_custom.display().to_string()));
     assert!(!space_bot_prompt.contains(&alpha_space_custom.display().to_string()));
     assert!(!space_bot_prompt.contains(&root_bot_custom.display().to_string()));
 
-    // 3. Root Ti Agent bot prompt points exclusively to Root Bot's plugins/custom/
+    // 3. Root Ti Agent bot prompt uses `ti_plugins` scoped to Root Bot (no disk path)
     let root_bot_prompt = &prompts[2];
-    assert!(root_bot_prompt.contains("<custom_plugins scope=\"bot\""));
-    assert!(root_bot_prompt.contains(&root_bot_custom.display().to_string()));
+    assert!(root_bot_prompt.contains(&format!(
+        "<custom_plugins scope=\"bot\" id=\"{}\"",
+        root_bot.id
+    )));
+    assert!(root_bot_prompt.contains("ti_plugins"));
+    assert!(!root_bot_prompt.contains(&root_bot_custom.display().to_string()));
     assert!(!root_bot_prompt.contains(&alpha_space_custom.display().to_string()));
     assert!(!root_bot_prompt.contains(&bot_alpha_custom.display().to_string()));
 

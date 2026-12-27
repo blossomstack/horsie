@@ -4,7 +4,7 @@ use crate::cli_probe::{
     run_cli_capture,
 };
 use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
-use crate::plugins::discover_plugins;
+use crate::plugins::{EphemeralPluginDir, materialize_ephemeral_plugins_for_session};
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -381,8 +381,12 @@ impl ClaudeCodeRuntime {
             cmd.arg("--add-dir").arg(dir);
         }
         cmd.arg("--plugin-dir").arg(gate_plugin_dir.path());
-        for plugin_dir in self.collect_plugin_dirs(session_id) {
-            cmd.arg("--plugin-dir").arg(plugin_dir);
+        let ephemeral_plugin_dir =
+            materialize_ephemeral_plugins_for_session(&self.store, session_id)?;
+        if let Some(ref ephemeral) = ephemeral_plugin_dir {
+            for plugin_dir in ephemeral.bundle_dirs() {
+                cmd.arg("--plugin-dir").arg(plugin_dir);
+            }
         }
         if let Some(ref bridge) = mcp_bridge
             && !bridge.tool_names().is_empty()
@@ -444,6 +448,7 @@ impl ClaudeCodeRuntime {
             stderr_task,
             mcp_bridge,
             _gate_plugin_dir: Some(gate_plugin_dir),
+            _ephemeral_plugin_dir: ephemeral_plugin_dir,
             tool_names_by_id: HashMap::new(),
             external_id: existing_external_id,
             idle: IdleTracker::default(),
@@ -484,32 +489,6 @@ impl ClaudeCodeRuntime {
             let _ = std::fs::create_dir_all(&session_attachments);
             if session_attachments.is_dir() && seen.insert(session_attachments.clone()) {
                 dirs.push(session_attachments);
-            }
-        }
-
-        dirs
-    }
-
-    fn collect_plugin_dirs(&self, session_id: &str) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        let mut seen = HashSet::new();
-
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            let plugins_root = self.store.bot_plugins_dir(&bot.id);
-            for p in discover_plugins(&plugins_root, true) {
-                if !p.is_direct && p.enabled && p.root_dir.is_dir() && seen.insert(p.root_dir.clone()) {
-                    dirs.push(p.root_dir);
-                }
-            }
-            return dirs;
-        }
-
-        if let Ok(Some(meta)) = self.store.get_session(session_id) {
-            let plugins_root = self.store.space_plugins_dir(&meta.space_id);
-            for p in discover_plugins(&plugins_root, false) {
-                if !p.is_direct && p.enabled && p.root_dir.is_dir() && seen.insert(p.root_dir.clone()) {
-                    dirs.push(p.root_dir);
-                }
             }
         }
 
@@ -1500,6 +1479,7 @@ struct LiveCli {
     stderr_task: JoinHandle<()>,
     mcp_bridge: Option<LocalMcpBridge>,
     _gate_plugin_dir: Option<ClaudeCodeGatePluginDir>,
+    _ephemeral_plugin_dir: Option<EphemeralPluginDir>,
     tool_names_by_id: HashMap<String, String>,
     external_id: Option<String>,
     idle: IdleTracker,

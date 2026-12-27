@@ -51,9 +51,9 @@ pub use mcp::{
     DEFAULT_MCP_CALL_TIMEOUT, DEFAULT_MCP_REQUEST_TIMEOUT, DiscoveredMcpServer,
     MCP_CONFIG_FILENAME, MCP_PROTOCOL_VERSION, McpCallToolResult, McpClient, McpManager,
     McpRemoteTool, McpServerSnapshot, McpServerStatus, McpTransportConfig,
-    discover_mcp_servers_in_plugins_dir, format_mcp_tool_name, load_mcp_servers_from_file,
-    mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json, parse_sse_jsonrpc_response,
-    sanitize_mcp_identifier,
+    discover_mcp_servers_from_store, discover_mcp_servers_in_plugins_dir, format_mcp_tool_name,
+    load_mcp_servers_from_file, mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json,
+    parse_sse_jsonrpc_response, sanitize_mcp_identifier,
 };
 pub use mcp_bridge::{
     CORE_NATIVE_TOOLS, LocalMcpBridge, PreToolUseGate, PreparedBridgeContext,
@@ -66,15 +66,19 @@ pub use metrics_store::{
 pub use pi_agent::PiAgentRuntime;
 pub use plugins::{
     CUSTOM_PLUGIN_ID, DEFAULT_HOOK_TIMEOUT_SECS, DIRECT_PLUGIN_ID, DiscoveredHook,
-    DiscoveredPlugin, DiscoveredSubagent, HookCommandDef, HookEventKind, HookExecutionOutcome,
-    HookMatcherEntry, HooksConfig, MAX_HOOK_TIMEOUT_SECS, PLUGIN_STATE_FILENAME, PluginAuthor,
-    PluginHooksExtension, PluginManifest, PluginState, SubagentFrontmatter,
-    build_available_subagents_prompt, discover_bot_session_subagents,
-    discover_coding_session_subagents, discover_hooks_in_plugins_dir, discover_plugins,
-    discover_subagents_in_plugins_dir, execute_command_hook, hook_matcher_matches,
-    install_plugin_from_source, load_plugin_manifest, load_plugin_state, parse_hooks_json,
+    DiscoveredPlugin, DiscoveredSubagent, EphemeralPluginDir, HookCommandDef, HookEventKind,
+    HookExecutionOutcome, HookMatcherEntry, HooksConfig, MAX_HOOK_TIMEOUT_SECS,
+    PLUGIN_STATE_FILENAME, PluginAuthor, PluginHooksExtension, PluginManifest, PluginState,
+    SubagentFrontmatter, build_available_subagents_prompt, discover_bot_session_subagents,
+    discover_bot_session_subagents_from_store, discover_coding_session_subagents,
+    discover_coding_session_subagents_from_store, discover_hooks_from_store,
+    discover_hooks_in_plugins_dir, discover_plugins, discover_plugins_from_store,
+    discover_subagents_from_store, discover_subagents_in_plugins_dir, execute_command_hook,
+    hook_matcher_matches, install_plugin_from_source, install_plugin_from_source_to_store,
+    load_plugin_manifest, load_plugin_state, load_plugin_state_from_store,
+    materialize_ephemeral_plugins, materialize_ephemeral_plugins_for_session, parse_hooks_json,
     parse_subagent_markdown, resolve_session_subagent_profile, save_plugin_state,
-    set_plugin_enabled,
+    save_plugin_state_to_store, set_plugin_enabled, set_plugin_enabled_in_store,
 };
 pub use session_context::{
     SessionContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,
@@ -82,13 +86,17 @@ pub use session_context::{
 pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
 pub use session_store::{
     AgentProfile, BOT_MEMORY_INDEX_FILENAME, BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID,
-    FIRST_SPACE_NAME, IssueLabelError, MemoryFileMeta, NotificationDeviceRecord, ROOT_SPACE_ID,
-    ROOT_SPACE_NAME, RunningSessionsProbe, SERVER_SETTINGS_KEY, SPACE_MEMORY_INDEX_FILENAME,
-    SessionStore, SessionStoreExtension, ensure_custom_plugins_dir, extract_issue_numbers,
-    new_space_id, normalize_memory_path, space_bot_id, space_bot_session_id,
+    FIRST_SPACE_NAME, IssueLabelError, MemoryFileMeta, NotificationDeviceRecord,
+    PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, PluginFileMeta,
+    PluginFileRecord, ROOT_SPACE_ID, ROOT_SPACE_NAME, RunningSessionsProbe, SERVER_SETTINGS_KEY,
+    SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension, collect_plugin_text_files,
+    ensure_custom_plugins_dir, extract_issue_numbers, new_space_id, normalize_memory_path,
+    normalize_plugin_kind, normalize_plugin_path, space_bot_id, space_bot_session_id,
 };
 pub use skills::{
     DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,
-    discover_bot_session_skills, discover_coding_session_skills, discover_workspace_skills,
-    discover_skills_in_plugins_dir, parse_skill_frontmatter,
+    discover_bot_session_skills, discover_bot_session_skills_from_store,
+    discover_coding_session_skills, discover_coding_session_skills_from_store,
+    discover_skills_from_store, discover_skills_in_plugins_dir, discover_workspace_skills,
+    parse_skill_frontmatter,
 };

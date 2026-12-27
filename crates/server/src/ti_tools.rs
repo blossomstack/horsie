@@ -419,10 +419,12 @@ fn destructive_ti_action(call: &ToolCall) -> Option<String> {
 // ============================================================================
 
 /// Returns `true` for server-wide `ti_*` admin tools reserved for the built-in Ti Agent bot.
-/// Shared agent tools that carry a `ti_` prefix (such as `ti_memory`) are governed by their
-/// own gate hooks and execute-time isolation checks instead of this admin gate.
+/// Shared agent tools that carry a `ti_` prefix (such as `ti_memory` and `ti_plugins`) are
+/// governed by their own gate hooks and execute-time isolation checks instead of this admin gate.
 fn is_ti_admin_tool(name: &str) -> bool {
-    name.starts_with("ti_") && name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
+    name.starts_with("ti_")
+        && name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
+        && name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
 }
 
 struct TiAdminToolGateHook;
