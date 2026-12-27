@@ -1076,6 +1076,97 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
         .await
         .unwrap();
     assert!(!mem.memory_dir.is_empty());
+    assert!(mem.files.contains(&"index.md".to_string()));
+
+    // Single-file memory CRUD over HTTP (SQLite-backed, zero disk writes)
+    let put_bot_file: serde_json::Value = client
+        .put(format!("{base}/api/v1/bots/{}/memory/file", bot.id))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "path": "notes/release.md",
+            "content": "# Release Notes\nAll good.\n"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_bot_file["path"], "notes/release.md");
+    assert_eq!(put_bot_file["content"], "# Release Notes\nAll good.\n");
+
+    let mem_after: common::MemoryFilesResponse = client
+        .get(format!("{base}/api/v1/bots/{}/memory", bot.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(mem_after.files.contains(&"notes/release.md".to_string()));
+
+    let get_bot_file: serde_json::Value = client
+        .get(format!(
+            "{base}/api/v1/bots/{}/memory/file?path=notes/release.md",
+            bot.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_bot_file["content"], "# Release Notes\nAll good.\n");
+
+    // Path traversal returns 400 Bad Request
+    let bad_resp = client
+        .get(format!(
+            "{base}/api/v1/bots/{}/memory/file?path=../secret.md",
+            bot.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let del_resp = client
+        .delete(format!(
+            "{base}/api/v1/bots/{}/memory/file?path=notes/release.md",
+            bot.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+
+    // Space memory HTTP CRUD
+    let space_id = bot.space_id.clone();
+    let put_space_file = client
+        .put(format!("{base}/api/v1/spaces/{space_id}/memory/file"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "path": "architecture/db.md",
+            "content": "SQLite WAL mode.\n"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_space_file.status(), reqwest::StatusCode::OK);
+
+    let space_mem: common::MemoryFilesResponse = client
+        .get(format!("{base}/api/v1/spaces/{space_id}/memory"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(space_mem.files.contains(&"architecture/db.md".to_string()));
 
     handle.shutdown().await.expect("shutdown");
 }

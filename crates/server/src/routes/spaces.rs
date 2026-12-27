@@ -14,7 +14,8 @@ use ti_api::spaces::{
     SpaceViewResponse, StatsSummary, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
 use ti_core::{IssueStatus, MetricsQuery, MetricsTimeRange, normalize_space_tags};
-use serde::Deserialize;
+use ti_extensions::{SessionStore, normalize_memory_path};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize, Default)]
@@ -324,6 +325,25 @@ pub async fn get_space_view(
     )))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MemoryFileQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutMemoryFileRequest {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryFileContentResponse {
+    pub path: String,
+    pub content: String,
+    pub updated_at: String,
+}
+
 pub async fn get_space_memory(
     State(state): State<Arc<ServerState>>,
     Path(space_id): Path<String>,
@@ -335,20 +355,88 @@ pub async fn get_space_memory(
     let _ = state.store.ensure_space_memory(&space.id, &space.name);
     let memory_dir = state.store.space_memory_dir(&space.id);
     let index_path = state.store.space_memory_index_path(&space.id);
+    let profile_id = SessionStore::space_profile_id(&space.id);
     let files = state
         .store
-        .list_space_memory_files(&space.id)
+        .list_memory_files(&profile_id)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|p| {
-            p.strip_prefix(&memory_dir)
-                .ok()
-                .map(|rel| rel.to_string_lossy().into_owned())
-        })
+        .map(|m| m.path)
         .collect();
     Ok(Json(MemoryFilesResponse::new(
         memory_dir.to_string_lossy().into_owned(),
         index_path.to_string_lossy().into_owned(),
         files,
     )))
+}
+
+pub async fn get_space_memory_file(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+    Query(query): Query<MemoryFileQuery>,
+) -> ApiResult<Json<MemoryFileContentResponse>> {
+    let space = state
+        .store
+        .get_space(&space_id)?
+        .ok_or_else(|| ServerError::not_found(format!("space not found: {space_id}")))?;
+    let path = normalize_memory_path(&query.path)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    let _ = state.store.ensure_space_memory(&space.id, &space.name);
+    let profile_id = SessionStore::space_profile_id(&space.id);
+    let (content, updated_at) = state
+        .store
+        .read_memory_file_with_meta(&profile_id, &path)?
+        .ok_or_else(|| ServerError::not_found(format!("memory file not found: {path}")))?;
+    Ok(Json(MemoryFileContentResponse {
+        path,
+        content,
+        updated_at: updated_at.to_rfc3339(),
+    }))
+}
+
+pub async fn put_space_memory_file(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+    Json(req): Json<PutMemoryFileRequest>,
+) -> ApiResult<Json<MemoryFileContentResponse>> {
+    let space = state
+        .store
+        .get_space(&space_id)?
+        .ok_or_else(|| ServerError::not_found(format!("space not found: {space_id}")))?;
+    let path = normalize_memory_path(&req.path)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    let profile_id = SessionStore::space_profile_id(&space.id);
+    state
+        .store
+        .write_memory_file(&profile_id, &path, &req.content)?;
+    let (content, updated_at) = state
+        .store
+        .read_memory_file_with_meta(&profile_id, &path)?
+        .ok_or_else(|| ServerError::internal("written memory file missing"))?;
+    Ok(Json(MemoryFileContentResponse {
+        path,
+        content,
+        updated_at: updated_at.to_rfc3339(),
+    }))
+}
+
+pub async fn delete_space_memory_file(
+    State(state): State<Arc<ServerState>>,
+    Path(space_id): Path<String>,
+    Query(query): Query<MemoryFileQuery>,
+) -> ApiResult<Json<OkResponse>> {
+    let space = state
+        .store
+        .get_space(&space_id)?
+        .ok_or_else(|| ServerError::not_found(format!("space not found: {space_id}")))?;
+    let path = normalize_memory_path(&query.path)
+        .map_err(|e| ServerError::bad_request(e.to_string()))?;
+    let profile_id = SessionStore::space_profile_id(&space.id);
+    let deleted = state.store.delete_memory_file(&profile_id, &path)?;
+    if !deleted {
+        return Err(ServerError::not_found(format!(
+            "memory file not found: {path}"
+        )));
+    }
+    Ok(Json(OkResponse::new(true)))
 }

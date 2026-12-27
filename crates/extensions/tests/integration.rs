@@ -605,7 +605,8 @@ fn test_bots_folder_compaction_and_issues_kanban() {
         .unwrap();
 
     assert!(!bot.bot_dir.join("agent.md").exists());
-    assert!(store.bot_memory_index_path(&bot.id).is_file());
+    assert!(!store.bot_memory_index_path(&bot.id).exists());
+    assert!(!store.read_bot_memory_index(&bot.id).trim().is_empty());
     assert!(!bot.bot_dir.join("memory.md").exists());
     assert!(bot.bot_dir.join("history.jsonl").is_file());
     assert!(store.read_bot_agent_md(&bot).contains("Review PRs carefully"));
@@ -1094,10 +1095,11 @@ fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
     assert_eq!(user_spaces.len(), 1);
     assert!(!user_spaces[0].is_root());
 
-    // Like every space it has a workspace folder and space memory.
+    // Like every space it has a workspace folder and SQLite-backed space memory (no disk memory writes).
     assert!(root.workspace_dir.is_dir());
     assert_eq!(root.workspace_dir, dir.join("workspaces").join(ROOT_SPACE_ID));
-    assert!(store.space_memory_index_path(ROOT_SPACE_ID).is_file());
+    assert!(!store.read_space_memory_index(ROOT_SPACE_ID).trim().is_empty());
+    assert!(!store.space_memory_index_path(ROOT_SPACE_ID).exists());
 
     // It can be neither renamed nor deleted, and the last user space still cannot be deleted.
     assert!(store.rename_space(ROOT_SPACE_ID, "Hacked").is_err());
@@ -1121,7 +1123,8 @@ fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
     assert_eq!(bot1.space_id, ROOT_SPACE_ID);
     assert!(!bot1.bot_dir.join("agent.md").exists());
     assert!(!store.read_bot_agent_md(&bot1).trim().is_empty());
-    assert!(store.bot_memory_index_path(&bot1.id).is_file());
+    assert!(!store.bot_memory_index_path(&bot1.id).exists());
+    assert!(!store.read_bot_memory_index(&bot1.id).trim().is_empty());
     assert!(!bot1.bot_dir.join("memory.md").exists());
 
     let bot2 = store
@@ -1481,49 +1484,48 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
     let dir = temp_dir("space_memory");
     let store = SessionStore::open(&dir).unwrap();
 
-    // The first-run space should automatically get <data_dir>/spaces/<id>/memory/index.md
+    // The first-run space should automatically get an index.md in SQLite (no disk writes)
     let first_space_id = store.list_user_spaces().unwrap()[0].id.clone();
-    let default_index = store.space_memory_index_path(&first_space_id);
-    assert_eq!(
-        default_index,
-        dir.join("spaces").join(&first_space_id).join("memory").join("index.md")
-    );
-    assert!(default_index.is_file());
+    assert!(!store.read_space_memory_index(&first_space_id).trim().is_empty());
+    assert!(!store.space_memory_index_path(&first_space_id).exists());
 
-    // Creating a new space initializes <data_dir>/spaces/<uuid>/memory/index.md
+    // Creating a new space initializes index.md in SQLite without creating disk memory files
     let work = store.create_space("Work").unwrap();
-    let work_mem_dir = store.space_memory_dir(&work.id);
-    let work_index = store.space_memory_index_path(&work.id);
-    assert_eq!(
-        work_index,
-        dir.join("spaces").join(&work.id).join("memory").join("index.md")
-    );
-    assert!(work_index.is_file());
+    let work_profile_id = SessionStore::space_profile_id(&work.id);
+    assert!(!store.read_space_memory_index(&work.id).trim().is_empty());
+    assert!(!store.space_memory_index_path(&work.id).exists());
 
-    // Write hierarchical memory files in Work space
-    std::fs::write(
-        &work_index,
-        "# Space Memory Index — Work\n\n\
-         - [preferences.md](preferences.md) — Engineering workflow preferences.\n\
-         - [architecture/index.md](architecture/index.md) — Architecture sub-index.\n",
-    )
-    .unwrap();
-    std::fs::write(
-        work_mem_dir.join("preferences.md"),
-        "Prefer small focused commits.\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(work_mem_dir.join("architecture")).unwrap();
-    std::fs::write(
-        work_mem_dir.join("architecture").join("index.md"),
-        "# Architecture Index\n\n- [storage.md](storage.md) — SQLite + JSONL layout.\n",
-    )
-    .unwrap();
-    std::fs::write(
-        work_mem_dir.join("architecture").join("storage.md"),
-        "Sessions are indexed in SQLite and persisted in JSONL.\n",
-    )
-    .unwrap();
+    // Write hierarchical memory files in Work space via SQLite store
+    store
+        .write_memory_file(
+            &work_profile_id,
+            "index.md",
+            "# Space Memory Index — Work\n\n\
+             - [preferences.md](preferences.md) — Engineering workflow preferences.\n\
+             - [architecture/index.md](architecture/index.md) — Architecture sub-index.\n",
+        )
+        .unwrap();
+    store
+        .write_memory_file(
+            &work_profile_id,
+            "preferences.md",
+            "Prefer small focused commits.\n",
+        )
+        .unwrap();
+    store
+        .write_memory_file(
+            &work_profile_id,
+            "architecture/index.md",
+            "# Architecture Index\n\n- [storage.md](storage.md) — SQLite + JSONL layout.\n",
+        )
+        .unwrap();
+    store
+        .write_memory_file(
+            &work_profile_id,
+            "architecture/storage.md",
+            "Sessions are indexed in SQLite and persisted in JSONL.\n",
+        )
+        .unwrap();
 
     // Verify recursive markdown file listing
     let listed = store.list_space_memory_files(&work.id).unwrap();
@@ -1568,8 +1570,8 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
     }
     let work_prompt = work_req.system_prompt.unwrap();
     assert!(work_prompt.contains("<space_memory"));
-    assert!(work_prompt.contains(&work_index.display().to_string()));
-    assert!(work_prompt.contains(&work_mem_dir.display().to_string()));
+    assert!(work_prompt.contains("ti_memory"));
+    assert!(!work_prompt.contains(&store.space_memory_dir(&work.id).display().to_string()));
     assert!(work_prompt.contains("architecture/index.md"));
     assert!(work_prompt.contains("Engineering workflow preferences."));
     assert!(work_prompt.contains("How to use and maintain space memory:"));
@@ -1591,12 +1593,12 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
             .unwrap();
     }
     let default_prompt = default_req.system_prompt.unwrap();
-    assert!(default_prompt.contains(&default_index.display().to_string()));
+    assert!(default_prompt.contains(&format!("space_id=\"{first_space_id}\"")));
     assert!(!default_prompt.contains("Engineering workflow preferences."));
 
-    // Deleting the Work space removes <data_dir>/spaces/<work.id>
+    // Deleting the Work space cascades and removes its agent_memory_files rows
     store.delete_space(&work.id).unwrap();
-    assert!(!store.space_dir(&work.id).exists());
+    assert!(store.list_memory_files(&work_profile_id).unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1607,38 +1609,28 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
     let store = SessionStore::open(&dir).unwrap();
     let space = store.create_space("Alpha").unwrap();
 
-    // 1. Space maintainer bot gets hierarchical memory/index.md (no flat memory.md)
+    // 1. Space maintainer bot gets SQLite-backed hierarchical index.md (zero disk memory writes)
     let bot = store
         .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Medium)
         .unwrap();
-    let bot_mem_dir = store.bot_memory_dir(&bot.id);
-    let bot_index = store.bot_memory_index_path(&bot.id);
-    assert_eq!(bot_mem_dir, bot.bot_dir.join("memory"));
-    assert_eq!(bot_index, bot.bot_dir.join("memory").join("index.md"));
-    assert!(bot_index.is_file());
+    let bot_profile_id = SessionStore::bot_profile_id(&bot.id);
+    assert!(!store.bot_memory_index_path(&bot.id).exists());
     assert!(!bot.bot_dir.join("memory.md").exists());
+    assert!(!store.read_bot_memory_index(&bot.id).trim().is_empty());
 
-    // 2. Test automatic migration of legacy flat memory.md -> memory/index.md
-    let legacy_content = "# Legacy Notes\n\n- Keep track of release milestones.\n- Prefer concise summaries.\n";
-    std::fs::remove_dir_all(&bot_mem_dir).unwrap();
-    let legacy_path = bot.bot_dir.join("memory.md");
-    std::fs::write(&legacy_path, legacy_content).unwrap();
-    assert!(legacy_path.is_file());
-    assert!(!bot_index.exists());
-
-    let migrated_index = store.ensure_bot_memory(&bot.id, &bot.name).unwrap();
-    assert_eq!(migrated_index, bot_index);
-    assert!(bot_index.is_file());
-    assert!(!legacy_path.exists());
-    assert_eq!(store.read_bot_memory_index(&bot.id), legacy_content);
-
-    // Add nested markdown file under bot memory/ and verify listing
-    std::fs::create_dir_all(bot_mem_dir.join("plans")).unwrap();
-    std::fs::write(
-        bot_mem_dir.join("plans").join("q1.md"),
-        "# Q1 Plan\nShip hierarchical bot memory.\n",
-    )
-    .unwrap();
+    // 2. Write nested markdown files into bot memory in SQLite and verify listing
+    let bot_index_content = "# Bot Notes\n\n- Keep track of release milestones.\n- Prefer concise summaries.\n";
+    store
+        .write_memory_file(&bot_profile_id, "index.md", bot_index_content)
+        .unwrap();
+    store
+        .write_memory_file(
+            &bot_profile_id,
+            "plans/q1.md",
+            "# Q1 Plan\nShip hierarchical bot memory.\n",
+        )
+        .unwrap();
+    assert_eq!(store.read_bot_memory_index(&bot.id), bot_index_content);
     let listed = store.list_bot_memory_files(&bot.id).unwrap();
     assert_eq!(
         listed,
@@ -1649,13 +1641,12 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
     );
 
     // 3. Populate space memory so we can verify bot does NOT auto-load <space_memory>
-    let space_mem_dir = store.space_memory_dir(&space.id);
-    let space_index = store.space_memory_index_path(&space.id);
-    std::fs::write(
-        &space_index,
-        "# Space Memory Index — Alpha\n\n- [secrets-of-alpha.md](secrets-of-alpha.md) — Alpha space notes.\n",
-    )
-    .unwrap();
+    store
+        .write_space_memory_index(
+            &space.id,
+            "# Space Memory Index — Alpha\n\n- [secrets-of-alpha.md](secrets-of-alpha.md) — Alpha space notes.\n",
+        )
+        .unwrap();
 
     // 4. Verify SessionContextHook for space bot vs regular coding session in same space
     let tools = ToolRegistry::new();
@@ -1681,11 +1672,11 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
     }
     let bot_prompt = bot_req.system_prompt.unwrap();
     assert!(bot_prompt.contains("<bot_identity"));
-    assert!(bot_prompt.contains(&format!("space_memory_dir=\"{}\"", space_mem_dir.display())));
     assert!(bot_prompt.contains("<bot_memory"));
-    assert!(bot_prompt.contains(&format!("memory_dir=\"{}\"", bot_mem_dir.display())));
-    assert!(bot_prompt.contains(&format!("index_path=\"{}\"", bot_index.display())));
-    assert!(bot_prompt.contains("<root_index"));
+    assert!(bot_prompt.contains("ti_memory"));
+    assert!(!bot_prompt.contains(&store.bot_memory_dir(&bot.id).display().to_string()));
+    assert!(!bot_prompt.contains(&store.space_memory_dir(&space.id).display().to_string()));
+    assert!(bot_prompt.contains("<root_index path=\"index.md\">"));
     assert!(bot_prompt.contains("Keep track of release milestones."));
     assert!(bot_prompt.contains("How to use and maintain bot memory:"));
     // Space memory must NOT be auto-injected for bot sessions

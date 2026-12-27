@@ -70,27 +70,6 @@ fn migrate_agent_md_to_maintainer(content: &str, label: &str) -> Option<String> 
     changed.then(|| lines.join("\n"))
 }
 
-/// Replaces `path` with `contents` atomically: writes a temp file in the same directory, syncs
-/// it, then renames it over `path`, so a crash never leaves a truncated file behind.
-fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("path has no file name"))?
-        .to_string_lossy();
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
-    let result = (|| {
-        let mut file = File::create(&tmp)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
 const ISSUE_LABELS_MIGRATION: &str = "issue_labels_schema";
 const ISSUE_LABELS_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS issue_labels (
@@ -142,6 +121,78 @@ const SERVER_SETTINGS_SCHEMA: &str = "
 const SERVER_SETTINGS_IMPORT_MIGRATION: &str = "server_settings_v1";
 
 const AGENT_PROFILES_MIGRATION: &str = "agent_profiles_v1";
+
+const AGENT_MEMORY_FILES_SCHEMA_MIGRATION: &str = "agent_memory_files_schema";
+const AGENT_MEMORY_FILES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS agent_memory_files (
+        profile_id TEXT NOT NULL REFERENCES agent_profiles(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (profile_id, path)
+    );
+";
+const AGENT_MEMORY_FILES_MIGRATION: &str = "agent_memory_files_v1";
+
+const MAX_MEMORY_PATH_LEN: usize = 256;
+
+/// Metadata for a single memory file stored in SQLite (`agent_memory_files`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryFileMeta {
+    pub path: String,
+    pub updated_at: DateTime<Utc>,
+    pub byte_len: usize,
+}
+
+/// Validates and normalizes a relative memory file path for `agent_memory_files`.
+///
+/// Rules:
+/// - Non-empty and at most 256 bytes.
+/// - Forward slashes only (`\` rejected), no leading or trailing `/`, no empty segments (`//`).
+/// - No `.` or `..` segments.
+/// - No null bytes or ASCII/Unicode control characters.
+pub fn normalize_memory_path(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        return Err(AgentError::Storage(
+            "invalid memory path: path must not be empty".to_string(),
+        ));
+    }
+    if raw.len() > MAX_MEMORY_PATH_LEN {
+        return Err(AgentError::Storage(format!(
+            "invalid memory path: exceeds maximum length of {MAX_MEMORY_PATH_LEN} bytes"
+        )));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(AgentError::Storage(
+            "invalid memory path: must not contain control characters or null bytes".to_string(),
+        ));
+    }
+    if raw.contains('\\') {
+        return Err(AgentError::Storage(
+            "invalid memory path: use forward slashes '/' only".to_string(),
+        ));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(AgentError::Storage(
+            "invalid memory path: must be a relative path without leading or trailing '/'".to_string(),
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg.trim().is_empty() {
+            return Err(AgentError::Storage(
+                "invalid memory path: must not contain empty path segments".to_string(),
+            ));
+        }
+        if seg == "." || seg == ".." {
+            return Err(AgentError::Storage(
+                "invalid memory path: must not contain '.' or '..' segments".to_string(),
+            ));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
 
 /// Unified agent profile stored in SQLite (`agent_profiles`), shared by both Spaces
 /// (`space:<space_id>`) and Bots (`bot:<bot_id>`).
@@ -722,6 +773,11 @@ impl SessionStore {
             SERVER_SETTINGS_SCHEMA_MIGRATION,
             SERVER_SETTINGS_SCHEMA,
         )?;
+        run_schema_migration(
+            &mut conn,
+            AGENT_MEMORY_FILES_SCHEMA_MIGRATION,
+            AGENT_MEMORY_FILES_SCHEMA,
+        )?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_target_json TEXT", []);
@@ -1064,6 +1120,7 @@ impl SessionStore {
 
         store.migrate_agent_profiles_v1()?;
         store.migrate_root_space_to_full_space();
+        store.migrate_agent_memory_files_v1()?;
         store.warn_on_reserved_space_name_clash();
 
         // Ensure every space (the root space included) has its memory index and workspace folder
@@ -1417,6 +1474,163 @@ impl SessionStore {
         Ok(())
     }
 
+    /// One-time idempotent startup migration (#TiAgent/74) that recursively imports existing
+    /// markdown files from `<data_dir>/spaces/<space_id>/memory/**` and
+    /// `<data_dir>/bots/<bot_id>/memory/**` (plus legacy flat `<bot_dir>/memory.md`) into
+    /// SQLite `agent_memory_files`. Leaves old disk files untouched as backup.
+    fn migrate_agent_memory_files_v1(&self) -> Result<()> {
+        if self.migration_applied(AGENT_MEMORY_FILES_MIGRATION) {
+            return Ok(());
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("migration {AGENT_MEMORY_FILES_MIGRATION}: {e}"))
+        })?;
+
+        let already_applied = tx
+            .query_row(
+                "SELECT 1 FROM migrations WHERE name = ?1",
+                params![AGENT_MEMORY_FILES_MIGRATION],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if already_applied {
+            return Ok(());
+        }
+
+        let space_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM spaces").map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_MEMORY_FILES_MIGRATION}: query spaces: {e}"
+                ))
+            })?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_MIGRATION}: map spaces: {e}"
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_MIGRATION}: row space: {e}"
+                    ))
+                })?);
+            }
+            out
+        };
+
+        for space_id in space_ids {
+            let profile_id = Self::space_profile_id(&space_id);
+            let root = self.space_memory_dir(&space_id);
+            let files = collect_disk_memory_files_for_migration(&root);
+            for (rel_path, content) in files {
+                tx.execute(
+                    "INSERT OR IGNORE INTO agent_memory_files (profile_id, path, content, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![profile_id, rel_path, content, now_str],
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_MIGRATION}: insert space memory '{space_id}/{rel_path}': {e}"
+                    ))
+                })?;
+            }
+        }
+
+        let bots: Vec<(String, PathBuf)> = {
+            let mut stmt = tx.prepare("SELECT id, bot_dir FROM bots").map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_MEMORY_FILES_MIGRATION}: query bots: {e}"
+                ))
+            })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let dir: String = row.get(1)?;
+                    Ok((id, PathBuf::from(dir)))
+                })
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_MIGRATION}: map bots: {e}"
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_MIGRATION}: row bot: {e}"
+                    ))
+                })?);
+            }
+            out
+        };
+
+        for (bot_id, bot_dir) in bots {
+            let profile_id = Self::bot_profile_id(&bot_id);
+            let mem_root = if bot_dir.join("memory").is_dir() {
+                bot_dir.join("memory")
+            } else {
+                self.bot_memory_dir(&bot_id)
+            };
+            let files = collect_disk_memory_files_for_migration(&mem_root);
+            let mut imported_index = false;
+            for (rel_path, content) in files {
+                if rel_path == BOT_MEMORY_INDEX_FILENAME {
+                    imported_index = true;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO agent_memory_files (profile_id, path, content, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![profile_id, rel_path, content, now_str],
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_MIGRATION}: insert bot memory '{bot_id}/{rel_path}': {e}"
+                    ))
+                })?;
+            }
+            if !imported_index {
+                let legacy_path = bot_dir.join("memory.md");
+                if let Ok(meta) = std::fs::symlink_metadata(&legacy_path) {
+                    if meta.file_type().is_file() {
+                        if let Ok(legacy_content) = std::fs::read_to_string(&legacy_path) {
+                            if !legacy_content.trim().is_empty() {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO agent_memory_files (profile_id, path, content, updated_at)
+                                     VALUES (?1, ?2, ?3, ?4)",
+                                    params![profile_id, BOT_MEMORY_INDEX_FILENAME, legacy_content, now_str],
+                                )
+                                .map_err(|e| {
+                                    AgentError::Storage(format!(
+                                        "migration {AGENT_MEMORY_FILES_MIGRATION}: insert legacy bot memory '{bot_id}': {e}"
+                                    ))
+                                })?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![AGENT_MEMORY_FILES_MIGRATION, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "migration {AGENT_MEMORY_FILES_MIGRATION}: record migration: {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("migration {AGENT_MEMORY_FILES_MIGRATION}: {e}"))
+        })?;
+        Ok(())
+    }
+
     /// The root space's name is reserved, but data from before #TiAgent/7 may have a user space
     /// with it. That is the user's choice, so it is kept; this warns on every start until the
     /// space is renamed, since `#Ti/N` references are ambiguous meanwhile.
@@ -1580,8 +1794,10 @@ impl SessionStore {
             }
             tracing::info!(bot_id = %bot.id, from = %old_name, to = %bot.name, "{LOG}: renamed bot");
 
-            let index_path = self.bot_memory_index_path(&bot.id);
-            if let Some(content) = read_for_migration(&index_path, LOG) {
+            let bot_profile_id = Self::bot_profile_id(&bot.id);
+            if let Ok(Some(content)) =
+                self.read_memory_file(&bot_profile_id, BOT_MEMORY_INDEX_FILENAME)
+            {
                 let old_lines = [
                     format!("# Bot Memory Index — {old_name}"),
                     format!("Root memory index for bot `{old_name}`."),
@@ -1602,11 +1818,15 @@ impl SessionStore {
                     })
                     .collect();
                 if changed {
-                    match write_file_atomically(&index_path, &migrated.join("\n")) {
+                    match self.write_memory_file(
+                        &bot_profile_id,
+                        BOT_MEMORY_INDEX_FILENAME,
+                        &migrated.join("\n"),
+                    ) {
                         Ok(()) => tracing::info!(
                             bot_id = %bot.id,
-                            path = %index_path.display(),
-                            "{LOG}: migrated memory index header"
+                            profile_id = %bot_profile_id,
+                            "{LOG}: migrated memory index header in agent_memory_files"
                         ),
                         Err(err) => {
                             tracing::warn!(bot_id = %bot.id, error = %err, "{LOG}: failed to write memory index");
@@ -2425,45 +2645,216 @@ impl SessionStore {
             .join(SPACE_MEMORY_INDEX_FILENAME)
     }
 
-    /// Ensures `<ti_dir>/spaces/<space_id>/memory/` and its root `index.md` exist,
-    /// returning the path to the root `index.md`.
+    // ---- Agent Memory Files (SQLite-backed, keyed by agent_profiles.id) ----
+
+    /// Lists all memory files for `profile_id` (`space:<id>` or `bot:<id>`), sorted by path.
+    pub fn list_memory_files(&self, profile_id: &str) -> Result<Vec<MemoryFileMeta>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, updated_at, LENGTH(CAST(content AS BLOB))
+                 FROM agent_memory_files
+                 WHERE profile_id = ?1
+                 ORDER BY path ASC",
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to list memory files for '{profile_id}': {e}"))
+            })?;
+        let rows = stmt
+            .query_map(params![profile_id], |row| {
+                let path: String = row.get(0)?;
+                let updated_str: String = row.get(1)?;
+                let byte_len: i64 = row.get(2)?;
+                Ok(MemoryFileMeta {
+                    path,
+                    updated_at: DateTime::parse_from_rfc3339(&updated_str)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                    byte_len: byte_len.max(0) as usize,
+                })
+            })
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to query memory files for '{profile_id}': {e}"))
+            })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| {
+                AgentError::Storage(format!("failed to read memory file row for '{profile_id}': {e}"))
+            })?);
+        }
+        Ok(out)
+    }
+
+    /// Reads a single memory file from SQLite (`agent_memory_files`) for `profile_id`.
+    pub fn read_memory_file(&self, profile_id: &str, path: &str) -> Result<Option<String>> {
+        let normalized = normalize_memory_path(path)?;
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT content FROM agent_memory_files WHERE profile_id = ?1 AND path = ?2",
+            params![profile_id, normalized],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to read memory file '{profile_id}/{normalized}': {e}"
+            ))
+        })
+    }
+
+    /// Reads a single memory file along with its `updated_at` timestamp from SQLite.
+    pub fn read_memory_file_with_meta(
+        &self,
+        profile_id: &str,
+        path: &str,
+    ) -> Result<Option<(String, DateTime<Utc>)>> {
+        let normalized = normalize_memory_path(path)?;
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT content, updated_at FROM agent_memory_files WHERE profile_id = ?1 AND path = ?2",
+            params![profile_id, normalized],
+            |row| {
+                let content: String = row.get(0)?;
+                let updated_str: String = row.get(1)?;
+                let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok((content, updated_at))
+            },
+        )
+        .optional()
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to read memory file '{profile_id}/{normalized}': {e}"
+            ))
+        })
+    }
+
+    /// Upserts a memory file into SQLite (`agent_memory_files`) for `profile_id`.
+    pub fn write_memory_file(&self, profile_id: &str, path: &str, content: &str) -> Result<()> {
+        let normalized = normalize_memory_path(path)?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start write_memory_file tx: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO agent_memory_files (profile_id, path, content, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(profile_id, path) DO UPDATE SET
+                 content = excluded.content,
+                 updated_at = excluded.updated_at",
+            params![profile_id, normalized, content, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "failed to write memory file '{profile_id}/{normalized}': {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit write_memory_file: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Deletes a memory file from SQLite (`agent_memory_files`), returning `true` if a row existed.
+    pub fn delete_memory_file(&self, profile_id: &str, path: &str) -> Result<bool> {
+        let normalized = normalize_memory_path(path)?;
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start delete_memory_file tx: {e}"))
+        })?;
+        let changed = tx
+            .execute(
+                "DELETE FROM agent_memory_files WHERE profile_id = ?1 AND path = ?2",
+                params![profile_id, normalized],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "failed to delete memory file '{profile_id}/{normalized}': {e}"
+                ))
+            })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit delete_memory_file: {e}"))
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// Inserts the default `index.md` for `profile_id` only if absent. Returns `true` if inserted.
+    pub fn ensure_default_memory_index(
+        &self,
+        profile_id: &str,
+        default_content: &str,
+    ) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("failed to start ensure_default_memory_index tx: {e}"))
+        })?;
+        let changed = tx
+            .execute(
+                "INSERT OR IGNORE INTO agent_memory_files (profile_id, path, content, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![profile_id, SPACE_MEMORY_INDEX_FILENAME, default_content, now_str],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "failed to ensure default memory index for '{profile_id}': {e}"
+                ))
+            })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit ensure_default_memory_index: {e}"))
+        })?;
+        Ok(changed > 0)
+    }
+
+    fn default_space_memory_index(space_name: &str) -> String {
+        format!(
+            "# Space Memory Index — {space_name}\n\n\
+             Root memory index for space `{space_name}`.\n\
+             List each memory markdown file (or sub-folder `index.md` for hierarchical topics) with its relative path and a concise summary.\n\n\
+             ## Entries\n\n\
+             <!--\n\
+             Example entries:\n\
+             - [preferences.md](preferences.md) — User preferences, conventions, and recurring workflow rules.\n\
+             - [projects/index.md](projects/index.md) — Sub-index for project-specific notes and architecture decisions.\n\
+             -->\n"
+        )
+    }
+
+    /// Ensures the space's root `index.md` exists in SQLite (`agent_memory_files`) without
+    /// touching disk, returning the legacy path for backward-compatible API payloads.
     pub fn ensure_space_memory(&self, space_id: &str, space_name: &str) -> Result<PathBuf> {
-        let memory_dir = self.space_memory_dir(space_id);
-        std::fs::create_dir_all(&memory_dir)?;
-        let index_path = memory_dir.join(SPACE_MEMORY_INDEX_FILENAME);
-        if !index_path.exists() {
-            let initial = format!(
-                "# Space Memory Index — {space_name}\n\n\
-                 Root memory index for space `{space_name}`.\n\
-                 List each memory markdown file (or sub-folder `index.md` for hierarchical topics) with its relative path and a concise summary.\n\n\
-                 ## Entries\n\n\
-                 <!--\n\
-                 Example entries:\n\
-                 - [preferences.md](preferences.md) — User preferences, conventions, and recurring workflow rules.\n\
-                 - [projects/index.md](projects/index.md) — Sub-index for project-specific notes and architecture decisions.\n\
-                 -->\n"
-            );
-            std::fs::write(&index_path, initial)?;
-        }
-        Ok(index_path)
+        let profile_id = Self::space_profile_id(space_id);
+        let initial = Self::default_space_memory_index(space_name);
+        self.ensure_default_memory_index(&profile_id, &initial)?;
+        Ok(self.space_memory_index_path(space_id))
     }
 
-    /// Reads the root memory index (`index.md`) for `space_id`, returning an empty string if missing.
+    /// Reads the root memory index (`index.md`) for `space_id` from SQLite, returning an empty
+    /// string if missing.
     pub fn read_space_memory_index(&self, space_id: &str) -> String {
-        std::fs::read_to_string(self.space_memory_index_path(space_id)).unwrap_or_default()
+        let profile_id = Self::space_profile_id(space_id);
+        self.read_memory_file(&profile_id, SPACE_MEMORY_INDEX_FILENAME)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
-    /// Recursively lists all `.md` files under `<ti_dir>/spaces/<space_id>/memory/`
-    /// as relative paths from the memory directory, sorted lexicographically.
+    /// Writes the root memory index (`index.md`) for `space_id` into SQLite.
+    pub fn write_space_memory_index(&self, space_id: &str, content: &str) -> Result<()> {
+        let profile_id = Self::space_profile_id(space_id);
+        self.write_memory_file(&profile_id, SPACE_MEMORY_INDEX_FILENAME, content)
+    }
+
+    /// Lists all memory files for `space_id` from SQLite as relative paths, sorted lexicographically.
     pub fn list_space_memory_files(&self, space_id: &str) -> Result<Vec<PathBuf>> {
-        let root = self.space_memory_dir(space_id);
-        if !root.exists() {
-            return Ok(Vec::new());
-        }
-        let mut files = Vec::new();
-        collect_markdown_files(&root, &root, &mut files)?;
-        files.sort();
-        Ok(files)
+        let profile_id = Self::space_profile_id(space_id);
+        Ok(self
+            .list_memory_files(&profile_id)?
+            .into_iter()
+            .map(|m| PathBuf::from(m.path))
+            .collect())
     }
 
     // ---- Sessions ----
@@ -3924,8 +4315,6 @@ impl SessionStore {
 
         let agent_md = Self::default_custom_bot_agent_md(&name, initial_prompt.as_ref());
 
-        self.ensure_bot_memory(&id, &name)?;
-
         self.append_entry(
             &jsonl_path,
             &SessionEntry::SessionCreated {
@@ -4007,6 +4396,9 @@ impl SessionStore {
 
         tx.commit()
             .map_err(|e| AgentError::Storage(format!("failed to commit create bot: {e}")))?;
+        drop(conn);
+
+        self.ensure_bot_memory(&meta.id, &meta.name)?;
 
         Ok(meta)
     }
@@ -4362,7 +4754,6 @@ impl SessionStore {
         std::fs::create_dir_all(&bot_dir)?;
         let jsonl_path = bot_dir.join("history.jsonl");
 
-        self.ensure_bot_memory(&id, &name)?;
         if !jsonl_path.exists() {
             File::create(&jsonl_path)?;
         }
@@ -4428,6 +4819,8 @@ impl SessionStore {
             tx.commit()
                 .map_err(|e| AgentError::Storage(format!("failed to commit built-in ti bot: {e}")))?;
         }
+
+        self.ensure_bot_memory(&id, &name)?;
 
         Ok(BotMeta {
             id,
@@ -4538,7 +4931,6 @@ impl SessionStore {
         let jsonl_path = bot_dir.join("history.jsonl");
         let profile_id = Self::bot_profile_id(&id);
 
-        self.ensure_bot_memory(&id, &name)?;
         if !jsonl_path.exists() {
             self.append_entry(
                 &jsonl_path,
@@ -4610,6 +5002,8 @@ impl SessionStore {
                 .map_err(|e| AgentError::Storage(format!("failed to commit space bot: {e}")))?;
         }
 
+        self.ensure_bot_memory(&id, &name)?;
+
         Ok(BotMeta {
             id,
             space_id: space_id.to_string(),
@@ -4641,9 +5035,9 @@ impl SessionStore {
              - Discuss goals, architecture, and execution plans with the user.\n\
              - Manage this space's issues using `space_issues` (create, triage, update, move status, delete).\n\
              - Manage and delegate implementation tasks to coding sessions in this space using `space_sessions` (create sessions, send prompts/tasks, inspect session history/progress, archive).\n\
-             - Keep your own working notes and plan state in your personal hierarchical memory directory (`memory/`). You can read shared space memory on demand; delegate any updates to shared space memory to coding sessions via `space_sessions`.\n\n\
+             - Keep your own working notes and plan state in your personal hierarchical memory using `ti_memory` (`scope: \"bot\"`). You can read shared space memory on demand using `ti_memory` (`scope: \"space\"`, `action: \"list\"`/`\"read\"`); delegate any updates to shared space memory to coding sessions via `space_sessions`.\n\n\
              ## Strict Boundaries\n\
-             - **Read-only workspace & space memory access**: You can inspect this space's workspace folder (your working directory) and memory directory (`read` and read-only shell commands like `ls`, `rg`, `find`, `git status`, `git log`, `git diff`) to understand context and review work, but you MUST NOT edit workspace files or space memory directly. Always delegate code changes and space memory updates to coding sessions via `space_sessions`.\n\
+             - **Read-only workspace & space memory access**: You can inspect this space's workspace folder (your working directory) using `read` and read-only shell commands like `ls`, `rg`, `find`, `git status`, `git log`, `git diff`, and read space memory via `ti_memory` (`scope: \"space\"`), but you MUST NOT edit workspace files or space memory directly. Always delegate code changes and space memory updates to coding sessions via `space_sessions`.\n\
              - **Space isolation**: You only have access to this space's sessions, issues, space memory (read-only), and your own bot memory. You cannot access other spaces.\n"
         )
     }
@@ -5501,32 +5895,13 @@ impl SessionStore {
         self.bot_memory_dir(bot_id).join(BOT_MEMORY_INDEX_FILENAME)
     }
 
-    /// Ensures `<ti_dir>/bots/<bot_id>/memory/` and its root `index.md` exist,
-    /// returning the path to the root `index.md`.
-    ///
-    /// If a legacy flat `<bot_dir>/memory.md` exists and `memory/index.md` does not yet exist,
-    /// migrates its contents into `memory/index.md` and removes the legacy `memory.md` file.
+    /// Ensures the bot's root `index.md` exists in SQLite (`agent_memory_files`) without
+    /// touching disk, returning the legacy path for backward-compatible API payloads.
     pub fn ensure_bot_memory(&self, bot_id: &str, bot_name: &str) -> Result<PathBuf> {
-        let bot_dir = self.bot_dir(bot_id);
-        let memory_dir = self.bot_memory_dir(bot_id);
-        std::fs::create_dir_all(&memory_dir)?;
-        let index_path = memory_dir.join(BOT_MEMORY_INDEX_FILENAME);
-        let legacy_path = bot_dir.join("memory.md");
-
-        if !index_path.exists() {
-            if legacy_path.is_file() {
-                let legacy_content = std::fs::read_to_string(&legacy_path)?;
-                if legacy_content.trim().is_empty() {
-                    std::fs::write(&index_path, Self::default_bot_memory_index(bot_name))?;
-                } else {
-                    std::fs::write(&index_path, legacy_content)?;
-                }
-                std::fs::remove_file(&legacy_path)?;
-            } else {
-                std::fs::write(&index_path, Self::default_bot_memory_index(bot_name))?;
-            }
-        }
-        Ok(index_path)
+        let profile_id = Self::bot_profile_id(bot_id);
+        let initial = Self::default_bot_memory_index(bot_name);
+        self.ensure_default_memory_index(&profile_id, &initial)?;
+        Ok(self.bot_memory_index_path(bot_id))
     }
 
     fn default_bot_memory_index(bot_name: &str) -> String {
@@ -5543,41 +5918,30 @@ impl SessionStore {
         )
     }
 
-    /// Reads the root memory index (`memory/index.md`) for `bot_id`, migrating legacy flat
-    /// `memory.md` if present. Returns an empty string if missing.
+    /// Reads the root memory index (`index.md`) for `bot_id` from SQLite, returning an empty
+    /// string if missing.
     pub fn read_bot_memory_index(&self, bot_id: &str) -> String {
-        let index_path = self.bot_memory_index_path(bot_id);
-        if !index_path.exists() && self.bot_dir(bot_id).join("memory.md").is_file() {
-            let bot_name = self
-                .get_bot(bot_id)
-                .ok()
-                .flatten()
-                .map(|b| b.name)
-                .unwrap_or_else(|| bot_id.to_string());
-            let _ = self.ensure_bot_memory(bot_id, &bot_name);
-        }
-        std::fs::read_to_string(index_path).unwrap_or_default()
+        let profile_id = Self::bot_profile_id(bot_id);
+        self.read_memory_file(&profile_id, BOT_MEMORY_INDEX_FILENAME)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
-    /// Writes the root memory index (`memory/index.md`) for `bot_id`.
+    /// Writes the root memory index (`index.md`) for `bot_id` into SQLite.
     pub fn write_bot_memory_index(&self, bot_id: &str, content: &str) -> Result<()> {
-        let memory_dir = self.bot_memory_dir(bot_id);
-        std::fs::create_dir_all(&memory_dir)?;
-        std::fs::write(self.bot_memory_index_path(bot_id), content)?;
-        Ok(())
+        let profile_id = Self::bot_profile_id(bot_id);
+        self.write_memory_file(&profile_id, BOT_MEMORY_INDEX_FILENAME, content)
     }
 
-    /// Recursively lists all `.md` files under `<ti_dir>/bots/<bot_id>/memory/`
-    /// as relative paths from the memory directory, sorted lexicographically.
+    /// Lists all memory files for `bot_id` from SQLite as relative paths, sorted lexicographically.
     pub fn list_bot_memory_files(&self, bot_id: &str) -> Result<Vec<PathBuf>> {
-        let root = self.bot_memory_dir(bot_id);
-        if !root.exists() {
-            return Ok(Vec::new());
-        }
-        let mut files = Vec::new();
-        collect_markdown_files(&root, &root, &mut files)?;
-        files.sort();
-        Ok(files)
+        let profile_id = Self::bot_profile_id(bot_id);
+        Ok(self
+            .list_memory_files(&profile_id)?
+            .into_iter()
+            .map(|m| PathBuf::from(m.path))
+            .collect())
     }
 
     /// Compacts older messages of a session into a single summary message while keeping the
@@ -7314,27 +7678,56 @@ fn extract_historical_trailing_paren_issue_number(title: &str) -> Option<i64> {
     digits.parse::<i64>().ok().filter(|&n| n > 0)
 }
 
-fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            collect_markdown_files(root, &path, out)?;
-        } else if file_type.is_file() {
-            let is_md = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("md"))
-                .unwrap_or(false);
-            if is_md {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    out.push(rel.to_path_buf());
+/// Recursively collects `.md` files under `root` for one-time migration into SQLite.
+/// Skips symlinks, unreadable entries, and paths that fail [`normalize_memory_path`].
+fn collect_disk_memory_files_for_migration(root: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                walk(root, &path, out);
+            } else if file_type.is_file() {
+                let is_md = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false);
+                if !is_md {
+                    continue;
+                }
+                let Ok(rel) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let rel_str = rel
+                    .components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let Ok(normalized) = normalize_memory_path(&rel_str) else {
+                    continue;
+                };
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    out.push((normalized, content));
                 }
             }
         }
     }
-    Ok(())
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 struct SessionPersistenceHook {
@@ -7522,11 +7915,12 @@ mod tests {
                 legacy_default("Delta").replace('\n', "\r\n"),
             )
             .unwrap();
-            std::fs::write(
-                store.bot_memory_index_path(&alpha_bot.id),
-                SessionStore::default_bot_memory_index("Alpha Manager"),
-            )
-            .unwrap();
+            store
+                .write_bot_memory_index(
+                    &alpha_bot.id,
+                    &SessionStore::default_bot_memory_index("Alpha Manager"),
+                )
+                .unwrap();
             // Pretend this data predates the migration.
             store
                 .db
@@ -7574,7 +7968,7 @@ mod tests {
                 SessionStore::default_space_bot_agent_md("Delta").replace('\n', "\r\n")
             );
             assert_eq!(
-                read(store.bot_memory_index_path(&alpha_bot.id)),
+                store.read_bot_memory_index(&alpha_bot.id),
                 SessionStore::default_bot_memory_index("Alpha Maintainer")
             );
             assert!(store.migration_applied("space_bot_maintainer_rename"));
@@ -7630,9 +8024,16 @@ mod tests {
             )
             .unwrap();
             conn.execute("DELETE FROM migrations", []).unwrap();
+            conn.execute(
+                "DELETE FROM agent_memory_files WHERE profile_id = ?1",
+                params![SessionStore::space_profile_id(ROOT_SPACE_ID)],
+            )
+            .unwrap();
             drop(conn);
             std::fs::remove_dir_all(store.workspace_dir(ROOT_SPACE_ID)).unwrap();
-            std::fs::remove_dir_all(store.space_dir(ROOT_SPACE_ID)).unwrap();
+            if store.space_dir(ROOT_SPACE_ID).exists() {
+                std::fs::remove_dir_all(store.space_dir(ROOT_SPACE_ID)).unwrap();
+            }
             ti_bot
         };
 
@@ -7641,7 +8042,8 @@ mod tests {
             let root = store.get_space(ROOT_SPACE_ID).unwrap().unwrap();
             assert_eq!(root.name, ROOT_SPACE_NAME);
             assert!(root.workspace_dir.is_dir());
-            assert!(store.space_memory_index_path(ROOT_SPACE_ID).is_file());
+            assert!(!store.read_space_memory_index(ROOT_SPACE_ID).trim().is_empty());
+            assert!(!store.space_memory_index_path(ROOT_SPACE_ID).exists());
             assert_eq!(
                 store.read_bot_agent_md(&ti_bot),
                 SessionStore::default_ti_agent_md()
@@ -9648,6 +10050,257 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&legacy_path).unwrap(),
             "{not valid json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_memory_path_rejects_traversal_absolute_null_control_and_overlong() {
+        assert_eq!(normalize_memory_path("index.md").unwrap(), "index.md");
+        assert_eq!(
+            normalize_memory_path("retros/2026-12-27.md").unwrap(),
+            "retros/2026-12-27.md"
+        );
+        assert_eq!(
+            normalize_memory_path("a/b/c/notes.md").unwrap(),
+            "a/b/c/notes.md"
+        );
+
+        let overlong = format!("{}.md", "a".repeat(255));
+        for bad in [
+            "",
+            "../foo.md",
+            "a/../b.md",
+            "./index.md",
+            "a/./b.md",
+            "/etc/passwd",
+            "foo/",
+            "a//b.md",
+            r"a\b.md",
+            "foo\0bar.md",
+            "foo\nbar.md",
+            "foo\tbar.md",
+            "   ",
+            "a/ /b.md",
+            &overlong,
+        ] {
+            assert!(
+                normalize_memory_path(bad).is_err(),
+                "expected invalid memory path to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_memory_files_v1_migrates_nested_disk_files_idempotently_and_leaves_backup() {
+        let dir = std::env::temp_dir().join(format!("ti-mem-mig-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (space_id, bot_id, space_mem_dir, bot_mem_dir) = {
+            let store = SessionStore::open(&dir).unwrap();
+            let space = store.create_space("MigrateSpace").unwrap();
+            let bot = store
+                .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+                .unwrap();
+
+            // Simulate pre-Phase-2 disk memory files (including nested directories & non-md noise).
+            let space_mem_dir = store.space_memory_dir(&space.id);
+            std::fs::create_dir_all(space_mem_dir.join("retros")).unwrap();
+            std::fs::write(space_mem_dir.join("index.md"), "# Space Index From Disk\n").unwrap();
+            std::fs::write(
+                space_mem_dir.join("retros/2026-12-27.md"),
+                "# Retro 2026-12-27\nShipped Phase 2.\n",
+            )
+            .unwrap();
+            std::fs::write(space_mem_dir.join("ignore.txt"), "not markdown").unwrap();
+
+            let bot_mem_dir = store.bot_memory_dir(&bot.id);
+            std::fs::create_dir_all(bot_mem_dir.join("plans")).unwrap();
+            std::fs::write(bot_mem_dir.join("index.md"), "# Bot Index From Disk\n").unwrap();
+            std::fs::write(bot_mem_dir.join("plans/q2.md"), "# Q2 Plan\n").unwrap();
+
+            #[cfg(unix)]
+            {
+                let outside = dir.join("secret.md");
+                std::fs::write(&outside, "TOP SECRET").unwrap();
+                let _ = std::os::unix::fs::symlink(&outside, space_mem_dir.join("leak.md"));
+            }
+
+            // Reset DB memory rows and migration marker to simulate upgrading from pre-Phase-2.
+            let conn = store.db.lock().unwrap();
+            conn.execute("DELETE FROM agent_memory_files", []).unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = ?1",
+                params![AGENT_MEMORY_FILES_MIGRATION],
+            )
+            .unwrap();
+            (space.id, bot.id, space_mem_dir, bot_mem_dir)
+        };
+
+        let space_profile = SessionStore::space_profile_id(&space_id);
+        let bot_profile = SessionStore::bot_profile_id(&bot_id);
+
+        // First reopen runs agent_memory_files_v1 once.
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert!(store.migration_applied(AGENT_MEMORY_FILES_MIGRATION));
+
+            let space_files: Vec<String> = store
+                .list_memory_files(&space_profile)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+            assert_eq!(space_files, vec!["index.md", "retros/2026-12-27.md"]);
+            assert_eq!(
+                store
+                    .read_memory_file(&space_profile, "index.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("# Space Index From Disk\n")
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&space_profile, "retros/2026-12-27.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("# Retro 2026-12-27\nShipped Phase 2.\n")
+            );
+            // Symlink and non-.md files must not be imported.
+            assert_eq!(
+                store.read_memory_file(&space_profile, "leak.md").unwrap(),
+                None
+            );
+
+            let bot_files: Vec<String> = store
+                .list_memory_files(&bot_profile)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+            assert_eq!(bot_files, vec!["index.md", "plans/q2.md"]);
+            assert_eq!(
+                store
+                    .read_memory_file(&bot_profile, "plans/q2.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("# Q2 Plan\n")
+            );
+
+            // Disk backup files must remain untouched.
+            assert_eq!(
+                std::fs::read_to_string(space_mem_dir.join("index.md")).unwrap(),
+                "# Space Index From Disk\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(bot_mem_dir.join("plans/q2.md")).unwrap(),
+                "# Q2 Plan\n"
+            );
+
+            // Mutate DB: edit index.md and delete retros/2026-12-27.md.
+            store
+                .write_memory_file(&space_profile, "index.md", "# Edited In DB\n")
+                .unwrap();
+            assert!(
+                store
+                    .delete_memory_file(&space_profile, "retros/2026-12-27.md")
+                    .unwrap()
+            );
+        }
+
+        // Second reopen must be a no-op: DB edits preserved and deleted file NOT re-imported.
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert_eq!(
+                store
+                    .read_memory_file(&space_profile, "index.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("# Edited In DB\n")
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&space_profile, "retros/2026-12-27.md")
+                    .unwrap(),
+                None
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_memory_files_cascade_delete_on_space_and_bot_delete() {
+        let dir = std::env::temp_dir().join(format!("ti-mem-cascade-{}", ti_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+
+        let space = store.create_space("Ephemeral").unwrap();
+        let maintainer = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        // Insert a legacy extra bot in ROOT_SPACE_ID so we can exercise delete_bot directly.
+        let custom_bot_id = format!("legacy-bot-{}", ti_core::new_id());
+        let custom_session_id = format!("bot-{custom_bot_id}");
+        let custom_profile = SessionStore::bot_profile_id(&custom_bot_id);
+        {
+            let now = Utc::now().to_rfc3339();
+            let mut conn = store.db.lock().unwrap();
+            let tx = write_tx(&mut conn).unwrap();
+            tx.execute(
+                "INSERT INTO agent_profiles (id, instructions_md, default_target_json, default_thinking_level, created_at, updated_at)
+                 VALUES (?1, '# Legacy', NULL, 'medium', ?2, ?2)",
+                params![custom_profile, now],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, is_bot)
+                 VALUES (?1, ?2, 'Legacy', ?3, ?3, '', '', '', 0, 1)",
+                params![custom_session_id, ROOT_SPACE_ID, now],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at, agent_profile_id)
+                 VALUES (?1, ?2, ?3, 'Legacy', '🤖', 'medium', ?4, 1000, 0, ?5, ?5, ?6)",
+                params![
+                    custom_bot_id,
+                    ROOT_SPACE_ID,
+                    custom_session_id,
+                    dir.join("bots").join(&custom_bot_id).to_string_lossy().as_ref(),
+                    now,
+                    custom_profile,
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let space_profile = SessionStore::space_profile_id(&space.id);
+        let maintainer_profile = SessionStore::bot_profile_id(&maintainer.id);
+
+        store
+            .write_memory_file(&space_profile, "notes.md", "space note")
+            .unwrap();
+        store
+            .write_memory_file(&maintainer_profile, "notes.md", "maintainer note")
+            .unwrap();
+        store
+            .write_memory_file(&custom_profile, "notes.md", "custom note")
+            .unwrap();
+
+        // Deleting a bot cascades its agent_memory_files rows.
+        store.delete_bot(&custom_bot_id).unwrap();
+        assert!(store.list_memory_files(&custom_profile).unwrap().is_empty());
+
+        // Deleting a space cascades both the space's and its maintainer bot's memory rows.
+        store.delete_space(&space.id).unwrap();
+        assert!(store.list_memory_files(&space_profile).unwrap().is_empty());
+        assert!(
+            store
+                .list_memory_files(&maintainer_profile)
+                .unwrap()
+                .is_empty()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -487,20 +487,6 @@ impl ClaudeCodeRuntime {
             }
         }
 
-        if let Ok(Some(meta)) = self.store.get_session(session_id) {
-            let space_mem = self.store.space_memory_dir(&meta.space_id);
-            if space_mem.is_dir() && seen.insert(space_mem.clone()) {
-                dirs.push(space_mem);
-            }
-        }
-
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            let bot_mem = self.store.bot_memory_dir(&bot.id);
-            if bot_mem.is_dir() && seen.insert(bot_mem.clone()) {
-                dirs.push(bot_mem);
-            }
-        }
-
         dirs
     }
 

@@ -593,8 +593,9 @@ impl AgyRuntime {
             .map(str::to_string)
     }
 
-    /// Extra workspace roots exposed to agy so it can read/write space/bot memories,
-    /// `agent.md`, and plugin skills (`SKILL.md`) / custom plugins without permission blocks.
+    /// Extra workspace roots exposed to agy so it can read/write session attachments and
+    /// plugin skills (`SKILL.md`) / custom plugins without permission blocks.
+    /// Memory is managed exclusively via the `ti_memory` MCP tool (not mounted from disk).
     fn additional_dirs(&self, session_id: &str) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
@@ -615,17 +616,11 @@ impl AgyRuntime {
         }
 
         if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            // Bot dir contains `agent.md`, `memory/`, and `plugins/` (isolated per bot).
-            push_dir(bot.bot_dir.clone());
-            push_dir(self.store.bot_memory_dir(&bot.id));
             push_dir(self.store.bot_plugins_dir(&bot.id));
-            // Space maintainer bots may also consult shared space memory.
-            push_dir(self.store.space_memory_dir(&bot.space_id));
             return dirs;
         }
 
         if let Ok(Some(meta)) = self.store.get_session(session_id) {
-            push_dir(self.store.space_memory_dir(&meta.space_id));
             push_dir(self.store.space_plugins_dir(&meta.space_id));
         }
 
@@ -2007,9 +2002,11 @@ done
             r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","docs-mcp"],"env":{"KEY":"VAL"}},"remote":{"url":"https://example.test/mcp","headers":{"X-Api":"secret"}}}}"#,
         )
         .unwrap();
-        // Space memory
-        let mem_index = store.ensure_space_memory(&space_id, "Default").unwrap();
-        std::fs::write(&mem_index, "- [arch.md](arch.md) — Architecture notes.\n").unwrap();
+        // Space memory (SQLite-backed)
+        store.ensure_space_memory(&space_id, "Default").unwrap();
+        store
+            .write_space_memory_index(&space_id, "- [arch.md](arch.md) — Architecture notes.\n")
+            .unwrap();
 
         store
             .set_session_external_id(&session_id, Some("stale-id"))
@@ -2062,7 +2059,10 @@ done
         assert!(log.contains(r#""name":"docs""#), "stdio MCP missing: {log}");
         assert!(log.contains(r#""name":"remote""#), "http MCP missing: {log}");
         assert!(log.contains(r#""additionalDirectories""#), "additionalDirectories missing: {log}");
-        assert!(log.contains(&store.space_memory_dir(&space_id).display().to_string()), "{log}");
+        assert!(
+            !log.contains(&store.space_memory_dir(&space_id).display().to_string()),
+            "space memory dir must not be mounted in additionalDirectories: {log}"
+        );
         assert!(log.contains(&store.space_plugins_dir(&space_id).display().to_string()), "{log}");
         assert!(log.contains(r#""modeId":"default""#));
         assert!(log.contains(r#""modelId":"gemini-4-carbon-medium""#));
@@ -2171,8 +2171,10 @@ done
                 ThinkingLevel::High,
             )
             .unwrap();
-        let bot_mem_idx = store.ensure_bot_memory(&bot.id, &bot.name).unwrap();
-        std::fs::write(&bot_mem_idx, "- [releases.md](releases.md) — Release log.\n").unwrap();
+        store.ensure_bot_memory(&bot.id, &bot.name).unwrap();
+        store
+            .write_bot_memory_index(&bot.id, "- [releases.md](releases.md) — Release log.\n")
+            .unwrap();
         let bot_skill = store
             .bot_plugins_dir(&bot.id)
             .join("skills")
@@ -2208,7 +2210,14 @@ done
         assert!(log.contains("Release log."), "bot memory missing: {log}");
         assert!(log.contains("release-check"), "bot skill missing: {log}");
         assert!(log.contains(r#""name":"bot_only_mcp""#), "bot MCP missing: {log}");
-        assert!(log.contains(&bot.bot_dir.display().to_string()), "bot_dir missing from additionalDirectories: {log}");
+        assert!(
+            log.contains(&store.bot_plugins_dir(&bot.id).display().to_string()),
+            "bot plugins dir missing from additionalDirectories: {log}"
+        );
+        assert!(
+            !log.contains(&store.bot_memory_dir(&bot.id).display().to_string()),
+            "bot memory dir must not be mounted in additionalDirectories: {log}"
+        );
         // Strict bot isolation: no space skill or space MCP server.
         assert!(!log.contains("space-only-skill"), "space skill leaked into bot: {log}");
         assert!(!log.contains("space_only_mcp"), "space MCP leaked into bot: {log}");
