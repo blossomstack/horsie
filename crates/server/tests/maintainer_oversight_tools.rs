@@ -467,7 +467,7 @@ async fn space_sessions_send_message_reports_delivery_modes() {
         }),
     )
     .await;
-    assert_eq!(queued_json["delivery"], "queued");
+    assert_eq!(queued_json["delivery"], "steered");
 
     // 4. Waiting for input on ClaudeCode -> queued
     let broker = state.agent.question_broker.clone();

@@ -107,8 +107,8 @@ pub fn classify_message_delivery(
     match target {
         AgentTarget::Native { .. }
         | AgentTarget::ClaudeCode { .. }
-        | AgentTarget::Pi { .. } => MessageDeliveryMode::Steered,
-        AgentTarget::Agy { .. } => MessageDeliveryMode::Queued,
+        | AgentTarget::Pi { .. }
+        | AgentTarget::Agy { .. } => MessageDeliveryMode::Steered,
     }
 }
 
@@ -3870,5 +3870,40 @@ for raw in sys.stdin:
 
         admin.mcp_manager().stop_all().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_message_delivery_agy_steers_when_running() {
+        let target = AgentTarget::Agy { model: None };
+        let idle = SessionStatusSnapshot {
+            state: SessionRunState::Idle,
+            is_running: false,
+            current_turn_started_at: None,
+            last_activity_at: chrono::Utc::now(),
+        };
+        let running = SessionStatusSnapshot {
+            state: SessionRunState::Running,
+            is_running: true,
+            current_turn_started_at: Some(chrono::Utc::now()),
+            last_activity_at: chrono::Utc::now(),
+        };
+        let waiting = SessionStatusSnapshot {
+            state: SessionRunState::WaitingForInput,
+            is_running: true,
+            current_turn_started_at: Some(chrono::Utc::now()),
+            last_activity_at: chrono::Utc::now(),
+        };
+        assert_eq!(
+            classify_message_delivery(&idle, &target),
+            MessageDeliveryMode::Started
+        );
+        assert_eq!(
+            classify_message_delivery(&running, &target),
+            MessageDeliveryMode::Steered
+        );
+        assert_eq!(
+            classify_message_delivery(&waiting, &target),
+            MessageDeliveryMode::Queued
+        );
     }
 }
