@@ -18,8 +18,9 @@
 //!   all other agy tools follow Ti's [`PermissionMode`] and interactive [`ApprovalBroker`].
 
 use crate::acp::{
-    ACP_PROTOCOL_VERSION, AcpConnection, Inbound, RPC_RESOURCE_NOT_FOUND, RpcError, TurnAccumulator,
-    TurnOutput, parse_prompt_usage, permission_outcome, pick_permission_option, prompt_blocks,
+    ACP_PROTOCOL_VERSION, AcpConnection, Inbound, RPC_RESOURCE_NOT_FOUND, RpcError, RpcResult,
+    TurnAccumulator, TurnOutput, parse_prompt_usage, permission_outcome, pick_permission_option,
+    prompt_blocks,
 };
 use crate::agy_auth::check_agy_auth_status;
 use crate::claude_code::ExternalAgentConfigResolver;
@@ -93,6 +94,7 @@ pub struct AgyRuntime {
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
     events: broadcast::Sender<AgentEvent>,
     active_cancels: Mutex<HashMap<String, CancellationToken>>,
+    steer_notifiers: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     kept_alive: Arc<Mutex<HashMap<String, KeptAliveEntry>>>,
     next_kept_alive_gen: AtomicU64,
     timings: Mutex<AgyTimings>,
@@ -217,6 +219,23 @@ struct ActiveCancelGuard<'a> {
 impl Drop for ActiveCancelGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.session_id);
+        }
+    }
+}
+
+struct SteerNotifyGuard<'a> {
+    map: &'a Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    session_id: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for SteerNotifyGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock()
+            && let Some(existing) = guard.get(&self.session_id)
+            && Arc::ptr_eq(existing, &self.notify)
+        {
             guard.remove(&self.session_id);
         }
     }
@@ -388,6 +407,7 @@ impl AgyRuntime {
             pending_messages_drainer: RwLock::new(None),
             events,
             active_cancels: Mutex::new(HashMap::new()),
+            steer_notifiers: Mutex::new(HashMap::new()),
             kept_alive: Arc::new(Mutex::new(HashMap::new())),
             next_kept_alive_gen: AtomicU64::new(1),
             timings: Mutex::new(AgyTimings::default()),
@@ -497,6 +517,69 @@ impl AgyRuntime {
             .expect("pending messages drainer lock poisoned")
             .clone();
         drainer.map(|f| f(session_id)).unwrap_or_default()
+    }
+
+    /// Wakes an active `agy` turn so it drains and steers newly enqueued pending messages
+    /// mid-turn without polling.
+    pub fn notify_pending_message(&self, session_id: &str) {
+        if let Ok(guard) = self.steer_notifiers.lock()
+            && let Some(notify) = guard.get(session_id)
+        {
+            notify.notify_one();
+        }
+    }
+
+    fn is_waiting_for_input(&self, session_id: &str) -> bool {
+        self.question_broker
+            .pending_for_session(session_id)
+            .is_some()
+            || self
+                .approval_broker
+                .pending_for_session(session_id)
+                .is_some()
+    }
+
+    /// Drains matching pending messages and steers them into the active `agy acp` turn via a
+    /// concurrent `session/prompt`.
+    ///
+    /// Per empirical `agy acp` 1.6.4 probing, sending a second `session/prompt` while the first
+    /// is in flight immediately resolves the first with `end_turn` and transfers ownership of the
+    /// active turn and any in-flight tool calls to the new prompt without cancelling them.
+    async fn try_steer(
+        &self,
+        conn: &Conn,
+        acc: &mut TurnAccumulator,
+        history: &mut Vec<Message>,
+        session_id: &str,
+        agy_session: &str,
+        cancel: &CancellationToken,
+    ) -> Option<oneshot::Receiver<RpcResult>> {
+        if cancel.is_cancelled() || self.is_waiting_for_input(session_id) {
+            return None;
+        }
+        let steered = self.drain_pending_messages(session_id);
+        if steered.is_empty() {
+            return None;
+        }
+        // Flush any assistant text / tool calls accumulated so far before persisting the steered
+        // user message so transcript ordering stays chronological. `TurnAccumulator::flush` keeps
+        // started/finished/names intact so in-flight tool call completions still match.
+        if let Some(msg) = acc.flush(None) {
+            self.append_and_persist_message(session_id, history, msg)
+                .await;
+        }
+        for m in &steered {
+            self.append_and_persist_message(session_id, history, m.clone())
+                .await;
+        }
+        let prompt = prompt_blocks(&steered);
+        Some(
+            conn.send_request(
+                "session/prompt",
+                json!({"sessionId": agy_session, "prompt": prompt}),
+            )
+            .await,
+        )
     }
 
     async fn emit(&self, event: AgentEvent) {
@@ -802,7 +885,8 @@ impl AgyRuntime {
         Ok(ext_id)
     }
 
-    /// Sends one `session/prompt` and pumps updates and permission requests until it completes.
+    /// Sends one `session/prompt` and pumps updates, permission requests, and mid-turn steered
+    /// prompts until the active prompt completes.
     #[allow(clippy::too_many_arguments)]
     async fn run_prompt(
         &self,
@@ -814,6 +898,7 @@ impl AgyRuntime {
         agy_session: &str,
         prompt: Vec<Value>,
         cancel: &CancellationToken,
+        steer_notify: &tokio::sync::Notify,
     ) -> PromptEnd {
         let session_id = config.session_id.as_str();
         let mut response = conn
@@ -847,7 +932,20 @@ impl AgyRuntime {
                         "session/update" => {
                             if let Some(update) = msg.params.get("update") {
                                 let outputs = acc.on_update(update);
+                                let tool_finished = outputs
+                                    .iter()
+                                    .any(|o| matches!(o, TurnOutput::ToolCallFinished(_)));
                                 self.apply_outputs(session_id, history, outputs).await;
+                                if tool_finished
+                                    && cancel_deadline.is_none()
+                                    && let Some(next_rx) = self
+                                        .try_steer(conn, acc, history, session_id, agy_session, cancel)
+                                        .await
+                                {
+                                    // Drop superseded receiver; agy immediately resolves the prior
+                                    // prompt with `end_turn` on handoff and continues under next_rx.
+                                    response = next_rx;
+                                }
                             }
                         }
                         "session/request_permission" => {
@@ -858,6 +956,14 @@ impl AgyRuntime {
                                 let _ = conn.respond_error(id, -32601, "method not supported by Ti").await;
                             }
                         }
+                    }
+                }
+                _ = steer_notify.notified(), if cancel_deadline.is_none() => {
+                    if let Some(next_rx) = self
+                        .try_steer(conn, acc, history, session_id, agy_session, cancel)
+                        .await
+                    {
+                        response = next_rx;
                     }
                 }
                 res = &mut response => {
@@ -1774,6 +1880,16 @@ impl AgyRuntime {
         cancel: &CancellationToken,
     ) -> std::result::Result<StopReason, RpcError> {
         let session_id = config.session_id.as_str();
+        let steer_notify = Arc::new(tokio::sync::Notify::new());
+        self.steer_notifiers
+            .lock()
+            .expect("steer_notifiers poisoned")
+            .insert(session_id.to_string(), steer_notify.clone());
+        let _steer_guard = SteerNotifyGuard {
+            map: &self.steer_notifiers,
+            session_id: session_id.to_string(),
+            notify: steer_notify.clone(),
+        };
         let mut acc = TurnAccumulator::new();
         let mut prompt = prompt_blocks(&user_messages);
         loop {
@@ -1787,6 +1903,7 @@ impl AgyRuntime {
                     agy_session,
                     prompt,
                     cancel,
+                    &steer_notify,
                 )
                 .await
             {
@@ -2789,6 +2906,544 @@ done
             "global attachments dir must never be exposed in additional_dirs, got: {dirs:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    const STEER_FAKE_AGY: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+log_path = os.path.join(os.getcwd(), "wire.log")
+lock = threading.Lock()
+def record(obj):
+    with lock:
+        with open(log_path, "a") as f:
+            f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+active_prompt = None
+tool_done = threading.Event()
+cancelled = threading.Event()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    record({"dir": "in", "msg": msg})
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params", {})
+
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-steer-1"}})
+    elif method == "session/set_mode" or method == "session/set_model" or method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/cancel":
+        cancelled.set()
+        if active_prompt is not None:
+            send({"jsonrpc": "2.0", "id": active_prompt, "result": {"stopReason": "cancelled"}})
+            active_prompt = None
+    elif method == "session/prompt":
+        text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+        if active_prompt is not None:
+            # Exact agy acp 1.6.4 handoff behavior: immediately resolve prior prompt with end_turn
+            # while leaving the in-flight tool call running under the new prompt.
+            old_id = active_prompt
+            active_prompt = mid
+            send({"jsonrpc": "2.0", "id": old_id, "result": {"stopReason": "end_turn"}})
+            if "hang-after-steer" in text:
+                def wait_cancel(pid=mid):
+                    cancelled.wait(timeout=10)
+                threading.Thread(target=wait_cancel, daemon=True).start()
+            else:
+                def finish_with_steer(pid=mid, steer_text=text):
+                    time.sleep(0.08)
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "agy-steer-1",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-1",
+                            "name": "run_command",
+                            "status": "completed",
+                            "rawOutput": {"output": "DONE_SLEEP", "exit_code": 0}
+                        }
+                    }})
+                    time.sleep(0.02)
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "agy-steer-1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"RESULT:{steer_text}"}
+                        }
+                    }})
+                    send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}})
+                threading.Thread(target=finish_with_steer, daemon=True).start()
+        elif text == "start-tool":
+            active_prompt = mid
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-steer-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-1",
+                    "name": "run_command",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": "sleep 1"}
+                }
+            }})
+        elif text == "tool-completes-then-finish":
+            active_prompt = mid
+            def run_tool_then_finish(pid=mid):
+                global active_prompt
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "agy-steer-1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-2",
+                        "name": "run_command",
+                        "status": "in_progress",
+                        "rawInput": {"CommandLine": "echo hi"}
+                    }
+                }})
+                time.sleep(0.05)
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "agy-steer-1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-2",
+                        "name": "run_command",
+                        "status": "completed",
+                        "rawOutput": {"output": "hi", "exit_code": 0}
+                    }
+                }})
+                time.sleep(0.08)
+                if active_prompt == pid:
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "agy-steer-1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "FIRST_DONE"}
+                        }
+                    }})
+                    send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}})
+                    active_prompt = None
+            threading.Thread(target=run_tool_then_finish, daemon=True).start()
+        elif text == "finish-fast":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-steer-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "FAST_REPLY"}
+                }
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-steer-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"ECHO:{text}"}
+                }
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_steer_via_notify_hands_off_running_tool_call() {
+        let dir = temp_dir("ti-agy-steer-notify");
+        let script = write_script(&dir, STEER_FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        let queue: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
+        let queue_for_drain = queue.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |_| {
+            std::mem::take(&mut *queue_for_drain.lock().unwrap())
+        }));
+
+        let mut rx = runtime.event_sender().subscribe();
+        let rt_clone = runtime.clone();
+        let sid_clone = session_id.clone();
+        let queue_clone = queue.clone();
+        let steer_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AgentEvent::ToolCallStarted { .. } = ev {
+                    queue_clone
+                        .lock()
+                        .unwrap()
+                        .push(Message::user_text("BANANA_STEER_42"));
+                    rt_clone.notify_pending_message(&sid_clone);
+                    break;
+                }
+            }
+        });
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("start-tool")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        steer_task.await.unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let texts: Vec<String> = history
+            .iter()
+            .filter_map(|m| match m.role {
+                Role::Assistant => Some(
+                    m.content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("RESULT:BANANA_STEER_42")),
+            "expected steered reply in history, got: {history:?}"
+        );
+        // The in-flight tool call started before steering must still finish cleanly.
+        assert!(
+            history.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::ToolResult(tr) if tr.tool_call_id == "tc-1")
+                })
+            }),
+            "expected tool result for tc-1 after steer handoff, got: {history:?}"
+        );
+        // Steered user message must appear once and only once.
+        let steered_count = history
+            .iter()
+            .filter(|m| {
+                m.role == Role::User
+                    && m.content.iter().any(|b| {
+                        matches!(b, ContentBlock::Text { text } if text == "BANANA_STEER_42")
+                    })
+            })
+            .count();
+        assert_eq!(steered_count, 1);
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_steer_on_tool_completion_without_notify() {
+        let dir = temp_dir("ti-agy-steer-tool-done");
+        let script = write_script(&dir, STEER_FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        let queue: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
+        let queue_for_drain = queue.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |_| {
+            std::mem::take(&mut *queue_for_drain.lock().unwrap())
+        }));
+
+        let mut rx = runtime.event_sender().subscribe();
+        let queue_clone = queue.clone();
+        let enqueue_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AgentEvent::ToolCallStarted { .. } = ev {
+                    // Enqueue WITHOUT calling notify_pending_message; tool completion should drain it.
+                    queue_clone
+                        .lock()
+                        .unwrap()
+                        .push(Message::user_text("TOOL_BOUNDARY_STEER"));
+                    break;
+                }
+            }
+        });
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("tool-completes-then-finish")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        enqueue_task.await.unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        assert!(
+            history.iter().any(|m| {
+                m.role == Role::Assistant
+                    && m.content.iter().any(|b| {
+                        matches!(b, ContentBlock::Text { text } if text.contains("RESULT:TOOL_BOUNDARY_STEER"))
+                    })
+            }),
+            "expected tool-boundary steer response in history, got: {history:?}"
+        );
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_steer_cancel_interrupts_steered_prompt() {
+        let dir = temp_dir("ti-agy-steer-cancel");
+        let script = write_script(&dir, STEER_FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        let queue: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
+        let queue_for_drain = queue.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |_| {
+            std::mem::take(&mut *queue_for_drain.lock().unwrap())
+        }));
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let rt_clone = runtime.clone();
+        let sid_clone = session_id.clone();
+        let queue_clone = queue.clone();
+        let mut rx = runtime.event_sender().subscribe();
+        let steer_then_cancel = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AgentEvent::ToolCallStarted { .. } = ev {
+                    queue_clone
+                        .lock()
+                        .unwrap()
+                        .push(Message::user_text("hang-after-steer"));
+                    rt_clone.notify_pending_message(&sid_clone);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    cancel_clone.cancel();
+                    break;
+                }
+            }
+        });
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("start-tool")],
+                cancel,
+            )
+            .await
+            .unwrap();
+        steer_then_cancel.await.unwrap();
+        assert_eq!(stop, StopReason::Interrupted);
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_steer_waits_when_question_is_pending() {
+        let dir = temp_dir("ti-agy-steer-wait-input");
+        let script = write_script(&dir, STEER_FAKE_AGY);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        let drain_calls = Arc::new(AtomicU64::new(0));
+        let drain_calls_c = drain_calls.clone();
+        let queue: Arc<Mutex<Vec<Message>>> =
+            Arc::new(Mutex::new(vec![Message::user_text("QUEUED_WHILE_ASKING")]));
+        let queue_c = queue.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |_| {
+            drain_calls_c.fetch_add(1, Ordering::Relaxed);
+            std::mem::take(&mut *queue_c.lock().unwrap())
+        }));
+
+        // Register a pending question so is_waiting_for_input() is true.
+        let q_cancel = CancellationToken::new();
+        let q_req = ti_core::QuestionRequest {
+            id: new_id(),
+            session_id: session_id.clone(),
+            tool_call_id: "q-tc".into(),
+            prompt: "Pick one?".into(),
+            options: vec![],
+            allow_multiple: false,
+            allow_freeform: true,
+        };
+        let broker = runtime.question_broker.clone();
+        let ev_tx = runtime.event_sender();
+        let q_task = tokio::spawn(async move { broker.ask(q_req, &ev_tx, q_cancel.clone()).await });
+        for _ in 0..40 {
+            if runtime.is_waiting_for_input(&session_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(runtime.is_waiting_for_input(&session_id));
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("finish-fast")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+        // Should NOT have steered mid-turn while a question was pending: FAST_REPLY completes
+        // before QUEUED_WHILE_ASKING runs as a follow-up prompt in drive_prompts.
+        assert_eq!(drain_calls.load(Ordering::Relaxed), 2);
+        let assistant_texts: Vec<String> = history
+            .iter()
+            .filter_map(|m| {
+                (m.role == Role::Assistant).then(|| {
+                    m.content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                })
+            })
+            .collect();
+        assert_eq!(
+            assistant_texts,
+            vec!["FAST_REPLY", "ECHO:QUEUED_WHILE_ASKING"],
+            "expected queued message to run after finish-fast via drive_prompts"
+        );
+
+        runtime.question_broker.cancel_session(&session_id);
+        let _ = q_task.await;
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_steer_respects_unattended_mode_drainer_isolation() {
+        let dir = temp_dir("ti-agy-steer-unattended");
+        let script = write_script(&dir, STEER_FAKE_AGY);
+        let (store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        // Wire the same mode-filtered drainer ServerState uses: current turn is unattended=true.
+        let store_for_drain = store.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |sid| {
+            store_for_drain
+                .drain_pending_messages_for_mode(sid, true)
+                .unwrap_or_default()
+        }));
+
+        // Enqueue an interactive user message (unattended=false) during the unattended turn.
+        let mut rx = runtime.event_sender().subscribe();
+        let store_c = store.clone();
+        let sid_c = session_id.clone();
+        let rt_c = runtime.clone();
+        let enqueue_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AgentEvent::ToolCallStarted { .. } = ev {
+                    store_c
+                        .enqueue_pending_message_with_mode(
+                            &sid_c,
+                            &Message::user_text("INTERACTIVE_SHOULD_NOT_STEER"),
+                            false,
+                        )
+                        .unwrap();
+                    rt_c.notify_pending_message(&sid_c);
+                    break;
+                }
+            }
+        });
+
+        let mut cfg = run_config(&session_id, &dir, PermissionMode::FullAuto);
+        cfg.unattended = true;
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("tool-completes-then-finish")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        enqueue_task.await.unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        // The unattended turn must finish with FIRST_DONE and leave the interactive message queued.
+        assert!(
+            history.iter().any(|m| {
+                m.role == Role::Assistant
+                    && m.content.iter().any(|b| {
+                        matches!(b, ContentBlock::Text { text } if text.contains("FIRST_DONE"))
+                    })
+            }),
+            "expected unattended turn to finish without steering interactive message, got: {history:?}"
+        );
+        let remaining = store.list_pending_messages(&session_id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].content.iter().any(|b| {
+            matches!(b, ContentBlock::Text { text } if text == "INTERACTIVE_SHOULD_NOT_STEER")
+        }));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_steer_end_of_turn_race_delivers_once() {
+        let dir = temp_dir("ti-agy-steer-eot-race");
+        let script = write_script(&dir, STEER_FAKE_AGY);
+        let (store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        let store_for_drain = store.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |sid| {
+            store_for_drain.drain_pending_messages(sid).unwrap_or_default()
+        }));
+
+        // Enqueue without notifying right before the fast turn starts so it lands at end-of-turn.
+        store
+            .enqueue_pending_message_with_mode(
+                &session_id,
+                &Message::user_text("EOT_RACE_MSG"),
+                false,
+            )
+            .unwrap();
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("finish-fast")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let user_count = history
+            .iter()
+            .filter(|m| {
+                m.role == Role::User
+                    && m.content.iter().any(|b| {
+                        matches!(b, ContentBlock::Text { text } if text == "EOT_RACE_MSG")
+                    })
+            })
+            .count();
+        assert_eq!(user_count, 1, "EOT_RACE_MSG must be delivered exactly once");
+        assert!(store.list_pending_messages(&session_id).unwrap().is_empty());
+
+        runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

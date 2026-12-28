@@ -280,6 +280,8 @@ pub struct ServerState {
     pub agy_sign_in: AgySignIn,
     /// The Claude Code runtime, for its kept-alive CLIs (also registered in `runtimes`).
     pub claude_code: Arc<ClaudeCodeRuntime>,
+    /// The Antigravity (agy) runtime, for mid-turn steering notifications (also registered in `runtimes`).
+    pub agy: Arc<AgyRuntime>,
     /// Whether this server is embedded in the desktop app or running headless.
     mode: AtomicU8,
     /// True while draining active turns before a restart; rejects new turn dispatches.
@@ -509,7 +511,7 @@ impl ServerState {
             ));
             runtimes.register(pi_runtime);
         }
-        {
+        let agy_runtime = {
             let agy_settings = settings.clone();
             let agy_runtime = AgyRuntime::new(
                 store.clone(),
@@ -520,8 +522,9 @@ impl ServerState {
                 store.clone(),
                 active_run_unattended.clone(),
             ));
-            runtimes.register(agy_runtime);
-        }
+            runtimes.register(agy_runtime.clone());
+            agy_runtime
+        };
 
         let claude_code_sign_in = ClaudeCodeSignIn::new(data_dir.clone());
         let agy_sign_in = AgySignIn::new();
@@ -557,6 +560,7 @@ impl ServerState {
             claude_code_sign_in,
             agy_sign_in,
             claude_code: cc_runtime.clone(),
+            agy: agy_runtime,
             mode: AtomicU8::new(ServerRunMode::HeadlessServer.to_u8()),
             draining: AtomicBool::new(false),
             restarting: AtomicBool::new(false),
@@ -1338,7 +1342,13 @@ impl ServerState {
                         current_turn_started_at: None,
                         last_activity_at: now,
                     };
-                    classify_message_delivery(&status, &sess.target)
+                    let delivery = classify_message_delivery(&status, &sess.target);
+                    if delivery == MessageDeliveryMode::Steered
+                        && matches!(sess.target, AgentTarget::Agy { .. })
+                    {
+                        self.agy.notify_pending_message(session_id);
+                    }
+                    delivery
                 };
                 return Ok((message_id, true, delivery));
             }
