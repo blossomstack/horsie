@@ -1935,7 +1935,7 @@ impl ServerState {
 
             let mut history = self
                 .store
-                .load_messages(&session_id)
+                .load_active_context(&session_id)
                 .unwrap_or_default();
 
             let (permission_mode, default_thinking, max_subagents, classifier) =
@@ -3025,7 +3025,7 @@ impl ServerState {
             let Ok(Some(sess)) = self.store.get_session(&bot.session_id) else {
                 continue;
             };
-            let Ok(messages) = self.store.load_messages(&bot.session_id) else {
+            let Ok(messages) = self.store.load_active_context(&bot.session_id) else {
                 continue;
             };
             if messages.len() <= BOT_AUTOCOMPACT_KEEP_RECENT

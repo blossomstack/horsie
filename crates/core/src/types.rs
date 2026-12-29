@@ -1126,6 +1126,23 @@ pub enum SessionEntry {
         compacted_messages: usize,
         at: DateTime<Utc>,
     },
+    /// Append-only compaction boundary recorded without truncating earlier JSONL lines.
+    /// UI transcript loading keeps all earlier `Message` entries intact, while LLM context
+    /// loading starts from the latest `Compaction` boundary (summary + `keep_recent` messages
+    /// immediately preceding the boundary + all messages appended after it).
+    Compaction {
+        #[serde(default)]
+        id: String,
+        created_at: DateTime<Utc>,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        compacted_count: usize,
+        #[serde(default)]
+        keep_recent: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutoff_message_id: Option<String>,
+    },
 }
 
 fn default_working_hours_start() -> String {

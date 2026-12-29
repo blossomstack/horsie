@@ -629,9 +629,17 @@ fn test_bots_folder_compaction_and_issues_kanban() {
     let before_compact_memory = store.read_bot_memory_index(&bot.id);
     let compacted = store.compact_session_history(&bot.session_id, 3, None).unwrap();
     assert_eq!(compacted, 7);
-    let after = store.load_messages(&bot.session_id).unwrap();
-    assert_eq!(after.len(), 4); // 1 summary message + 3 recent messages
-    assert!(after[0].plain_text().contains("<compacted_history"));
+    // Full UI transcript preserves all 10 original messages (append-only JSONL).
+    let full_after = store.load_messages(&bot.session_id).unwrap();
+    assert_eq!(full_after.len(), 10);
+    // LLM active context contains 1 summary message + 3 recent messages.
+    let active_after = store.load_active_context(&bot.session_id).unwrap();
+    assert_eq!(active_after.len(), 4);
+    assert!(active_after[0].plain_text().contains("<compacted_history"));
+    assert_eq!(
+        active_after[0].origin.as_deref(),
+        Some(ti_core::MESSAGE_ORIGIN_COMPACTION)
+    );
     // Re-compacting immediately with the same keep_recent is a no-op (does not re-wrap summary)
     assert_eq!(
         store.compact_session_history(&bot.session_id, 3, None).unwrap(),
@@ -3793,6 +3801,224 @@ async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
     assert!(!agent.subagents.has_running_subagents(&session.id));
 
     listener.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_append_only_jsonl_compaction_preserves_history_and_slices_llm_context() {
+    use ti_core::{ContentBlock, MESSAGE_ORIGIN_COMPACTION, Message, SessionEntry};
+
+    let dir = temp_dir("append_only_compaction");
+    let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("CompactionSpace").unwrap();
+    let sess = store
+        .create_session_in_space(
+            space.id.clone(),
+            Some("Append-Only Session".into()),
+            "demo",
+            "ti-demo-v1",
+        )
+        .unwrap();
+
+    // 1. Seed 10 messages.
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let msg = if i % 2 == 0 {
+            Message::user_text(format!("user msg {i}"))
+        } else {
+            Message::assistant(vec![ContentBlock::Text {
+                text: format!("assistant msg {i}"),
+            }])
+        };
+        ids.push(msg.id.clone());
+        store.append_message(&sess.id, &msg).unwrap();
+    }
+
+    let raw_before = std::fs::read_to_string(&sess.jsonl_path).unwrap();
+    let lines_before: Vec<&str> = raw_before.lines().collect();
+    assert_eq!(lines_before.len(), 11, "1 SessionCreated + 10 Message lines");
+
+    // 2. First compaction: keep_recent = 3.
+    let compacted_1 = store
+        .compact_session_history(&sess.id, 3, Some("first summary".into()))
+        .unwrap();
+    assert_eq!(compacted_1, 7);
+
+    // JSONL must be strictly append-only: all original lines byte-for-byte intact + 1 new line.
+    let raw_after_1 = std::fs::read_to_string(&sess.jsonl_path).unwrap();
+    let lines_after_1: Vec<&str> = raw_after_1.lines().collect();
+    assert_eq!(lines_after_1.len(), lines_before.len() + 1);
+    assert_eq!(&lines_after_1[..lines_before.len()], &lines_before[..]);
+    let last_entry: SessionEntry = serde_json::from_str(lines_after_1.last().unwrap()).unwrap();
+    match last_entry {
+        SessionEntry::Compaction {
+            compacted_count,
+            keep_recent,
+            cutoff_message_id,
+            summary,
+            ..
+        } => {
+            assert_eq!(compacted_count, 7);
+            assert_eq!(keep_recent, 3);
+            assert_eq!(cutoff_message_id.as_deref(), Some(ids[6].as_str()));
+            assert_eq!(summary, "first summary");
+        }
+        other => panic!("expected SessionEntry::Compaction, got {other:?}"),
+    }
+
+    // UI transcript (`load_messages`) still returns all 10 original messages in order.
+    let ui_1 = store.load_messages(&sess.id).unwrap();
+    assert_eq!(ui_1.len(), 10);
+    let ui_ids_1: Vec<&str> = ui_1.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ui_ids_1,
+        ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // LLM context (`load_active_context` / `load_messages_for_model`) returns [summary] + last 3.
+    let active_1 = store.load_active_context(&sess.id).unwrap();
+    assert_eq!(active_1.len(), 4);
+    assert_eq!(active_1[0].origin.as_deref(), Some(MESSAGE_ORIGIN_COMPACTION));
+    assert!(active_1[0].plain_text().contains("<compacted_history count=\"7\">"));
+    assert!(active_1[0].plain_text().contains("first summary"));
+    assert_eq!(active_1[1].id, ids[7]);
+    assert_eq!(active_1[2].id, ids[8]);
+    assert_eq!(active_1[3].id, ids[9]);
+    assert_eq!(store.load_messages_for_model(&sess.id).unwrap().len(), 4);
+
+    // Immediate second compaction with same keep_recent is a no-op.
+    assert_eq!(
+        store.compact_session_history(&sess.id, 3, None).unwrap(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sess.jsonl_path)
+            .unwrap()
+            .lines()
+            .count(),
+        lines_after_1.len()
+    );
+
+    // 3. Append 5 post-compaction messages (`msg[10..15]`).
+    for i in 10..15 {
+        let msg = Message::user_text(format!("post msg {i}"));
+        ids.push(msg.id.clone());
+        store.append_message(&sess.id, &msg).unwrap();
+    }
+
+    let ui_2 = store.load_messages(&sess.id).unwrap();
+    assert_eq!(ui_2.len(), 15);
+    let active_2 = store.load_active_context(&sess.id).unwrap();
+    // [summary1] + [msg7, msg8, msg9] + [msg10..msg14] = 9
+    assert_eq!(active_2.len(), 9);
+    assert_eq!(active_2[0].origin.as_deref(), Some(MESSAGE_ORIGIN_COMPACTION));
+    assert_eq!(active_2[1].id, ids[7]);
+    assert_eq!(active_2[8].id, ids[14]);
+
+    let lines_before_2 = std::fs::read_to_string(&sess.jsonl_path)
+        .unwrap()
+        .lines()
+        .count();
+
+    // 4. Second compaction: compacts ONLY from active context ([summary1, msg7..msg11] = 6).
+    let compacted_2 = store
+        .compact_session_history(&sess.id, 3, Some("second summary".into()))
+        .unwrap();
+    assert_eq!(compacted_2, 6);
+
+    let lines_after_2 = std::fs::read_to_string(&sess.jsonl_path)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(lines_after_2, lines_before_2 + 1);
+
+    // UI transcript STILL contains all 15 original messages.
+    let ui_3 = store.load_messages(&sess.id).unwrap();
+    assert_eq!(ui_3.len(), 15);
+    assert_eq!(
+        ui_3.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // Active LLM context now has [second summary] + [msg12, msg13, msg14].
+    let active_3 = store.load_active_context(&sess.id).unwrap();
+    assert_eq!(active_3.len(), 4);
+    assert_eq!(active_3[0].origin.as_deref(), Some(MESSAGE_ORIGIN_COMPACTION));
+    assert!(active_3[0].plain_text().contains("<compacted_history count=\"6\">"));
+    assert!(active_3[0].plain_text().contains("second summary"));
+    assert_eq!(active_3[1].id, ids[12]);
+    assert_eq!(active_3[2].id, ids[13]);
+    assert_eq!(active_3[3].id, ids[14]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_legacy_compacted_history_jsonl_loads_cleanly() {
+    use chrono::Utc;
+    use std::io::Write;
+    use ti_core::{ContentBlock, Message, Role, SessionEntry};
+
+    let dir = temp_dir("legacy_compacted_jsonl");
+    let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("LegacySpace").unwrap();
+    let sess = store
+        .create_session_in_space(
+            space.id.clone(),
+            Some("Legacy Session".into()),
+            "demo",
+            "ti-demo-v1",
+        )
+        .unwrap();
+
+    let legacy_summary = Message::new(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "<compacted_history count=\"5\">\nold summary\n</compacted_history>".into(),
+        }],
+    );
+    let recent_1 = Message::user_text("recent user");
+    let recent_2 = Message::assistant(vec![ContentBlock::Text {
+        text: "recent assistant".into(),
+    }]);
+
+    let entries = vec![
+        SessionEntry::SessionCreated {
+            id: sess.id.clone(),
+            title: sess.title.clone(),
+            provider_id: sess.provider_id.clone(),
+            model_id: sess.model_id.clone(),
+            created_at: sess.created_at,
+        },
+        SessionEntry::Compacted {
+            summary: "old summary".into(),
+            compacted_messages: 5,
+            at: Utc::now(),
+        },
+        SessionEntry::Message {
+            message: legacy_summary.clone(),
+        },
+        SessionEntry::Message {
+            message: recent_1.clone(),
+        },
+        SessionEntry::Message {
+            message: recent_2.clone(),
+        },
+    ];
+
+    let mut f = std::fs::File::create(&sess.jsonl_path).unwrap();
+    for entry in &entries {
+        writeln!(f, "{}", serde_json::to_string(entry).unwrap()).unwrap();
+    }
+
+    let ui = store.load_messages(&sess.id).unwrap();
+    let active = store.load_active_context(&sess.id).unwrap();
+    assert_eq!(ui.len(), 3);
+    assert_eq!(active.len(), 3);
+    assert_eq!(active[0].id, legacy_summary.id);
+    assert_eq!(active[1].id, recent_1.id);
+    assert_eq!(active[2].id, recent_2.id);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
