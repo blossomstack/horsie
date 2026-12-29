@@ -891,6 +891,7 @@ impl AgentRuntime for PiAgentRuntime {
                                     usage,
                                     stop_reason: Some(mapped_stop.clone()),
                                     provider_meta: BTreeMap::new(),
+                                    origin: None,
                                 };
                                 self.append_and_persist_message(
                                     &session_id,

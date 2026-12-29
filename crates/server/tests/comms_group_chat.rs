@@ -232,7 +232,8 @@ async fn comms_send_single_multi_all_and_live_sse() {
     .await;
     assert!(matches!(
         inter_sse,
-        ServerEvent::CommsFeedItemCreated(e) if e.item.source_kind == "inter_space"
+        ServerEvent::CommsFeedItemCreated(e)
+            if e.item.source_kind == "inter_space" && e.item.sender_name == "Infra"
     ));
 
     // 8. Unified feed endpoint includes our inter-space item
@@ -247,7 +248,114 @@ async fn comms_send_single_multi_all_and_live_sse() {
         .expect("parse feed");
     assert_eq!(feed_resp.items.len(), 1);
     assert_eq!(feed_resp.items[0].id, rec.id);
+    assert_eq!(feed_resp.items[0].sender_name, "Infra");
     assert_eq!(feed_resp.items[0].recipient_alias, "@Marketing");
+
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn comms_feed_excludes_bot_delegated_and_legacy_session_prompts() {
+    let dir = TempDir::new("ti-comms-origin-filter");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let infra = store.create_space("Infra").expect("create infra");
+    let _infra_bot = store
+        .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+        .expect("ensure infra bot");
+    let coding_sess = store
+        .create_session_in_space(&infra.id, Some("Origin test".into()), "demo", "demo-1")
+        .expect("create coding session");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+
+    // 1. Human message sent via HTTP POST /api/v1/sessions/{id}/messages -> emits SSE & persists origin = "human"
+    let resp = http
+        .post(format!("{base_url}/api/v1/sessions/{}/messages", coding_sess.id))
+        .bearer_auth("test-token")
+        .json(&serde_json::json!({ "text": "Human coding prompt" }))
+        .send()
+        .await
+        .expect("send human session message");
+    assert_eq!(resp.status().as_u16(), 202);
+    let body: serde_json::Value = resp.json().await.expect("parse send response");
+    let human_msg_id = body["messageId"].as_str().expect("messageId").to_string();
+
+    let sse = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e) if e.item.id == human_msg_id)
+    })
+    .await;
+    assert!(matches!(
+        sse,
+        ServerEvent::CommsFeedItemCreated(e) if e.item.source_kind == "user_to_session"
+    ));
+
+    // 2. Maintainer-delegated message (same path as TiStateChange::SendSessionMessage) -> NO SSE
+    let (delegated_id, _, _, _) = state
+        .send_or_queue_content_message_with_origin(
+            &coding_sess.id,
+            vec![ti_core::ContentBlock::Text {
+                text: "Delegated by maintainer".to_string(),
+            }],
+            None,
+            false,
+            None,
+            Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED),
+        )
+        .expect("send delegated message");
+
+    let got_delegated_sse = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            match sse_rx.recv().await {
+                Ok(ServerEvent::CommsFeedItemCreated(e)) if e.item.id == delegated_id => {
+                    return true;
+                }
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !got_delegated_sse,
+        "bot_delegated coding-session prompt must not emit CommsFeedItemCreated SSE"
+    );
+
+    // 3. Persist legacy untagged message directly to verify feed filtering
+    let legacy_msg = ti_core::Message::user_text("Legacy untagged prompt");
+    store
+        .append_message(&coding_sess.id, &legacy_msg)
+        .expect("append legacy msg");
+
+    let feed_resp: CommsFeedResponse = http
+        .get(format!("{base_url}/api/v1/comms/feed?space_id={}&limit=50", infra.id))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get feed")
+        .json()
+        .await
+        .expect("parse feed");
+
+    assert!(
+        feed_resp.items.iter().all(|i| i.id != delegated_id),
+        "bot_delegated message must be excluded from comms feed"
+    );
+    assert!(
+        feed_resp.items.iter().all(|i| i.id != legacy_msg.id),
+        "legacy untagged coding-session message must be excluded from comms feed"
+    );
 
     let _ = handle.shutdown().await;
 }

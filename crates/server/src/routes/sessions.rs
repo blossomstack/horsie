@@ -348,26 +348,29 @@ pub async fn send_message(
         .message_id
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty());
-    let (message_id, queued, delivery) = if let Some(blocks) = req.content.filter(|c| !c.is_empty())
+    let (message_id, queued, delivery, _created_at) = if let Some(blocks) =
+        req.content.filter(|c| !c.is_empty())
     {
         let domain_blocks = blocks.into_iter().map(from_api_content_block).collect();
         state
-            .send_or_queue_content_message_with_delivery(
+            .send_or_queue_content_message_with_origin(
                 &session_id,
                 domain_blocks,
                 thinking,
                 false,
                 client_message_id,
+                Some(ti_core::MESSAGE_ORIGIN_HUMAN),
             )
             .map_err(|e| ServerError::internal(e.to_string()))?
     } else {
         state
-            .send_or_queue_content_message_with_delivery(
+            .send_or_queue_content_message_with_origin(
                 &session_id,
                 vec![ti_core::ContentBlock::Text { text: req.text }],
                 thinking,
                 false,
                 client_message_id,
+                Some(ti_core::MESSAGE_ORIGIN_HUMAN),
             )
             .map_err(|e| ServerError::internal(e.to_string()))?
     };

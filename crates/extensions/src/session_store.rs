@@ -4075,6 +4075,19 @@ impl SessionStore {
         Ok(messages)
     }
 
+    /// Appends a message to a session's JSONL log with an explicit origin tag
+    /// (e.g. `MESSAGE_ORIGIN_HUMAN` or `MESSAGE_ORIGIN_BOT_DELEGATED`).
+    pub fn append_message_with_origin(
+        &self,
+        session_id: &str,
+        message: &Message,
+        origin: Option<&str>,
+    ) -> Result<()> {
+        let mut tagged = message.clone();
+        tagged.origin = origin.map(str::to_string);
+        self.append_message(session_id, &tagged)
+    }
+
     pub fn append_message(&self, session_id: &str, message: &Message) -> Result<()> {
         let Some(meta) = self.get_session(session_id)? else {
             return Ok(());

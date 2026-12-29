@@ -5,7 +5,9 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use ti_core::{AgentError, BotMeta, ContentBlock, Message, Result, Role, new_id};
+use ti_core::{
+    AgentError, BotMeta, ContentBlock, MESSAGE_ORIGIN_HUMAN, Message, Result, Role, new_id,
+};
 
 /// Maximum number of inter-space messages allowed in a single thread within
 /// [`INTER_SPACE_HOP_WINDOW_SECS`] before the loop guard blocks further delivery.
@@ -593,9 +595,6 @@ pub fn inter_space_record_to_feed_item(
                 record.from_space_id.clone()
             }
         });
-    let from_bot_name = from
-        .map(|s| s.bot_name.clone())
-        .unwrap_or_else(|| from_space_name.clone());
     let from_icon = from.and_then(|s| s.bot_icon.clone()).or_else(|| {
         (record.from_space_id == ROOT_SPACE_ID).then(|| "🤖".to_string())
     });
@@ -618,7 +617,7 @@ pub fn inter_space_record_to_feed_item(
         source_kind: "inter_space".to_string(),
         created_at: record.created_at.clone(),
         sender_type: "bot".to_string(),
-        sender_name: from_bot_name,
+        sender_name: from_space_name.clone(),
         sender_icon: from_icon,
         sender_space_id: Some(record.from_space_id.clone()),
         sender_space_name: Some(from_space_name),
@@ -733,13 +732,16 @@ impl SessionStore {
                     continue;
                 }
                 let messages = self.load_messages(bot_session_id).unwrap_or_default();
+                let mut last_user_was_human = false;
                 for msg in &messages {
                     match msg.role {
                         Role::User => {
                             let body = extract_visible_text(msg);
                             if body.is_empty() || is_synthetic_bot_user_message(&body) {
+                                last_user_was_human = false;
                                 continue;
                             }
+                            last_user_was_human = true;
                             items.push(CommsFeedItemRecord {
                                 id: msg.id.clone(),
                                 source_kind: "user_to_maintainer".to_string(),
@@ -762,6 +764,9 @@ impl SessionStore {
                             });
                         }
                         Role::Assistant => {
+                            if !last_user_was_human {
+                                continue;
+                            }
                             let body = extract_visible_text(msg);
                             if is_silent_assistant_reply(&body) {
                                 continue;
@@ -771,7 +776,7 @@ impl SessionStore {
                                 source_kind: "maintainer_to_user".to_string(),
                                 created_at: msg.created_at.to_rfc3339(),
                                 sender_type: "bot".to_string(),
-                                sender_name: info.bot_name.clone(),
+                                sender_name: info.space_name.clone(),
                                 sender_icon: info.bot_icon.clone(),
                                 sender_space_id: Some(sid.clone()),
                                 sender_space_name: Some(info.space_name.clone()),
@@ -810,6 +815,9 @@ impl SessionStore {
                 let messages = self.load_messages(&sess.id).unwrap_or_default();
                 for msg in &messages {
                     if msg.role != Role::User {
+                        continue;
+                    }
+                    if msg.origin.as_deref() != Some(MESSAGE_ORIGIN_HUMAN) {
                         continue;
                     }
                     let body = extract_visible_text(msg);
@@ -1173,18 +1181,9 @@ mod tests {
             })
             .expect("insert inter-space");
 
-        // 2. Maintainer bot session: 1 real user message, 2 synthetic inbox/system messages
+        // 2. Maintainer bot session: 1 real user message -> tool-only -> silent -> real reply,
+        //    followed by synthetic inbox/system wake-ups -> synthetic reply (must be excluded).
         let real_user_to_infra = Message::user_text("Please check staging cert");
-        let synthetic_inbox =
-            Message::user_text("[Bot Inbox Urgent Wake-Up: 1 notification]\n1. Alert");
-        let synthetic_sys = Message::user_text("[System] automated ping");
-        // 3. Maintainer bot assistant replies: 1 silent, 1 tool-only, 1 real text reply
-        let silent_reply = Message::new(
-            Role::Assistant,
-            vec![ContentBlock::Text {
-                text: "No response requested.".into(),
-            }],
-        );
         let tool_only_reply = Message::new(
             Role::Assistant,
             vec![ContentBlock::ToolCall(ToolCall {
@@ -1194,41 +1193,84 @@ mod tests {
                 provider_meta: Default::default(),
             })],
         );
+        let silent_reply = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "No response requested.".into(),
+            }],
+        );
         let real_bot_reply = Message::new(
             Role::Assistant,
             vec![ContentBlock::Text {
                 text: "Cert renewed and staging is healthy.".into(),
             }],
         );
+        let synthetic_inbox =
+            Message::user_text("[Bot Inbox Urgent Wake-Up: 1 notification]\n1. Alert");
+        let synthetic_inbox_reply = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "All clear after Ti Agent restart.".into(),
+            }],
+        );
+        let synthetic_sys = Message::user_text("[System] automated ping");
+        let synthetic_sys_reply = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "System ping acknowledged.".into(),
+            }],
+        );
         store
             .append_message(&infra_bot.session_id, &real_user_to_infra)
             .expect("append user_to_maintainer");
         store
-            .append_message(&infra_bot.session_id, &synthetic_inbox)
-            .expect("append synthetic_inbox");
-        store
-            .append_message(&infra_bot.session_id, &synthetic_sys)
-            .expect("append synthetic_sys");
+            .append_message(&infra_bot.session_id, &tool_only_reply)
+            .expect("append tool_only_reply");
         store
             .append_message(&infra_bot.session_id, &silent_reply)
             .expect("append silent_reply");
         store
-            .append_message(&infra_bot.session_id, &tool_only_reply)
-            .expect("append tool_only_reply");
-        store
             .append_message(&infra_bot.session_id, &real_bot_reply)
             .expect("append real_bot_reply");
+        store
+            .append_message(&infra_bot.session_id, &synthetic_inbox)
+            .expect("append synthetic_inbox");
+        store
+            .append_message(&infra_bot.session_id, &synthetic_inbox_reply)
+            .expect("append synthetic_inbox_reply");
+        store
+            .append_message(&infra_bot.session_id, &synthetic_sys)
+            .expect("append synthetic_sys");
+        store
+            .append_message(&infra_bot.session_id, &synthetic_sys_reply)
+            .expect("append synthetic_sys_reply");
 
-        // 4. Normal coding session in Marketing
+        // 4. Normal coding session in Marketing: human, bot_delegated, and legacy untagged messages.
         let coding_sess = store
             .create_session_in_space(&mkt.id, Some("Landing page".into()), "demo", "demo-1")
             .expect("create coding session");
         let coding_user_msg = Message::user_text("Update hero copy");
+        let coding_bot_delegated_msg = Message::user_text("Implement footer tweak");
+        let coding_legacy_msg = Message::user_text("Legacy untagged prompt");
         store
-            .append_message(&coding_sess.id, &coding_user_msg)
-            .expect("append user_to_session");
+            .append_message_with_origin(
+                &coding_sess.id,
+                &coding_user_msg,
+                Some(MESSAGE_ORIGIN_HUMAN),
+            )
+            .expect("append human user_to_session");
+        store
+            .append_message_with_origin(
+                &coding_sess.id,
+                &coding_bot_delegated_msg,
+                Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED),
+            )
+            .expect("append bot_delegated user_to_session");
+        store
+            .append_message(&coding_sess.id, &coding_legacy_msg)
+            .expect("append legacy untagged user_to_session");
 
-        // Full merged feed: exactly 4 items (no synthetic inbox, no silent/tool-only replies)
+        // Full merged feed: exactly 4 items (no synthetic inbox/replies, no bot_delegated, no legacy untagged)
         let feed = store.list_comms_feed(None, None, 100).expect("list feed");
         assert_eq!(feed.len(), 4, "got feed: {feed:#?}");
 
@@ -1240,6 +1282,7 @@ mod tests {
 
         let inter_item = feed.iter().find(|i| i.id == inter.id).unwrap();
         assert_eq!(inter_item.recipient_alias, "@Ti");
+        assert_eq!(inter_item.sender_name, "Infra");
         assert_eq!(inter_item.sender_space_name.as_deref(), Some("Infra"));
 
         let u2m = feed.iter().find(|i| i.id == real_user_to_infra.id).unwrap();
@@ -1249,11 +1292,18 @@ mod tests {
 
         let m2u = feed.iter().find(|i| i.id == real_bot_reply.id).unwrap();
         assert_eq!(m2u.sender_type, "bot");
+        assert_eq!(m2u.sender_name, "Infra");
         assert_eq!(m2u.recipient_alias, "@You");
 
         let u2s = feed.iter().find(|i| i.id == coding_user_msg.id).unwrap();
         assert_eq!(u2s.recipient_alias, "@Marketing · Landing page");
         assert_eq!(u2s.recipient_session_id.as_deref(), Some(coding_sess.id.as_str()));
+
+        // Explicitly confirm excluded messages are absent
+        assert!(feed.iter().all(|i| i.id != synthetic_inbox_reply.id));
+        assert!(feed.iter().all(|i| i.id != synthetic_sys_reply.id));
+        assert!(feed.iter().all(|i| i.id != coding_bot_delegated_msg.id));
+        assert!(feed.iter().all(|i| i.id != coding_legacy_msg.id));
 
         // Verify space_id filter
         let mkt_feed = store

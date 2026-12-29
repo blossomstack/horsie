@@ -99,14 +99,15 @@ pub async fn submit_page(
 
     if should_notify {
         let summary_text = format_page_submission_summary(&page);
-        match state.send_or_queue_content_message_with_delivery(
+        match state.send_or_queue_content_message_with_origin(
             &page.session_id,
             vec![ContentBlock::Text { text: summary_text }],
             None,
             false,
             None,
+            Some(ti_core::MESSAGE_ORIGIN_HUMAN),
         ) {
-            Ok((mid, _queued, mode)) => {
+            Ok((mid, _queued, mode, _created_at)) => {
                 notified_session = true;
                 message_id = Some(mid);
                 delivery = Some(mode.as_str().to_string());

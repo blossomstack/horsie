@@ -466,8 +466,15 @@ impl ServerState {
                             Ok(TiStateChange::SendSessionMessage { session_id, prompt, .. })
                                 if drive_sessions =>
                             {
-                                if let Err(err) =
-                                    bridge_state.send_or_queue_message(&session_id, prompt, None, false)
+                                if let Err(err) = bridge_state
+                                    .send_or_queue_content_message_with_origin(
+                                        &session_id,
+                                        vec![ContentBlock::Text { text: prompt }],
+                                        None,
+                                        false,
+                                        None,
+                                        Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED),
+                                    )
                                 {
                                     tracing::warn!(session_id = %session_id, error = %err, "failed to send delegated session message");
                                 }
@@ -712,7 +719,13 @@ impl ServerState {
             return;
         }
         let is_maintainer = ti_extensions::is_maintainer_bot_session_id(&sess.id);
-        if !is_maintainer && sess.parent_session_id.is_some() {
+        if is_maintainer {
+            if msg.origin.as_deref() == Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED) {
+                return;
+            }
+        } else if sess.parent_session_id.is_some()
+            || msg.origin.as_deref() != Some(ti_core::MESSAGE_ORIGIN_HUMAN)
+        {
             return;
         }
         let space_name = self
@@ -790,7 +803,7 @@ impl ServerState {
             return;
         };
         let space_map = self.store.comms_space_bot_map();
-        let (space_name, bot_name, bot_icon) = space_map
+        let (space_name, _bot_name, bot_icon) = space_map
             .get(space_id)
             .map(|info| {
                 (
@@ -813,7 +826,7 @@ impl ServerState {
             source_kind: "maintainer_to_user".to_string(),
             created_at: msg.created_at.to_rfc3339(),
             sender_type: "bot".to_string(),
-            sender_name: bot_name,
+            sender_name: space_name.clone(),
             sender_icon: bot_icon,
             sender_space_id: Some(space_id.to_string()),
             sender_space_name: Some(space_name),
@@ -1494,6 +1507,28 @@ impl ServerState {
         unattended: bool,
         message_id: Option<String>,
     ) -> anyhow::Result<(String, bool, MessageDeliveryMode, chrono::DateTime<Utc>)> {
+        self.send_or_queue_content_message_with_origin(
+            session_id,
+            content,
+            thinking_override,
+            unattended,
+            message_id,
+            None,
+        )
+    }
+
+    /// Same as [`Self::send_or_queue_content_message_with_delivery_and_timestamp`], also
+    /// persisting an explicit message `origin` (e.g. `MESSAGE_ORIGIN_HUMAN` for interactive HTTP
+    /// sends or `MESSAGE_ORIGIN_BOT_DELEGATED` for maintainer-delegated session prompts).
+    pub fn send_or_queue_content_message_with_origin(
+        self: &Arc<Self>,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        thinking_override: Option<ThinkingLevel>,
+        unattended: bool,
+        message_id: Option<String>,
+        origin: Option<&str>,
+    ) -> anyhow::Result<(String, bool, MessageDeliveryMode, chrono::DateTime<Utc>)> {
         if self.is_draining() {
             anyhow::bail!("server is draining for restart; new turns are temporarily rejected");
         }
@@ -1517,6 +1552,7 @@ impl ServerState {
         }
 
         let mut user_msg = Message::new(Role::User, content);
+        user_msg.origin = origin.map(str::to_string);
         if let Some(custom_id) = message_id
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
@@ -1941,6 +1977,15 @@ impl ServerState {
             };
 
             let had_real_user_message = !turn_unattended && !msgs.is_empty();
+            let turn_triggered_by_human = !turn_unattended
+                && msgs
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User)
+                    .is_some_and(|m| {
+                        let text = ti_extensions::extract_visible_text(m);
+                        !text.is_empty() && !ti_extensions::is_synthetic_bot_user_message(&text)
+                    });
             let history_len_before = history.len();
 
             // This turn takes the CLI if it already woke, so an earlier wake-up request is spent.
@@ -1995,7 +2040,7 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
-            if matches!(outcome, SessionTurnOutcome::Finished) {
+            if turn_triggered_by_human && matches!(outcome, SessionTurnOutcome::Finished) {
                 self.emit_maintainer_reply_comms_feed_item(
                     &session_id,
                     &space_id,

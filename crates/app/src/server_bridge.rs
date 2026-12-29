@@ -377,6 +377,7 @@ pub fn from_api_message(v: sessions::Message) -> Message {
         usage: v.usage.map(from_api_usage),
         stop_reason: v.stop_reason.map(from_api_stop_reason),
         provider_meta: Default::default(),
+        origin: None,
     }
 }
 
