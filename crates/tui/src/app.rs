@@ -14,13 +14,13 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io;
 use std::time::Duration;
-use ti_api::events::{
+use horsie_api::events::{
     ApprovalDecision, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
-use ti_api::issues::{CreateIssueRequest, IssueStatus, UpdateIssueRequest};
-use ti_api::pages::{ChoiceKind, PageStatus};
-use ti_api::sessions::{CreateSessionRequest, SendMessageRequest};
-use ti_client::{ClientError, ConnectionState, StreamItem, TiClient};
+use horsie_api::issues::{CreateIssueRequest, IssueStatus, UpdateIssueRequest};
+use horsie_api::pages::{ChoiceKind, PageStatus};
+use horsie_api::sessions::{CreateSessionRequest, SendMessageRequest};
+use horsie_client::{ClientError, ConnectionState, StreamItem, TiClient};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -1762,14 +1762,14 @@ mod tests {
         assert_eq!(parse_command_line("stop").unwrap(), AppCommand::Interrupt);
     }
 
-    fn make_question(options: usize, allow_multiple: bool, allow_freeform: bool) -> ti_api::sessions::QuestionRequest {
-        ti_api::sessions::QuestionRequest {
+    fn make_question(options: usize, allow_multiple: bool, allow_freeform: bool) -> horsie_api::sessions::QuestionRequest {
+        horsie_api::sessions::QuestionRequest {
             id: "q1".into(),
             session_id: "s1".into(),
             tool_call_id: "tc1".into(),
             prompt: "Pick option(s)".into(),
             options: (1..=options)
-                .map(|i| ti_api::sessions::QuestionOption {
+                .map(|i| horsie_api::sessions::QuestionOption {
                     id: format!("opt-{i}"),
                     label: format!("Option {i}"),
                     description: None,
@@ -1780,7 +1780,7 @@ mod tests {
         }
     }
 
-    fn make_approval() -> ti_api::sessions::ApprovalRequest {
+    fn make_approval() -> horsie_api::sessions::ApprovalRequest {
         serde_json::from_value(serde_json::json!({
             "id": "a1",
             "sessionId": "s1",
@@ -1905,7 +1905,7 @@ mod tests {
         state.apply_space_issues(
             "s1",
             vec![
-                ti_api::issues::Issue::new(
+                horsie_api::issues::Issue::new(
                     "iss-1".into(),
                     "s1".into(),
                     42,
@@ -1972,7 +1972,7 @@ mod tests {
         state.space_cache.insert(
             "s1".into(),
             crate::state::CachedSpace {
-                sessions: vec![ti_api::sessions::Session::new(
+                sessions: vec![horsie_api::sessions::Session::new(
                     "sess-run".into(),
                     "s1".into(),
                     None,
@@ -1982,8 +1982,8 @@ mod tests {
                     "2026-12-29T00:00:00Z".into(),
                     "demo".into(),
                     "demo".into(),
-                    ti_api::common::AgentTarget::Native(
-                        ti_api::common::NativeAgentTarget::new("demo".into(), "demo".into()),
+                    horsie_api::common::AgentTarget::Native(
+                        horsie_api::common::NativeAgentTarget::new("demo".into(), "demo".into()),
                     ),
                     None,
                     5,
@@ -2063,7 +2063,7 @@ mod tests {
     async fn page_viewer_section_stepping_defaults_and_submit() {
         let client = TiClient::new("http://127.0.0.1:1", None).expect("client");
         let mut state = AppState::new("http://127.0.0.1:1".into());
-        let page: ti_api::pages::Page = serde_json::from_value(serde_json::json!({
+        let page: horsie_api::pages::Page = serde_json::from_value(serde_json::json!({
             "id": "pg-99",
             "spaceId": "s1",
             "sessionId": "sess-1",

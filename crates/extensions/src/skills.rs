@@ -1099,7 +1099,7 @@ pub fn build_available_skills_prompt(skills: &[DiscoveredSkill]) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_core::new_id;
+    use horsie_core::new_id;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ti-skills-test-{label}-{}", new_id()));

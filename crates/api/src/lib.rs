@@ -1,46 +1,58 @@
-//! Canonical Ti Agent HTTP/SSE API contract types generated at build time
+//! Canonical Horsie HTTP/SSE API contract types generated at build time
 //! from `api/*.fl` via [`blossomstack/fluorite`](https://github.com/blossomstack/fluorite).
 
 #[allow(clippy::too_many_arguments, dead_code)]
-pub mod ti {
+pub mod horsie {
     pub mod common {
-        include!(concat!(env!("OUT_DIR"), "/ti/common/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/common/mod.rs"));
+    }
+    pub mod comms {
+        include!(concat!(env!("OUT_DIR"), "/horsie/comms/mod.rs"));
     }
     pub mod spaces {
-        include!(concat!(env!("OUT_DIR"), "/ti/spaces/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/spaces/mod.rs"));
     }
     pub mod sessions {
-        include!(concat!(env!("OUT_DIR"), "/ti/sessions/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/sessions/mod.rs"));
     }
     pub mod events {
-        include!(concat!(env!("OUT_DIR"), "/ti/events/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/events/mod.rs"));
     }
     pub mod issues {
-        include!(concat!(env!("OUT_DIR"), "/ti/issues/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/issues/mod.rs"));
     }
     pub mod bots {
-        include!(concat!(env!("OUT_DIR"), "/ti/bots/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/bots/mod.rs"));
     }
     pub mod settings {
-        include!(concat!(env!("OUT_DIR"), "/ti/settings/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/settings/mod.rs"));
     }
     pub mod notifications {
-        include!(concat!(env!("OUT_DIR"), "/ti/notifications/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/notifications/mod.rs"));
     }
     pub mod pages {
-        include!(concat!(env!("OUT_DIR"), "/ti/pages/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/pages/mod.rs"));
+    }
+    pub mod secrets {
+        include!(concat!(env!("OUT_DIR"), "/horsie/secrets/mod.rs"));
+    }
+    pub mod user_inbox {
+        include!(concat!(env!("OUT_DIR"), "/horsie/user_inbox/mod.rs"));
     }
 }
 
-pub use ti::bots;
-pub use ti::common;
-pub use ti::events;
-pub use ti::issues;
-pub use ti::notifications;
-pub use ti::pages;
-pub use ti::sessions;
-pub use ti::settings;
-pub use ti::spaces;
+pub use horsie::bots;
+pub use horsie::common;
+pub use horsie::comms;
+pub use horsie::events;
+pub use horsie::issues;
+pub use horsie::notifications;
+pub use horsie::pages;
+pub use horsie::secrets;
+pub use horsie::sessions;
+pub use horsie::settings;
+pub use horsie::spaces;
+pub use horsie::user_inbox;
 
 #[cfg(test)]
 mod tests {
@@ -255,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn swift_codegen_succeeds_for_all_ti_schemas() {
+    fn swift_codegen_succeeds_for_all_horsie_schemas() {
         use fluorite_codegen::code_gen::fs::RealFileSystem;
         use fluorite_codegen::code_gen::swift::SwiftTemplateGenerator;
         use std::sync::Arc;
@@ -263,7 +275,7 @@ mod tests {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let api_dir = manifest_dir.join("../../api");
         let out_dir = std::env::temp_dir().join(format!(
-            "ti-api-swift-codegen-{}",
+            "horsie-api-swift-codegen-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&out_dir);
@@ -282,55 +294,225 @@ mod tests {
             .generate_from_schema(&schema)
             .expect("Swift codegen for api/*.fl must succeed");
 
-        assert!(out_dir.join("ti/common/HealthResponse.swift").exists());
-        assert!(out_dir.join("ti/common/AgentTarget.swift").exists());
-        assert!(out_dir.join("ti/events/ServerEvent.swift").exists());
-        assert!(out_dir.join("ti/spaces/Space.swift").exists());
-        assert!(out_dir.join("ti/spaces/SpaceViewResponse.swift").exists());
-        assert!(out_dir.join("ti/sessions/Session.swift").exists());
-        assert!(out_dir.join("ti/sessions/SessionViewResponse.swift").exists());
+        assert!(out_dir.join("horsie/common/HealthResponse.swift").exists());
+        assert!(out_dir.join("horsie/common/AgentTarget.swift").exists());
+        assert!(out_dir.join("horsie/events/ServerEvent.swift").exists());
+        assert!(out_dir.join("horsie/spaces/Space.swift").exists());
+        assert!(out_dir.join("horsie/spaces/SpaceViewResponse.swift").exists());
+        assert!(out_dir.join("horsie/sessions/Session.swift").exists());
+        assert!(out_dir.join("horsie/sessions/SessionViewResponse.swift").exists());
         assert!(
             out_dir
-                .join("ti/sessions/UploadAttachmentResponse.swift")
+                .join("horsie/sessions/UploadAttachmentResponse.swift")
                 .exists()
         );
-        assert!(out_dir.join("ti/issues/Issue.swift").exists());
-        assert!(out_dir.join("ti/issues/IssueLabel.swift").exists());
-        assert!(out_dir.join("ti/issues/SpaceBoardResponse.swift").exists());
-        assert!(out_dir.join("ti/bots/Bot.swift").exists());
-        assert!(out_dir.join("ti/bots/BotSummary.swift").exists());
-        assert!(out_dir.join("ti/settings/Settings.swift").exists());
-        assert!(out_dir.join("ti/settings/RuntimeProbeInfo.swift").exists());
+        assert!(out_dir.join("horsie/issues/Issue.swift").exists());
+        assert!(out_dir.join("horsie/issues/IssueLabel.swift").exists());
+        assert!(out_dir.join("horsie/issues/SpaceBoardResponse.swift").exists());
+        assert!(out_dir.join("horsie/bots/Bot.swift").exists());
+        assert!(out_dir.join("horsie/bots/BotSummary.swift").exists());
+        assert!(out_dir.join("horsie/settings/Settings.swift").exists());
+        assert!(out_dir.join("horsie/settings/RuntimeProbeInfo.swift").exists());
         assert!(
             out_dir
-                .join("ti/settings/ProbeExternalAgentsResponse.swift")
-                .exists()
-        );
-        assert!(
-            out_dir
-                .join("ti/notifications/NotificationsConfig.swift")
+                .join("horsie/settings/ProbeExternalAgentsResponse.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/notifications/NotificationDevice.swift")
+                .join("horsie/notifications/NotificationsConfig.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/notifications/RegisterDeviceRequest.swift")
+                .join("horsie/notifications/NotificationDevice.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/notifications/TestNotificationResponse.swift")
+                .join("horsie/notifications/RegisterDeviceRequest.swift")
                 .exists()
         );
-        assert!(out_dir.join("ti/pages/Page.swift").exists());
-        assert!(out_dir.join("ti/pages/PageSummary.swift").exists());
-        assert!(out_dir.join("ti/pages/PageBlock.swift").exists());
-        assert!(out_dir.join("ti/pages/SubmitPageResponse.swift").exists());
+        assert!(
+            out_dir
+                .join("horsie/notifications/TestNotificationResponse.swift")
+                .exists()
+        );
+        assert!(out_dir.join("horsie/pages/Page.swift").exists());
+        assert!(out_dir.join("horsie/pages/PageSummary.swift").exists());
+        assert!(out_dir.join("horsie/pages/PageBlock.swift").exists());
+        assert!(out_dir.join("horsie/pages/ImageBlock.swift").exists());
+        assert!(out_dir.join("horsie/pages/SubmitPageResponse.swift").exists());
+        assert!(out_dir.join("horsie/comms/InterSpaceMessage.swift").exists());
+        assert!(out_dir.join("horsie/comms/InterSpaceMessageKind.swift").exists());
+        assert!(out_dir.join("horsie/comms/InterSpaceMessageListResponse.swift").exists());
+        assert!(out_dir.join("horsie/comms/CommsAttachment.swift").exists());
+        assert!(out_dir.join("horsie/comms/UploadCommsAttachmentResponse.swift").exists());
+        assert!(out_dir.join("horsie/comms/CommsFeedItem.swift").exists());
+        assert!(out_dir.join("horsie/comms/CommsFeedResponse.swift").exists());
+        assert!(out_dir.join("horsie/comms/SendCommsMessageRequest.swift").exists());
+        assert!(out_dir.join("horsie/comms/CommsSendDelivery.swift").exists());
+        assert!(out_dir.join("horsie/comms/SendCommsMessageResponse.swift").exists());
+        assert!(out_dir.join("horsie/secrets/SecretBackend.swift").exists());
+        assert!(out_dir.join("horsie/secrets/SecretPolicy.swift").exists());
+        assert!(
+            out_dir
+                .join("horsie/secrets/SecretPolicyListResponse.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("horsie/secrets/UpsertSecretPolicyRequest.swift")
+                .exists()
+        );
+        assert!(out_dir.join("horsie/user_inbox/UserInboxKind.swift").exists());
+        assert!(out_dir.join("horsie/user_inbox/UserInboxUrgency.swift").exists());
+        assert!(out_dir.join("horsie/user_inbox/UserInboxStatus.swift").exists());
+        assert!(out_dir.join("horsie/user_inbox/UserInboxItem.swift").exists());
+        assert!(
+            out_dir
+                .join("horsie/user_inbox/UserInboxListResponse.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("horsie/user_inbox/ResolveUserInboxItemRequest.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("horsie/events/UserInboxUpdatedEvent.swift")
+                .exists()
+        );
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn camel_case_json_roundtrip_for_secret_policy_types() {
+        let policy = secrets::SecretPolicy::new(
+            "github_pat".to_string(),
+            "GitHub API token".to_string(),
+            vec!["space-1".to_string()],
+            vec!["api.github.com".to_string(), "*.github.com".to_string()],
+            false,
+            secrets::SecretBackend::Broker,
+            "2026-12-29T00:00:00Z".to_string(),
+            "2026-12-29T00:00:00Z".to_string(),
+        );
+        let list = secrets::SecretPolicyListResponse::new(vec![policy.clone()]);
+        let json = serde_json::to_value(&list).expect("serialize SecretPolicyListResponse");
+        assert_eq!(json["policies"][0]["alias"], "github_pat");
+        assert_eq!(json["policies"][0]["allowedSpaces"][0], "space-1");
+        assert_eq!(json["policies"][0]["allowedHosts"][0], "api.github.com");
+        assert_eq!(json["policies"][0]["allowStdioEnv"], false);
+        assert_eq!(json["policies"][0]["backend"], "Broker");
+        assert_eq!(json["policies"][0]["createdAt"], "2026-12-29T00:00:00Z");
+        assert_eq!(json["policies"][0]["updatedAt"], "2026-12-29T00:00:00Z");
+
+        let decoded: secrets::SecretPolicyListResponse =
+            serde_json::from_value(json).expect("deserialize SecretPolicyListResponse");
+        assert_eq!(decoded, list);
+
+        let req = secrets::UpsertSecretPolicyRequest::new(
+            Some("desc".to_string()),
+            Some(vec!["space-1".to_string()]),
+            Some(vec!["api.example.com".to_string()]),
+            Some(true),
+            Some(secrets::SecretBackend::Local),
+        );
+        let req_json = serde_json::to_value(&req).expect("serialize UpsertSecretPolicyRequest");
+        assert_eq!(req_json["allowedSpaces"][0], "space-1");
+        assert_eq!(req_json["allowedHosts"][0], "api.example.com");
+        assert_eq!(req_json["allowStdioEnv"], true);
+        assert_eq!(req_json["backend"], "Local");
+        let decoded_req: secrets::UpsertSecretPolicyRequest =
+            serde_json::from_value(req_json).expect("deserialize UpsertSecretPolicyRequest");
+        assert_eq!(decoded_req, req);
+    }
+
+    #[test]
+    fn camel_case_json_roundtrip_for_user_inbox_types() {
+        let item = user_inbox::UserInboxItem::new(
+            "item-1".to_string(),
+            "space-1".to_string(),
+            Some("TiAgent".to_string()),
+            Some("🧭".to_string()),
+            Some("space-bot-1".to_string()),
+            Some("sess-1".to_string()),
+            "Approve deploy".to_string(),
+            "Ready to ship".to_string(),
+            user_inbox::UserInboxKind::Approval,
+            user_inbox::UserInboxUrgency::High,
+            user_inbox::UserInboxStatus::Open,
+            Some("ti://page/p1".to_string()),
+            None,
+            Some("deploy-1".to_string()),
+            "2026-12-29T00:00:00Z".to_string(),
+            "2026-12-29T00:00:00Z".to_string(),
+            None,
+            None,
+        );
+        let list = user_inbox::UserInboxListResponse::new(vec![item], 1);
+        let json = serde_json::to_value(&list).expect("serialize UserInboxListResponse");
+        assert_eq!(json["openCount"], 1);
+        assert_eq!(json["items"][0]["spaceId"], "space-1");
+        assert_eq!(json["items"][0]["spaceName"], "TiAgent");
+        assert_eq!(json["items"][0]["spaceIcon"], "🧭");
+        assert_eq!(json["items"][0]["dedupKey"], "deploy-1");
+        assert!(json["items"][0].get("resolutionNote").is_none());
+        let decoded: user_inbox::UserInboxListResponse =
+            serde_json::from_value(json).expect("deserialize UserInboxListResponse");
+        assert_eq!(decoded, list);
+
+        let ev = events::ServerEvent::UserInboxUpdated(events::UserInboxUpdatedEvent::new(
+            Some("item-1".to_string()),
+            Some("space-1".to_string()),
+            1,
+        ));
+        let ev_json = serde_json::to_value(&ev).expect("serialize UserInboxUpdated");
+        assert_eq!(ev_json["type"], "UserInboxUpdated");
+        assert_eq!(ev_json["value"]["itemId"], "item-1");
+        assert_eq!(ev_json["value"]["spaceId"], "space-1");
+        assert_eq!(ev_json["value"]["openCount"], 1);
+        let decoded_ev: events::ServerEvent =
+            serde_json::from_value(ev_json).expect("deserialize UserInboxUpdated");
+        assert_eq!(decoded_ev, ev);
+    }
+
+    #[test]
+    fn camel_case_json_roundtrip_for_page_image_block() {
+        let block = pages::PageBlock::Image(pages::ImageBlock::new(
+            "img-1".to_string(),
+            "/api/v1/pages/p1/assets/a1".to_string(),
+            Some("image/png".to_string()),
+            Some("Concept A".to_string()),
+            Some("Minimalist horsie icon".to_string()),
+        ));
+        let json = serde_json::to_value(&block).expect("serialize ImageBlock");
+        assert_eq!(json["type"], "Image");
+        assert_eq!(json["value"]["id"], "img-1");
+        assert_eq!(json["value"]["assetUrl"], "/api/v1/pages/p1/assets/a1");
+        assert_eq!(json["value"]["mimeType"], "image/png");
+        assert_eq!(json["value"]["caption"], "Concept A");
+        assert_eq!(json["value"]["alt"], "Minimalist horsie icon");
+        let decoded: pages::PageBlock =
+            serde_json::from_value(json).expect("deserialize ImageBlock");
+        assert_eq!(decoded, block);
+
+        let minimal = pages::PageBlock::Image(pages::ImageBlock::new(
+            "img-2".to_string(),
+            "/api/v1/pages/p1/assets/a2".to_string(),
+            None,
+            None,
+            None,
+        ));
+        let min_json = serde_json::to_value(&minimal).expect("serialize minimal ImageBlock");
+        assert!(min_json["value"].get("mimeType").is_none());
+        assert!(min_json["value"].get("caption").is_none());
+        assert!(min_json["value"].get("alt").is_none());
+        let decoded_min: pages::PageBlock =
+            serde_json::from_value(min_json).expect("deserialize minimal ImageBlock");
+        assert_eq!(decoded_min, minimal);
     }
 }

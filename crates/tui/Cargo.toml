@@ -29,8 +29,8 @@ ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-ti-api = { path = "../api" }
-ti-client = { path = "../client" }
+horsie-api = { path = "../api" }
+horsie-client = { path = "../client" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 toml = "0.8"

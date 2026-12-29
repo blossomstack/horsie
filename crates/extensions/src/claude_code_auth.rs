@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use ti_core::new_id;
+use horsie_core::new_id;
 
 pub const CLAUDE_CODE_TOKEN_FILENAME: &str = "claude-code.token";
 pub const CLAUDE_CODE_OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";

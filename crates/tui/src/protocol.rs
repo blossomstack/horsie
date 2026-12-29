@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use ti_api::issues::IssueStatus;
+use horsie_api::issues::IssueStatus;
 
 /// Active top-level view rendered by `ti-tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

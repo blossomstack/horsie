@@ -2,17 +2,17 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-use ti_api::events::ServerEvent;
-use ti_core::Role;
-use ti_extensions::{ChoiceKind, ChoiceOption, PageBlock, PageSection};
-use ti_server::{ServerConfig, start_server};
+use horsie_api::events::ServerEvent;
+use horsie_core::Role;
+use horsie_extensions::{ChoiceKind, ChoiceOption, PageBlock, PageSection};
+use horsie_server::{ServerConfig, start_server};
 use tokio::sync::broadcast;
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -219,7 +219,7 @@ async fn pages_http_crud_submit_wakes_session_and_emits_sse() {
         .content
         .iter()
         .filter_map(|b| match b {
-            ti_core::ContentBlock::Text { text } => Some(text.as_str()),
+            horsie_core::ContentBlock::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -373,6 +373,186 @@ async fn pages_http_submit_notify_false_and_deleted_session() {
         orphan_resp["page"]["responses"][0]["response"]["note"],
         "After deletion"
     );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pages_http_image_assets_etag_304_nosniff_and_cross_page_404() {
+    let dir = TempDir::new("ti-pages-http-assets");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let base = handle.base_url();
+    let client = Client::new();
+    let auth = "Bearer test-token";
+
+    let space = handle.state.store.create_space("PagesAssets").unwrap();
+    let session = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Owner".into()), "unconfigured", "m")
+        .unwrap();
+
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01".to_vec();
+    let page_id = horsie_core::new_id();
+    let asset_id = horsie_core::new_id();
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let asset_url = format!("/api/v1/pages/{page_id}/assets/{asset_id}");
+
+    let page = handle
+        .state
+        .store
+        .create_page_with_id_and_assets(
+            &page_id,
+            &space.id,
+            &session.id,
+            "Visual Brief",
+            "Mockups",
+            vec![PageSection {
+                id: "sec-img".to_string(),
+                title: "Gallery".to_string(),
+                blocks: vec![PageBlock::Image {
+                    id: "img-1".to_string(),
+                    asset_url: asset_url.clone(),
+                    mime_type: Some("image/png".to_string()),
+                    caption: Some("Mockup 1".to_string()),
+                    alt: Some("First mockup".to_string()),
+                }],
+            }],
+            vec![horsie_extensions::PendingPageAsset {
+                id: asset_id.clone(),
+                mime_type: "image/png".to_string(),
+                bytes: png_bytes.clone(),
+                sha256: sha256.clone(),
+            }],
+        )
+        .unwrap();
+
+    let other_page = handle
+        .state
+        .store
+        .create_page(
+            &space.id,
+            &session.id,
+            "Other Page",
+            "",
+            sample_sections(),
+        )
+        .unwrap();
+
+    // 1. GET page detail exposes camelCase Image block with assetUrl & mimeType
+    let detail_resp: Value = client
+        .get(format!("{base}/api/v1/pages/{}", page.id))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img_block = &detail_resp["sections"][0]["blocks"][0];
+    assert_eq!(img_block["type"], "Image");
+    assert_eq!(img_block["value"]["assetUrl"], asset_url);
+    assert_eq!(img_block["value"]["mimeType"], "image/png");
+    assert_eq!(img_block["value"]["caption"], "Mockup 1");
+    assert_eq!(img_block["value"]["alt"], "First mockup");
+
+    // 2. GET asset serves raw bytes + Content-Type + ETag + Cache-Control + nosniff
+    let resp = client
+        .get(format!("{base}{asset_url}"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("ETag header")
+        .to_string();
+    assert_eq!(etag, "\"0123456789abcdef\"");
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=3600")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(body.as_ref(), png_bytes.as_slice());
+
+    // 3. Conditional GET with If-None-Match -> 304 Not Modified
+    let not_mod = client
+        .get(format!("{base}{asset_url}"))
+        .header("Authorization", auth)
+        .header(reqwest::header::IF_NONE_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        not_mod
+            .headers()
+            .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // 4. Cross-page asset access returns 404
+    let cross_page = client
+        .get(format!(
+            "{base}/api/v1/pages/{}/assets/{asset_id}",
+            other_page.id
+        ))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_page.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 5. Missing asset returns 404
+    let missing = client
+        .get(format!("{base}/api/v1/pages/{}/assets/nonexistent", page.id))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 6. Deleting the page cascades and removes its assets -> 404
+    client
+        .delete(format!("{base}/api/v1/pages/{}", page.id))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let after_delete = client
+        .get(format!("{base}{asset_url}"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_delete.status(), reqwest::StatusCode::NOT_FOUND);
 
     handle.shutdown().await.unwrap();
 }

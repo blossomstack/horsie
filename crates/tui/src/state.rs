@@ -3,20 +3,20 @@ use crate::protocol::{
 };
 use chrono::Utc;
 use std::collections::HashMap;
-use ti_api::bots::BotSummary;
-use ti_api::common::Role;
-use ti_api::events::ServerEvent;
-use ti_api::issues::{Issue, IssueDetail, IssueStatus};
-use ti_api::pages::{
+use horsie_api::bots::BotSummary;
+use horsie_api::common::Role;
+use horsie_api::events::ServerEvent;
+use horsie_api::issues::{Issue, IssueDetail, IssueStatus};
+use horsie_api::pages::{
     ChoiceBlock, ChoiceKind, Page, PageBlock, PageBlockResponse, PageResponseEntry, PageSection,
     PageSummary,
 };
-use ti_api::sessions::{
+use horsie_api::sessions::{
     ApprovalRequest, ContentBlock, Message, QuestionRequest, Session, SessionUsageSummary,
     SessionViewResponse, TextBlock,
 };
-use ti_api::spaces::{Space, SpaceViewResponse};
-use ti_client::ConnectionState;
+use horsie_api::spaces::{Space, SpaceViewResponse};
+use horsie_client::ConnectionState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IssueStatusFilter {
@@ -389,7 +389,7 @@ impl AppState {
     pub fn apply_space_issues(&mut self, space_id: &str, issues: Vec<Issue>) {
         let open_count = issues
             .iter()
-            .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
+            .filter(|i| i.status != horsie_api::issues::IssueStatus::Done)
             .count() as u64;
         let entry = self.space_cache.entry(space_id.to_string()).or_default();
         entry.issues = issues;
@@ -903,7 +903,7 @@ impl AppState {
                 entry.open_issue_count = entry
                     .issues
                     .iter()
-                    .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
+                    .filter(|i| i.status != horsie_api::issues::IssueStatus::Done)
                     .count() as u64;
                 if self.active_view == ViewKind::IssuesList {
                     let max_idx = self.filtered_issues().len().saturating_sub(1);
@@ -929,7 +929,7 @@ impl AppState {
                     entry.open_issue_count = entry
                         .issues
                         .iter()
-                        .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
+                        .filter(|i| i.status != horsie_api::issues::IssueStatus::Done)
                         .count() as u64;
                 }
                 if self.active_view == ViewKind::IssuesList {
@@ -1105,7 +1105,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_api::events::{MessageAddedEvent, TextDeltaEvent, TurnStartEvent};
+    use horsie_api::events::{MessageAddedEvent, TextDeltaEvent, TurnStartEvent};
 
     fn make_space(id: &str, name: &str, is_root: bool) -> Space {
         Space::new(
@@ -1364,7 +1364,7 @@ mod tests {
         state.active_issue_detail = Some(IssueDetail::new(i2, vec![], vec![]));
 
         state.apply_sse_event(ServerEvent::IssueDeleted(
-            ti_api::events::IssueDeletedEvent::new("s1".into(), "i2".into()),
+            horsie_api::events::IssueDeletedEvent::new("s1".into(), "i2".into()),
         ));
         assert_eq!(state.active_view, ViewKind::IssuesList);
         assert!(state.active_issue_detail.is_none());

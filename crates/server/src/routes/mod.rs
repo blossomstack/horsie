@@ -1,13 +1,16 @@
 pub mod bots;
+pub mod comms;
 pub mod events;
 pub mod health;
 pub mod issues;
 pub mod notifications;
 pub mod pages;
 pub mod providers;
+pub mod secrets;
 pub mod sessions;
 pub mod settings;
 pub mod spaces;
+pub mod user_inbox;
 
 use crate::auth::{AuthConfig, bearer_auth_middleware};
 use crate::runtime::ServerState;
@@ -157,6 +160,35 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         )
         .route("/pages/{page_id}/submit", post(pages::submit_page))
         .route("/pages/{page_id}/reopen", post(pages::reopen_page))
+        .route(
+            "/pages/{page_id}/assets/{asset_id}",
+            get(pages::get_page_asset),
+        )
+        // 6c. Inter-Space Comms Feed & Unified Group Chat
+        .route("/comms/messages", get(comms::list_comms_messages))
+        .route("/comms/feed", get(comms::list_comms_feed))
+        .route("/comms/send", post(comms::send_comms_message))
+        .route(
+            "/comms/attachments",
+            post(
+                comms::upload_comms_attachment
+                    .layer(DefaultBodyLimit::max(sessions::MAX_ATTACHMENT_UPLOAD_BYTES)),
+            ),
+        )
+        .route(
+            "/comms/attachments/{id}",
+            get(comms::get_comms_attachment),
+        )
+        // 6d. User Inbox ("For Me")
+        .route("/user-inbox", get(user_inbox::list_user_inbox))
+        .route(
+            "/user-inbox/{id}/resolve",
+            post(user_inbox::resolve_user_inbox_item),
+        )
+        .route(
+            "/user-inbox/{id}/reopen",
+            post(user_inbox::reopen_user_inbox_item),
+        )
         // 7. Space Maintainer Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))
         .route(
@@ -164,6 +196,15 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             get(bots::get_bot)
                 .patch(bots::update_bot)
                 .delete(bots::delete_bot),
+        )
+        .route(
+            "/bots/{bot_id}/avatar",
+            get(bots::get_bot_avatar)
+                .put(
+                    bots::put_bot_avatar
+                        .layer(DefaultBodyLimit::max(crate::avatar::MAX_BOT_AVATAR_HTTP_BODY_BYTES)),
+                )
+                .delete(bots::delete_bot_avatar),
         )
         .route("/bots/{bot_id}/pause", post(bots::pause_bot))
         .route("/bots/{bot_id}/resume", post(bots::resume_bot))
@@ -308,6 +349,12 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         .route(
             "/notifications/test",
             post(notifications::send_test_notification),
+        )
+        // 10. Secret Policies (metadata only; values never traverse the API)
+        .route("/secrets/policies", get(secrets::list_secret_policies))
+        .route(
+            "/secrets/policies/{alias}",
+            put(secrets::upsert_secret_policy).delete(secrets::delete_secret_policy),
         )
         .route_layer(middleware::from_fn_with_state(auth, bearer_auth_middleware));
 

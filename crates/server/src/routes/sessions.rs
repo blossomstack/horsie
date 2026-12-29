@@ -8,8 +8,8 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use ti_api::common::OkResponse;
-use ti_api::sessions::{
+use horsie_api::common::OkResponse;
+use horsie_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
@@ -336,7 +336,7 @@ pub async fn send_message(
             .iter()
             .flatten()
             .filter_map(|b| match b {
-                ti_api::sessions::ContentBlock::Text(t) => Some(t.text.trim()),
+                horsie_api::sessions::ContentBlock::Text(t) => Some(t.text.trim()),
                 _ => None,
             })
             .filter(|t| !t.is_empty())
@@ -348,26 +348,29 @@ pub async fn send_message(
         .message_id
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty());
-    let (message_id, queued, delivery) = if let Some(blocks) = req.content.filter(|c| !c.is_empty())
+    let (message_id, queued, delivery, _created_at) = if let Some(blocks) =
+        req.content.filter(|c| !c.is_empty())
     {
         let domain_blocks = blocks.into_iter().map(from_api_content_block).collect();
         state
-            .send_or_queue_content_message_with_delivery(
+            .send_or_queue_content_message_with_origin(
                 &session_id,
                 domain_blocks,
                 thinking,
                 false,
                 client_message_id,
+                Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
             )
             .map_err(|e| ServerError::internal(e.to_string()))?
     } else {
         state
-            .send_or_queue_content_message_with_delivery(
+            .send_or_queue_content_message_with_origin(
                 &session_id,
-                vec![ti_core::ContentBlock::Text { text: req.text }],
+                vec![horsie_core::ContentBlock::Text { text: req.text }],
                 thinking,
                 false,
                 client_message_id,
+                Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
             )
             .map_err(|e| ServerError::internal(e.to_string()))?
     };
@@ -465,9 +468,14 @@ pub async fn compact_session(
         .store
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
-    let compacted = state
-        .store
-        .compact_session_history(&session_id, req.keep_recent as usize, None)?;
+    let (compacted, feed_item) = state.store.compact_session_history_with_feed_item(
+        &session_id,
+        req.keep_recent as usize,
+        None,
+    )?;
+    if let Some(record) = feed_item {
+        state.emit_comms_feed_item_created(&record);
+    }
     let updated = state.store.get_session(&session_id)?.unwrap_or(sess);
     state.emit_session_updated(&updated);
     let status = state.session_status(&updated.id, updated.updated_at);
@@ -609,7 +617,7 @@ pub async fn upload_attachment(
         .await
         .map_err(|e| ServerError::internal(format!("failed to canonicalize attachments dir: {e}")))?;
 
-    let id = ti_core::new_id();
+    let id = horsie_core::new_id();
     let stored_name = format!("{id}-{filename}");
     let target_path = canonical_dir.join(&stored_name);
 

@@ -2,13 +2,13 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use ti_api::events::ServerEvent;
-use ti_core::{
+use horsie_api::events::ServerEvent;
+use horsie_core::{
     AgentTarget, ContentBlock, ModelRequest, QuestionBroker, Role, ThinkingLevel, ToolCall, ToolContext,
     ToolResult,
 };
-use ti_server::runtime::ServerState;
-use ti_server::{ServerConfig, start_server};
+use horsie_server::runtime::ServerState;
+use horsie_server::{ServerConfig, start_server};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +16,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -96,7 +96,7 @@ async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
 
     // Hooks hand a bot session its space tools and the inbox, but not the Ti-only admin tools.
     let definitions = state.extensions.tools.definitions();
-    for name in ["space_issues", "space_sessions", "bot_inbox", "ti_settings"] {
+    for name in ["space_issues", "space_sessions", "bot_inbox", "horsie_settings"] {
         assert!(
             definitions.iter().any(|d| d.name == name),
             "{name} not registered"
@@ -121,7 +121,7 @@ async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
     for name in ["space_issues", "space_sessions", "bot_inbox"] {
         assert!(visible.contains(&name), "{name} hidden from bot: {visible:?}");
     }
-    assert!(!visible.contains(&"ti_settings"), "admin tools leaked: {visible:?}");
+    assert!(!visible.contains(&"horsie_settings"), "admin tools leaked: {visible:?}");
 
     // A tool-driven change reaches SSE subscribers.
     let mut events = state.event_tx.subscribe();
@@ -183,7 +183,7 @@ async fn headless_server_exposes_bot_tools_and_bridges_their_changes() {
 
 /// External runtimes point at missing binaries so a bot turn resolves its target and then fails
 /// fast instead of launching a real CLI.
-async fn server_with_fake_external_agents(data: &TempDir) -> ti_server::ServerHandle {
+async fn server_with_fake_external_agents(data: &TempDir) -> horsie_server::ServerHandle {
     std::fs::write(
         data.0.join("settings.json"),
         json!({

@@ -1,12 +1,12 @@
-use ti_core::{
+use horsie_core::{
     Agent, AgentEvent, AgentRunConfig, ClassifierConfig, ContentBlock,
     DEFAULT_MAX_SUBAGENTS_PER_SESSION, ExtensionHost, ModelRequest, PermissionMode,
     ProviderRegistry, QuestionAnswer, StopReason, ToolRegistry, new_id,
 };
-use ti_extensions::{
+use horsie_extensions::{
     CoreToolsExtension, SessionContextExtension, SessionStore, SessionStoreExtension,
 };
-use ti_providers::DemoProvider;
+use horsie_providers::DemoProvider;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +16,7 @@ fn new_session(
     title: Option<String>,
     provider_id: &str,
     model_id: &str,
-) -> ti_core::Result<ti_core::SessionMeta> {
+) -> horsie_core::Result<horsie_core::SessionMeta> {
     let space_id = store.list_spaces()?[0].id.clone();
     store.create_session_in_space(&space_id, title, provider_id, model_id)
 }
@@ -297,7 +297,7 @@ fn test_spaces_sessions_and_workspaces() {
     assert!(all_spaces[0].is_root());
     let spaces = store.list_user_spaces().unwrap();
     assert_eq!(spaces.len(), 1);
-    assert_eq!(spaces[0].name, ti_extensions::FIRST_SPACE_NAME);
+    assert_eq!(spaces[0].name, horsie_extensions::FIRST_SPACE_NAME);
     assert!(is_short_space_id(&spaces[0].id), "{}", spaces[0].id);
 
     // Create a second space and rename it
@@ -308,7 +308,7 @@ fn test_spaces_sessions_and_workspaces() {
     assert_eq!(store.get_space(&work.id).unwrap().unwrap().name, "Engineering");
     assert!(store.rename_space(&work.id, "   ").is_err());
     assert!(store.rename_space("nonexistent-space", "Nope").is_err());
-    assert!(store.rename_space(ti_extensions::ROOT_SPACE_ID, "Hacked").is_err());
+    assert!(store.rename_space(horsie_extensions::ROOT_SPACE_ID, "Hacked").is_err());
 
     // A space's sessions all run in its workspace folder
     assert!(work.workspace_dir.is_dir());
@@ -379,7 +379,7 @@ fn test_session_archiving_and_retention_purge() {
 
 #[test]
 fn test_pending_messages_persist_across_reopen() {
-    use ti_core::Message;
+    use horsie_core::Message;
 
     let dir = temp_dir("pending_messages");
     let session_id = {
@@ -429,7 +429,7 @@ fn test_pending_messages_persist_across_reopen() {
 
 #[test]
 fn test_fork_session_from_message() {
-    use ti_core::{Message, Role, ToolCall, ToolResult};
+    use horsie_core::{Message, Role, ToolCall, ToolResult};
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -515,7 +515,7 @@ fn test_fork_session_from_message() {
 
 #[test]
 fn test_fork_session_from_message_rejects_bot_sessions() {
-    use ti_core::{Message, ThinkingLevel};
+    use horsie_core::{Message, ThinkingLevel};
 
     let dir = temp_dir("fork_reject_bots");
     let store = SessionStore::open(&dir).unwrap();
@@ -545,7 +545,7 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
             "Space Maintainer",
             "🤖",
             "",
-            Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
+            Some(horsie_core::AgentTarget::native("demo", "ti-demo-v1")),
             ThinkingLevel::Medium,
         )
         .unwrap();
@@ -586,7 +586,7 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
 
 #[test]
 fn test_bots_folder_compaction_and_issues_kanban() {
-    use ti_core::{IssueStatus, Message, ThinkingLevel};
+    use horsie_core::{IssueStatus, Message, ThinkingLevel};
 
     let dir = temp_dir("bots_and_issues");
     let store = SessionStore::open(&dir).unwrap();
@@ -599,7 +599,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
             "Reviewer",
             "🔍",
             "Review PRs carefully and check for edge cases.",
-            Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
+            Some(horsie_core::AgentTarget::native("demo", "ti-demo-v1")),
             ThinkingLevel::High,
         )
         .unwrap();
@@ -629,9 +629,17 @@ fn test_bots_folder_compaction_and_issues_kanban() {
     let before_compact_memory = store.read_bot_memory_index(&bot.id);
     let compacted = store.compact_session_history(&bot.session_id, 3, None).unwrap();
     assert_eq!(compacted, 7);
-    let after = store.load_messages(&bot.session_id).unwrap();
-    assert_eq!(after.len(), 4); // 1 summary message + 3 recent messages
-    assert!(after[0].plain_text().contains("<compacted_history"));
+    // Full UI transcript preserves all 10 original messages (append-only JSONL).
+    let full_after = store.load_messages(&bot.session_id).unwrap();
+    assert_eq!(full_after.len(), 10);
+    // LLM active context contains 1 summary message + 3 recent messages.
+    let active_after = store.load_active_context(&bot.session_id).unwrap();
+    assert_eq!(active_after.len(), 4);
+    assert!(active_after[0].plain_text().contains("<compacted_history"));
+    assert_eq!(
+        active_after[0].origin.as_deref(),
+        Some(horsie_core::MESSAGE_ORIGIN_COMPACTION)
+    );
     // Re-compacting immediately with the same keep_recent is a no-op (does not re-wrap summary)
     assert_eq!(
         store.compact_session_history(&bot.session_id, 3, None).unwrap(),
@@ -667,7 +675,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
                 "Second Bot",
                 "🤖",
                 "Should fail",
-                Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
+                Some(horsie_core::AgentTarget::native("demo", "ti-demo-v1")),
                 ThinkingLevel::Medium,
             )
             .is_err()
@@ -688,7 +696,7 @@ fn test_bots_folder_compaction_and_issues_kanban() {
 #[tokio::test]
 async fn test_subagent_delegation_and_max_count_per_session() {
     use async_trait::async_trait;
-    use ti_core::{
+    use horsie_core::{
         ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelStreamEvent,
         SUBAGENT_TOOL_NAME,
     };
@@ -728,7 +736,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
             &self,
             request: ModelRequest,
             _cancel: CancellationToken,
-        ) -> ti_core::Result<ModelEventStream> {
+        ) -> horsie_core::Result<ModelEventStream> {
             let tool_names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
             self.seen_tool_names.lock().unwrap().push(tool_names);
 
@@ -739,7 +747,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
                 .unwrap_or(false);
 
             let last_msg = request.messages.last().unwrap();
-            let events: Vec<ti_core::Result<ModelStreamEvent>> = if is_subagent {
+            let events: Vec<horsie_core::Result<ModelStreamEvent>> = if is_subagent {
                 // Subagent: on first user prompt, call `read` on notes.txt; after tool result, summarize.
                 let has_tool_result = request
                     .messages
@@ -1078,8 +1086,8 @@ async fn test_subagent_delegation_and_max_count_per_session() {
 
 #[test]
 fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
-    use ti_core::{IssueStatus, ThinkingLevel};
-    use ti_extensions::{BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, ROOT_SPACE_NAME};
+    use horsie_core::{IssueStatus, ThinkingLevel};
+    use horsie_extensions::{BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, ROOT_SPACE_NAME};
 
     let dir = temp_dir("root-space");
     let store = SessionStore::open(&dir).expect("open store");
@@ -1104,10 +1112,10 @@ fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
     // It can be neither renamed nor deleted, and the last user space still cannot be deleted.
     assert!(store.rename_space(ROOT_SPACE_ID, "Hacked").is_err());
 
-    // Its name is reserved, case-insensitively, so `#Ti/N` stays unambiguous.
-    assert!(store.create_space("Ti").is_err());
-    assert!(store.create_space(" ti ").is_err());
-    assert!(store.rename_space(&user_spaces[0].id, "TI").is_err());
+    // Its name is reserved, case-insensitively, so `#Horsie/N` stays unambiguous.
+    assert!(store.create_space("Horsie").is_err());
+    assert!(store.create_space(" horsie ").is_err());
+    assert!(store.rename_space(&user_spaces[0].id, "HORSIE").is_err());
     let tiny = store.create_space("Tiny").unwrap();
     store.delete_space(&tiny.id).unwrap();
     assert!(store.delete_space(ROOT_SPACE_ID).is_err());
@@ -1178,7 +1186,7 @@ fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
 
 #[tokio::test]
 async fn test_background_bash_tools() {
-    use ti_core::{QuestionBroker, ToolCall, ToolContext};
+    use horsie_core::{QuestionBroker, ToolCall, ToolContext};
     use serde_json::json;
 
     let dir = temp_dir("bg-bash-tools");
@@ -1285,8 +1293,8 @@ async fn test_background_bash_tools() {
 #[tokio::test]
 async fn test_schedule_tool_and_persistence() {
     use chrono::{Duration, Utc};
-    use ti_core::{QuestionBroker, ToolCall, ToolContext};
-    use ti_extensions::ScheduleExtension;
+    use horsie_core::{QuestionBroker, ToolCall, ToolContext};
+    use horsie_extensions::ScheduleExtension;
     use serde_json::json;
 
     let dir = temp_dir("schedule-tool");
@@ -1570,7 +1578,7 @@ async fn test_space_memory_hierarchy_prompt_injection_and_cleanup() {
     }
     let work_prompt = work_req.system_prompt.unwrap();
     assert!(work_prompt.contains("<space_memory"));
-    assert!(work_prompt.contains("ti_memory"));
+    assert!(work_prompt.contains("horsie_memory"));
     assert!(!work_prompt.contains(&store.space_memory_dir(&work.id).display().to_string()));
     assert!(work_prompt.contains("architecture/index.md"));
     assert!(work_prompt.contains("Engineering workflow preferences."));
@@ -1611,7 +1619,7 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
 
     // 1. Space maintainer bot gets SQLite-backed hierarchical index.md (zero disk memory writes)
     let bot = store
-        .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Medium)
+        .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Medium)
         .unwrap();
     let bot_profile_id = SessionStore::bot_profile_id(&bot.id);
     assert!(!store.bot_memory_index_path(&bot.id).exists());
@@ -1673,7 +1681,7 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
     let bot_prompt = bot_req.system_prompt.unwrap();
     assert!(bot_prompt.contains("<bot_identity"));
     assert!(bot_prompt.contains("<bot_memory"));
-    assert!(bot_prompt.contains("ti_memory"));
+    assert!(bot_prompt.contains("horsie_memory"));
     assert!(!bot_prompt.contains(&store.bot_memory_dir(&bot.id).display().to_string()));
     assert!(!bot_prompt.contains(&store.space_memory_dir(&space.id).display().to_string()));
     assert!(bot_prompt.contains("<root_index path=\"index.md\">"));
@@ -1713,7 +1721,7 @@ async fn test_bot_memory_hierarchy_migration_and_space_decoupling() {
 #[test]
 fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
     use chrono::Utc;
-    use ti_core::{InboxSeverity, ThinkingLevel};
+    use horsie_core::{InboxSeverity, ThinkingLevel};
 
     let dir = temp_dir("bot_inbox_persistence");
     let store = SessionStore::open(&dir).unwrap();
@@ -1724,7 +1732,7 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
             "Helper Bot",
             "🤖",
             "You are a helper bot.",
-            Some(ti_core::AgentTarget::native("demo", "ti-demo-v1")),
+            Some(horsie_core::AgentTarget::native("demo", "ti-demo-v1")),
             ThinkingLevel::Medium,
         )
         .unwrap();
@@ -1838,7 +1846,7 @@ fn bot_inbox_sqlite_persistence_settings_and_cascade_delete() {
 #[test]
 fn bot_pause_persists_across_store_reload_and_reconciliation() {
     use chrono::Utc;
-    use ti_core::ThinkingLevel;
+    use horsie_core::ThinkingLevel;
 
     let dir = temp_dir("bot_pause_persists_reload");
     let space_id;
@@ -1893,8 +1901,8 @@ fn bot_pause_persists_across_store_reload_and_reconciliation() {
 #[test]
 fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
     use chrono::{Duration, Utc};
-    use ti_core::{InboxSeverity, ThinkingLevel};
-    use ti_extensions::{ScheduleKind, ScheduledTask};
+    use horsie_core::{InboxSeverity, ThinkingLevel};
+    use horsie_extensions::{ScheduleKind, ScheduledTask};
 
     let dir = temp_dir("bot_pause_schedules_and_inbox");
     let t0 = chrono::DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
@@ -2134,8 +2142,8 @@ fn bot_pause_drops_inbox_notifications_and_pauses_resumes_schedules_cleanly() {
 #[tokio::test]
 async fn test_schedule_severity_migration_persistence_and_tool_io() {
     use chrono::{Duration, SecondsFormat, Utc};
-    use ti_core::{InboxSeverity, QuestionBroker, ToolCall, ToolContext};
-    use ti_extensions::{ScheduleExtension, ScheduleKind, ScheduledTask};
+    use horsie_core::{InboxSeverity, QuestionBroker, ToolCall, ToolContext};
+    use horsie_extensions::{ScheduleExtension, ScheduleKind, ScheduledTask};
     use serde_json::json;
 
     let dir = temp_dir("schedule-severity");
@@ -2388,7 +2396,7 @@ async fn test_schedule_severity_migration_persistence_and_tool_io() {
 
 #[tokio::test]
 async fn test_agent_skills_injection_precedence_and_strict_isolation() {
-    use ti_core::ThinkingLevel;
+    use horsie_core::ThinkingLevel;
 
     let dir = temp_dir("agent_skills_isolation");
 
@@ -2440,7 +2448,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     let alpha_profile = SessionStore::space_profile_id(&alpha.id);
     write_db_skill(
         &alpha_profile,
-        ti_extensions::PLUGIN_KIND_DIRECT,
+        horsie_extensions::PLUGIN_KIND_DIRECT,
         "skills/deploy/SKILL.md",
         "deploy",
         "Alpha space deploy workflow.",
@@ -2448,7 +2456,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     );
     write_db_skill(
         &alpha_profile,
-        ti_extensions::PLUGIN_KIND_INSTALLED,
+        horsie_extensions::PLUGIN_KIND_INSTALLED,
         "claude-pack/skills/space-bundle-skill/SKILL.md",
         "space-bundle-skill",
         "Bundled space skill from Claude Code plugin.",
@@ -2459,7 +2467,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     let beta_profile = SessionStore::space_profile_id(&beta.id);
     write_db_skill(
         &beta_profile,
-        ti_extensions::PLUGIN_KIND_DIRECT,
+        horsie_extensions::PLUGIN_KIND_DIRECT,
         "skills/beta-only/SKILL.md",
         "beta-only",
         "Beta space secret skill.",
@@ -2485,7 +2493,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     let bot_a_profile = SessionStore::bot_profile_id(&bot_a.id);
     write_db_skill(
         &bot_a_profile,
-        ti_extensions::PLUGIN_KIND_DIRECT,
+        horsie_extensions::PLUGIN_KIND_DIRECT,
         "skills/bot-a-triage/SKILL.md",
         "bot-a-triage",
         "Triage Alpha backlog issues.",
@@ -2493,7 +2501,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     );
     write_db_skill(
         &bot_a_profile,
-        ti_extensions::PLUGIN_KIND_INSTALLED,
+        horsie_extensions::PLUGIN_KIND_INSTALLED,
         "ops-pack/skills/bot-a-audit/SKILL.md",
         "bot-a-audit",
         "Audit Alpha space health.",
@@ -2504,7 +2512,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     let bot_b_profile = SessionStore::bot_profile_id(&bot_b.id);
     write_db_skill(
         &bot_b_profile,
-        ti_extensions::PLUGIN_KIND_DIRECT,
+        horsie_extensions::PLUGIN_KIND_DIRECT,
         "skills/bot-b-secret/SKILL.md",
         "bot-b-secret",
         "Beta bot private skill.",
@@ -2515,7 +2523,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     let root_bot_profile = SessionStore::bot_profile_id(&root_bot.id);
     write_db_skill(
         &root_bot_profile,
-        ti_extensions::PLUGIN_KIND_DIRECT,
+        horsie_extensions::PLUGIN_KIND_DIRECT,
         "skills/root-orchestrator/SKILL.md",
         "root-orchestrator",
         "Coordinate cross-space operations.",
@@ -2608,11 +2616,11 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
 
 #[tokio::test]
 async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist() {
-    use ti_core::{
+    use horsie_core::{
         ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest,
         ModelStreamEvent, SUBAGENT_TOOL_NAME,
     };
-    use ti_extensions::{
+    use horsie_extensions::{
         PluginHooksExtension, SessionContextExtension, resolve_session_subagent_profile,
     };
     use std::sync::Mutex;
@@ -2642,7 +2650,7 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
             &self,
             request: ModelRequest,
             _cancel: CancellationToken,
-        ) -> ti_core::Result<ModelEventStream> {
+        ) -> horsie_core::Result<ModelEventStream> {
             let sys = request.system_prompt.clone().unwrap_or_default();
             let tool_names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
             self.captured
@@ -2730,7 +2738,7 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
     store
         .write_plugin_file(
             &SessionStore::space_profile_id(&space_a.id),
-            ti_extensions::PLUGIN_KIND_INSTALLED,
+            horsie_extensions::PLUGIN_KIND_INSTALLED,
             "sec-pack/agents/auditor.md",
             "---\nname: auditor\ndescription: Read-only security auditor\ntools: Read\nmodel: custom-audit-model\n---\n\nYou are the custom AUDITOR_SYSTEM_PROMPT_MARKER.\n",
         )
@@ -2830,7 +2838,7 @@ async fn custom_subagent_profile_executes_with_prompt_model_and_tool_allowlist()
 
 #[test]
 fn bot_working_hours_migration_and_persistence() {
-    use ti_core::BotWorkingHours;
+    use horsie_core::BotWorkingHours;
 
     let dir = temp_dir("bot_working_hours_migration");
     std::fs::create_dir_all(&dir).unwrap();
@@ -2911,12 +2919,12 @@ fn bot_working_hours_migration_and_persistence() {
 async fn agent_run_turn_discovers_and_executes_scoped_mcp_tools_with_policy_routing() {
     use async_trait::async_trait;
     use futures::stream;
-    use ti_core::{
+    use horsie_core::{
         Agent, AgentRunConfig, ClassifierConfig, ContentBlock, ExtensionHost, ModelCapabilities,
         ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent, PermissionMode,
         ProviderRegistry, StopReason, ToolRegistry,
     };
-    use ti_extensions::{CoreToolsExtension, McpManager, SessionStore};
+    use horsie_extensions::{CoreToolsExtension, McpManager, SessionStore};
     use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
 
@@ -2954,7 +2962,7 @@ async fn agent_run_turn_discovers_and_executes_scoped_mcp_tools_with_policy_rout
             &self,
             request: ModelRequest,
             _cancel: CancellationToken,
-        ) -> ti_core::Result<ModelEventStream> {
+        ) -> horsie_core::Result<ModelEventStream> {
             let tool_names: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
             let step = {
                 let mut g = self.seen_tools.lock().unwrap();
@@ -3043,7 +3051,7 @@ for raw in sys.stdin:
     store
         .write_plugin_file(
             &SessionStore::space_profile_id(&space_a.id),
-            ti_extensions::PLUGIN_KIND_DIRECT,
+            horsie_extensions::PLUGIN_KIND_DIRECT,
             ".mcp.json",
             &serde_json::json!({
                 "mcpServers": {
@@ -3205,7 +3213,7 @@ for raw in sys.stdin:
 #[tokio::test]
 async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_bots() {
     use async_trait::async_trait;
-    use ti_core::{
+    use horsie_core::{
         ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelStreamEvent,
     };
     use std::sync::Mutex;
@@ -3222,10 +3230,10 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
         .create_session_in_space(&alpha.id, None, "mock", "mock-1")
         .unwrap();
     let bot_alpha = store
-        .ensure_space_bot(&alpha.id, ti_core::ThinkingLevel::Off)
+        .ensure_space_bot(&alpha.id, horsie_core::ThinkingLevel::Off)
         .unwrap();
     let root_bot = store
-        .ensure_builtin_ti_bot(ti_core::ThinkingLevel::Off)
+        .ensure_builtin_ti_bot(horsie_core::ThinkingLevel::Off)
         .unwrap();
 
     let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3254,7 +3262,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
             &self,
             request: ModelRequest,
             _cancel: CancellationToken,
-        ) -> ti_core::Result<ModelEventStream> {
+        ) -> horsie_core::Result<ModelEventStream> {
             self.captured
                 .lock()
                 .unwrap()
@@ -3332,7 +3340,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
         "<custom_plugins scope=\"space\" id=\"{}\"",
         alpha.id
     )));
-    assert!(space_prompt.contains("ti_plugins"));
+    assert!(space_prompt.contains("horsie_plugins"));
     assert!(space_prompt.contains("skills/<name>/SKILL.md"));
     assert!(space_prompt.contains("agents/<name>.md"));
     assert!(space_prompt.contains("hooks/hooks.json"));
@@ -3347,7 +3355,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
         "<custom_plugins scope=\"bot\" id=\"{}\"",
         bot_alpha.id
     )));
-    assert!(space_bot_prompt.contains("ti_plugins"));
+    assert!(space_bot_prompt.contains("horsie_plugins"));
     assert!(!space_bot_prompt.contains(&bot_alpha_custom.display().to_string()));
     assert!(!space_bot_prompt.contains(&alpha_space_custom.display().to_string()));
     assert!(!space_bot_prompt.contains(&root_bot_custom.display().to_string()));
@@ -3358,7 +3366,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
         "<custom_plugins scope=\"bot\" id=\"{}\"",
         root_bot.id
     )));
-    assert!(root_bot_prompt.contains("ti_plugins"));
+    assert!(root_bot_prompt.contains("horsie_plugins"));
     assert!(!root_bot_prompt.contains(&root_bot_custom.display().to_string()));
     assert!(!root_bot_prompt.contains(&alpha_space_custom.display().to_string()));
     assert!(!root_bot_prompt.contains(&bot_alpha_custom.display().to_string()));
@@ -3368,7 +3376,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
 
 #[tokio::test]
 async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
-    use ti_core::{
+    use horsie_core::{
         AgentEvent, ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest,
         ModelStreamEvent, SUBAGENT_TOOL_NAME, new_id,
     };
@@ -3408,7 +3416,7 @@ async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
             &self,
             request: ModelRequest,
             _cancel: CancellationToken,
-        ) -> ti_core::Result<ModelEventStream> {
+        ) -> horsie_core::Result<ModelEventStream> {
             let is_subagent = request
                 .system_prompt
                 .as_deref()
@@ -3455,7 +3463,7 @@ async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
             }
 
             // Parent agent scripting
-            let events: Vec<ti_core::Result<ModelStreamEvent>> =
+            let events: Vec<horsie_core::Result<ModelStreamEvent>> =
                 if let Some(task) = last_text.strip_prefix("spawn-async ") {
                     let cid = format!("tc-spawn-{}", new_id());
                     vec![
@@ -3793,6 +3801,224 @@ async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
     assert!(!agent.subagents.has_running_subagents(&session.id));
 
     listener.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_append_only_jsonl_compaction_preserves_history_and_slices_llm_context() {
+    use horsie_core::{ContentBlock, MESSAGE_ORIGIN_COMPACTION, Message, SessionEntry};
+
+    let dir = temp_dir("append_only_compaction");
+    let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("CompactionSpace").unwrap();
+    let sess = store
+        .create_session_in_space(
+            space.id.clone(),
+            Some("Append-Only Session".into()),
+            "demo",
+            "ti-demo-v1",
+        )
+        .unwrap();
+
+    // 1. Seed 10 messages.
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let msg = if i % 2 == 0 {
+            Message::user_text(format!("user msg {i}"))
+        } else {
+            Message::assistant(vec![ContentBlock::Text {
+                text: format!("assistant msg {i}"),
+            }])
+        };
+        ids.push(msg.id.clone());
+        store.append_message(&sess.id, &msg).unwrap();
+    }
+
+    let raw_before = std::fs::read_to_string(&sess.jsonl_path).unwrap();
+    let lines_before: Vec<&str> = raw_before.lines().collect();
+    assert_eq!(lines_before.len(), 11, "1 SessionCreated + 10 Message lines");
+
+    // 2. First compaction: keep_recent = 3.
+    let compacted_1 = store
+        .compact_session_history(&sess.id, 3, Some("first summary".into()))
+        .unwrap();
+    assert_eq!(compacted_1, 7);
+
+    // JSONL must be strictly append-only: all original lines byte-for-byte intact + 1 new line.
+    let raw_after_1 = std::fs::read_to_string(&sess.jsonl_path).unwrap();
+    let lines_after_1: Vec<&str> = raw_after_1.lines().collect();
+    assert_eq!(lines_after_1.len(), lines_before.len() + 1);
+    assert_eq!(&lines_after_1[..lines_before.len()], &lines_before[..]);
+    let last_entry: SessionEntry = serde_json::from_str(lines_after_1.last().unwrap()).unwrap();
+    match last_entry {
+        SessionEntry::Compaction {
+            compacted_count,
+            keep_recent,
+            cutoff_message_id,
+            summary,
+            ..
+        } => {
+            assert_eq!(compacted_count, 7);
+            assert_eq!(keep_recent, 3);
+            assert_eq!(cutoff_message_id.as_deref(), Some(ids[6].as_str()));
+            assert_eq!(summary, "first summary");
+        }
+        other => panic!("expected SessionEntry::Compaction, got {other:?}"),
+    }
+
+    // UI transcript (`load_messages`) still returns all 10 original messages in order.
+    let ui_1 = store.load_messages(&sess.id).unwrap();
+    assert_eq!(ui_1.len(), 10);
+    let ui_ids_1: Vec<&str> = ui_1.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ui_ids_1,
+        ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // LLM context (`load_active_context` / `load_messages_for_model`) returns [summary] + last 3.
+    let active_1 = store.load_active_context(&sess.id).unwrap();
+    assert_eq!(active_1.len(), 4);
+    assert_eq!(active_1[0].origin.as_deref(), Some(MESSAGE_ORIGIN_COMPACTION));
+    assert!(active_1[0].plain_text().contains("<compacted_history count=\"7\">"));
+    assert!(active_1[0].plain_text().contains("first summary"));
+    assert_eq!(active_1[1].id, ids[7]);
+    assert_eq!(active_1[2].id, ids[8]);
+    assert_eq!(active_1[3].id, ids[9]);
+    assert_eq!(store.load_messages_for_model(&sess.id).unwrap().len(), 4);
+
+    // Immediate second compaction with same keep_recent is a no-op.
+    assert_eq!(
+        store.compact_session_history(&sess.id, 3, None).unwrap(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sess.jsonl_path)
+            .unwrap()
+            .lines()
+            .count(),
+        lines_after_1.len()
+    );
+
+    // 3. Append 5 post-compaction messages (`msg[10..15]`).
+    for i in 10..15 {
+        let msg = Message::user_text(format!("post msg {i}"));
+        ids.push(msg.id.clone());
+        store.append_message(&sess.id, &msg).unwrap();
+    }
+
+    let ui_2 = store.load_messages(&sess.id).unwrap();
+    assert_eq!(ui_2.len(), 15);
+    let active_2 = store.load_active_context(&sess.id).unwrap();
+    // [summary1] + [msg7, msg8, msg9] + [msg10..msg14] = 9
+    assert_eq!(active_2.len(), 9);
+    assert_eq!(active_2[0].origin.as_deref(), Some(MESSAGE_ORIGIN_COMPACTION));
+    assert_eq!(active_2[1].id, ids[7]);
+    assert_eq!(active_2[8].id, ids[14]);
+
+    let lines_before_2 = std::fs::read_to_string(&sess.jsonl_path)
+        .unwrap()
+        .lines()
+        .count();
+
+    // 4. Second compaction: compacts ONLY from active context ([summary1, msg7..msg11] = 6).
+    let compacted_2 = store
+        .compact_session_history(&sess.id, 3, Some("second summary".into()))
+        .unwrap();
+    assert_eq!(compacted_2, 6);
+
+    let lines_after_2 = std::fs::read_to_string(&sess.jsonl_path)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(lines_after_2, lines_before_2 + 1);
+
+    // UI transcript STILL contains all 15 original messages.
+    let ui_3 = store.load_messages(&sess.id).unwrap();
+    assert_eq!(ui_3.len(), 15);
+    assert_eq!(
+        ui_3.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // Active LLM context now has [second summary] + [msg12, msg13, msg14].
+    let active_3 = store.load_active_context(&sess.id).unwrap();
+    assert_eq!(active_3.len(), 4);
+    assert_eq!(active_3[0].origin.as_deref(), Some(MESSAGE_ORIGIN_COMPACTION));
+    assert!(active_3[0].plain_text().contains("<compacted_history count=\"6\">"));
+    assert!(active_3[0].plain_text().contains("second summary"));
+    assert_eq!(active_3[1].id, ids[12]);
+    assert_eq!(active_3[2].id, ids[13]);
+    assert_eq!(active_3[3].id, ids[14]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_legacy_compacted_history_jsonl_loads_cleanly() {
+    use chrono::Utc;
+    use std::io::Write;
+    use horsie_core::{ContentBlock, Message, Role, SessionEntry};
+
+    let dir = temp_dir("legacy_compacted_jsonl");
+    let store = SessionStore::open(&dir).unwrap();
+    let space = store.create_space("LegacySpace").unwrap();
+    let sess = store
+        .create_session_in_space(
+            space.id.clone(),
+            Some("Legacy Session".into()),
+            "demo",
+            "ti-demo-v1",
+        )
+        .unwrap();
+
+    let legacy_summary = Message::new(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "<compacted_history count=\"5\">\nold summary\n</compacted_history>".into(),
+        }],
+    );
+    let recent_1 = Message::user_text("recent user");
+    let recent_2 = Message::assistant(vec![ContentBlock::Text {
+        text: "recent assistant".into(),
+    }]);
+
+    let entries = vec![
+        SessionEntry::SessionCreated {
+            id: sess.id.clone(),
+            title: sess.title.clone(),
+            provider_id: sess.provider_id.clone(),
+            model_id: sess.model_id.clone(),
+            created_at: sess.created_at,
+        },
+        SessionEntry::Compacted {
+            summary: "old summary".into(),
+            compacted_messages: 5,
+            at: Utc::now(),
+        },
+        SessionEntry::Message {
+            message: legacy_summary.clone(),
+        },
+        SessionEntry::Message {
+            message: recent_1.clone(),
+        },
+        SessionEntry::Message {
+            message: recent_2.clone(),
+        },
+    ];
+
+    let mut f = std::fs::File::create(&sess.jsonl_path).unwrap();
+    for entry in &entries {
+        writeln!(f, "{}", serde_json::to_string(entry).unwrap()).unwrap();
+    }
+
+    let ui = store.load_messages(&sess.id).unwrap();
+    let active = store.load_active_context(&sess.id).unwrap();
+    assert_eq!(ui.len(), 3);
+    assert_eq!(active.len(), 3);
+    assert_eq!(active[0].id, legacy_summary.id);
+    assert_eq!(active[1].id, recent_1.id);
+    assert_eq!(active[2].id, recent_2.id);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

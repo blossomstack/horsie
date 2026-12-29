@@ -1,16 +1,16 @@
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
-use ti_core::policy::RuleOutcome;
-use ti_core::{
+use horsie_core::policy::RuleOutcome;
+use horsie_core::{
     Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{
+use horsie_extensions::{
     PLUGIN_KIND_CUSTOM, SessionStore, normalize_plugin_kind, normalize_plugin_path,
 };
 
-pub const TI_PLUGINS_TOOL_NAME: &str = "ti_plugins";
+pub const TI_PLUGINS_TOOL_NAME: &str = "horsie_plugins";
 
 /// Returns `true` if `raw_path` targets any plugin hooks directory or `hooks.json` file
 /// (e.g. `hooks/hooks.json`, `hooks/pre_tool_use.sh`, `foo/hooks/bar`, `HOOKS.JSON`).
@@ -591,18 +591,18 @@ mod tests {
     use crate::ti_tools::{TiAdminContext, TiAdminExtension};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use ti_core::{
+    use horsie_core::{
         Agent, AgentRunConfig, ApprovalDecision, ClassifierConfig, ContentBlock, ExtensionHost,
         HookAction, ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest,
         ModelStreamEvent, ProviderRegistry, QuestionBroker, StopReason, ThinkingLevel,
         ToolRegistry,
     };
-    use ti_extensions::{BUILTIN_TI_SESSION_ID, PLUGIN_KIND_INSTALLED, prepare_bridge_context};
+    use horsie_extensions::{BUILTIN_TI_SESSION_ID, PLUGIN_KIND_INSTALLED, prepare_bridge_context};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ti-plugins-tool-{name}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-plugins-tool-{name}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -621,7 +621,7 @@ mod tests {
 
     fn call(args: serde_json::Value) -> ToolCall {
         ToolCall {
-            id: ti_core::new_id(),
+            id: horsie_core::new_id(),
             name: TI_PLUGINS_TOOL_NAME.to_string(),
             arguments: args,
             provider_meta: Default::default(),
@@ -1020,7 +1020,7 @@ mod tests {
         let broker = agent.approval_broker.clone();
         let approve_task = tokio::spawn(async move {
             while let Ok(ev) = rx.recv().await {
-                if let ti_core::AgentEvent::ApprovalRequested { request } = ev {
+                if let horsie_core::AgentEvent::ApprovalRequested { request } = ev {
                     let _ = broker.submit(&request.id, ApprovalDecision::AllowOnce);
                     return Some(request.tool_name);
                 }
@@ -1197,7 +1197,7 @@ mod tests {
             let broker = agent.approval_broker.clone();
             let approve_task = tokio::spawn(async move {
                 while let Ok(ev) = rx.recv().await {
-                    if let ti_core::AgentEvent::ApprovalRequested { request } = ev {
+                    if let horsie_core::AgentEvent::ApprovalRequested { request } = ev {
                         let _ = broker.submit(&request.id, ApprovalDecision::AllowOnce);
                         return Some(request.tool_name);
                     }
@@ -1288,7 +1288,7 @@ mod tests {
             let name = name.to_string();
             async move {
                 let mut c = ToolCall {
-                    id: ti_core::new_id(),
+                    id: horsie_core::new_id(),
                     name,
                     arguments: args,
                     provider_meta: Default::default(),
@@ -1310,8 +1310,8 @@ mod tests {
             maintainer_tools.contains(TI_PLUGINS_TOOL_NAME),
             "maintainer must see ti_plugins, got: {maintainer_tools:?}"
         );
-        assert!(!maintainer_tools.contains("ti_spaces"));
-        assert!(!maintainer_tools.contains("ti_settings"));
+        assert!(!maintainer_tools.contains("horsie_spaces"));
+        assert!(!maintainer_tools.contains("horsie_settings"));
         assert!(
             check_call(
                 &bot.session_id,
@@ -1331,7 +1331,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            check_call(&bot.session_id, "ti_spaces", json!({ "action": "list" }))
+            check_call(&bot.session_id, "horsie_spaces", json!({ "action": "list" }))
                 .await
                 .is_err()
         );
@@ -1342,7 +1342,7 @@ mod tests {
             coding_tools.contains(TI_PLUGINS_TOOL_NAME),
             "coding session must see ti_plugins, got: {coding_tools:?}"
         );
-        assert!(!coding_tools.contains("ti_spaces"));
+        assert!(!coding_tools.contains("horsie_spaces"));
         assert!(
             check_call(
                 &coding.id,
@@ -1365,7 +1365,7 @@ mod tests {
         // 3. Root Ti bot: sees BOTH ti_plugins and ti_* admin tools.
         let root_tools = bridge_tool_names(BUILTIN_TI_SESSION_ID).await;
         assert!(root_tools.contains(TI_PLUGINS_TOOL_NAME));
-        assert!(root_tools.contains("ti_spaces"));
+        assert!(root_tools.contains("horsie_spaces"));
         assert!(
             check_call(
                 BUILTIN_TI_SESSION_ID,
@@ -1379,7 +1379,7 @@ mod tests {
         // 4. Unknown session outside any space/bot: sees NEITHER ti_plugins nor ti_* admin tools.
         let orphan_tools = bridge_tool_names("orphan-session-id").await;
         assert!(!orphan_tools.contains(TI_PLUGINS_TOOL_NAME));
-        assert!(!orphan_tools.contains("ti_spaces"));
+        assert!(!orphan_tools.contains("horsie_spaces"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,9 +5,9 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ti_server::ti_tools::MessageDeliveryMode;
-use ti_core::{AgentTarget, BotMeta, ContentBlock, InboxSeverity, Role, ThinkingLevel};
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_server::ti_tools::MessageDeliveryMode;
+use horsie_core::{AgentTarget, BotMeta, ContentBlock, InboxSeverity, Role, ThinkingLevel};
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
 
 /// Fake Claude Code CLI that logs every stdin `user` message it receives (one JSON line per
@@ -115,7 +115,7 @@ fn space_bot(handle: &ServerHandle) -> BotMeta {
         .unwrap()
 }
 
-fn enqueue_urgent(handle: &ServerHandle, bot: &BotMeta, title: &str) -> ti_core::InboxMessage {
+fn enqueue_urgent(handle: &ServerHandle, bot: &BotMeta, title: &str) -> horsie_core::InboxMessage {
     handle
         .state
         .store

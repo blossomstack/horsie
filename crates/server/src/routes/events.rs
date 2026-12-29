@@ -5,10 +5,10 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
-use ti_api::events::{
+use horsie_api::events::{
     BrokerSubmitResponse, ServerEvent, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
-use ti_core::QuestionAnswer;
+use horsie_core::QuestionAnswer;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -68,6 +68,29 @@ fn event_matches_filter(
         ServerEvent::BotUpdated(e) => (Some(e.bot.space_id.as_str()), None),
         ServerEvent::BotDeleted(e) => (Some(e.space_id.as_str()), None),
         ServerEvent::BotInboxUpdated(e) => (Some(e.space_id.as_str()), None),
+        ServerEvent::UserInboxUpdated(e) => (e.space_id.as_deref(), None),
+        ServerEvent::InterSpaceMessageCreated(e) => {
+            if let Some(target_session) = session_filter {
+                let _ = target_session;
+                return false;
+            }
+            if let Some(target_space) = space_filter {
+                return e.message.from_space_id == target_space
+                    || e.message.to_space_id == target_space;
+            }
+            return true;
+        }
+        ServerEvent::CommsFeedItemCreated(e) => {
+            if let Some(target_session) = session_filter {
+                return e.item.recipient_session_id.as_deref() == Some(target_session);
+            }
+            if let Some(target_space) = space_filter {
+                return e.item.sender_space_id.as_deref() == Some(target_space)
+                    || e.item.recipient_space_id.as_deref() == Some(target_space)
+                    || e.item.recipient_alias == "@all";
+            }
+            return true;
+        }
     };
 
     if let Some(target_session) = session_filter {

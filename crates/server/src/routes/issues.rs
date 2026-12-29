@@ -13,15 +13,15 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use std::sync::Arc;
-use ti_api::common::OkResponse;
-use ti_api::issues::{
+use horsie_api::common::OkResponse;
+use horsie_api::issues::{
     BoardIssueItem, CreateIssueCommentRequest, CreateIssueLabelRequest, CreateIssueLinkRequest,
     CreateIssueRequest, Issue, IssueComment, IssueCommentListResponse, IssueDetail, IssueLabel,
     IssueLabelListResponse, IssueLinkListResponse, IssueListResponse, MoveIssueRequest,
     ReorderIssueRequest, SetIssueLabelsRequest, SpaceBoardResponse, UpdateIssueLabelRequest,
     UpdateIssueRequest,
 };
-use ti_core::{IssueFilter, IssueStatus, LabelMatch, normalize_issue_label_name};
+use horsie_core::{IssueFilter, IssueStatus, LabelMatch, normalize_issue_label_name};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListIssuesQuery {

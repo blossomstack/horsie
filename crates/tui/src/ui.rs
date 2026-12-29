@@ -7,11 +7,11 @@ use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use ti_api::common::Role;
-use ti_api::issues::IssueStatus;
-use ti_api::pages::{CalloutTone, ChoiceKind, PageBlock, PageStatus};
-use ti_api::sessions::ContentBlock;
-use ti_client::ConnectionState;
+use horsie_api::common::Role;
+use horsie_api::issues::IssueStatus;
+use horsie_api::pages::{CalloutTone, ChoiceKind, PageBlock, PageStatus};
+use horsie_api::sessions::ContentBlock;
+use horsie_client::ConnectionState;
 use unicode_width::UnicodeWidthChar;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1007,6 +1007,23 @@ fn render_page_viewer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                         ]));
                     }
                 }
+                PageBlock::Image(img) => {
+                    let label = img
+                        .caption
+                        .as_deref()
+                        .or(img.alt.as_deref())
+                        .unwrap_or("image");
+                    lines.push(Line::from(vec![
+                        Span::styled("│ [image] ", Style::default().fg(ACCENT_BLUE)),
+                        Span::styled(label.to_string(), Style::default().fg(FG_PRIMARY)),
+                    ]));
+                    if !img.asset_url.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            format!("│   {}", img.asset_url),
+                            Style::default().fg(FG_MUTED),
+                        )));
+                    }
+                }
             }
         }
     }
@@ -1057,9 +1074,9 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     // Pre-index tool results by tool_call_id (and fallback by tool_name) so tool call rows
     // know their completion status immediately without leaving orphan blank lines.
-    let mut tool_results_by_id: std::collections::HashMap<&str, &ti_api::sessions::ToolResult> =
+    let mut tool_results_by_id: std::collections::HashMap<&str, &horsie_api::sessions::ToolResult> =
         std::collections::HashMap::new();
-    let mut tool_results_by_name: std::collections::HashMap<&str, &ti_api::sessions::ToolResult> =
+    let mut tool_results_by_name: std::collections::HashMap<&str, &horsie_api::sessions::ToolResult> =
         std::collections::HashMap::new();
     let mut rendered_tool_result_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -2189,7 +2206,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use ti_api::sessions::{Message, TextBlock, ThinkingBlock, ToolCall, ToolResult};
+    use horsie_api::sessions::{Message, TextBlock, ThinkingBlock, ToolCall, ToolResult};
 
     fn buffer_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
         let buf = terminal.backend().buffer();
@@ -2636,7 +2653,7 @@ mod tests {
         state.space_cache.insert(
             "space-1".into(),
             crate::state::CachedSpace {
-                sessions: vec![ti_api::sessions::Session::new(
+                sessions: vec![horsie_api::sessions::Session::new(
                     "abcdef1234567890".into(),
                     "space-1".into(),
                     None,
@@ -2646,8 +2663,8 @@ mod tests {
                     "2026-12-29T07:00:00Z".into(),
                     "demo".into(),
                     "demo".into(),
-                    ti_api::common::AgentTarget::Native(
-                        ti_api::common::NativeAgentTarget::new("demo".into(), "demo".into()),
+                    horsie_api::common::AgentTarget::Native(
+                        horsie_api::common::NativeAgentTarget::new("demo".into(), "demo".into()),
                     ),
                     None,
                     24,
@@ -2779,13 +2796,13 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("terminal");
         let mut state = AppState::new("http://127.0.0.1:7420".into());
         state.active_view = ViewKind::MaintainerSession;
-        state.pending_question = Some(ti_api::sessions::QuestionRequest {
+        state.pending_question = Some(horsie_api::sessions::QuestionRequest {
             id: "q1".into(),
             session_id: "s1".into(),
             tool_call_id: "tc1".into(),
             prompt: "Choose target platforms".into(),
             options: (1..=5)
-                .map(|i| ti_api::sessions::QuestionOption {
+                .map(|i| horsie_api::sessions::QuestionOption {
                     id: format!("opt-{i}"),
                     label: format!("Choice {i}"),
                     description: None,
@@ -2844,7 +2861,7 @@ mod tests {
         // Active root Ti marker in SpacesList
         state.show_help = false;
         state.active_view = ViewKind::SpacesList;
-        state.spaces = vec![ti_api::spaces::Space::new(
+        state.spaces = vec![horsie_api::spaces::Space::new(
             "__ti_root__".into(),
             "Ti".into(),
             "2026-01-01T00:00:00Z".into(),
@@ -2886,8 +2903,8 @@ mod tests {
         let mut state = AppState::new("http://127.0.0.1:7420".into());
         state.connection = ConnectionState::Connected;
         state.active_view = ViewKind::IssueDetail;
-        state.active_issue_detail = Some(ti_api::issues::IssueDetail::new(
-            ti_api::issues::Issue::new(
+        state.active_issue_detail = Some(horsie_api::issues::IssueDetail::new(
+            horsie_api::issues::Issue::new(
                 "iss-91".into(),
                 "s1".into(),
                 91,
@@ -2899,7 +2916,7 @@ mod tests {
                 vec![],
                 "2026-12-29T00:00:00Z".into(),
                 "2026-12-29T00:00:00Z".into(),
-                Some(vec![ti_api::issues::IssueLabel::new(
+                Some(vec![horsie_api::issues::IssueLabel::new(
                     "l1".into(),
                     "s1".into(),
                     "tui".into(),
@@ -2908,7 +2925,7 @@ mod tests {
                     "2026-12-29T00:00:00Z".into(),
                 )]),
             ),
-            vec![ti_api::issues::IssueComment::new(
+            vec![horsie_api::issues::IssueComment::new(
                 "c1".into(),
                 "iss-91".into(),
                 "user".into(),
@@ -2948,7 +2965,7 @@ mod tests {
 
         // Full page with markdown, callout, metrics, and choice blocks
         state.pages_unavailable = false;
-        let page: ti_api::pages::Page = serde_json::from_value(serde_json::json!({
+        let page: horsie_api::pages::Page = serde_json::from_value(serde_json::json!({
             "id": "pg-1",
             "spaceId": "s1",
             "sessionId": "sess-1",

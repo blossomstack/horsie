@@ -6,17 +6,21 @@ pub mod claude_code;
 pub mod claude_code_auth;
 pub mod claude_code_gate;
 pub mod cli_probe;
+pub mod comms;
 pub mod core_tools;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod metrics_store;
+pub mod migration;
 pub mod pages;
 pub mod pi_agent;
 pub mod plugins;
-pub mod session_context;
 pub mod scheduler;
+pub mod secrets;
+pub mod session_context;
 pub mod session_store;
 pub mod skills;
+pub mod user_inbox;
 
 pub use agy::{
     AgyRuntime, PermissionRoute, build_acp_mcp_servers, is_ti_bridge_tool, map_agy_mode,
@@ -47,6 +51,16 @@ pub use cli_probe::{
     parse_agy_version, parse_claude_version, parse_pi_list_models, parse_pi_version,
     resolve_cli_binary, resolve_cli_binary_with, run_cli_capture,
 };
+pub use comms::{
+    COMMS_FEED_ITEMS_BACKFILL_MIGRATION, CheckedInsertOptions, CommsAttachmentRecord,
+    CommsFeedItemRecord, DEFAULT_COMMS_LIST_LIMIT, INTER_SPACE_HOP_WINDOW_SECS,
+    InsertInterSpaceMessageError, InterSpaceMessageKind, InterSpaceMessageRecord,
+    MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS, MAX_INTER_SPACE_PAIR_HOPS, NewInterSpaceMessage,
+    SpaceBotInfo, extract_comms_attachments, extract_visible_text, format_compaction_body,
+    inter_space_record_to_feed_item, is_human_user_message, is_maintainer_bot_session_id,
+    is_silent_assistant_reply, is_synthetic_bot_user_message, parse_compacted_history_count,
+    parse_compacted_history_message,
+};
 pub use core_tools::CoreToolsExtension;
 pub use mcp::{
     CustomMcpServerConfig, DEFAULT_MCP_CALL_TIMEOUT, DEFAULT_MCP_REQUEST_TIMEOUT,
@@ -66,10 +80,12 @@ pub use metrics_store::{
     BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
     backfill_metrics_from_session_store,
 };
+pub use migration::{HORSIE_REBRAND_ROOT_MIGRATION, TiMigrationReport, migrate_from_ti};
 pub use pages::{
-    CalloutTone, ChoiceKind, ChoiceOption, MAX_PAGE_JSON_BYTES, MetricItem, PageBlock,
-    PageBlockResponse, PageError, PageRecord, PageSection, PageStatus, PageSummary,
-    format_page_submission_summary, validate_and_serialize_responses, validate_page_content,
+    CalloutTone, ChoiceKind, ChoiceOption, MAX_PAGE_JSON_BYTES, MetricItem, PageAssetRecord,
+    PageBlock, PageBlockResponse, PageError, PageRecord, PageSection, PageStatus, PageSummary,
+    PendingPageAsset, format_page_submission_summary, validate_and_serialize_responses,
+    validate_page_content,
 };
 pub use pi_agent::PiAgentRuntime;
 pub use plugins::{
@@ -92,14 +108,24 @@ pub use session_context::{
     SessionContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,
 };
 pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
+pub use secrets::{
+    DEFAULT_BROKER_TIMEOUT_SECS, EvaluatedSecretAccess, HttpBrokerResolver, LocalSecretStore,
+    MAX_BROKER_TTL_SECS, MIN_BROKER_TTL_SECS, MIN_SCRUB_SECRET_BYTES, ResolvedSecret,
+    SECRET_HANDLE_PREFIX, SECRET_HANDLE_SUFFIX, SecretAccessRequest, SecretBackend,
+    SecretDestination, SecretError, SecretPolicy, SecretPolicyUpsert, SecretResolver,
+    SecretScrubber, SecretValue, detokenize_template, detokenize_template_async,
+    evaluate_secret_policy, extract_secret_handles, is_valid_secret_alias,
+    normalize_destination_host, normalize_http_url_host, validate_host_pattern,
+};
 pub use session_store::{
-    AgentProfile, BOT_MEMORY_INDEX_FILENAME, BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID,
-    FIRST_SPACE_NAME, IssueLabelError, MemoryFileMeta, NotificationDeviceRecord,
-    PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, PluginFileMeta,
-    PluginFileRecord, ROOT_SPACE_ID, ROOT_SPACE_NAME, RunningSessionsProbe, SERVER_SETTINGS_KEY,
-    SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension, collect_plugin_text_files,
-    ensure_custom_plugins_dir, extract_issue_numbers, new_space_id, normalize_memory_path,
-    normalize_plugin_kind, normalize_plugin_path, space_bot_id, space_bot_session_id,
+    AgentProfile, BOT_MEMORY_INDEX_FILENAME, BUILTIN_HORSIE_BOT_ID, BUILTIN_HORSIE_SESSION_ID,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, FIRST_SPACE_NAME, IssueLabelError, LEGACY_TI_BOT_ID,
+    LEGACY_TI_SESSION_ID, MemoryFileMeta, NotificationDeviceRecord, PLUGIN_KIND_CUSTOM,
+    PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, PluginFileMeta, PluginFileRecord, ROOT_SPACE_ID,
+    ROOT_SPACE_NAME, RunningSessionsProbe, SERVER_SETTINGS_KEY, SPACE_MEMORY_INDEX_FILENAME,
+    SessionStore, SessionStoreExtension, collect_plugin_text_files, ensure_custom_plugins_dir,
+    extract_issue_numbers, new_space_id, normalize_memory_path, normalize_plugin_kind,
+    normalize_plugin_path, space_bot_id, space_bot_session_id,
 };
 pub use skills::{
     DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,
@@ -107,4 +133,9 @@ pub use skills::{
     discover_coding_session_skills, discover_coding_session_skills_from_store,
     discover_skills_from_store, discover_skills_in_plugins_dir, discover_workspace_skills,
     parse_skill_frontmatter,
+};
+pub use user_inbox::{
+    DEFAULT_USER_INBOX_LIST_LIMIT, MAX_USER_INBOX_LIST_LIMIT, UpdateUserInboxItem,
+    UpsertUserInboxItem, UserInboxError, UserInboxItemRecord, UserInboxKind, UserInboxStatus,
+    UserInboxUrgency,
 };

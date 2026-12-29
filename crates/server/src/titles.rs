@@ -1,7 +1,7 @@
 use crate::runtime::ServerState;
 use std::sync::Arc;
-use ti_core::{ClassifierConfig, TitleKind, generate_title};
-use ti_extensions::SessionStore;
+use horsie_core::{ClassifierConfig, TitleKind, generate_title};
+use horsie_extensions::SessionStore;
 
 const NEW_SESSION_TITLE: &str = "New Session";
 

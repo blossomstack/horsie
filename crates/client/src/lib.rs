@@ -4,36 +4,43 @@ pub mod error;
 pub mod sse;
 
 pub use error::{ClientError, ClientResult};
-pub use ti_api;
+pub use horsie_api;
 pub use sse::{ConnectionState, EventSubscription, StreamItem};
 
-use ti_api::bots::{
+use horsie_api::bots::{
     AckInboxRequest, AckInboxResponse, AgentMdResponse, Bot, BotInboxSettings, BotListResponse,
     CreateBotRequest, CreateScheduleRequest, InboxMessage, InboxMessageListResponse,
     ScheduleListResponse, ScheduledTask, UpdateAgentMdRequest, UpdateBotInboxSettingsRequest,
     UpdateBotRequest,
 };
-use ti_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
-use ti_api::events::{
+use horsie_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
+use horsie_api::comms::{
+    CommsAttachment, CommsFeedItem, CommsFeedResponse, InterSpaceMessage,
+    InterSpaceMessageListResponse, SendCommsMessageRequest, SendCommsMessageResponse,
+    UploadCommsAttachmentResponse,
+};
+use horsie_api::events::{
     BrokerSubmitResponse, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
-use ti_api::issues::{
+use horsie_api::issues::{
     CreateIssueCommentRequest, CreateIssueLabelRequest, CreateIssueLinkRequest, CreateIssueRequest,
     Issue, IssueComment, IssueCommentListResponse, IssueDetail, IssueLabel,
     IssueLabelListResponse, IssueLinkListResponse, IssueListResponse, IssueSessionLink,
     MoveIssueRequest, ReorderIssueRequest, SetIssueLabelsRequest, SpaceBoardResponse,
     UpdateIssueLabelRequest, UpdateIssueRequest,
 };
-use ti_api::pages::{
+use horsie_api::pages::{
     Page, PageListResponse, PageResponseEntry, PageSummary, SavePageResponsesRequest,
     SubmitPageRequest, SubmitPageResponse,
 };
-use ti_api::sessions::{
+use horsie_api::secrets::{SecretPolicy, SecretPolicyListResponse, UpsertSecretPolicyRequest};
+use horsie_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
+use horsie_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
 };
-use ti_api::settings::{
+use horsie_api::settings::{
     AgyAuthStatus, ClaudeCodeAuthStatus, CreateCustomProviderRequest, DiscoverModelsRequest,
     DiscoverModelsResponse, InstallPluginRequest, InstallPluginResponse, McpServerListResponse,
     McpServerSnapshot, PluginInfo, PluginListResponse, ProbeExternalAgentsResponse,
@@ -42,7 +49,7 @@ use ti_api::settings::{
     Settings, StartAgySignInResponse, StartClaudeCodeSignInResponse, SubmitAgySignInCodeRequest,
     SubmitClaudeCodeSignInCodeRequest, UpdateProviderConfigRequest, UpdateSettingsRequest,
 };
-use ti_api::spaces::{
+use horsie_api::spaces::{
     CreateSpaceRequest, Space, SpaceListResponse, SpacePermissions, SpaceViewResponse,
     StatsSummary, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
@@ -710,6 +717,64 @@ impl TiClient {
         self.delete_json(&["pages", page_id]).await
     }
 
+    /// Downloads a hosted page image asset (`GET /api/v1/pages/{page_id}/assets/{asset_id}`),
+    /// returning `(bytes, mime)`.
+    pub async fn download_page_asset(
+        &self,
+        page_id: &str,
+        asset_id: &str,
+    ) -> ClientResult<(Vec<u8>, String)> {
+        let url = self.build_url(&["pages", page_id, "assets", asset_id], &[])?;
+        let resp = self.request(Method::GET, url).send().await?;
+        if !resp.status().is_success() {
+            return Err(ClientError::from_response(resp).await);
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((bytes, mime))
+    }
+
+    // -------------------------------------------------------------------------
+    // 6d. User Inbox ("For Me")
+    // -------------------------------------------------------------------------
+
+    pub async fn list_user_inbox(
+        &self,
+        status: Option<&str>,
+        space_id: Option<&str>,
+    ) -> ClientResult<UserInboxListResponse> {
+        let mut query = Vec::new();
+        if let Some(st) = status {
+            query.push(("status", st));
+        }
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        self.get_json(&["user-inbox"], &query).await
+    }
+
+    pub async fn resolve_user_inbox_item(
+        &self,
+        id: &str,
+        status: &str,
+        note: Option<&str>,
+    ) -> ClientResult<UserInboxItem> {
+        let req = ResolveUserInboxItemRequest::new(status.to_string(), note.map(str::to_string));
+        self.post_json(&["user-inbox", id, "resolve"], &req).await
+    }
+
+    pub async fn reopen_user_inbox_item(&self, id: &str) -> ClientResult<UserInboxItem> {
+        self.post_empty(&["user-inbox", id, "reopen"]).await
+    }
+
     // -------------------------------------------------------------------------
     // 7. Space Maintainer Bots, Inbox & Schedules
     // -------------------------------------------------------------------------
@@ -1091,5 +1156,159 @@ impl TiClient {
             .post_empty(&["bots", bot_id, "mcp", "reload"])
             .await?;
         Ok(resp.servers)
+    }
+
+    pub async fn list_comms_messages(
+        &self,
+        space_id: Option<&str>,
+        thread_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> ClientResult<Vec<InterSpaceMessage>> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("space_id", s.to_string()));
+        }
+        if let Some(t) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("thread_id", t.to_string()));
+        }
+        if let Some(l) = limit {
+            query.push(("limit", l.to_string()));
+        }
+        let borrowed: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp: InterSpaceMessageListResponse =
+            self.get_json(&["comms", "messages"], &borrowed).await?;
+        Ok(resp.messages)
+    }
+
+    pub async fn get_comms_feed(
+        &self,
+        space_id: Option<&str>,
+        thread_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> ClientResult<Vec<CommsFeedItem>> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("space_id", s.to_string()));
+        }
+        if let Some(t) = thread_id.map(str::trim).filter(|t| !t.is_empty()) {
+            query.push(("thread_id", t.to_string()));
+        }
+        if let Some(l) = limit {
+            query.push(("limit", l.to_string()));
+        }
+        let borrowed: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp: CommsFeedResponse = self.get_json(&["comms", "feed"], &borrowed).await?;
+        Ok(resp.items)
+    }
+
+    pub async fn send_comms_message(
+        &self,
+        req: &SendCommsMessageRequest,
+    ) -> ClientResult<SendCommsMessageResponse> {
+        self.post_json(&["comms", "send"], req).await
+    }
+
+    /// Uploads a raw file or image attachment for Comms group chat (`POST /api/v1/comms/attachments`).
+    pub async fn upload_comms_attachment(
+        &self,
+        filename: &str,
+        media_type: &str,
+        bytes: Vec<u8>,
+    ) -> ClientResult<CommsAttachment> {
+        let url = self.build_url(&["comms", "attachments"], &[])?;
+        let builder = self
+            .request(Method::POST, url)
+            .header(reqwest::header::CONTENT_TYPE, media_type)
+            .header("x-filename", filename)
+            .body(bytes);
+        let resp: UploadCommsAttachmentResponse = self.send_json(builder).await?;
+        Ok(resp.attachment)
+    }
+
+    /// Downloads a Comms attachment payload (`GET /api/v1/comms/attachments/{id}`).
+    pub async fn download_comms_attachment(&self, id: &str) -> ClientResult<Vec<u8>> {
+        let url = self.build_url(&["comms", "attachments", id], &[])?;
+        let resp = self.request(Method::GET, url).send().await?;
+        if !resp.status().is_success() {
+            return Err(ClientError::from_response(resp).await);
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// Downloads a bot's custom avatar image (`GET /api/v1/bots/{bot_id}/avatar`), returning `(bytes, mime)`.
+    pub async fn download_bot_avatar(
+        &self,
+        bot_id: &str,
+        version: Option<&str>,
+    ) -> ClientResult<(Vec<u8>, String)> {
+        let mut query = Vec::new();
+        if let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("v", v));
+        }
+        let url = self.build_url(&["bots", bot_id, "avatar"], &query)?;
+        let resp = self.request(Method::GET, url).send().await?;
+        if !resp.status().is_success() {
+            return Err(ClientError::from_response(resp).await);
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((bytes, mime))
+    }
+
+    /// Uploads or replaces a bot's custom avatar image (`PUT /api/v1/bots/{bot_id}/avatar`).
+    pub async fn upload_bot_avatar(
+        &self,
+        bot_id: &str,
+        media_type: &str,
+        bytes: Vec<u8>,
+    ) -> ClientResult<Bot> {
+        let url = self.build_url(&["bots", bot_id, "avatar"], &[])?;
+        let builder = self
+            .request(Method::PUT, url)
+            .header(reqwest::header::CONTENT_TYPE, media_type)
+            .body(bytes);
+        self.send_json(builder).await
+    }
+
+    /// Clears a bot's custom avatar image (`DELETE /api/v1/bots/{bot_id}/avatar`).
+    pub async fn delete_bot_avatar(&self, bot_id: &str) -> ClientResult<Bot> {
+        self.delete_json(&["bots", bot_id, "avatar"]).await
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Secret Policies (metadata only; values never traverse the API)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_secret_policies(
+        &self,
+        space_id: Option<&str>,
+    ) -> ClientResult<Vec<SecretPolicy>> {
+        let mut query = Vec::new();
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        let resp: SecretPolicyListResponse =
+            self.get_json(&["secrets", "policies"], &query).await?;
+        Ok(resp.policies)
+    }
+
+    pub async fn upsert_secret_policy(
+        &self,
+        alias: &str,
+        req: &UpsertSecretPolicyRequest,
+    ) -> ClientResult<SecretPolicy> {
+        self.put_json(&["secrets", "policies", alias], req).await
+    }
+
+    pub async fn delete_secret_policy(&self, alias: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["secrets", "policies", alias]).await
     }
 }

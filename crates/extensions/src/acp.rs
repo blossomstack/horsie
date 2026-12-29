@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use ti_core::{ContentBlock, Message, Role, ToolCall, ToolResult, Usage, new_id};
+use horsie_core::{ContentBlock, Message, Role, ToolCall, ToolResult, Usage, new_id};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
@@ -360,6 +360,7 @@ impl TurnAccumulator {
             usage,
             stop_reason: None,
             provider_meta: BTreeMap::new(),
+            origin: None,
         })
     }
 }

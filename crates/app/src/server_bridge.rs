@@ -1,10 +1,10 @@
-//! Bridge between `ti-client` (Fluorite HTTP/SSE API) and `ti-app` desktop UI types.
+//! Bridge between `horsie-client` (Fluorite HTTP/SSE API) and `horsie-app` desktop UI types.
 
 use chrono::{DateTime, Utc};
 use futures::channel::mpsc as futures_mpsc;
-use ti_api::{bots, common, events, issues, sessions, settings, spaces};
-use ti_client::{ConnectionState, TiClient, StreamItem};
-use ti_core::{
+use horsie_api::{bots, common, events, issues, sessions, settings, spaces};
+use horsie_client::{ConnectionState, TiClient, StreamItem};
+use horsie_core::{
     AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
     BotWorkingHours, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig, FileAttachment,
     ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta, IssueSessionLink,
@@ -13,7 +13,7 @@ use ti_core::{
     SourceUsageBreakdown, SpaceMeta, SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig,
     ToolCall, ToolResult, Usage,
 };
-use ti_extensions::{
+use horsie_extensions::{
     DiscoveredPlugin, McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask,
 };
 use std::path::PathBuf;
@@ -377,6 +377,7 @@ pub fn from_api_message(v: sessions::Message) -> Message {
         usage: v.usage.map(from_api_usage),
         stop_reason: v.stop_reason.map(from_api_stop_reason),
         provider_meta: Default::default(),
+        origin: None,
     }
 }
 
@@ -453,8 +454,8 @@ pub fn to_api_external_agents_config(v: &ExternalAgentsConfig) -> settings::Exte
 
 pub fn from_api_runtime_probe_info(
     v: settings::RuntimeProbeInfo,
-) -> ti_core::RuntimeProbeInfo {
-    ti_core::RuntimeProbeInfo {
+) -> horsie_core::RuntimeProbeInfo {
+    horsie_core::RuntimeProbeInfo {
         runtime_id: v.runtime_id,
         available: v.available,
         resolved_binary_path: v.resolved_binary_path,
@@ -484,8 +485,8 @@ pub fn from_api_session(v: sessions::Session) -> SessionMeta {
     }
 }
 
-pub fn from_api_issue_label(v: issues::IssueLabel) -> ti_core::IssueLabel {
-    ti_core::IssueLabel {
+pub fn from_api_issue_label(v: issues::IssueLabel) -> horsie_core::IssueLabel {
+    horsie_core::IssueLabel {
         id: v.id,
         space_id: v.space_id,
         name: v.name,
@@ -566,6 +567,7 @@ pub fn from_api_bot(v: bots::Bot) -> BotMeta {
         },
         created_at: parse_dt(&v.created_at),
         updated_at: parse_dt(&v.updated_at),
+        avatar_version: v.avatar_version,
     }
 }
 
@@ -756,7 +758,7 @@ pub fn from_api_stats(v: spaces::StatsSummary) -> MetricsSummary {
     }
 }
 
-/// Converts a `ti_api::events::ServerEvent` into `Ok(AgentEvent)` for turn/broker events,
+/// Converts a `horsie_api::events::ServerEvent` into `Ok(AgentEvent)` for turn/broker events,
 /// or `Err(ServerEvent)` for state-invalidation events (`SpacesUpdated`, `IssuesUpdated`, etc.).
 pub fn from_api_server_event(
     event: events::ServerEvent,

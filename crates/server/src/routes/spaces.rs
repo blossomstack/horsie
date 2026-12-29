@@ -7,14 +7,14 @@ use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use ti_api::common::{MemoryFilesResponse, OkResponse};
-use ti_api::settings::ProviderInfo;
-use ti_api::spaces::{
+use horsie_api::common::{MemoryFilesResponse, OkResponse};
+use horsie_api::settings::ProviderInfo;
+use horsie_api::spaces::{
     CreateSpaceRequest, Space, SpaceIssueNumbers, SpaceListResponse, SpacePermissions,
     SpaceViewResponse, StatsSummary, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
-use ti_core::{IssueStatus, MetricsQuery, MetricsTimeRange, normalize_space_tags};
-use ti_extensions::{SessionStore, normalize_memory_path};
+use horsie_core::{IssueStatus, MetricsQuery, MetricsTimeRange, normalize_space_tags};
+use horsie_extensions::{SessionStore, normalize_memory_path};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

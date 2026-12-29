@@ -1,7 +1,7 @@
 use crate::settings::ServerSettings;
 use crate::ti_tools::SessionStatusSnapshot;
-use ti_api::{bots, common, events, issues, pages, sessions, settings, spaces};
-use ti_core::{
+use horsie_api::{bots, common, events, issues, pages, sessions, settings, spaces, user_inbox};
+use horsie_core::{
     AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig,
     FileAttachment, ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta,
@@ -10,10 +10,11 @@ use ti_core::{
     QuestionOption, QuestionRequest, Role, SessionMeta, SourceUsageBreakdown, SpaceMeta,
     SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig, ToolCall, ToolResult, Usage,
 };
-use ti_extensions::{
+use horsie_extensions::{
     CalloutTone, ChoiceKind, ChoiceOption, DiscoveredPlugin, McpServerSnapshot, McpServerStatus,
     MetricItem, PageBlock, PageBlockResponse, PageRecord, PageSection, PageStatus, PageSummary,
-    ScheduleKind, ScheduledTask,
+    ScheduleKind, ScheduledTask, UserInboxItemRecord, UserInboxKind, UserInboxStatus,
+    UserInboxUrgency,
 };
 
 pub fn to_api_thinking_level(v: ThinkingLevel) -> common::ThinkingLevel {
@@ -40,6 +41,56 @@ pub fn to_api_page_status(v: PageStatus) -> pages::PageStatus {
         PageStatus::Submitted => pages::PageStatus::Submitted,
         PageStatus::Archived => pages::PageStatus::Archived,
     }
+}
+
+pub fn to_api_user_inbox_kind(v: UserInboxKind) -> user_inbox::UserInboxKind {
+    match v {
+        UserInboxKind::Decision => user_inbox::UserInboxKind::Decision,
+        UserInboxKind::Approval => user_inbox::UserInboxKind::Approval,
+        UserInboxKind::Credentials => user_inbox::UserInboxKind::Credentials,
+        UserInboxKind::Review => user_inbox::UserInboxKind::Review,
+        UserInboxKind::Action => user_inbox::UserInboxKind::Action,
+    }
+}
+
+pub fn to_api_user_inbox_urgency(v: UserInboxUrgency) -> user_inbox::UserInboxUrgency {
+    match v {
+        UserInboxUrgency::Low => user_inbox::UserInboxUrgency::Low,
+        UserInboxUrgency::Normal => user_inbox::UserInboxUrgency::Normal,
+        UserInboxUrgency::High => user_inbox::UserInboxUrgency::High,
+        UserInboxUrgency::Urgent => user_inbox::UserInboxUrgency::Urgent,
+    }
+}
+
+pub fn to_api_user_inbox_status(v: UserInboxStatus) -> user_inbox::UserInboxStatus {
+    match v {
+        UserInboxStatus::Open => user_inbox::UserInboxStatus::Open,
+        UserInboxStatus::Done => user_inbox::UserInboxStatus::Done,
+        UserInboxStatus::Dismissed => user_inbox::UserInboxStatus::Dismissed,
+    }
+}
+
+pub fn to_api_user_inbox_item(v: &UserInboxItemRecord) -> user_inbox::UserInboxItem {
+    user_inbox::UserInboxItem::new(
+        v.id.clone(),
+        v.space_id.clone(),
+        v.space_name.clone(),
+        v.space_icon.clone(),
+        v.bot_id.clone(),
+        v.session_id.clone(),
+        v.title.clone(),
+        v.summary.clone(),
+        to_api_user_inbox_kind(v.kind),
+        to_api_user_inbox_urgency(v.urgency),
+        to_api_user_inbox_status(v.status),
+        v.link.clone(),
+        v.resolution_note.clone(),
+        v.dedup_key.clone(),
+        v.created_at.clone(),
+        v.updated_at.clone(),
+        v.resolved_at.clone(),
+        v.avatar_url.clone(),
+    )
 }
 
 pub fn to_api_callout_tone(v: CalloutTone) -> pages::CalloutTone {
@@ -108,6 +159,19 @@ pub fn to_api_page_block(v: &PageBlock) -> pages::PageBlock {
             options.iter().map(to_api_choice_option).collect(),
             *allow_note,
             *required,
+        )),
+        PageBlock::Image {
+            id,
+            asset_url,
+            mime_type,
+            caption,
+            alt,
+        } => pages::PageBlock::Image(pages::ImageBlock::new(
+            id.clone(),
+            asset_url.clone(),
+            mime_type.clone(),
+            caption.clone(),
+            alt.clone(),
         )),
     }
 }
@@ -782,7 +846,7 @@ pub fn from_api_issue_status(v: issues::IssueStatus) -> IssueStatus {
     }
 }
 
-pub fn to_api_issue_label(v: &ti_core::IssueLabel) -> issues::IssueLabel {
+pub fn to_api_issue_label(v: &horsie_core::IssueLabel) -> issues::IssueLabel {
     issues::IssueLabel::new(
         v.id.clone(),
         v.space_id.clone(),
@@ -859,6 +923,8 @@ pub fn from_api_working_hours(v: &bots::BotWorkingHours) -> BotWorkingHours {
 }
 
 pub fn to_api_bot(v: &BotMeta) -> bots::Bot {
+    let avatar_url = v.avatar_url();
+    let has_avatar = avatar_url.is_some();
     bots::Bot::new(
         v.id.clone(),
         v.space_id.clone(),
@@ -875,10 +941,15 @@ pub fn to_api_bot(v: &BotMeta) -> bots::Bot {
         v.updated_at.to_rfc3339(),
         None,
         None,
+        avatar_url,
+        Some(has_avatar),
+        v.avatar_version.clone(),
     )
 }
 
 pub fn to_api_bot_with_status(v: &BotMeta, status: &SessionStatusSnapshot) -> bots::Bot {
+    let avatar_url = v.avatar_url();
+    let has_avatar = avatar_url.is_some();
     bots::Bot::new(
         v.id.clone(),
         v.space_id.clone(),
@@ -895,6 +966,9 @@ pub fn to_api_bot_with_status(v: &BotMeta, status: &SessionStatusSnapshot) -> bo
         v.updated_at.to_rfc3339(),
         Some(status.is_running),
         Some(status.state.as_str().to_string()),
+        avatar_url,
+        Some(has_avatar),
+        v.avatar_version.clone(),
     )
 }
 
@@ -1028,7 +1102,7 @@ pub fn to_api_external_agents_config(v: &ExternalAgentsConfig) -> settings::Exte
     )
 }
 
-pub fn to_api_runtime_probe_info(v: &ti_core::RuntimeProbeInfo) -> settings::RuntimeProbeInfo {
+pub fn to_api_runtime_probe_info(v: &horsie_core::RuntimeProbeInfo) -> settings::RuntimeProbeInfo {
     settings::RuntimeProbeInfo::new(
         v.runtime_id.clone(),
         v.available,
@@ -1058,8 +1132,8 @@ pub fn from_api_external_agents_config(
 
 pub fn to_api_notifications_config(
     v: &crate::notifications::NotificationsConfig,
-) -> ti_api::notifications::NotificationsConfig {
-    let rules = ti_api::notifications::NotificationEventRules::new(
+) -> horsie_api::notifications::NotificationsConfig {
+    let rules = horsie_api::notifications::NotificationEventRules::new(
         v.rules.session_failed,
         v.rules.session_waiting_for_input,
         v.rules.session_finished,
@@ -1071,7 +1145,7 @@ pub fn to_api_notifications_config(
         .space_overrides
         .iter()
         .map(|o| {
-            ti_api::notifications::SpaceNotificationOverride::new(
+            horsie_api::notifications::SpaceNotificationOverride::new(
                 o.space_id.clone(),
                 o.muted,
                 o.min_severity.map(to_api_inbox_severity),
@@ -1079,7 +1153,7 @@ pub fn to_api_notifications_config(
         })
         .collect();
     let webhook = v.webhook.as_ref().map(|w| {
-        ti_api::notifications::WebhookChannelConfig::new(
+        horsie_api::notifications::WebhookChannelConfig::new(
             w.enabled,
             w.url.clone(),
             None,
@@ -1087,13 +1161,13 @@ pub fn to_api_notifications_config(
             w.headers
                 .iter()
                 .map(|h| {
-                    ti_api::notifications::NotificationHeader::new(h.name.clone(), h.value.clone())
+                    horsie_api::notifications::NotificationHeader::new(h.name.clone(), h.value.clone())
                 })
                 .collect(),
         )
     });
     let ntfy = v.ntfy.as_ref().map(|n| {
-        ti_api::notifications::NtfyChannelConfig::new(
+        horsie_api::notifications::NtfyChannelConfig::new(
             n.enabled,
             n.server_url.clone(),
             n.topic.clone(),
@@ -1102,7 +1176,7 @@ pub fn to_api_notifications_config(
         )
     });
     let apns = v.apns.as_ref().map(|a| {
-        ti_api::notifications::ApnsChannelConfig::new(
+        horsie_api::notifications::ApnsChannelConfig::new(
             a.enabled,
             a.key_id.clone(),
             a.team_id.clone(),
@@ -1112,7 +1186,7 @@ pub fn to_api_notifications_config(
             a.sandbox,
         )
     });
-    ti_api::notifications::NotificationsConfig::new(
+    horsie_api::notifications::NotificationsConfig::new(
         v.enabled,
         to_api_inbox_severity(v.min_severity),
         rules,
@@ -1132,7 +1206,7 @@ fn merge_write_only_secret(incoming: &Option<String>, existing: &Option<String>)
 }
 
 pub fn from_api_notifications_config(
-    v: &ti_api::notifications::NotificationsConfig,
+    v: &horsie_api::notifications::NotificationsConfig,
     existing: &crate::notifications::NotificationsConfig,
 ) -> crate::notifications::NotificationsConfig {
     let existing_webhook_secret = existing.webhook.as_ref().and_then(|w| w.secret.clone());
@@ -1259,7 +1333,7 @@ pub fn to_api_mcp_snapshot(v: &McpServerSnapshot) -> settings::McpServerSnapshot
 /// Every configurable provider, builtins first; `registry` decides `active`.
 pub fn to_api_provider_configs(
     v: &ServerSettings,
-    registry: &ti_core::ProviderRegistry,
+    registry: &horsie_core::ProviderRegistry,
 ) -> Vec<settings::ProviderConfig> {
     let active = |id: &str| registry.get(id).is_ok();
     let key_set = |k: &Option<String>| k.as_deref().is_some_and(|k| !k.trim().is_empty());
@@ -1275,7 +1349,7 @@ pub fn to_api_provider_configs(
             Some(v.vertex.project_id.clone()),
             Some(v.vertex.location.clone()),
             Some(v.vertex.include_thoughts),
-            Some(ti_providers::detect_adc_status()),
+            Some(horsie_providers::detect_adc_status()),
         ),
         settings::ProviderConfig::new(
             "openai".to_string(),
@@ -1320,4 +1394,103 @@ pub fn to_api_provider_configs(
         None,
     ));
     out
+}
+
+pub fn to_api_inter_space_message_kind(
+    kind: horsie_extensions::InterSpaceMessageKind,
+) -> horsie_api::comms::InterSpaceMessageKind {
+    match kind {
+        horsie_extensions::InterSpaceMessageKind::Request => horsie_api::comms::InterSpaceMessageKind::Request,
+        horsie_extensions::InterSpaceMessageKind::Reply => horsie_api::comms::InterSpaceMessageKind::Reply,
+        horsie_extensions::InterSpaceMessageKind::Info => horsie_api::comms::InterSpaceMessageKind::Info,
+        horsie_extensions::InterSpaceMessageKind::Delegation => {
+            horsie_api::comms::InterSpaceMessageKind::Delegation
+        }
+        horsie_extensions::InterSpaceMessageKind::Escalation => {
+            horsie_api::comms::InterSpaceMessageKind::Escalation
+        }
+        horsie_extensions::InterSpaceMessageKind::Report => horsie_api::comms::InterSpaceMessageKind::Report,
+    }
+}
+
+pub fn to_api_inter_space_message(
+    record: &horsie_extensions::InterSpaceMessageRecord,
+    spaces: &std::collections::HashMap<String, (String, String)>,
+) -> horsie_api::comms::InterSpaceMessage {
+    let (from_name, from_icon) = spaces
+        .get(&record.from_space_id)
+        .map(|(n, i)| (n.clone(), i.clone()))
+        .unwrap_or_else(|| (record.from_space_id.clone(), String::new()));
+    let (to_name, to_icon) = spaces
+        .get(&record.to_space_id)
+        .map(|(n, i)| (n.clone(), i.clone()))
+        .unwrap_or_else(|| (record.to_space_id.clone(), String::new()));
+
+    horsie_api::comms::InterSpaceMessage::new(
+        record.id.clone(),
+        record.thread_id.clone(),
+        record.from_space_id.clone(),
+        from_name,
+        from_icon,
+        record.from_bot_id.clone(),
+        record.to_space_id.clone(),
+        to_name,
+        to_icon,
+        record.to_bot_id.clone(),
+        to_api_inter_space_message_kind(record.kind),
+        record.subject.clone(),
+        record.body.clone(),
+        record.hop_count,
+        record.created_at.clone(),
+    )
+}
+
+pub fn to_api_comms_attachment(
+    record: &horsie_extensions::CommsAttachmentRecord,
+) -> horsie_api::comms::CommsAttachment {
+    horsie_api::comms::CommsAttachment::new(
+        record.id.clone(),
+        record.filename.clone(),
+        record.mime_type.clone(),
+        record.size_bytes,
+        record.url.clone(),
+        record.is_image,
+    )
+}
+
+pub fn to_api_comms_feed_item(
+    record: &horsie_extensions::CommsFeedItemRecord,
+) -> horsie_api::comms::CommsFeedItem {
+    to_api_comms_feed_item_with_avatar(record, None)
+}
+
+pub fn to_api_comms_feed_item_with_avatar(
+    record: &horsie_extensions::CommsFeedItemRecord,
+    sender_avatar_url: Option<String>,
+) -> horsie_api::comms::CommsFeedItem {
+    let attachments = (!record.attachments.is_empty())
+        .then(|| record.attachments.iter().map(to_api_comms_attachment).collect());
+    horsie_api::comms::CommsFeedItem::new(
+        record.id.clone(),
+        record.source_kind.clone(),
+        record.created_at.clone(),
+        record.sender_type.clone(),
+        record.sender_name.clone(),
+        record.sender_icon.clone(),
+        record.sender_space_id.clone(),
+        record.sender_space_name.clone(),
+        record.recipient_alias.clone(),
+        record.recipient_space_id.clone(),
+        record.recipient_space_name.clone(),
+        record.recipient_session_id.clone(),
+        record.recipient_session_title.clone(),
+        record.subject.clone(),
+        record.body.clone(),
+        record.kind.clone(),
+        record.thread_id.clone(),
+        record.hop_count,
+        attachments,
+        sender_avatar_url,
+        record.routed_by.clone(),
+    )
 }

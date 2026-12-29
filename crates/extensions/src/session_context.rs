@@ -8,7 +8,7 @@ use crate::skills::{
 };
 use crate::{ROOT_SPACE_ID, SessionStore};
 use async_trait::async_trait;
-use ti_core::{Extension, ExtensionContext, Hook, HookAction, TiLink, ModelRequest, Result};
+use horsie_core::{Extension, ExtensionContext, Hook, HookAction, TiLink, ModelRequest, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -79,7 +79,7 @@ fn build_space_memory_prompt(
     let (rendered_index, truncated_note) = if trimmed.len() > MAX_INLINE_SPACE_INDEX_BYTES {
         (
             truncate_utf8(trimmed, MAX_INLINE_SPACE_INDEX_BYTES),
-            "\n... [truncated; use `ti_memory` (`action: \"read\"`, `scope: \"space\"`, `path: \"index.md\"`) to view the full root index]".to_string(),
+            "\n... [truncated; use `horsie_memory` (`action: \"read\"`, `scope: \"space\"`, `path: \"index.md\"`) to view the full root index]".to_string(),
         )
     } else {
         (trimmed, String::new())
@@ -88,7 +88,7 @@ fn build_space_memory_prompt(
     format!(
         "<space_memory space_id=\"{space_id}\" space_name=\"{space_name}\">\n\
          This session belongs to space \"{space_name}\", which has persistent hierarchical markdown memory shared across sessions in this space.\n\
-         - Access and manage space memory exclusively via the `ti_memory` tool (`scope: \"space\"`, actions: `list`, `read`, `write`, `edit`, `delete`).\n\
+         - Access and manage space memory exclusively via the `horsie_memory` tool (`scope: \"space\"`, actions: `list`, `read`, `write`, `edit`, `delete`).\n\
          - Paths are relative forward-slash paths such as `index.md`, `preferences.md`, or `projects/index.md`.\n\n\
          How space memory is organized:\n\
          - Memory files are Markdown (`.md`) files stored in Ti Agent's database.\n\
@@ -97,8 +97,8 @@ fn build_space_memory_prompt(
            `- [projects/index.md](projects/index.md) — Sub-index for project architecture notes.`\n\
          - Sub-folder `index.md` files follow the same format, indexing files or deeper sub-folders relative to their own folder.\n\n\
          How to use and maintain space memory:\n\
-         1. Consult the root index below first; use `ti_memory` (`action: \"read\"`, `scope: \"space\"`, `path: \"...\"`) to load relevant memory files or sub-indexes on demand when prior space context may help.\n\
-         2. When you learn durable, reusable space-level knowledge (user preferences, recurring conventions, key architectural decisions, or long-lived project/domain facts), use `ti_memory` (`action: \"write\"` or `\"edit\"`, `scope: \"space\"`) to create or update a focused `.md` file.\n\
+         1. Consult the root index below first; use `horsie_memory` (`action: \"read\"`, `scope: \"space\"`, `path: \"...\"`) to load relevant memory files or sub-indexes on demand when prior space context may help.\n\
+         2. When you learn durable, reusable space-level knowledge (user preferences, recurring conventions, key architectural decisions, or long-lived project/domain facts), use `horsie_memory` (`action: \"write\"` or `\"edit\"`, `scope: \"space\"`) to create or update a focused `.md` file.\n\
          3. Do not store ephemeral task logs, transient debugging output, or easily re-derivable code details.\n\
          4. Whenever you create, rename, reorganize, or delete a memory file, update its parent `index.md` (and the root `index.md` if needed) so every entry has an accurate relative path and concise summary.\n\
          5. When a topic grows beyond a few notes, group it under a path prefix with its own `<topic>/index.md` and link that sub-index from the parent `index.md`.\n\
@@ -120,13 +120,13 @@ fn build_bot_memory_prompt(
     let (rendered_index, truncated_note) = if trimmed.len() > MAX_INLINE_SPACE_INDEX_BYTES {
         (
             truncate_utf8(trimmed, MAX_INLINE_SPACE_INDEX_BYTES),
-            "\n... [truncated; use `ti_memory` (`action: \"read\"`, `scope: \"bot\"`, `path: \"index.md\"`) to view the full root index]".to_string(),
+            "\n... [truncated; use `horsie_memory` (`action: \"read\"`, `scope: \"bot\"`, `path: \"index.md\"`) to view the full root index]".to_string(),
         )
     } else {
         (trimmed, String::new())
     };
     let space_memory_note = if is_maintainer {
-        "- You can also inspect this space's shared memory (read-only) via `ti_memory` with `scope: \"space\"` (`list`/`read`).\n"
+        "- You can also inspect this space's shared memory (read-only) via `horsie_memory` with `scope: \"space\"` (`list`/`read`).\n"
     } else {
         ""
     };
@@ -134,7 +134,7 @@ fn build_bot_memory_prompt(
     format!(
         "<bot_memory bot_id=\"{bot_id}\" bot_name=\"{bot_name}\">\n\
          You have persistent hierarchical markdown memory for bot \"{bot_name}\".\n\
-         - Access and manage your personal bot memory exclusively via the `ti_memory` tool (`scope: \"bot\"`, actions: `list`, `read`, `write`, `edit`, `delete`).\n\
+         - Access and manage your personal bot memory exclusively via the `horsie_memory` tool (`scope: \"bot\"`, actions: `list`, `read`, `write`, `edit`, `delete`).\n\
          {space_memory_note}\
          - Paths are relative forward-slash paths such as `index.md`, `notes.md`, or `plans/index.md`.\n\n\
          How bot memory is organized:\n\
@@ -144,8 +144,8 @@ fn build_bot_memory_prompt(
            `- [plans/index.md](plans/index.md) — Sub-index for multi-step plans and tracking notes.`\n\
          - Sub-folder `index.md` files follow the same format, indexing files or deeper sub-folders relative to their own folder.\n\n\
          How to use and maintain bot memory:\n\
-         1. Consult the root index below first; use `ti_memory` (`action: \"read\"`, `scope: \"bot\"`, `path: \"...\"`) to load relevant memory files or sub-indexes on demand when prior context may help.\n\
-         2. When you learn durable, reusable knowledge (ongoing plans, preferences, recurring conventions, or long-term notes), use `ti_memory` (`action: \"write\"` or `\"edit\"`, `scope: \"bot\"`) to create or update a focused `.md` file.\n\
+         1. Consult the root index below first; use `horsie_memory` (`action: \"read\"`, `scope: \"bot\"`, `path: \"...\"`) to load relevant memory files or sub-indexes on demand when prior context may help.\n\
+         2. When you learn durable, reusable knowledge (ongoing plans, preferences, recurring conventions, or long-term notes), use `horsie_memory` (`action: \"write\"` or `\"edit\"`, `scope: \"bot\"`) to create or update a focused `.md` file.\n\
          3. Do not store ephemeral task logs, raw compaction dumps, or easily re-derivable details.\n\
          4. Whenever you create, rename, reorganize, or delete a memory file, update its parent `index.md` (and the root `index.md` if needed) so every entry has an accurate relative path and concise summary.\n\
          5. When a topic grows beyond a few notes, group it under a path prefix with its own `<topic>/index.md` and link that sub-index from the parent `index.md`.\n\
@@ -170,7 +170,7 @@ fn build_custom_plugins_prompt(scope: &str, scope_id: &str, scope_name: &str) ->
 
     format!(
         "<custom_plugins scope=\"{scope}\" id=\"{scope_id}\" name=\"{scope_name}\">\n\
-         You can create, inspect, and manage custom skills, subagents, and lifecycle hooks stored in Ti Agent's database exclusively via the `ti_plugins` tool (`scope: \"{scope}\"`, actions: `list`, `read`, `write`, `edit`, `delete`). Changes take effect automatically on subsequent turns and tool calls.\n\
+         You can create, inspect, and manage custom skills, subagents, and lifecycle hooks stored in Ti Agent's database exclusively via the `horsie_plugins` tool (`scope: \"{scope}\"`, actions: `list`, `read`, `write`, `edit`, `delete`). Changes take effect automatically on subsequent turns and tool calls.\n\
          - {isolation_note}\n\
          - `skills/<name>/SKILL.md` — reusable skill (YAML frontmatter `name`, `description` + Markdown instructions):\n\
            ```markdown\n\
@@ -269,8 +269,8 @@ impl Hook for SessionContextHook {
                 prompt.push_str(&format!(
                     "<bot_identity role=\"space_maintainer\" name=\"{}\" icon=\"{}\" space_id=\"{}\" space_name=\"{}\">\n\
                      You are the dedicated Space Maintainer Bot (\"{}\") for space \"{}\" (`{}`).\n\
-                     - Manage your personal hierarchical memory via `ti_memory` (`scope: \"bot\"`).\n\
-                     - Inspect shared space memory (read-only) via `ti_memory` (`scope: \"space\"`, `action: \"list\"`/`\"read\"`), and delegate any updates to coding sessions via `space_sessions`.\n\
+                     - Manage your personal hierarchical memory via `horsie_memory` (`scope: \"bot\"`).\n\
+                     - Inspect shared space memory (read-only) via `horsie_memory` (`scope: \"space\"`, `action: \"list\"`/`\"read\"`), and delegate any updates to coding sessions via `space_sessions`.\n\
                      - You manage this space's issues via `space_issues` and delegate implementation work to coding sessions via `space_sessions`.\n\
                      - Always refer to Kanban issues in this space using `#{}/N` (e.g. `#{}/50` or `[#{}/50]({})`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.\n\
                      - You have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`) for session lifecycle notifications and messages.\n\
@@ -294,7 +294,7 @@ impl Hook for SessionContextHook {
                 prompt.push_str(&format!(
                     "<bot_identity name=\"{}\" icon=\"{}\">\n\
                      You are a persistent background bot named \"{}\". \
-                     Manage your personal hierarchical long-term memory via `ti_memory` (`scope: \"bot\"`). \
+                     Manage your personal hierarchical long-term memory via `horsie_memory` (`scope: \"bot\"`). \
                      You also have a persistent inbox accessible via `bot_inbox` (`list`, `ack`, `get_settings`, `update_settings`).\n\
                      </bot_identity>",
                     bot.name,
@@ -464,7 +464,7 @@ impl Extension for SessionContextExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_core::new_id;
+    use horsie_core::new_id;
 
     #[test]
     fn load_agent_markdown_with_data_dir_isolates_global_instructions() {

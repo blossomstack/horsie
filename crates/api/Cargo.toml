@@ -1,9 +1,9 @@
 [package]
-name = "ti-api"
+name = "horsie-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Canonical Fluorite-generated HTTP/SSE API contract types for Ti Agent"
+description = "Canonical Fluorite-generated HTTP/SSE API contract types for Horsie"
 
 [dependencies]
 derive-new = "0.7"

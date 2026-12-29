@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Graceful self-restart helper for Ti Agent.
-# Runs pre-flight test/build gates, detects the target Ti Agent instance without
+# Graceful self-restart helper for Horsie.
+# Runs pre-flight test/build gates, detects the target Horsie instance without
 # touching isolated --data-dir test instances, and spawns a detached helper
 # that waits for a clean shutdown before launching the new binary.
 
@@ -11,7 +11,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PROFILE="release"
 BINARY=""
-DATA_DIR="${TI_DATA_DIR:-$HOME/.ti}"
+DATA_DIR="${HORSIE_DATA_DIR:-${TI_DATA_DIR:-$HOME/.horsie}}"
 WINDOW_TITLE=""
 TARGET_PID=""
 TIMEOUT=60
@@ -25,19 +25,19 @@ usage() {
     cat <<'EOF'
 Usage: scripts/restart-ti.sh [OPTIONS]
 
-Safely test, build, gracefully stop, and relaunch Ti Agent.
+Safely test, build, gracefully stop, and relaunch Horsie.
 
 Options:
   --profile <release|debug>   Cargo build profile (default: release)
-  --binary <path>             Use an explicit ti binary (implies --skip-build)
-  --data-dir <path>           Target Ti Agent data dir (default: $TI_DATA_DIR or ~/.ti)
+  --binary <path>             Use an explicit horsie binary (implies --skip-build)
+  --data-dir <path>           Target Horsie data dir (default: $HORSIE_DATA_DIR, $TI_DATA_DIR, or ~/.horsie)
   --window-title <title>      Optional window title to pass to the relaunched instance
-  --pid <pid>                 Explicit PID of the Ti Agent instance to restart
+  --pid <pid>                 Explicit PID of the Horsie instance to restart
   --timeout <secs>            Max seconds to wait for graceful exit (default: 60)
   --signal-delay <secs>       Seconds before SIGTERM fallback for legacy binaries (default: 3)
   --force                     Allow SIGKILL if graceful shutdown times out (default: off)
   --skip-tests                Skip `cargo test --workspace` pre-flight gate
-  --skip-build                Skip `cargo build` and use existing target/<profile>/ti
+  --skip-build                Skip `cargo build` and use existing target/<profile>/horsie
   --dry-run                   Print the planned steps and exit 0 without making changes
   -h, --help                  Show this help message
 
@@ -100,7 +100,9 @@ is_ti_pid() {
     fi
     local comm
     comm="$(ps -p "$pid" -o comm= 2>/dev/null | awk '{print $1}' || true)"
-    [ -n "$comm" ] && [ "$(basename -- "$comm")" = "ti" ]
+    local base
+    base="$(basename -- "$comm")"
+    [ -n "$comm" ] && { [ "$base" = "horsie" ] || [ "$base" = "ti" ]; }
 }
 
 # Parse CLI flags
@@ -218,10 +220,10 @@ if ! is_non_negative_int "$SIGNAL_DELAY"; then
 fi
 
 DATA_DIR="$(normalize_path "$DATA_DIR")"
-DEFAULT_DATA_DIR="$(normalize_path "$HOME/.ti")"
+DEFAULT_DATA_DIR="$(normalize_path "$HOME/.horsie")"
 
 if [ -z "$BINARY" ]; then
-    BINARY="$REPO_ROOT/target/$PROFILE/ti"
+    BINARY="$REPO_ROOT/target/$PROFILE/horsie"
 else
     BINARY="$(normalize_path "$BINARY")"
 fi
@@ -311,7 +313,7 @@ if [ -n "$WINDOW_TITLE" ]; then
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    echo "=== Ti Agent Graceful Restart (dry-run) ==="
+    echo "=== Horsie Graceful Restart (dry-run) ==="
     echo "Repo root:      $REPO_ROOT"
     echo "Profile:        $PROFILE"
     if [ "$SKIP_TESTS" -eq 1 ]; then
@@ -322,9 +324,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$SKIP_BUILD" -eq 1 ]; then
         echo "Build step:     SKIPPED (--skip-build or --binary)"
     elif [ "$PROFILE" = "release" ]; then
-        echo "Build step:     cargo build --release -p ti-app"
+        echo "Build step:     cargo build --release -p horsie-app"
     else
-        echo "Build step:     cargo build -p ti-app"
+        echo "Build step:     cargo build -p horsie-app"
     fi
     echo "Binary path:    $BINARY"
     echo "Data dir:       $DATA_DIR"
@@ -356,28 +358,28 @@ fi
 # Step 2: Build gate
 if [ "$SKIP_BUILD" -eq 0 ]; then
     if [ "$PROFILE" = "release" ]; then
-        echo "[restart-ti] Building release binary: cargo build --release -p ti-app"
-        (cd "$REPO_ROOT" && cargo build --release -p ti-app)
+        echo "[restart-ti] Building release binary: cargo build --release -p horsie-app"
+        (cd "$REPO_ROOT" && cargo build --release -p horsie-app)
     else
-        echo "[restart-ti] Building debug binary: cargo build -p ti-app"
-        (cd "$REPO_ROOT" && cargo build -p ti-app)
+        echo "[restart-ti] Building debug binary: cargo build -p horsie-app"
+        (cd "$REPO_ROOT" && cargo build -p horsie-app)
     fi
 fi
 
 # Step 3: Verify built binary
 if [ ! -f "$BINARY" ] || [ ! -x "$BINARY" ]; then
-    echo "Error: Ti Agent binary not found or not executable at: $BINARY" >&2
+    echo "Error: Horsie binary not found or not executable at: $BINARY" >&2
     exit 1
 fi
 
 mkdir -p "$LOG_DIR"
 
-# Step 4: Spawn detached handoff helper so it survives the old Ti Agent instance exiting.
+# Step 4: Spawn detached handoff helper so it survives the old Horsie instance exiting.
 echo "[restart-ti] Spawning detached restart helper (log: $HELPER_LOG)"
 if [ -n "$TARGET_PID" ]; then
     echo "[restart-ti] Target PID: $TARGET_PID (source: $PID_SOURCE, timeout: ${TIMEOUT}s)"
 else
-    echo "[restart-ti] No running Ti Agent instance detected for $DATA_DIR; launching fresh instance."
+    echo "[restart-ti] No running Horsie instance detected for $DATA_DIR; launching fresh instance."
 fi
 
 TI_RESTART_BINARY="$BINARY" \
@@ -434,13 +436,13 @@ if [ -n "$TI_RESTART_TARGET_PID" ] && kill -0 "$TI_RESTART_TARGET_PID" 2>/dev/nu
             exit 1
         fi
     else
-        log "Old Ti Agent PID $TI_RESTART_TARGET_PID exited cleanly."
+        log "Old Horsie PID $TI_RESTART_TARGET_PID exited cleanly."
     fi
 fi
 
 rm -f "$shutdown_file"
 
-log "Launching new Ti Agent binary: $TI_RESTART_BINARY (data_dir=$TI_RESTART_DATA_DIR)"
+log "Launching new Horsie binary: $TI_RESTART_BINARY (data_dir=$TI_RESTART_DATA_DIR)"
 if [ -n "$TI_RESTART_WINDOW_TITLE" ]; then
     nohup "$TI_RESTART_BINARY" \
         --data-dir "$TI_RESTART_DATA_DIR" \
@@ -452,7 +454,7 @@ else
         </dev/null >>"$TI_RESTART_APP_LOG" 2>&1 &
 fi
 new_pid=$!
-log "Launched new Ti Agent instance with PID $new_pid (app log: $TI_RESTART_APP_LOG)"
+log "Launched new Horsie instance with PID $new_pid (app log: $TI_RESTART_APP_LOG)"
 ' </dev/null >>"$HELPER_LOG" 2>&1 &
 
 HELPER_PID=$!

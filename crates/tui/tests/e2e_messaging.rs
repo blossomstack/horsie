@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
-use ti_api::bots::{Bot, BotSummary, BotWorkingHours};
-use ti_api::common::{AgentTarget, NativeAgentTarget, PermissionMode, ThinkingLevel};
-use ti_api::sessions::{
+use horsie_api::bots::{Bot, BotSummary, BotWorkingHours};
+use horsie_api::common::{AgentTarget, NativeAgentTarget, PermissionMode, ThinkingLevel};
+use horsie_api::sessions::{
     SendMessageResponse, Session, SessionUsageSummary, SessionViewResponse,
 };
-use ti_api::settings::{ClassifierConfig, Settings};
-use ti_api::spaces::{Space, SpaceListResponse, SpaceViewResponse};
-use ti_client::TiClient;
+use horsie_api::settings::{ClassifierConfig, Settings};
+use horsie_api::spaces::{Space, SpaceListResponse, SpaceViewResponse};
+use horsie_client::TiClient;
 use ti_tui::app::execute_command;
 use ti_tui::protocol::{AppCommand, ViewKind};
 use ti_tui::state::AppState;
@@ -78,6 +78,9 @@ async fn start_mock_server() -> (String, Arc<Mutex<MockState>>) {
                     "2026-01-01T00:00:00Z".into(),
                     "2026-01-01T00:00:00Z".into(),
                     Some(false),
+                    None,
+                    None,
+                    None,
                     None,
                 );
                 let maint_session = Session::new(

@@ -1,0 +1,136 @@
+package horsie.comms;
+
+enum InterSpaceMessageKind {
+    Request,
+    Reply,
+    Info,
+    Delegation,
+    Escalation,
+    Report,
+}
+
+struct InterSpaceMessage {
+    id: String,
+    thread_id: String,
+    from_space_id: String,
+    from_space_name: String,
+    from_space_icon: String,
+    #[skip_if_none]
+    from_bot_id: Option<String>,
+    to_space_id: String,
+    to_space_name: String,
+    to_space_icon: String,
+    #[skip_if_none]
+    to_bot_id: Option<String>,
+    kind: InterSpaceMessageKind,
+    subject: String,
+    body: String,
+    hop_count: i64,
+    created_at: String,
+}
+
+struct InterSpaceMessageListResponse {
+    messages: Vec<InterSpaceMessage>,
+}
+
+struct CommsAttachment {
+    id: String,
+    filename: String,
+    mime_type: String,
+    size_bytes: i64,
+    url: String,
+    is_image: bool,
+}
+
+struct UploadCommsAttachmentResponse {
+    attachment: CommsAttachment,
+}
+
+struct CommsFeedItem {
+    id: String,
+    source_kind: String,
+    created_at: String,
+    sender_type: String,
+    sender_name: String,
+    #[skip_if_none]
+    sender_icon: Option<String>,
+    #[skip_if_none]
+    sender_space_id: Option<String>,
+    #[skip_if_none]
+    sender_space_name: Option<String>,
+    recipient_alias: String,
+    #[skip_if_none]
+    recipient_space_id: Option<String>,
+    #[skip_if_none]
+    recipient_space_name: Option<String>,
+    #[skip_if_none]
+    recipient_session_id: Option<String>,
+    #[skip_if_none]
+    recipient_session_title: Option<String>,
+    #[skip_if_none]
+    subject: Option<String>,
+    body: String,
+    #[skip_if_none]
+    kind: Option<String>,
+    #[skip_if_none]
+    thread_id: Option<String>,
+    #[skip_if_none]
+    hop_count: Option<i64>,
+    #[skip_if_none]
+    attachments: Option<Vec<CommsAttachment>>,
+    /// Cache-busted avatar URL of the sender bot when `sender_type == "bot"` and a custom avatar is set.
+    #[skip_if_none]
+    sender_avatar_url: Option<String>,
+    /// Routing origin when auto-routed (e.g. `"auto"`).
+    #[skip_if_none]
+    routed_by: Option<String>,
+}
+
+struct CommsFeedResponse {
+    items: Vec<CommsFeedItem>,
+}
+
+struct SendCommsMessageRequest {
+    #[skip_if_none]
+    target_space_id: Option<String>,
+    #[skip_if_none]
+    target_space_ids: Option<Vec<String>>,
+    #[skip_if_none]
+    target_alias: Option<String>,
+    #[skip_if_none]
+    broadcast_all: Option<bool>,
+    message: String,
+    #[skip_if_none]
+    attachment_ids: Option<Vec<String>>,
+}
+
+struct CommsSendDelivery {
+    session_id: String,
+    space_id: String,
+    space_name: String,
+    delivery_mode: String,
+    item: CommsFeedItem,
+}
+
+struct SendCommsMessageResponse {
+    ok: bool,
+    deliveries: Vec<CommsSendDelivery>,
+    /// Routing origin when auto-routed (e.g. `"auto"`).
+    #[skip_if_none]
+    routed_by: Option<String>,
+    /// Target space names selected by the auto-router when routed automatically.
+    #[skip_if_none]
+    routed_targets: Option<Vec<String>>,
+    /// Auto-router confidence (`"high"`, `"medium"`, or `"low"`).
+    #[skip_if_none]
+    confidence: Option<String>,
+    /// True when an untagged message could not be auto-routed with high confidence.
+    #[skip_if_none]
+    ambiguous: Option<bool>,
+    /// Suggested target names (without leading `@`) when `ambiguous == true`.
+    #[skip_if_none]
+    suggested_targets: Option<Vec<String>>,
+    /// Short human-readable explanation from the auto-router.
+    #[skip_if_none]
+    routing_reason: Option<String>,
+}

@@ -1,7 +1,11 @@
 pub mod auth;
+pub mod avatar;
 pub mod bot_inbox_tool;
+pub mod comms_router;
 pub mod convert;
 pub mod error;
+pub mod horsie_message_user_tool;
+pub mod inter_space_tool;
 pub mod notifications;
 pub mod oversight;
 pub mod pricing;
@@ -13,7 +17,9 @@ pub mod space_bot_tools;
 pub mod ti_memory_tool;
 pub mod ti_page_tool;
 pub mod ti_plugins_tool;
+pub mod ti_secrets_tool;
 pub mod ti_tools;
+pub mod ti_user_inbox_tool;
 pub mod titles;
 
 use crate::auth::AuthConfig;

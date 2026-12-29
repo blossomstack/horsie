@@ -11,6 +11,9 @@ pub const MAX_DRAFTS: usize = 200;
 /// File name stored inside the desktop app's local `data_dir` (never sent to the server API).
 pub const DRAFTS_FILE_NAME: &str = "ui-drafts.json";
 
+/// Dedicated local draft key for the Comms Group Chat composer.
+pub const COMMS_DRAFT_KEY: &str = "__comms__";
+
 const DRAFTS_FILE_VERSION: u32 = 1;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -46,9 +49,11 @@ impl Default for PersistedDraftsFile {
     }
 }
 
-/// Device-local, atomic JSON store for composer drafts keyed by `session_id`.
+/// Device-local, atomic JSON store for composer drafts keyed by `session_id` (or
+/// [`COMMS_DRAFT_KEY`] for the Comms Group Chat composer).
 ///
-/// Covers both space maintainer chats and coding sessions (including the floating Ti bot chat).
+/// Covers space maintainer chats, coding sessions (including the floating Ti bot chat),
+/// and the Comms Group Chat composer.
 #[derive(Debug)]
 pub struct DraftStore {
     path: PathBuf,
@@ -199,6 +204,35 @@ impl DraftStore {
         } else {
             false
         }
+    }
+
+    /// Removes the draft for `key` only if the currently saved text equals `sent_text`.
+    /// Returns `true` if an entry was removed.
+    pub fn clear_if_matches(&mut self, key: &str, sent_text: &str) -> bool {
+        if sent_text.is_empty() {
+            return false;
+        }
+        if self.get(key).is_some_and(|saved| saved == sent_text) {
+            self.remove(key)
+        } else {
+            false
+        }
+    }
+
+    /// Updates the persisted Comms draft after a `POST /api/v1/comms/send` attempt.
+    ///
+    /// Clears the draft only when the send succeeded cleanly (`succeeded && !ambiguous`).
+    /// Preserves the draft on ambiguous routing responses or send errors.
+    pub fn apply_comms_send_outcome(
+        &mut self,
+        sent_text: &str,
+        succeeded: bool,
+        ambiguous: bool,
+    ) -> bool {
+        if !succeeded || ambiguous {
+            return false;
+        }
+        self.clear_if_matches(COMMS_DRAFT_KEY, sent_text)
     }
 
     /// Persists the store to disk only if it has unsaved changes.
@@ -473,6 +507,82 @@ mod tests {
         assert_eq!(store.get("ws"), None);
         assert_eq!(store.get("s-004"), None);
         assert_eq!(store.get("s-005"), Some("t-5"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comms_draft_save_and_restore_round_trip() {
+        let dir = temp_dir("comms-round-trip");
+        let mut store = DraftStore::load(&dir);
+        assert_eq!(store.get(COMMS_DRAFT_KEY), None);
+
+        assert!(store.set(COMMS_DRAFT_KEY, "@ti please check status"));
+        assert!(store.set("sess-1", "unrelated session draft"));
+        assert!(store.flush_if_dirty().expect("flush comms draft"));
+
+        let reloaded = DraftStore::load(&dir);
+        assert_eq!(reloaded.get(COMMS_DRAFT_KEY), Some("@ti please check status"));
+        assert_eq!(reloaded.get("sess-1"), Some("unrelated session draft"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comms_draft_preserved_on_ambiguous_or_error() {
+        let dir = temp_dir("comms-ambiguous");
+        let mut store = DraftStore::load(&dir);
+        let draft = "can someone check the release notes?";
+        store.set(COMMS_DRAFT_KEY, draft);
+        store.save_atomic().expect("save");
+
+        // Ambiguous response must keep the draft intact.
+        assert!(!store.apply_comms_send_outcome(draft, true, true));
+        assert_eq!(store.get(COMMS_DRAFT_KEY), Some(draft));
+        assert!(!store.is_dirty());
+
+        // Send error must keep the draft intact.
+        assert!(!store.apply_comms_send_outcome(draft, false, false));
+        assert_eq!(store.get(COMMS_DRAFT_KEY), Some(draft));
+        assert!(!store.is_dirty());
+
+        let reloaded = DraftStore::load(&dir);
+        assert_eq!(reloaded.get(COMMS_DRAFT_KEY), Some(draft));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comms_draft_cleared_on_clean_send_and_when_emptied() {
+        let dir = temp_dir("comms-clear");
+        let mut store = DraftStore::load(&dir);
+        let draft = "@ti ship it";
+        store.set(COMMS_DRAFT_KEY, draft);
+        store.set("sess-keep", "keep me");
+        store.save_atomic().expect("save");
+
+        // If user edited the draft while sending, a stale clear does not remove the newer draft.
+        assert!(!store.apply_comms_send_outcome("@ti old draft", true, false));
+        assert_eq!(store.get(COMMS_DRAFT_KEY), Some(draft));
+
+        // Clean non-ambiguous send clears only the matching Comms draft.
+        assert!(store.apply_comms_send_outcome(draft, true, false));
+        assert_eq!(store.get(COMMS_DRAFT_KEY), None);
+        assert_eq!(store.get("sess-keep"), Some("keep me"));
+        store.flush_if_dirty().expect("flush");
+
+        let mut reloaded = DraftStore::load(&dir);
+        assert_eq!(reloaded.get(COMMS_DRAFT_KEY), None);
+        assert_eq!(reloaded.get("sess-keep"), Some("keep me"));
+
+        // Emptying the composer (or whitespace-only) also clears the saved draft.
+        reloaded.set(COMMS_DRAFT_KEY, "draft to empty");
+        reloaded.save_atomic().expect("save");
+        assert!(reloaded.set(COMMS_DRAFT_KEY, "   "));
+        reloaded.flush_if_dirty().expect("flush");
+
+        let final_store = DraftStore::load(&dir);
+        assert_eq!(final_store.get(COMMS_DRAFT_KEY), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

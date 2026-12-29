@@ -1,8 +1,17 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// Canonical URI scheme for in-app Ti Agent deep links.
-pub const TI_LINK_SCHEME: &str = "ti";
+/// Canonical URI scheme for in-app Horsie deep links.
+pub const HORSIE_LINK_SCHEME: &str = "horsie";
+
+/// Legacy URI scheme accepted for backwards compatibility (`ti://...`).
+pub const LEGACY_TI_LINK_SCHEME: &str = "ti";
+
+/// Backwards-compatible alias for [`HORSIE_LINK_SCHEME`].
+pub const TI_LINK_SCHEME: &str = HORSIE_LINK_SCHEME;
+
+/// Backwards-compatible alias for [`TiLink`].
+pub type HorsieLink = TiLink;
 
 /// Reference to an issue inside a `ti://issue/...` deep link.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -68,20 +77,37 @@ impl TiLink {
         Self::Space(space_id.into())
     }
 
-    /// Returns `true` if `raw` starts with the `ti://` scheme (case-insensitive).
+    /// Strips either `horsie://` or legacy `ti://` (case-insensitive) and returns the remainder.
+    fn strip_scheme(raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        for scheme in [HORSIE_LINK_SCHEME, LEGACY_TI_LINK_SCHEME] {
+            let prefix_len = scheme.len() + 3;
+            if let Some(prefix) = trimmed.get(..prefix_len) {
+                if prefix[..scheme.len()].eq_ignore_ascii_case(scheme)
+                    && &prefix[scheme.len()..] == "://"
+                {
+                    return Some(&trimmed[prefix_len..]);
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if `raw` starts with `horsie://` or legacy `ti://` (case-insensitive).
     ///
     /// External URLs (`https://`, `http://`, `mailto:`, etc.) return `false` so callers
     /// can pass them straight through to the OS browser.
     pub fn is_ti_uri(raw: &str) -> bool {
-        let trimmed = raw.trim();
-        trimmed
-            .get(..TI_LINK_SCHEME.len() + 3)
-            .map(|prefix| prefix.eq_ignore_ascii_case("ti://"))
-            .unwrap_or(false)
+        Self::strip_scheme(raw).is_some()
     }
 
-    /// Attempts to parse `raw` as a `ti://` deep link, returning `None` for
-    /// non-`ti://` URLs (so external links pass through cleanly).
+    /// Returns `true` if `raw` starts with `horsie://` or legacy `ti://` (case-insensitive).
+    pub fn is_horsie_uri(raw: &str) -> bool {
+        Self::is_ti_uri(raw)
+    }
+
+    /// Attempts to parse `raw` as a `horsie://` (or legacy `ti://`) deep link, returning `None`
+    /// for non-app URLs (so external links pass through cleanly).
     pub fn try_parse(raw: &str) -> Option<Result<Self, TiLinkError>> {
         if !Self::is_ti_uri(raw) {
             return None;
@@ -89,14 +115,11 @@ impl TiLink {
         Some(Self::parse(raw))
     }
 
-    /// Parses a `ti://` deep link URI into a strongly typed [`TiLink`].
+    /// Parses a `horsie://` (or legacy `ti://`) deep link URI into a strongly typed [`TiLink`].
     pub fn parse(raw: &str) -> Result<Self, TiLinkError> {
-        let trimmed = raw.trim();
-        if !Self::is_ti_uri(trimmed) {
+        let Some(rest) = Self::strip_scheme(raw) else {
             return Err(TiLinkError::NotTiScheme);
-        }
-
-        let rest = &trimmed[TI_LINK_SCHEME.len() + 3..];
+        };
         // Strip optional query string and fragment.
         let path_part = rest.split(['?', '#']).next().unwrap_or("");
         // Strip trailing slashes only (preserve internal empty segments as invalid).
@@ -264,7 +287,7 @@ mod tests {
 
     #[test]
     fn parse_and_format_issue_by_uuid() {
-        let uri = "ti://issue/7e98922e-1111-2222-3333-444455556666";
+        let uri = "horsie://issue/7e98922e-1111-2222-3333-444455556666";
         let link = TiLink::parse(uri).expect("should parse issue uuid");
         assert_eq!(
             link,
@@ -273,54 +296,79 @@ mod tests {
             ))
         );
         assert_eq!(link.to_uri(), uri);
+
+        // Legacy ti:// links still parse and normalize to horsie://
+        let legacy = TiLink::parse("ti://issue/7e98922e-1111-2222-3333-444455556666")
+            .expect("should parse legacy ti:// issue uuid");
+        assert_eq!(legacy, link);
+        assert_eq!(legacy.to_uri(), uri);
     }
 
     #[test]
     fn parse_and_format_issue_by_space_and_number() {
-        let uri = "ti://issue/Ti/42";
+        let uri = "horsie://issue/Horsie/42";
         let link = TiLink::parse(uri).expect("should parse issue space/number");
         assert_eq!(
             link,
+            TiLink::Issue(IssueRef::SpaceNumber {
+                space: "Horsie".to_string(),
+                number: 42,
+            })
+        );
+        assert_eq!(link.to_uri(), uri);
+
+        let legacy = TiLink::parse("ti://issue/Ti/42").expect("legacy ti:// parses");
+        assert_eq!(
+            legacy,
             TiLink::Issue(IssueRef::SpaceNumber {
                 space: "Ti".to_string(),
                 number: 42,
             })
         );
-        assert_eq!(link.to_uri(), uri);
+        assert_eq!(legacy.to_uri(), "horsie://issue/Ti/42");
     }
 
     #[test]
     fn parse_and_format_issue_with_percent_encoded_space_name() {
         let link = TiLink::issue_number("My Workspace", 7);
-        assert_eq!(link.to_uri(), "ti://issue/My%20Workspace/7");
+        assert_eq!(link.to_uri(), "horsie://issue/My%20Workspace/7");
         let parsed = TiLink::parse(&link.to_uri()).expect("round-trip should parse");
         assert_eq!(parsed, link);
 
-        // Also accept percent-encoded leading `#` on issue number.
+        // Also accept percent-encoded leading `#` on issue number (both horsie:// and legacy ti://).
         let parsed_hash =
-            TiLink::parse("ti://issue/My%20Workspace/%237").expect("should strip #");
+            TiLink::parse("horsie://issue/My%20Workspace/%237").expect("should strip #");
         assert_eq!(parsed_hash, link);
+        let parsed_legacy =
+            TiLink::parse("ti://issue/My%20Workspace/%237").expect("legacy should strip #");
+        assert_eq!(parsed_legacy, link);
     }
 
     #[test]
     fn parse_and_format_session_bot_space() {
-        let sess = TiLink::parse("ti://session/sess-123").unwrap();
+        let sess = TiLink::parse("horsie://session/sess-123").unwrap();
         assert_eq!(sess, TiLink::Session("sess-123".to_string()));
-        assert_eq!(sess.to_uri(), "ti://session/sess-123");
+        assert_eq!(sess.to_uri(), "horsie://session/sess-123");
+        assert_eq!(TiLink::parse("ti://session/sess-123").unwrap(), sess);
 
-        let bot = TiLink::parse("ti://bot/bot-abc").unwrap();
+        let bot = TiLink::parse("horsie://bot/bot-abc").unwrap();
         assert_eq!(bot, TiLink::Bot("bot-abc".to_string()));
-        assert_eq!(bot.to_uri(), "ti://bot/bot-abc");
+        assert_eq!(bot.to_uri(), "horsie://bot/bot-abc");
+        assert_eq!(TiLink::parse("ti://bot/bot-abc").unwrap(), bot);
 
-        let space = TiLink::parse("ti://space/sp-999").unwrap();
+        let space = TiLink::parse("horsie://space/sp-999").unwrap();
         assert_eq!(space, TiLink::Space("sp-999".to_string()));
-        assert_eq!(space.to_uri(), "ti://space/sp-999");
+        assert_eq!(space.to_uri(), "horsie://space/sp-999");
+        assert_eq!(TiLink::parse("ti://space/sp-999").unwrap(), space);
     }
 
     #[test]
     fn case_insensitive_scheme_and_kind_and_trailing_slash() {
-        let link = TiLink::parse("  TI://Issue/Ti/3/  ").unwrap();
-        assert_eq!(link, TiLink::issue_number("Ti", 3));
+        let link = TiLink::parse("  HORSIE://Issue/Horsie/3/  ").unwrap();
+        assert_eq!(link, TiLink::issue_number("Horsie", 3));
+
+        let legacy_link = TiLink::parse("  TI://Issue/Ti/3/  ").unwrap();
+        assert_eq!(legacy_link, TiLink::issue_number("Ti", 3));
 
         let sess = TiLink::parse("Ti://SESSION/abc?ref=1#top").unwrap();
         assert_eq!(sess, TiLink::session("abc"));

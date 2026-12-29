@@ -5,7 +5,7 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use ti_core::{AgentError, new_id};
+use horsie_core::{AgentError, new_id};
 
 /// Maximum serialized JSON byte size for a page's `sections` or `responses` payload.
 pub const MAX_PAGE_JSON_BYTES: usize = 512 * 1024;
@@ -120,6 +120,16 @@ pub enum PageBlock {
         #[serde(default)]
         required: bool,
     },
+    Image {
+        id: String,
+        asset_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt: Option<String>,
+    },
 }
 
 impl PageBlock {
@@ -128,9 +138,31 @@ impl PageBlock {
             Self::Markdown { id, .. }
             | Self::Callout { id, .. }
             | Self::Metrics { id, .. }
-            | Self::Choice { id, .. } => id.as_str(),
+            | Self::Choice { id, .. }
+            | Self::Image { id, .. } => id.as_str(),
         }
     }
+}
+
+/// Binary asset stored in SQLite for a [`PageRecord`] (e.g., PNG/JPEG/WebP image).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageAssetRecord {
+    pub id: String,
+    pub page_id: String,
+    pub space_id: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub created_at: String,
+}
+
+/// Unpersisted page asset staged for atomic insertion alongside a page create or update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPageAsset {
+    pub id: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
 }
 
 /// Named section containing an ordered list of [`PageBlock`] items.
@@ -300,6 +332,14 @@ pub fn validate_page_content(
             if !seen_block_ids.insert(blk_id) {
                 return Err(PageError::Invalid(format!(
                     "duplicate block id '{blk_id}'"
+                )));
+            }
+
+            if let PageBlock::Image { asset_url, .. } = block
+                && asset_url.trim().is_empty()
+            {
+                return Err(PageError::Invalid(format!(
+                    "image block '{blk_id}' asset_url must not be empty"
                 )));
             }
 
@@ -498,7 +538,7 @@ fn prune_responses_for_sections(
 /// Formats a concise structured summary message posted to the owning session when a user submits a page.
 pub fn format_page_submission_summary(page: &PageRecord) -> String {
     let mut out = format!(
-        "Submitted page **{}** (v{}, `ti://page/{}`):\n",
+        "Submitted page **{}** (v{}, `horsie://page/{}`):\n",
         page.title, page.version, page.id
     );
     let mut any_answer = false;
@@ -624,8 +664,35 @@ impl SessionStore {
         summary: &str,
         sections: Vec<PageSection>,
     ) -> Result<PageRecord, PageError> {
+        self.create_page_with_id_and_assets(
+            &new_id(),
+            space_id,
+            session_id,
+            title,
+            summary,
+            sections,
+            Vec::new(),
+        )
+    }
+
+    /// Atomically creates a new validated page with a caller-chosen `page_id` and persists any
+    /// attached [`PendingPageAsset`] records in the same write transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_page_with_id_and_assets(
+        &self,
+        page_id: &str,
+        space_id: &str,
+        session_id: &str,
+        title: &str,
+        summary: &str,
+        sections: Vec<PageSection>,
+        assets: Vec<PendingPageAsset>,
+    ) -> Result<PageRecord, PageError> {
         let sections_json = validate_page_content(title, &sections)?;
-        let id = new_id();
+        let id = page_id.trim().to_string();
+        if id.is_empty() {
+            return Err(PageError::Invalid("page id must not be empty".to_string()));
+        }
         let now = Utc::now().to_rfc3339();
         let title_trimmed = title.trim().to_string();
         let summary_trimmed = summary.trim().to_string();
@@ -648,6 +715,24 @@ impl SessionStore {
             ],
         )
         .map_err(|e| PageError::Storage(AgentError::Storage(format!("insert page: {e}"))))?;
+        for asset in assets {
+            tx.execute(
+                "INSERT INTO page_assets (id, page_id, space_id, mime_type, bytes, sha256, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    asset.id,
+                    id,
+                    space_id,
+                    asset.mime_type,
+                    asset.bytes,
+                    asset.sha256,
+                    now
+                ],
+            )
+            .map_err(|e| {
+                PageError::Storage(AgentError::Storage(format!("insert page asset: {e}")))
+            })?;
+        }
         tx.commit()
             .map_err(|e| PageError::Storage(AgentError::Storage(format!("commit create page: {e}"))))?;
 
@@ -679,6 +764,30 @@ impl SessionStore {
         summary: &str,
         sections: Vec<PageSection>,
         reset_responses: bool,
+    ) -> Result<PageRecord, PageError> {
+        self.update_page_with_assets(
+            page_id,
+            space_id_scope,
+            title,
+            summary,
+            sections,
+            reset_responses,
+            Vec::new(),
+        )
+    }
+
+    /// Atomically updates an existing page's content and inserts any newly staged
+    /// [`PendingPageAsset`] records in the same write transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_page_with_assets(
+        &self,
+        page_id: &str,
+        space_id_scope: Option<&str>,
+        title: &str,
+        summary: &str,
+        sections: Vec<PageSection>,
+        reset_responses: bool,
+        new_assets: Vec<PendingPageAsset>,
     ) -> Result<PageRecord, PageError> {
         let sections_json = validate_page_content(title, &sections)?;
         let title_trimmed = title.trim().to_string();
@@ -717,6 +826,24 @@ impl SessionStore {
             ],
         )
         .map_err(|e| PageError::Storage(AgentError::Storage(format!("update page: {e}"))))?;
+        for asset in new_assets {
+            tx.execute(
+                "INSERT INTO page_assets (id, page_id, space_id, mime_type, bytes, sha256, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    asset.id,
+                    existing.id,
+                    existing.space_id,
+                    asset.mime_type,
+                    asset.bytes,
+                    asset.sha256,
+                    now
+                ],
+            )
+            .map_err(|e| {
+                PageError::Storage(AgentError::Storage(format!("insert page asset: {e}")))
+            })?;
+        }
         tx.commit()
             .map_err(|e| PageError::Storage(AgentError::Storage(format!("commit update page: {e}"))))?;
 
@@ -734,6 +861,51 @@ impl SessionStore {
             created_at: existing.created_at,
             updated_at: now,
         })
+    }
+
+    /// Loads a hosted asset belonging to `page_id` by `asset_id`.
+    /// Returns `Ok(None)` if the asset does not exist or belongs to a different page.
+    pub fn get_page_asset(
+        &self,
+        page_id: &str,
+        asset_id: &str,
+    ) -> Result<Option<PageAssetRecord>, PageError> {
+        let conn = self.lock_db();
+        conn.query_row(
+            "SELECT id, page_id, space_id, mime_type, bytes, sha256, created_at \
+             FROM page_assets WHERE id = ?1 AND page_id = ?2",
+            params![asset_id, page_id],
+            |row| {
+                Ok(PageAssetRecord {
+                    id: row.get(0)?,
+                    page_id: row.get(1)?,
+                    space_id: row.get(2)?,
+                    mime_type: row.get(3)?,
+                    bytes: row.get(4)?,
+                    sha256: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| PageError::Storage(AgentError::Storage(format!("get page asset: {e}"))))
+    }
+
+    /// Looks up the canonical MIME type of an existing hosted asset belonging to `page_id`,
+    /// without reading the binary payload.
+    pub fn get_page_asset_mime(
+        &self,
+        page_id: &str,
+        asset_id: &str,
+    ) -> Result<Option<String>, PageError> {
+        let conn = self.lock_db();
+        conn.query_row(
+            "SELECT mime_type FROM page_assets WHERE id = ?1 AND page_id = ?2",
+            params![asset_id, page_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| PageError::Storage(AgentError::Storage(format!("get page asset mime: {e}"))))
     }
 
     /// Loads a full page record by ID.

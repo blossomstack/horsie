@@ -1,16 +1,19 @@
 use crate::convert::{from_api_page_responses, to_api_page, to_api_page_summary};
 use crate::error::{ApiResult, ServerError};
+use crate::routes::bots::if_none_match_matches;
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use std::sync::Arc;
-use ti_api::common::OkResponse;
-use ti_api::pages::{
+use horsie_api::common::OkResponse;
+use horsie_api::pages::{
     Page, PageListResponse, SavePageResponsesRequest, SubmitPageRequest, SubmitPageResponse,
 };
-use ti_core::ContentBlock;
-use ti_extensions::{PageStatus, format_page_submission_summary};
+use horsie_core::ContentBlock;
+use horsie_extensions::{PageStatus, format_page_submission_summary};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListPagesQuery {
@@ -93,20 +96,35 @@ pub async fn submit_page(
     let page = state.store.submit_page_responses(&page_id, responses)?;
     state.emit_pages_updated(Some(page.space_id.clone()), Some(page.id.clone()));
 
+    for page_link in [
+        format!("horsie://page/{}", page.id),
+        format!("ti://page/{}", page.id),
+    ] {
+        if let Ok(resolved_items) = state
+            .store
+            .auto_resolve_user_inbox_items_by_link(&page_link, Some("Page submitted"))
+        {
+            for item in resolved_items {
+                state.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+            }
+        }
+    }
+
     let mut notified_session = false;
     let mut message_id = None;
     let mut delivery = None;
 
     if should_notify {
         let summary_text = format_page_submission_summary(&page);
-        match state.send_or_queue_content_message_with_delivery(
+        match state.send_or_queue_content_message_with_origin(
             &page.session_id,
             vec![ContentBlock::Text { text: summary_text }],
             None,
             false,
             None,
+            Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
         ) {
-            Ok((mid, _queued, mode)) => {
+            Ok((mid, _queued, mode, _created_at)) => {
                 notified_session = true;
                 message_id = Some(mid);
                 delivery = Some(mode.as_str().to_string());
@@ -148,4 +166,41 @@ pub async fn delete_page(
     };
     state.emit_page_deleted(space_id, page_id);
     Ok(Json(OkResponse::new(true)))
+}
+
+/// Serves a hosted image asset belonging to a page (`GET /api/v1/pages/{page_id}/assets/{asset_id}`).
+pub async fn get_page_asset(
+    State(state): State<Arc<ServerState>>,
+    Path((page_id, asset_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let Some(asset) = state.store.get_page_asset(&page_id, &asset_id)? else {
+        return Err(ServerError::not_found(format!(
+            "page asset not found: {page_id}/{asset_id}"
+        )));
+    };
+    let sha_prefix = &asset.sha256[..16.min(asset.sha256.len())];
+    let etag = format!("\"{sha_prefix}\"");
+    if if_none_match_matches(&headers, &etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            ],
+        )
+            .into_response());
+    }
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, asset.mime_type),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        asset.bytes,
+    )
+        .into_response())
 }

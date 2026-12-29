@@ -22,7 +22,10 @@ pub use agent::{
 };
 pub use approval::ApprovalBroker;
 pub use classifier::{ClassifierResult, evaluate_with_classifier};
-pub use deep_link::{IssueRef, TI_LINK_SCHEME, TiLink, TiLinkError};
+pub use deep_link::{
+    HORSIE_LINK_SCHEME, HorsieLink, IssueRef, LEGACY_TI_LINK_SCHEME, TI_LINK_SCHEME, TiLink,
+    TiLinkError,
+};
 pub use error::{AgentError, Result};
 pub use event::AgentEvent;
 pub use extension::{Extension, ExtensionContext, ExtensionHost, Hook, HookAction};
@@ -32,11 +35,12 @@ pub use metrics::{
     format_duration_secs,
 };
 pub use paths::{
-    CliOverrides, DATA_DIR_ENV, DEFAULT_WINDOW_TITLE, InstanceConfig, InstancePidGuard,
+    CliOverrides, DATA_DIR_ENV, DB_FILENAME, DEFAULT_WINDOW_TITLE, InstanceConfig,
+    InstancePidGuard, LEGACY_DATA_DIR_ENV, LEGACY_DB_FILENAME, LEGACY_WINDOW_TITLE_ENV,
     PID_FILENAME, SHUTDOWN_REQUEST_FILENAME, WINDOW_TITLE_ENV, clear_graceful_shutdown_request,
     data_dir, expand_and_normalize_path, has_graceful_shutdown_request, parse_cli_overrides,
     pid_file_path, read_pid_file, remove_pid_file, resolve_data_dir, resolve_data_dir_with,
-    resolve_instance_config, resolve_instance_config_with, resolve_window_title,
+    resolve_db_path, resolve_instance_config, resolve_instance_config_with, resolve_window_title,
     resolve_window_title_with, set_data_dir, shutdown_request_path, write_pid_file,
 };
 pub use policy::{
@@ -65,12 +69,15 @@ pub use types::{
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig,
     FileAttachment, ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueFilter,
     IssueLabel, IssueMeta, IssueSessionLink, IssueStatus, LabelMatch, MAX_ISSUE_LABEL_NAME_CHARS,
-    MAX_SPACE_TAGS, MAX_SPACE_TAG_CHARS, Message, MessageId, PermissionMode, PolicyDecisionSource,
+    MAX_SPACE_TAGS, MAX_SPACE_TAG_CHARS, MESSAGE_ORIGIN_BOT_DELEGATED, MESSAGE_ORIGIN_COMPACTION,
+    MESSAGE_ORIGIN_HUMAN, MESSAGE_ORIGIN_SYSTEM_INBOX, Message, MessageId, PermissionMode,
+    PolicyDecisionSource,
     PolicyVerdict, QuestionAnswer,
-    QuestionOption, QuestionRequest, ROOT_SPACE_ID, ROOT_SPACE_NAME, RUNTIME_AGY,
-    RUNTIME_CLAUDE_CODE, RUNTIME_NATIVE, RUNTIME_PI, Role, SessionEntry, SessionId, SessionMeta,
-    SpaceMeta, StopReason, ThinkingLevel, TitleModelConfig, ToolCall, ToolCallId, ToolResult,
-    Usage, WorkingHoursTransition, default_issue_label_color, evaluate_working_hours_transition,
-    guess_media_type, is_image_path, is_in_working_hours, is_in_working_hours_at, new_id,
+    QuestionOption, QuestionRequest, LEGACY_ROOT_SPACE_ID, LEGACY_ROOT_SPACE_NAME, ROOT_SPACE_ID,
+    ROOT_SPACE_NAME, RUNTIME_AGY, RUNTIME_CLAUDE_CODE, RUNTIME_NATIVE, RUNTIME_PI, Role,
+    SessionEntry, SessionId, SessionMeta, SpaceMeta, StopReason, ThinkingLevel, TitleModelConfig,
+    ToolCall, ToolCallId, ToolResult, Usage, WorkingHoursTransition, default_issue_label_color,
+    evaluate_working_hours_transition, guess_media_type, is_image_path, is_in_working_hours,
+    is_in_working_hours_at, is_root_space_id, new_id,
     normalize_issue_label_color, normalize_issue_label_name, normalize_space_tags, parse_hhmm,
 };

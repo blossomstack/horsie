@@ -1,12 +1,14 @@
 use crate::ti_tools::{TiAdminContext, TiStateChange, classify_message_delivery};
 use async_trait::async_trait;
-use ti_core::policy::{is_read_only_bash_command, resolve_path};
-use ti_core::{
+use horsie_core::policy::{
+    extract_read_only_bash_path_args, is_read_only_bash_command, resolve_path,
+};
+use horsie_core::{
     BotMeta, ContentBlock, Extension, ExtensionContext, Hook, HookAction, IssueComment,
     IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, SessionMeta, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult,
 };
-use ti_extensions::SessionStore;
+use horsie_extensions::SessionStore;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -228,7 +230,7 @@ fn issue_comment_to_json(c: &IssueComment) -> serde_json::Value {
     })
 }
 
-fn issue_label_to_json(l: &ti_core::IssueLabel) -> serde_json::Value {
+fn issue_label_to_json(l: &horsie_core::IssueLabel) -> serde_json::Value {
     json!({
         "id": l.id,
         "name": l.name,
@@ -386,10 +388,31 @@ impl Hook for SpaceBotGateHook {
             request.tools.retain(|t| {
                 !is_space_tool_name(&t.name)
                     && t.name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
+                    && t.name != crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME
                     && (is_any_bot
                         || (t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
-                            && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME))
+                            && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
+                            && t.name != crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME))
             });
+        }
+        // Single source of truth for `space_message` visibility: only Space Maintainers and
+        // the built-in Ti bot may see or call it.
+        if crate::inter_space_tool::resolve_space_message_caller(&self.store, session_id).is_err() {
+            request
+                .tools
+                .retain(|t| t.name != crate::inter_space_tool::SPACE_MESSAGE_TOOL_NAME);
+        }
+        // Single source of truth for `horsie_message_user` visibility: only Space Maintainers
+        // and the built-in Horsie root bot may see or call it.
+        if crate::horsie_message_user_tool::resolve_horsie_message_user_caller(
+            &self.store,
+            session_id,
+        )
+        .is_err()
+        {
+            request
+                .tools
+                .retain(|t| t.name != crate::horsie_message_user_tool::HORSIE_MESSAGE_USER_TOOL_NAME);
         }
         Ok(HookAction::Continue)
     }
@@ -432,6 +455,50 @@ impl Hook for SpaceBotGateHook {
 
         if call.name == crate::ti_page_tool::TI_PAGE_TOOL_NAME {
             if let Err(reason) = crate::ti_page_tool::resolve_ti_page_space(&self.store, session_id)
+            {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME {
+            if let Err(reason) =
+                crate::ti_user_inbox_tool::resolve_ti_user_inbox_caller(&self.store, session_id)
+            {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::inter_space_tool::SPACE_MESSAGE_TOOL_NAME {
+            if let Err(reason) =
+                crate::inter_space_tool::resolve_space_message_caller(&self.store, session_id)
+            {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::horsie_message_user_tool::HORSIE_MESSAGE_USER_TOOL_NAME {
+            if let Err(reason) =
+                crate::horsie_message_user_tool::resolve_horsie_message_user_caller(
+                    &self.store,
+                    session_id,
+                )
+            {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME {
+            let action = call
+                .arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Err(reason) =
+                crate::ti_secrets_tool::resolve_ti_secrets_access(&self.store, session_id, action)
             {
                 return Ok(HookAction::Block(reason));
             }
@@ -533,15 +600,19 @@ impl Hook for SpaceBotGateHook {
                     ));
                 }
                 // Enforce space isolation for any path arguments in the command.
-                for token in raw_cmd.split_whitespace().skip(1) {
-                    if !token.starts_with('-') && token != "&&" {
-                        let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), token);
-                        if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
-                            return Ok(HookAction::Block(
-                                "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
-                                    .to_string(),
-                            ));
-                        }
+                let Some(path_args) = extract_read_only_bash_path_args(raw_cmd) else {
+                    return Ok(HookAction::Block(
+                        "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                            .to_string(),
+                    ));
+                };
+                for token in path_args {
+                    let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), &token);
+                    if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
+                        return Ok(HookAction::Block(
+                            "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
+                                .to_string(),
+                        ));
                     }
                 }
             }
@@ -887,7 +958,7 @@ impl Tool for SpaceSessionsTool {
                             &self.admin.store,
                             &sess,
                             "session_created",
-                            ti_core::InboxSeverity::Info,
+                            horsie_core::InboxSeverity::Info,
                             &format!("Session created: {}", sess.title),
                             &format!(
                                 "New coding session '{}' (id: {}) was created in this space.",
@@ -1196,7 +1267,7 @@ fn resolve_space_issue(
     store: &SessionStore,
     space_id: &str,
     raw_ref: &str,
-) -> std::result::Result<ti_core::IssueMeta, String> {
+) -> std::result::Result<horsie_core::IssueMeta, String> {
     let trimmed = raw_ref.trim();
     if trimmed.is_empty() {
         return Err("Missing required 'issue_id' parameter.".to_string());
@@ -1308,7 +1379,7 @@ impl Tool for SpaceIssuesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "space_issues".to_string(),
-            description: "Manage issues and labels on THIS space's Kanban board: list (ordered by position ASC, created_at ASC; filterable by status, labels, label_match, and q), get (includes comments and labels), create, update, move status/position (todo, in_progress, review, done), reorder within a column, comment / list_comments, delete, or list_labels / create_label. Labels passed on create/update auto-create with a stable color if they don't exist yet. Always refer to Kanban issues in text using `#<space_name>/<N>` (e.g. `#Ti/50` or `[#Ti/50](ti://issue/Ti/50)`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.".to_string(),
+            description: "Manage issues and labels on THIS space's Kanban board: list (ordered by position ASC, created_at ASC; filterable by status, labels, label_match, and q), get (includes comments and labels), create, update, move status/position (todo, in_progress, review, done), reorder within a column, comment / list_comments, delete, or list_labels / create_label. Labels passed on create/update auto-create with a stable color if they don't exist yet. Always refer to Kanban issues in text using `#<space_name>/<N>` (e.g. `#Horsie/50` or `[#Horsie/50](horsie://issue/Horsie/50)`) rather than bare `#N` so references never collide with GitHub PRs/issues and auto-link cleanly.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1483,7 +1554,7 @@ impl Tool for SpaceIssuesTool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(raw) => match ti_core::LabelMatch::parse(raw) {
+                    Some(raw) => match horsie_core::LabelMatch::parse(raw) {
                         Some(m) => m,
                         None => {
                             return Ok(ToolResult::error(
@@ -1493,7 +1564,7 @@ impl Tool for SpaceIssuesTool {
                             ));
                         }
                     },
-                    None => ti_core::LabelMatch::Any,
+                    None => horsie_core::LabelMatch::Any,
                 };
                 let query = call
                     .arguments
@@ -1501,7 +1572,7 @@ impl Tool for SpaceIssuesTool {
                     .or_else(|| call.arguments.get("query"))
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                let filter = ti_core::IssueFilter {
+                let filter = horsie_core::IssueFilter {
                     statuses,
                     labels,
                     label_match,
@@ -1691,7 +1762,7 @@ impl Tool for SpaceIssuesTool {
                     match parse_string_list_arg(call.arguments.get("labels"), "labels") {
                         Ok(Some(v)) => {
                             for raw in &v {
-                                if let Err(msg) = ti_core::normalize_issue_label_name(raw) {
+                                if let Err(msg) = horsie_core::normalize_issue_label_name(raw) {
                                     return Ok(ToolResult::error(&call.id, &call.name, msg));
                                 }
                             }
@@ -1874,14 +1945,14 @@ impl Tool for SpaceIssuesTool {
                         }
                         if let Some(ref lbls) = replace_labels {
                             for raw in lbls {
-                                if let Err(msg) = ti_core::normalize_issue_label_name(raw) {
+                                if let Err(msg) = horsie_core::normalize_issue_label_name(raw) {
                                     return Ok(ToolResult::error(&call.id, &call.name, msg));
                                 }
                             }
                         }
                         if let Some(ref lbls) = add_labels {
                             for raw in lbls {
-                                if let Err(msg) = ti_core::normalize_issue_label_name(raw) {
+                                if let Err(msg) = horsie_core::normalize_issue_label_name(raw) {
                                     return Ok(ToolResult::error(&call.id, &call.name, msg));
                                 }
                             }
@@ -2018,17 +2089,17 @@ impl Extension for SpaceBotExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_core::{
+    use horsie_core::{
         ExtensionHost, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
-    use ti_extensions::BUILTIN_TI_SESSION_ID;
+    use horsie_extensions::BUILTIN_TI_SESSION_ID;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ti_space_bot_test_{name}_{}",
-            ti_core::new_id()
+            horsie_core::new_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2084,7 +2155,7 @@ mod tests {
         res.content
             .iter()
             .filter_map(|b| match b {
-                ti_core::ContentBlock::Text { text } => Some(text.as_str()),
+                horsie_core::ContentBlock::Text { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -2248,13 +2319,34 @@ mod tests {
             HookAction::Block(_)
         ));
 
+        // 6b. Cross-space git -C / --git-dir= / --work-tree= (attached, relative, quoted) -> BLOCKED
+        let ws_b = store.workspace_dir(&space_b.id);
+        for cmd in [
+            format!("git -C {} status", ws_b.display()),
+            format!("git -C{} status", ws_b.display()),
+            format!("git -C\"{}\" status", ws_b.display()),
+            format!("git -C../{} status", space_b.id),
+            format!("git --git-dir={}/.git status", ws_b.display()),
+            format!("git --git-dir=\"{}/.git\" status", ws_b.display()),
+            format!("git --work-tree={} status", ws_b.display()),
+        ] {
+            let mut call = mk_call("8b", "bash", json!({ "command": cmd }));
+            assert!(
+                matches!(
+                    hook.before_tool_call(&bot_a.session_id, &mut call).await.unwrap(),
+                    HookAction::Block(_)
+                ),
+                "expected cross-space git command to be blocked: '{cmd}'"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 
     #[tokio::test]
     async fn ti_bot_maintains_the_root_space_with_space_tools() {
-        use ti_extensions::{BUILTIN_TI_BOT_ID, ROOT_SPACE_ID};
+        use horsie_extensions::{BUILTIN_TI_BOT_ID, ROOT_SPACE_ID};
 
         let (data_dir, work_dir, store, host, _rx) = make_test_env("root_maintainer");
         let ti_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
@@ -2340,7 +2432,7 @@ mod tests {
         let body = result_text(&res);
         assert!(body.contains("Upgrade the server"), "{body}");
         assert!(!body.contains(&other_issue.title), "{body}");
-        assert!(body.contains("#Ti/1"), "{body}");
+        assert!(body.contains("#Horsie/1"), "{body}");
 
         // It delegates coding sessions inside the root space.
         let sessions_tool = host.tools.get("space_sessions").unwrap();
@@ -2542,7 +2634,7 @@ mod tests {
         let (data_dir, work_dir, store, host, _rx) = make_test_env("issue-nums");
 
         // Space A is the root space ("Ti"), maintained by the Ti bot.
-        let space_a = store.get_space(ti_extensions::ROOT_SPACE_ID).unwrap().unwrap();
+        let space_a = store.get_space(horsie_extensions::ROOT_SPACE_ID).unwrap().unwrap();
         let space_b = store.create_space("OtherSpace").unwrap();
         let bot_a = store
             .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
@@ -2570,7 +2662,7 @@ mod tests {
         assert!(!res1.is_error, "{}", result_text(&res1));
         let v1: serde_json::Value = serde_json::from_str(&result_text(&res1)).unwrap();
         assert_eq!(v1["issue"]["number"], 1);
-        assert_eq!(v1["issue"]["ref"], "#Ti/1");
+        assert_eq!(v1["issue"]["ref"], "#Horsie/1");
         let issue1_uuid = v1["issue"]["id"].as_str().unwrap().to_string();
 
         let res2 = issues_tool
@@ -2587,7 +2679,7 @@ mod tests {
         assert!(!res2.is_error, "{}", result_text(&res2));
         let v2: serde_json::Value = serde_json::from_str(&result_text(&res2)).unwrap();
         assert_eq!(v2["issue"]["number"], 2);
-        assert_eq!(v2["issue"]["ref"], "#Ti/2");
+        assert_eq!(v2["issue"]["ref"], "#Horsie/2");
 
         // `list` returns `number` and `ref`
         let list_res = issues_tool
@@ -2598,13 +2690,13 @@ mod tests {
         let list_v: serde_json::Value = serde_json::from_str(&result_text(&list_res)).unwrap();
         let listed = list_v["issues"].as_array().unwrap();
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().any(|i| i["number"] == 1 && i["ref"] == "#Ti/1"));
-        assert!(listed.iter().any(|i| i["number"] == 2 && i["ref"] == "#Ti/2"));
+        assert!(listed.iter().any(|i| i["number"] == 1 && i["ref"] == "#Horsie/1"));
+        assert!(listed.iter().any(|i| i["number"] == 2 && i["ref"] == "#Horsie/2"));
 
         // `get` by canonical `#<space_name>/<N>` (case-insensitive)
         let get_canonical = issues_tool
             .execute(
-                &mk_call("g0", "space_issues", json!({ "action": "get", "issue_id": "#tI/1" })),
+                &mk_call("g0", "space_issues", json!({ "action": "get", "issue_id": "#hOrSiE/1" })),
                 &ctx_a,
             )
             .await
@@ -2613,7 +2705,7 @@ mod tests {
         let gcv: serde_json::Value = serde_json::from_str(&result_text(&get_canonical)).unwrap();
         assert_eq!(gcv["issue"]["id"], issue1_uuid);
         assert_eq!(gcv["issue"]["number"], 1);
-        assert_eq!(gcv["issue"]["ref"], "#Ti/1");
+        assert_eq!(gcv["issue"]["ref"], "#Horsie/1");
 
         // `get` by `#1`
         let get_hash = issues_tool
@@ -2627,7 +2719,7 @@ mod tests {
         let gv: serde_json::Value = serde_json::from_str(&result_text(&get_hash)).unwrap();
         assert_eq!(gv["issue"]["id"], issue1_uuid);
         assert_eq!(gv["issue"]["number"], 1);
-        assert_eq!(gv["issue"]["ref"], "#Ti/1");
+        assert_eq!(gv["issue"]["ref"], "#Horsie/1");
 
         // `get` by bare number `"2"`
         let get_bare = issues_tool
@@ -2642,7 +2734,7 @@ mod tests {
         assert_eq!(gv2["issue"]["number"], 2);
         assert_eq!(gv2["issue"]["title"], "Second Issue");
 
-        // `update` by legacy case-insensitive `<space_name>#N` (`"tI#1"`)
+        // `update` by legacy case-insensitive `<space_name>#N` (`"hOrSiE#1"`)
         let upd_res = issues_tool
             .execute(
                 &mk_call(
@@ -2650,7 +2742,7 @@ mod tests {
                     "space_issues",
                     json!({
                         "action": "update",
-                        "issue_id": "tI#1",
+                        "issue_id": "hOrSiE#1",
                         "title": "First Issue Updated"
                     }),
                 ),
@@ -2661,7 +2753,7 @@ mod tests {
         assert!(!upd_res.is_error, "{}", result_text(&upd_res));
         let uv: serde_json::Value = serde_json::from_str(&result_text(&upd_res)).unwrap();
         assert_eq!(uv["issue"]["number"], 1);
-        assert_eq!(uv["issue"]["ref"], "#Ti/1");
+        assert_eq!(uv["issue"]["ref"], "#Horsie/1");
         assert_eq!(uv["issue"]["title"], "First Issue Updated");
 
         // `move` by full UUID (backward compatibility)
@@ -2683,7 +2775,7 @@ mod tests {
         assert!(!mv_res.is_error, "{}", result_text(&mv_res));
         let mv_v: serde_json::Value = serde_json::from_str(&result_text(&mv_res)).unwrap();
         assert_eq!(mv_v["number"], 1);
-        assert_eq!(mv_v["ref"], "#Ti/1");
+        assert_eq!(mv_v["ref"], "#Horsie/1");
         assert_eq!(mv_v["status"], "in_progress");
 
         // Reject mismatched space name (`#OtherSpace/1` and legacy `OtherSpace#1`)
@@ -2729,7 +2821,7 @@ mod tests {
         assert!(!del_res.is_error, "{}", result_text(&del_res));
         let dv: serde_json::Value = serde_json::from_str(&result_text(&del_res)).unwrap();
         assert_eq!(dv["number"], 2);
-        assert_eq!(dv["ref"], "#Ti/2");
+        assert_eq!(dv["ref"], "#Horsie/2");
 
         // Next created issue is #3 (not #2)
         let res3 = issues_tool
@@ -2742,7 +2834,7 @@ mod tests {
         assert!(!res3.is_error, "{}", result_text(&res3));
         let v3: serde_json::Value = serde_json::from_str(&result_text(&res3)).unwrap();
         assert_eq!(v3["issue"]["number"], 3);
-        assert_eq!(v3["issue"]["ref"], "#Ti/3");
+        assert_eq!(v3["issue"]["ref"], "#Horsie/3");
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&work_dir);
@@ -3423,22 +3515,22 @@ mod tests {
 
     #[tokio::test]
     async fn space_bot_custom_plugins_gate_and_policy_enforce_isolation_and_hook_confirmation() {
-        use ti_core::{
+        use horsie_core::{
             PermissionMode, RuleOutcome, ToolRisk, evaluate_deterministic_with_context,
         };
 
-        let data_dir = std::env::temp_dir().join(format!("ti-sb-custom-{}", ti_core::new_id()));
-        let work_dir = std::env::temp_dir().join(format!("ti-sb-proj-{}", ti_core::new_id()));
+        let data_dir = std::env::temp_dir().join(format!("ti-sb-custom-{}", horsie_core::new_id()));
+        let work_dir = std::env::temp_dir().join(format!("ti-sb-proj-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&work_dir).unwrap();
         let store = SessionStore::open(&data_dir).unwrap();
 
         let space_a = store.create_space("Space A").unwrap();
         let space_b = store.create_space("Space B").unwrap();
         let bot_a = store
-            .ensure_space_bot(&space_a.id, ti_core::ThinkingLevel::Off)
+            .ensure_space_bot(&space_a.id, horsie_core::ThinkingLevel::Off)
             .unwrap();
         let bot_b = store
-            .ensure_space_bot(&space_b.id, ti_core::ThinkingLevel::Off)
+            .ensure_space_bot(&space_b.id, horsie_core::ThinkingLevel::Off)
             .unwrap();
 
         let hook = SpaceBotGateHook {
@@ -3530,7 +3622,7 @@ mod tests {
         let (data_dir, work_dir, store, host, mut rx) = make_test_env("sb_cancel_session");
         let space = store.create_space("Cancel Space").unwrap();
         let bot = store
-            .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Off)
+            .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Off)
             .unwrap();
         let tool = host.tools.get("space_sessions").unwrap();
         let tctx = tool_ctx(&bot.session_id, work_dir.clone());
@@ -3546,9 +3638,9 @@ mod tests {
         store
             .enqueue_pending_message(
                 &s_archive.id,
-                &ti_core::Message::new(
-                    ti_core::Role::User,
-                    vec![ti_core::ContentBlock::Text {
+                &horsie_core::Message::new(
+                    horsie_core::Role::User,
+                    vec![horsie_core::ContentBlock::Text {
                         text: "queued before archive".into(),
                     }],
                 ),
@@ -3594,9 +3686,9 @@ mod tests {
         store
             .enqueue_pending_message(
                 &s_delete.id,
-                &ti_core::Message::new(
-                    ti_core::Role::User,
-                    vec![ti_core::ContentBlock::Text {
+                &horsie_core::Message::new(
+                    horsie_core::Role::User,
+                    vec![horsie_core::ContentBlock::Text {
                         text: "queued before delete".into(),
                     }],
                 ),
@@ -3765,7 +3857,7 @@ mod tests {
         assert_eq!(lbl_names, vec!["bug", "ios"]);
         assert_eq!(
             lbl_list["labels"][1]["color"].as_str().unwrap(),
-            ti_core::default_issue_label_color("ios")
+            horsie_core::default_issue_label_color("ios")
         );
 
         // create a second issue in review with 'server'

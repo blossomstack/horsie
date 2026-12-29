@@ -1,11 +1,11 @@
-package ti.sessions;
+package horsie.sessions;
 
-use ti.common.AgentTarget;
-use ti.common.PolicyDecisionSource;
-use ti.common.Role;
-use ti.common.StopReason;
-use ti.common.ThinkingLevel;
-use ti.common.Usage;
+use horsie.common.AgentTarget;
+use horsie.common.PolicyDecisionSource;
+use horsie.common.Role;
+use horsie.common.StopReason;
+use horsie.common.ThinkingLevel;
+use horsie.common.Usage;
 
 struct Session {
     id: String,

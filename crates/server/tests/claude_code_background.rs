@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ti_api::{common, settings};
-use ti_core::ThinkingLevel;
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_api::{common, settings};
+use horsie_core::ThinkingLevel;
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
 
 const TOKEN: &str = "cc-background-test-token";
@@ -492,7 +492,7 @@ async fn wake_up_after_the_target_changed_runs_no_other_runtime() {
     api.handle
         .state
         .store
-        .set_session_target(&session_id, &ti_core::AgentTarget::native("demo", "demo-1"))
+        .set_session_target(&session_id, &horsie_core::AgentTarget::native("demo", "demo-1"))
         .unwrap();
     std::fs::write(bin.0.join("RELEASE"), "").unwrap();
     wait_dead(&pid).await;

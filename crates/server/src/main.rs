@@ -1,28 +1,51 @@
-use clap::Parser;
-use ti_core::resolve_data_dir;
-use ti_server::{ServerConfig, start_server};
+use clap::{Parser, Subcommand};
+use horsie_core::resolve_data_dir;
+use horsie_server::{ServerConfig, start_server};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "ti-server", about = "Headless HTTP/SSE daemon for Ti Agent")]
+#[command(name = "horsie-server", about = "Headless HTTP/SSE daemon for Horsie")]
 struct Cli {
-    /// Socket address to bind (e.g. 127.0.0.1:7420 or 0.0.0.0:7420)
-    #[arg(long, env = "TI_SERVER_BIND", default_value = "127.0.0.1:7420")]
-    bind: SocketAddr,
+    #[command(subcommand)]
+    command: Option<Command>,
 
-    /// Ti Agent data directory (defaults to TI_DATA_DIR or ~/.ti)
-    #[arg(long, env = "TI_DATA_DIR")]
+    /// Socket address to bind (e.g. 127.0.0.1:7420 or 0.0.0.0:7420)
+    #[arg(long, env = "HORSIE_SERVER_BIND")]
+    bind: Option<SocketAddr>,
+
+    /// Horsie data directory (defaults to HORSIE_DATA_DIR, TI_DATA_DIR, or ~/.horsie)
+    #[arg(long, env = "HORSIE_DATA_DIR")]
     data_dir: Option<String>,
 
     /// Bearer authentication token (required when binding non-loopback;
     /// auto-generated and persisted to <data_dir>/server.token on loopback if omitted)
-    #[arg(long, env = "TI_SERVER_TOKEN")]
+    #[arg(long, env = "HORSIE_SERVER_TOKEN")]
     token: Option<String>,
 
     /// Disable bearer-token authentication (only permitted on loopback bind addresses)
     #[arg(long, default_value_t = false)]
     no_auth: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Non-destructively copy a legacy ~/.ti data directory into a fresh ~/.horsie directory
+    MigrateFromTi {
+        /// Source legacy Ti Agent data directory (defaults to ~/.ti)
+        #[arg(long)]
+        from: Option<String>,
+        /// Destination Horsie data directory (defaults to ~/.horsie)
+        #[arg(long)]
+        to: Option<String>,
+    },
+}
+
+fn default_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 #[tokio::main]
@@ -34,13 +57,52 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    if let Some(Command::MigrateFromTi { from, to }) = cli.command {
+        let home = default_home();
+        let cwd = std::env::current_dir().ok();
+        let from_dir = match from {
+            Some(raw) => horsie_core::expand_and_normalize_path(&raw, home.as_deref(), cwd.as_deref()),
+            None => horsie_core::expand_and_normalize_path("~/.ti", home.as_deref(), cwd.as_deref()),
+        };
+        let to_dir = match to {
+            Some(raw) => horsie_core::expand_and_normalize_path(&raw, home.as_deref(), cwd.as_deref()),
+            None => horsie_core::expand_and_normalize_path("~/.horsie", home.as_deref(), cwd.as_deref()),
+        };
+        let report = horsie_extensions::migrate_from_ti(&from_dir, &to_dir)?;
+        println!(
+            "Migrated {} -> {} ({} files copied, db: {}, root_migrated={})",
+            report.from_dir.display(),
+            report.to_dir.display(),
+            report.files_copied,
+            report.db_path.display(),
+            report.root_migrated
+        );
+        return Ok(());
+    }
+
+    let bind: SocketAddr = match cli.bind {
+        Some(addr) => addr,
+        None => std::env::var("TI_SERVER_BIND")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.parse::<SocketAddr>())
+            .transpose()?
+            .unwrap_or_else(|| "127.0.0.1:7420".parse().expect("valid default bind addr")),
+    };
+    let token = cli.token.or_else(|| {
+        std::env::var("TI_SERVER_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+
     let data_dir = resolve_data_dir(cli.data_dir.as_deref());
-    ti_core::set_data_dir(data_dir.clone());
+    horsie_core::set_data_dir(data_dir.clone());
 
     let handle = start_server(ServerConfig {
-        bind_addr: cli.bind,
+        bind_addr: bind,
         data_dir: data_dir.clone(),
-        token: cli.token,
+        token,
         disable_auth: cli.no_auth,
     })
     .await?;
@@ -50,13 +112,13 @@ async fn main() -> anyhow::Result<()> {
         data_dir = %data_dir.display(),
         auth_enabled = handle.auth.token.is_some(),
         token_file = ?handle.auth.token_file,
-        "ti-server listening"
+        "horsie-server listening"
     );
 
     wait_for_shutdown_signal().await;
-    tracing::info!("shutdown signal received; stopping ti-server...");
+    tracing::info!("shutdown signal received; stopping horsie-server...");
     handle.shutdown().await?;
-    tracing::info!("ti-server stopped cleanly");
+    tracing::info!("horsie-server stopped cleanly");
 
     Ok(())
 }

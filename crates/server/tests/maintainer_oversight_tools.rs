@@ -1,13 +1,13 @@
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use std::path::PathBuf;
-use ti_api::{bots, sessions};
-use ti_core::{
+use horsie_api::{bots, sessions};
+use horsie_core::{
     AgentTarget, ContentBlock, Message, QuestionBroker, QuestionOption, QuestionRequest, Role,
     ThinkingLevel, ToolCall, ToolContext, ToolResult,
 };
-use ti_server::runtime::ServerState;
-use ti_server::{ServerConfig, start_server};
+use horsie_server::runtime::ServerState;
+use horsie_server::{ServerConfig, start_server};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -15,7 +15,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }

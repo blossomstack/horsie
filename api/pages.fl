@@ -1,4 +1,4 @@
-package ti.pages;
+package horsie.pages;
 
 enum PageStatus {
     Open,
@@ -63,6 +63,17 @@ struct ChoiceBlock {
     required: bool,
 }
 
+struct ImageBlock {
+    id: String,
+    asset_url: String,
+    #[skip_if_none]
+    mime_type: Option<String>,
+    #[skip_if_none]
+    caption: Option<String>,
+    #[skip_if_none]
+    alt: Option<String>,
+}
+
 #[type_tag = "type"]
 #[content_tag = "value"]
 union PageBlock {
@@ -70,6 +81,7 @@ union PageBlock {
     Callout(CalloutBlock),
     Metrics(MetricsBlock),
     Choice(ChoiceBlock),
+    Image(ImageBlock),
 }
 
 struct PageSection {

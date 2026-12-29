@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use ti_core::{InboxMessage, InboxSeverity, ROOT_SPACE_ID, SessionMeta};
-use ti_extensions::{NotificationDeviceRecord, SessionStore};
+use horsie_core::{InboxMessage, InboxSeverity, ROOT_SPACE_ID, SessionMeta};
+use horsie_extensions::{NotificationDeviceRecord, SessionStore};
 use tokio::sync::Semaphore;
 
 /// Maximum time allowed for a single channel HTTP request.
@@ -204,6 +204,7 @@ pub enum NotificationEventKind {
     SessionFinished { is_delegated: bool },
     SessionInterrupted,
     UrgentInbox,
+    BotMessageUser,
     Test,
 }
 
@@ -215,6 +216,7 @@ impl NotificationEventKind {
             Self::SessionFinished { .. } => "session_finished",
             Self::SessionInterrupted => "session_interrupted",
             Self::UrgentInbox => "urgent_inbox",
+            Self::BotMessageUser => "bot_message_user",
             Self::Test => "test",
         }
     }
@@ -303,6 +305,7 @@ pub fn evaluate_event_rules(config: &NotificationsConfig, event: &NotificationEv
         }
         NotificationEventKind::SessionInterrupted => config.rules.session_interrupted,
         NotificationEventKind::UrgentInbox => config.rules.urgent_inbox,
+        NotificationEventKind::BotMessageUser => true,
         NotificationEventKind::Test => true,
     }
 }
@@ -571,6 +574,42 @@ impl NotificationDispatcher {
             request_id: None,
             title: msg.title.clone(),
             body: msg.body.clone(),
+        };
+        self.dispatch(event);
+    }
+
+    /// Dispatches a direct bot-to-user message notification asynchronously when severity is
+    /// `warning` or `urgent` (respecting server notification rules, per-space overrides, and
+    /// configured local/remote channels).
+    pub fn dispatch_bot_message_user(
+        self: &Arc<Self>,
+        item: &horsie_extensions::CommsFeedItemRecord,
+        severity: InboxSeverity,
+    ) {
+        if severity < InboxSeverity::Warning {
+            return;
+        }
+        let title = match item
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(subj) => format!("{}: {subj}", item.sender_name),
+            None => format!("Message from {}", item.sender_name),
+        };
+        let event = NotificationEvent {
+            kind: NotificationEventKind::BotMessageUser,
+            severity,
+            space_id: item.sender_space_id.clone(),
+            space_name: item
+                .sender_space_name
+                .clone()
+                .or_else(|| Some(item.sender_name.clone())),
+            session_id: item.recipient_session_id.clone(),
+            request_id: None,
+            title,
+            body: item.body.clone(),
         };
         self.dispatch(event);
     }

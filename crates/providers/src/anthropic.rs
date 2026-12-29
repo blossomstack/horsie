@@ -1,7 +1,7 @@
 use crate::sse::parse_sse_stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use ti_core::{
+use horsie_core::{
     AgentError, ContentBlock, Message, ModelCapabilities, ModelEventStream, ModelInfo,
     ModelProvider, ModelRequest, ModelStreamEvent, Result, Role, StopReason, ThinkingLevel, Usage,
 };
@@ -584,14 +584,14 @@ mod tests {
                     ContentBlock::Text {
                         text: "Also look at this screenshot and log".to_string(),
                     },
-                    ContentBlock::Image(ti_core::ImageAttachment {
+                    ContentBlock::Image(horsie_core::ImageAttachment {
                         id: "img1".to_string(),
                         media_type: "image/png".to_string(),
                         data_base64: "AAAA".to_string(),
                         filename: Some("shot.png".to_string()),
                         source_path: None,
                     }),
-                    ContentBlock::File(ti_core::FileAttachment {
+                    ContentBlock::File(horsie_core::FileAttachment {
                         id: "f1".to_string(),
                         filename: "app.log".to_string(),
                         media_type: "text/plain".to_string(),
@@ -634,13 +634,13 @@ mod tests {
     fn mid_loop_user_message_after_tool_result_merges_into_user_turn() {
         let messages = vec![
             Message::user_text("inspect the repo"),
-            Message::assistant(vec![ContentBlock::ToolCall(ti_core::ToolCall {
+            Message::assistant(vec![ContentBlock::ToolCall(horsie_core::ToolCall {
                 id: "call_1".to_string(),
                 name: "read".to_string(),
                 arguments: json!({ "path": "Cargo.toml" }),
                 provider_meta: std::collections::BTreeMap::new(),
             })]),
-            Message::tool_result(ti_core::ToolResult::text("call_1", "read", "ok")),
+            Message::tool_result(horsie_core::ToolResult::text("call_1", "read", "ok")),
             Message::user_text("Actually check README.md instead."),
         ];
 

@@ -1,9 +1,9 @@
-package ti.settings;
+package horsie.settings;
 
-use ti.common.AgentTarget;
-use ti.common.PermissionMode;
-use ti.common.ThinkingLevel;
-use ti.notifications.NotificationsConfig;
+use horsie.common.AgentTarget;
+use horsie.common.PermissionMode;
+use horsie.common.ThinkingLevel;
+use horsie.notifications.NotificationsConfig;
 
 struct ClassifierConfig {
     #[skip_if_none]

@@ -2,8 +2,8 @@
 //! events (#TiAgent/28), with graceful no-op fallback for unbundled runs and non-macOS targets.
 
 use futures::channel::mpsc as futures_mpsc;
-use ti_core::InboxSeverity;
-use ti_server::notifications::NotificationPayload;
+use horsie_core::InboxSeverity;
+use horsie_server::notifications::NotificationPayload;
 
 const MAX_BODY_CHARS: usize = 240;
 
@@ -140,7 +140,7 @@ pub fn format_notification(payload: &NotificationPayload) -> FormattedNotificati
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Ti Agent");
+        .unwrap_or("Horsie");
 
     let title = format!("{space_prefix} — {kind_label}");
 
@@ -614,7 +614,7 @@ mod tests {
         );
         payload.space_name = None;
         let formatted = format_notification(&payload);
-        assert_eq!(formatted.title, "Ti Agent — Session failed");
+        assert_eq!(formatted.title, "Horsie — Session failed");
         assert_eq!(formatted.body, "Nightly run: Provider timed out");
     }
 
@@ -667,7 +667,7 @@ mod tests {
         ));
 
         // Test notification -> NEVER suppressed even when frontmost
-        let test_payload = sample_payload("test", "Ti Agent Test Notification", "Hello");
+        let test_payload = sample_payload("test", "Horsie Test Notification", "Hello");
         assert!(!should_suppress_notification(
             &test_payload,
             &ActiveDesktopContext {

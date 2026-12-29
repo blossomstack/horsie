@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use ti_api::common::ApiError;
+use horsie_api::common::ApiError;
 
 #[derive(Debug)]
 pub struct ServerError {
@@ -15,6 +15,14 @@ impl ServerError {
         Self {
             status: StatusCode::BAD_REQUEST,
             code: "bad_request",
+            message: message.into(),
+        }
+    }
+
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "payload_too_large",
             message: message.into(),
         }
     }
@@ -60,9 +68,9 @@ impl ServerError {
     }
 }
 
-impl From<ti_extensions::SignInError> for ServerError {
-    fn from(err: ti_extensions::SignInError) -> Self {
-        use ti_extensions::SignInError as E;
+impl From<horsie_extensions::SignInError> for ServerError {
+    fn from(err: horsie_extensions::SignInError) -> Self {
+        use horsie_extensions::SignInError as E;
         let (status, code) = match &err {
             E::NotFound => (StatusCode::NOT_FOUND, "sign_in_not_found"),
             E::Expired => (StatusCode::GONE, "sign_in_expired"),
@@ -75,9 +83,9 @@ impl From<ti_extensions::SignInError> for ServerError {
     }
 }
 
-impl From<ti_extensions::AgySignInError> for ServerError {
-    fn from(err: ti_extensions::AgySignInError) -> Self {
-        use ti_extensions::AgySignInError as E;
+impl From<horsie_extensions::AgySignInError> for ServerError {
+    fn from(err: horsie_extensions::AgySignInError) -> Self {
+        use horsie_extensions::AgySignInError as E;
         let (status, code) = match &err {
             E::NotFound => (StatusCode::NOT_FOUND, "sign_in_not_found"),
             E::Expired => (StatusCode::GONE, "sign_in_expired"),
@@ -95,15 +103,15 @@ impl From<crate::settings::NoDefaultTarget> for ServerError {
     }
 }
 
-impl From<ti_core::AgentError> for ServerError {
-    fn from(err: ti_core::AgentError) -> Self {
+impl From<horsie_core::AgentError> for ServerError {
+    fn from(err: horsie_core::AgentError) -> Self {
         Self::internal(err.to_string())
     }
 }
 
-impl From<ti_extensions::IssueLabelError> for ServerError {
-    fn from(err: ti_extensions::IssueLabelError) -> Self {
-        use ti_extensions::IssueLabelError as E;
+impl From<horsie_extensions::IssueLabelError> for ServerError {
+    fn from(err: horsie_extensions::IssueLabelError) -> Self {
+        use horsie_extensions::IssueLabelError as E;
         match err {
             E::Invalid(msg) => Self::bad_request(msg),
             E::NotFound(msg) => Self::not_found(msg),
@@ -113,12 +121,48 @@ impl From<ti_extensions::IssueLabelError> for ServerError {
     }
 }
 
-impl From<ti_extensions::PageError> for ServerError {
-    fn from(err: ti_extensions::PageError) -> Self {
-        use ti_extensions::PageError as E;
+impl From<horsie_extensions::PageError> for ServerError {
+    fn from(err: horsie_extensions::PageError) -> Self {
+        use horsie_extensions::PageError as E;
         match err {
             E::Invalid(msg) => Self::bad_request(msg),
             E::NotFound(msg) => Self::not_found(msg),
+            E::Storage(e) => Self::from(e),
+        }
+    }
+}
+
+impl From<horsie_extensions::UserInboxError> for ServerError {
+    fn from(err: horsie_extensions::UserInboxError) -> Self {
+        use horsie_extensions::UserInboxError as E;
+        match err {
+            E::Invalid(msg) => Self::bad_request(msg),
+            E::NotFound(msg) => Self::not_found(msg),
+            E::Storage(e) => Self::from(e),
+        }
+    }
+}
+
+impl From<horsie_extensions::SecretError> for ServerError {
+    fn from(err: horsie_extensions::SecretError) -> Self {
+        use horsie_extensions::SecretError as E;
+        match err {
+            E::InvalidAlias(_)
+            | E::MalformedHandle(_)
+            | E::InvalidHost(_)
+            | E::InvalidPolicy(_)
+            | E::InvalidConfig(_) => Self::bad_request(err.to_string()),
+            E::NotFound(_) => Self::not_found(err.to_string()),
+            E::AccessDenied { .. } => Self {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+                message: err.to_string(),
+            },
+            E::BrokerRejected { .. } | E::BrokerError(_) => Self {
+                status: StatusCode::BAD_GATEWAY,
+                code: "broker_error",
+                message: err.to_string(),
+            },
             E::Storage(e) => Self::from(e),
         }
     }

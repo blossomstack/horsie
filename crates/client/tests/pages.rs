@@ -1,8 +1,8 @@
 use std::path::PathBuf;
-use ti_api::pages::{PageBlockResponse, PageResponseEntry, PageStatus};
-use ti_client::TiClient;
-use ti_extensions::{ChoiceKind, ChoiceOption, PageBlock, PageSection};
-use ti_server::{ServerConfig, start_server};
+use horsie_api::pages::{PageBlockResponse, PageResponseEntry, PageStatus};
+use horsie_client::TiClient;
+use horsie_extensions::{ChoiceKind, ChoiceOption, PageBlock, PageSection};
+use horsie_server::{ServerConfig, start_server};
 use uuid::Uuid;
 
 struct TempDir(PathBuf);
@@ -166,6 +166,54 @@ async fn client_pages_crud_save_submit_reopen_delete() {
         .await
         .expect("list_pages after delete");
     assert!(after.is_empty());
+
+    // download_page_asset
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    let page_id = Uuid::new_v4().to_string();
+    let asset_id = Uuid::new_v4().to_string();
+    handle
+        .state
+        .store
+        .create_page_with_id_and_assets(
+            &page_id,
+            &space.id,
+            &session.id,
+            "Image Page",
+            "",
+            vec![PageSection {
+                id: "sec-1".to_string(),
+                title: "Visuals".to_string(),
+                blocks: vec![PageBlock::Image {
+                    id: "img-1".to_string(),
+                    asset_url: format!("/api/v1/pages/{page_id}/assets/{asset_id}"),
+                    mime_type: Some("image/png".to_string()),
+                    caption: Some("Preview".to_string()),
+                    alt: None,
+                }],
+            }],
+            vec![horsie_extensions::PendingPageAsset {
+                id: asset_id.clone(),
+                mime_type: "image/png".to_string(),
+                bytes: png_bytes.clone(),
+                sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                    .to_string(),
+            }],
+        )
+        .unwrap();
+
+    let (downloaded, mime) = client
+        .download_page_asset(&page_id, &asset_id)
+        .await
+        .expect("download_page_asset");
+    assert_eq!(downloaded, png_bytes);
+    assert_eq!(mime, "image/png");
+
+    assert!(
+        client
+            .download_page_asset("wrong-page", &asset_id)
+            .await
+            .is_err()
+    );
 
     let _ = handle.shutdown().await;
 }
