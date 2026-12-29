@@ -35,4 +35,5 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 toml = "0.8"
 tracing = { workspace = true }
+unicode-width = "0.2"
 uuid = { workspace = true }

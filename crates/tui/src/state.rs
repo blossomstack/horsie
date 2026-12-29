@@ -59,6 +59,7 @@ pub struct AppState {
     pub messages: Vec<Message>,
     pub usage: Option<SessionUsageSummary>,
     pub pending_question: Option<QuestionRequest>,
+    pub selected_question_options: Vec<String>,
     pub pending_approval: Option<ApprovalRequest>,
     pub active_session_running: bool,
 
@@ -66,6 +67,7 @@ pub struct AppState {
     pub streaming_thinking: String,
     pub active_tool_calls: Vec<String>,
     pub show_thinking: bool,
+    pub show_help: bool,
     pub spinner_frame: usize,
 
     pub selected_index: usize,
@@ -97,12 +99,14 @@ impl AppState {
             messages: Vec::new(),
             usage: None,
             pending_question: None,
+            selected_question_options: Vec::new(),
             pending_approval: None,
             active_session_running: false,
             streaming_text: String::new(),
             streaming_thinking: String::new(),
             active_tool_calls: Vec::new(),
             show_thinking: false,
+            show_help: false,
             spinner_frame: 0,
             selected_index: 0,
             scroll_from_bottom: 0,
@@ -217,6 +221,19 @@ impl AppState {
         self.input_cursor = self.input_char_len();
     }
 
+    pub fn toggle_question_option(&mut self, option_id: &str) {
+        if let Some(pos) = self
+            .selected_question_options
+            .iter()
+            .position(|id| id == option_id)
+        {
+            self.selected_question_options.remove(pos);
+        } else {
+            self.selected_question_options.push(option_id.to_string());
+        }
+        self.touch();
+    }
+
     // -------------------------------------------------------------------------
     // Optimistic message helpers
     // -------------------------------------------------------------------------
@@ -290,6 +307,7 @@ impl AppState {
         self.messages = view.messages;
         self.usage = Some(view.usage);
         self.pending_question = view.pending_question;
+        self.selected_question_options.clear();
         self.pending_approval = view.pending_approval;
         self.streaming_text.clear();
         self.streaming_thinking.clear();
@@ -424,14 +442,22 @@ impl AppState {
             }
             ServerEvent::QuestionAsked(ev) => {
                 if is_active(&ev.request.session_id, &self.active_session_id) {
+                    let allow_freeform = ev.request.allow_freeform;
                     self.pending_question = Some(ev.request);
-                    self.set_notice("Agent is asking a question — press 1-9 or 'a' to answer");
+                    self.selected_question_options.clear();
+                    let notice = if allow_freeform {
+                        "Agent is asking a question — press 1-9 or 'a' to answer"
+                    } else {
+                        "Agent is asking a question — press 1-9 to answer"
+                    };
+                    self.set_notice(notice);
                 }
                 SseFollowUp::None
             }
             ServerEvent::QuestionAnswered(ev) => {
                 if is_active(&ev.session_id, &self.active_session_id) {
                     self.pending_question = None;
+                    self.selected_question_options.clear();
                 }
                 SseFollowUp::None
             }

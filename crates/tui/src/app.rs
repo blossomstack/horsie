@@ -590,6 +590,7 @@ async fn handle_key_event(
                         state.set_notice(format!("Answer failed: {err}"));
                     } else {
                         state.pending_question = None;
+                        state.selected_question_options.clear();
                         state.set_notice("Answer submitted");
                     }
                 }
@@ -611,6 +612,11 @@ where
     let mode = state.input_mode;
     if let Some(buf) = handle_text_edit_key(state, key, allow_multiline) {
         if mode == InputMode::CommandBar {
+            let trimmed = buf.trim().trim_start_matches(':').trim().to_lowercase();
+            if matches!(trimmed.as_str(), "help" | "h" | "?") {
+                state.show_help = !state.show_help;
+                return None;
+            }
             match parse_command_line(&buf) {
                 Ok(cmd) => Some(cmd),
                 Err(err) => {
@@ -712,6 +718,78 @@ fn handle_text_edit_key(
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrokerKeyAction {
+    None,
+    SubmitApproval(ApprovalDecision),
+    OpenQuestionFreeform,
+    ToggleQuestionOption(String),
+    SubmitQuestionSelected(Vec<String>),
+    SubmitQuestionDecline,
+    QuestionEmptySelection,
+}
+
+/// Routes a key event strictly to the currently visible broker card
+/// (`pending_approval` takes precedence over `pending_question`).
+pub fn route_broker_key(state: &AppState, key: KeyEvent) -> BrokerKeyAction {
+    if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return BrokerKeyAction::None;
+    }
+
+    if !matches!(
+        state.active_view,
+        ViewKind::MaintainerSession | ViewKind::RegularSession
+    ) {
+        return BrokerKeyAction::None;
+    }
+
+    if state.pending_approval.is_some() {
+        return match key.code {
+            KeyCode::Char('y') => BrokerKeyAction::SubmitApproval(ApprovalDecision::AllowOnce),
+            KeyCode::Char('s') => {
+                BrokerKeyAction::SubmitApproval(ApprovalDecision::AllowForSession)
+            }
+            KeyCode::Char('n') => {
+                BrokerKeyAction::SubmitApproval(ApprovalDecision::Deny("denied in ti-tui".into()))
+            }
+            _ => BrokerKeyAction::None,
+        };
+    }
+
+    if let Some(ref question) = state.pending_question {
+        return match key.code {
+            KeyCode::Char('a') if question.allow_freeform => BrokerKeyAction::OpenQuestionFreeform,
+            KeyCode::Char('d') => BrokerKeyAction::SubmitQuestionDecline,
+            KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < 9
+                    && let Some(opt) = question.options.get(idx)
+                {
+                    if question.allow_multiple {
+                        BrokerKeyAction::ToggleQuestionOption(opt.id.clone())
+                    } else {
+                        BrokerKeyAction::SubmitQuestionSelected(vec![opt.id.clone()])
+                    }
+                } else {
+                    BrokerKeyAction::None
+                }
+            }
+            KeyCode::Enter if question.allow_multiple => {
+                if state.selected_question_options.is_empty() {
+                    BrokerKeyAction::QuestionEmptySelection
+                } else {
+                    BrokerKeyAction::SubmitQuestionSelected(
+                        state.selected_question_options.clone(),
+                    )
+                }
+            }
+            _ => BrokerKeyAction::None,
+        };
+    }
+
+    BrokerKeyAction::None
+}
+
 async fn handle_normal_key(
     client: &TiClient,
     state: &mut AppState,
@@ -719,18 +797,17 @@ async fn handle_normal_key(
 ) -> Option<AppCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-    if matches!(
-        state.active_view,
-        ViewKind::MaintainerSession | ViewKind::RegularSession
-    ) {
-        if let Some(approval) = state.pending_approval.clone() {
-            let decision = match key.code {
-                KeyCode::Char('y') => Some(ApprovalDecision::AllowOnce),
-                KeyCode::Char('s') => Some(ApprovalDecision::AllowForSession),
-                KeyCode::Char('n') => Some(ApprovalDecision::Deny("denied in ti-tui".into())),
-                _ => None,
-            };
-            if let Some(dec) = decision {
+    if state.show_help {
+        if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
+            state.show_help = false;
+        }
+        return None;
+    }
+
+    match route_broker_key(state, key) {
+        BrokerKeyAction::None => {}
+        BrokerKeyAction::SubmitApproval(dec) => {
+            if let Some(approval) = state.pending_approval.clone() {
                 let req = SubmitApprovalDecisionRequest::new(dec);
                 match client.submit_approval_decision(&approval.id, &req).await {
                     Ok(_) => {
@@ -739,48 +816,66 @@ async fn handle_normal_key(
                     }
                     Err(err) => state.set_notice(format!("Approval failed: {err}")),
                 }
-                return None;
             }
+            return None;
         }
-
-        if let Some(question) = state.pending_question.clone() {
-            match key.code {
-                KeyCode::Char('a') => {
-                    state.input_mode = InputMode::QuestionPrompt;
-                    state.clear_input();
-                    return None;
-                }
-                KeyCode::Char('d') => {
-                    let req = SubmitQuestionAnswerRequest::new(vec![], None, true);
-                    if let Err(err) = client.submit_question_answer(&question.id, &req).await {
-                        state.set_notice(format!("Decline failed: {err}"));
+        BrokerKeyAction::OpenQuestionFreeform => {
+            state.input_mode = InputMode::QuestionPrompt;
+            state.clear_input();
+            return None;
+        }
+        BrokerKeyAction::ToggleQuestionOption(opt_id) => {
+            state.toggle_question_option(&opt_id);
+            return None;
+        }
+        BrokerKeyAction::SubmitQuestionSelected(selected) => {
+            if let Some(question) = state.pending_question.clone() {
+                let req = SubmitQuestionAnswerRequest::new(selected.clone(), None, false);
+                if let Err(err) = client.submit_question_answer(&question.id, &req).await {
+                    state.set_notice(format!("Answer failed: {err}"));
+                } else {
+                    let notice = if selected.len() == 1 {
+                        question
+                            .options
+                            .iter()
+                            .find(|o| o.id == selected[0])
+                            .map(|o| format!("Selected: {}", o.label))
+                            .unwrap_or_else(|| "Answer submitted".to_string())
                     } else {
-                        state.pending_question = None;
-                        state.set_notice("Question declined");
-                    }
-                    return None;
+                        format!("Submitted {} selections", selected.len())
+                    };
+                    state.pending_question = None;
+                    state.selected_question_options.clear();
+                    state.set_notice(notice);
                 }
-                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-                    let idx = (c as usize) - ('1' as usize);
-                    if let Some(opt) = question.options.get(idx) {
-                        let req =
-                            SubmitQuestionAnswerRequest::new(vec![opt.id.clone()], None, false);
-                        if let Err(err) = client.submit_question_answer(&question.id, &req).await {
-                            state.set_notice(format!("Answer failed: {err}"));
-                        } else {
-                            state.pending_question = None;
-                            state.set_notice(format!("Selected: {}", opt.label));
-                        }
-                        return None;
-                    }
-                }
-                _ => {}
             }
+            return None;
+        }
+        BrokerKeyAction::SubmitQuestionDecline => {
+            if let Some(question) = state.pending_question.clone() {
+                let req = SubmitQuestionAnswerRequest::new(vec![], None, true);
+                if let Err(err) = client.submit_question_answer(&question.id, &req).await {
+                    state.set_notice(format!("Decline failed: {err}"));
+                } else {
+                    state.pending_question = None;
+                    state.selected_question_options.clear();
+                    state.set_notice("Question declined");
+                }
+            }
+            return None;
+        }
+        BrokerKeyAction::QuestionEmptySelection => {
+            state.set_notice("Select at least one option (1-9) or press 'd' to decline");
+            return None;
         }
     }
 
     match key.code {
         KeyCode::Char('q') if !ctrl => return Some(AppCommand::Quit),
+        KeyCode::Char('?') if !ctrl => {
+            state.show_help = true;
+            return None;
+        }
         KeyCode::Char(':') => {
             state.input_mode = InputMode::CommandBar;
             state.clear_input();
@@ -940,5 +1035,139 @@ mod tests {
             }
         );
         assert_eq!(parse_command_line("stop").unwrap(), AppCommand::Interrupt);
+    }
+
+    fn make_question(options: usize, allow_multiple: bool, allow_freeform: bool) -> ti_api::sessions::QuestionRequest {
+        ti_api::sessions::QuestionRequest {
+            id: "q1".into(),
+            session_id: "s1".into(),
+            tool_call_id: "tc1".into(),
+            prompt: "Pick option(s)".into(),
+            options: (1..=options)
+                .map(|i| ti_api::sessions::QuestionOption {
+                    id: format!("opt-{i}"),
+                    label: format!("Option {i}"),
+                    description: None,
+                })
+                .collect(),
+            allow_multiple,
+            allow_freeform,
+        }
+    }
+
+    fn make_approval() -> ti_api::sessions::ApprovalRequest {
+        serde_json::from_value(serde_json::json!({
+            "id": "a1",
+            "sessionId": "s1",
+            "toolCallId": "tc2",
+            "toolName": "run_command",
+            "arguments": {"command": "rm -rf /tmp/x"},
+            "reason": "Needs confirmation",
+            "source": "Rule"
+        }))
+        .expect("approval request")
+    }
+
+    #[test]
+    fn approval_takes_precedence_and_excludes_hidden_question_keys() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.pending_approval = Some(make_approval());
+        state.pending_question = Some(make_question(5, false, true));
+
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Char('a'))),
+            BrokerKeyAction::None
+        );
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Char('d'))),
+            BrokerKeyAction::None
+        );
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Char('1'))),
+            BrokerKeyAction::None
+        );
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Char('y'))),
+            BrokerKeyAction::SubmitApproval(ApprovalDecision::AllowOnce)
+        );
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Char('s'))),
+            BrokerKeyAction::SubmitApproval(ApprovalDecision::AllowForSession)
+        );
+    }
+
+    #[test]
+    fn question_allow_multiple_toggle_and_submit_and_freeform_flag() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.pending_question = Some(make_question(5, true, false));
+
+        // allow_freeform == false ignores 'a'.
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Char('a'))),
+            BrokerKeyAction::None
+        );
+        // Pressing Enter with nothing selected warns instead of falling through.
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Enter)),
+            BrokerKeyAction::QuestionEmptySelection
+        );
+        // Pressing 2 and 5 toggles options.
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Char('2'))),
+            BrokerKeyAction::ToggleQuestionOption("opt-2".into())
+        );
+        state.toggle_question_option("opt-2");
+        state.toggle_question_option("opt-5");
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Enter)),
+            BrokerKeyAction::SubmitQuestionSelected(vec!["opt-2".into(), "opt-5".into()])
+        );
+        // Toggling opt-2 again removes it.
+        state.toggle_question_option("opt-2");
+        assert_eq!(state.selected_question_options, vec!["opt-5".to_string()]);
+    }
+
+    #[test]
+    fn ctrl_d_does_not_decline_active_question() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.pending_question = Some(make_question(3, false, true));
+
+        assert_eq!(
+            route_broker_key(
+                &state,
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)
+            ),
+            BrokerKeyAction::None
+        );
+        assert_eq!(
+            route_broker_key(
+                &state,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)
+            ),
+            BrokerKeyAction::None
+        );
+        assert_eq!(
+            route_broker_key(&state, KeyEvent::from(KeyCode::Char('d'))),
+            BrokerKeyAction::SubmitQuestionDecline
+        );
+    }
+
+    #[test]
+    fn command_bar_help_toggles_overlay() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        assert!(!state.show_help);
+        state.input_mode = InputMode::CommandBar;
+        state.set_input("help".into());
+        let cmd = handle_prompt_key(&mut state, KeyEvent::from(KeyCode::Enter), false, |_| None);
+        assert!(cmd.is_none());
+        assert!(state.show_help);
+
+        state.input_mode = InputMode::CommandBar;
+        state.set_input("help".into());
+        handle_prompt_key(&mut state, KeyEvent::from(KeyCode::Enter), false, |_| None);
+        assert!(!state.show_help);
     }
 }
