@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod comms;
 mod computer_control;
 mod drafts;
 mod issue_autocomplete;

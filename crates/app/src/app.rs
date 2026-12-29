@@ -1,3 +1,7 @@
+use crate::comms::{
+    CommsFeedState, comms_kind_color, comms_kind_label, format_comms_timestamp, short_thread_id,
+    space_badge_label,
+};
 use crate::drafts::DraftStore;
 use crate::issue_autocomplete::{
     IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
@@ -12,6 +16,7 @@ use crate::pages::{
     filter_unseen_page_ids_for_turn, format_qa_context_prefix, is_choice_answered,
     page_has_choices, parse_ti_page_uri, section_choice_progress,
 };
+use ti_api::comms::InterSpaceMessage;
 use ti_api::pages::{
     CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
 };
@@ -864,6 +869,7 @@ enum ActiveView {
     Chat,
     Bot,
     Issues,
+    Comms,
     Settings,
 }
 
@@ -1549,6 +1555,10 @@ pub struct TiApp {
     spaces: Vec<SpaceMeta>,
     active_space_id: String,
     space_select: Entity<SelectState<Vec<SpaceOption>>>,
+    // Read-only Inter-Space Comms Feed
+    comms: CommsFeedState,
+    comms_space_select: Entity<SelectState<Vec<SpaceOption>>>,
+    comms_scroll_handle: ScrollHandle,
     sessions: Vec<SessionMeta>,
     active_session: Option<SessionMeta>,
     messages: Vec<Message>,
@@ -2022,6 +2032,10 @@ impl TiApp {
         };
         let space_select = cx.new(|cx| {
             SelectState::new(space_opts, selected_space_ix, window, cx)
+        });
+        let comms_space_opts = build_comms_space_options(&spaces);
+        let comms_space_select = cx.new(|cx| {
+            SelectState::new(comms_space_opts, Some(IndexPath::new(0)), window, cx)
         });
 
         let (issues, space_labels): (Vec<IssueMeta>, Vec<IssueLabel>) = initial_client
@@ -3000,6 +3014,23 @@ impl TiApp {
                 }
             },
         );
+        let sub_comms_space = cx.subscribe_in(
+            &comms_space_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<SpaceOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(space_id)) = event {
+                    let filter = if space_id.is_empty() {
+                        None
+                    } else {
+                        Some(space_id.clone())
+                    };
+                    if this.comms.space_filter != filter {
+                        this.comms.space_filter = filter;
+                        this.refresh_comms_messages(cx);
+                    }
+                }
+            },
+        );
 
         // Subscribe to live state-change notifications from Ti Agent admin tools
         let mut state_rx = state_changes_tx.subscribe();
@@ -3472,6 +3503,9 @@ impl TiApp {
             spaces,
             active_space_id,
             space_select,
+            comms: CommsFeedState::default(),
+            comms_space_select,
+            comms_scroll_handle: ScrollHandle::new(),
             sessions,
             active_session,
             messages,
@@ -3686,6 +3720,7 @@ impl TiApp {
                 sub_issue_new_label,
                 sub_ti_model,
                 sub_ti_q,
+                sub_comms_space,
                 sub_cc_cand,
                 sub_cc_def_model,
                 sub_cc_def_thinking,
@@ -5062,6 +5097,17 @@ impl TiApp {
         self.space_select.update(cx, |state, cx| {
             state.set_items(opts, window, cx);
             state.set_selected_index(ix, window, cx);
+        });
+        let comms_opts = build_comms_space_options(&self.spaces);
+        let comms_ix = self
+            .comms
+            .space_filter
+            .as_deref()
+            .and_then(|fid| comms_opts.iter().position(|o| o.id == fid))
+            .unwrap_or(0);
+        self.comms_space_select.update(cx, |state, cx| {
+            state.set_items(comms_opts, window, cx);
+            state.set_selected_index(Some(IndexPath::new(comms_ix)), window, cx);
         });
     }
 
@@ -8734,6 +8780,490 @@ impl TiApp {
         cx.notify();
     }
 
+    // ---- Inter-Space Comms Feed (Read-Only) Methods ----
+
+    fn open_comms_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_space_select(window, cx);
+        self.usage_dropdown_open = false;
+        self.active_view = ActiveView::Comms;
+        self.refresh_comms_messages(cx);
+        cx.notify();
+    }
+
+    fn refresh_comms_messages(&mut self, cx: &mut Context<Self>) {
+        let Some(ref client) = self.server_client else {
+            self.comms.error = Some("Not connected to server.".to_string());
+            self.comms.loading = false;
+            cx.notify();
+            return;
+        };
+        let space_filter = self.comms.space_filter.clone();
+        let thread_filter = self.comms.thread_filter.clone();
+        self.comms.loading = true;
+        self.comms.error = None;
+        match self.runtime.block_on(client.list_comms_messages(
+            space_filter.as_deref(),
+            thread_filter.as_deref(),
+            Some(200),
+        )) {
+            Ok(messages) => {
+                self.comms.replace_messages(messages);
+            }
+            Err(err) => {
+                self.comms.loading = false;
+                self.comms.error = Some(format!("Failed to load inter-space messages: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_comms_thread_filter(&mut self, thread_id: Option<String>, cx: &mut Context<Self>) {
+        let normalized = thread_id
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if self.comms.thread_filter != normalized {
+            self.comms.thread_filter = normalized;
+            self.refresh_comms_messages(cx);
+        }
+    }
+
+    fn jump_to_comms_space(
+        &mut self,
+        space_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.spaces.iter().any(|s| s.id == space_id) {
+            self.refresh_spaces();
+        }
+        if !self.spaces.iter().any(|s| s.id == space_id) {
+            self.push_toast(
+                NotificationType::Warning,
+                format!("Space not found: {space_id}"),
+                window,
+                cx,
+            );
+            return;
+        }
+        if self.active_space_id != space_id {
+            self.switch_space(space_id.to_string(), window, cx);
+        } else {
+            self.active_view = if self.active_bot.is_some() {
+                ActiveView::Bot
+            } else {
+                ActiveView::Chat
+            };
+            cx.notify();
+        }
+    }
+
+    fn handle_inter_space_message_created(
+        &mut self,
+        message: InterSpaceMessage,
+        cx: &mut Context<Self>,
+    ) {
+        if self.comms.apply_live_message(message) && self.active_view == ActiveView::Comms {
+            cx.notify();
+        }
+    }
+
+    fn render_comms_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let visible_messages: Vec<InterSpaceMessage> = self
+            .comms
+            .visible_messages()
+            .into_iter()
+            .cloned()
+            .collect();
+        let active_thread = self.comms.thread_filter.clone();
+        let has_filter = self.comms.space_filter.is_some() || active_thread.is_some();
+        let error_msg = self.comms.error.clone();
+        let is_loading = self.comms.loading;
+
+        let header = div()
+            .px_6()
+            .py_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .flex_wrap()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child("💬")
+                            .child("Inter-Space Comms"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{}", visible_messages.len())),
+                    )
+                    .when_some(active_thread, |el, thread_id| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(theme.secondary)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(format!("Thread #{}", short_thread_id(&thread_id)))
+                                .child(
+                                    div()
+                                        .id("comms-clear-thread-btn")
+                                        .ml_1()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .hover(|s| s.text_color(theme.foreground))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_comms_thread_filter(None, cx);
+                                        }))
+                                        .child("Clear thread"),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().w(px(190.0)).child(
+                            Select::new(&self.comms_space_select)
+                                .small()
+                                .menu_width(px(220.0)),
+                        ),
+                    )
+                    .child(
+                        Button::new("comms-refresh-btn")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Redo2)
+                            .tooltip("Refresh inter-space messages")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_comms_messages(cx);
+                            })),
+                    ),
+            );
+
+        let body_content: AnyElement = if let Some(err) = error_msg {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .p_4()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(0xf85149))
+                        .bg(theme.secondary)
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(err),
+                )
+                .into_any_element()
+        } else if visible_messages.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .text_center()
+                        .child(div().text_2xl().child("💬"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(if is_loading {
+                                    "Loading inter-space messages..."
+                                } else if has_filter {
+                                    "No messages match the current filter"
+                                } else {
+                                    "No inter-space messages yet"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if has_filter {
+                                    "Try clearing the space or thread filter to see all inter-space communication."
+                                } else {
+                                    "No inter-space messages yet. When Space Maintainers or Ti exchange requests, delegations, or reports, they'll appear here."
+                                }),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let cards: Vec<AnyElement> = visible_messages
+                .iter()
+                .map(|msg| {
+                    let msg_id = msg.id.clone();
+                    let from_space_id = msg.from_space_id.clone();
+                    let to_space_id = msg.to_space_id.clone();
+                    let thread_id = msg.thread_id.clone();
+                    let thread_label = format!("#{}", short_thread_id(&msg.thread_id));
+                    let from_label = space_badge_label(
+                        &msg.from_space_icon,
+                        &msg.from_space_name,
+                        &msg.from_space_id,
+                    );
+                    let to_label = space_badge_label(
+                        &msg.to_space_icon,
+                        &msg.to_space_name,
+                        &msg.to_space_id,
+                    );
+                    let kind_label = comms_kind_label(&msg.kind);
+                    let kind_rgb = comms_kind_color(&msg.kind);
+                    let kind_color = gpui::Hsla::from(rgb(kind_rgb));
+                    let timestamp = format_comms_timestamp(&msg.created_at);
+                    let subject = msg.subject.trim().to_string();
+                    let body = msg.body.clone();
+                    let hop_count = msg.hop_count;
+
+                    let rendered_body = self.markdown_view(
+                        SharedString::from(format!("comms-md-{msg_id}")),
+                        body,
+                        cx,
+                    );
+                    let theme = cx.theme();
+
+                    div()
+                        .id(SharedString::from(format!("comms-card-{msg_id}")))
+                        .p_4()
+                        .rounded_lg()
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            // Meta row: From -> To, kind pill, optional hop N, thread badge, timestamp
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "comms-from-{msg_id}"
+                                                )))
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_md()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .hover(|s| s.border_color(theme.accent))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.jump_to_comms_space(
+                                                            &from_space_id,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(from_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("→"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "comms-to-{msg_id}"
+                                                )))
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_md()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .hover(|s| s.border_color(theme.accent))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.jump_to_comms_space(
+                                                            &to_space_id,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(to_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(kind_color)
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(kind_color)
+                                                .child(kind_label),
+                                        )
+                                        .when(hop_count > 1, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(theme.secondary)
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("hop {hop_count}")),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "comms-thread-{msg_id}"
+                                                )))
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .hover(|s| {
+                                                    s.text_color(theme.foreground)
+                                                        .border_color(theme.accent)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_comms_thread_filter(
+                                                        Some(thread_id.clone()),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(thread_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(timestamp),
+                                ),
+                        )
+                        .when(!subject.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.foreground)
+                                    .child(subject),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(rendered_body),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .id("comms-feed-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.comms_scroll_handle)
+                .px_6()
+                .py_4()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(900.0))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .children(cards),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .child(header)
+            .child(body_content)
+    }
+
     // ---- Stats & Analytics Methods ----
 
     fn open_stats_view(&mut self, cx: &mut Context<Self>) {
@@ -9377,7 +9907,7 @@ impl TiApp {
                 }
                 if self.active_space_id != space.id {
                     self.switch_space(space.id, window, cx);
-                } else if self.active_view == ActiveView::Settings {
+                } else if matches!(self.active_view, ActiveView::Settings | ActiveView::Comms) {
                     self.active_view = if self.active_bot.is_some() {
                         ActiveView::Bot
                     } else {
@@ -11895,7 +12425,9 @@ impl TiApp {
                     ServerEvent::PageDeleted(e) => {
                         self.handle_page_deleted_event(&e.space_id, &e.page_id, None, cx);
                     }
-                    ServerEvent::InterSpaceMessageCreated(_) => {}
+                    ServerEvent::InterSpaceMessageCreated(e) => {
+                        self.handle_inter_space_message_created(e.message, cx);
+                    }
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
                         if issue.space_id == self.active_space_id {
@@ -12473,6 +13005,7 @@ impl TiApp {
         let active_bot_id = self.active_bot.as_ref().map(|b| b.id.clone());
         let in_settings = self.active_view == ActiveView::Settings;
         let in_issues = self.active_view == ActiveView::Issues;
+        let in_comms = self.active_view == ActiveView::Comms;
         let in_bot = self.active_view == ActiveView::Bot;
         let open_issues_count = self
             .issues
@@ -12652,6 +13185,43 @@ impl TiApp {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(format!("{open_issues_count}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-comms-entry")
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if in_comms {
+                                theme.secondary
+                            } else {
+                                theme.sidebar
+                            })
+                            .border_1()
+                            .border_color(if in_comms {
+                                theme.border
+                            } else {
+                                theme.sidebar
+                            })
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_comms_view(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("💬")
+                                    .child("Comms"),
                             ),
                     ),
             )
@@ -25177,7 +25747,27 @@ impl TiApp {
                 let _ = self.refresh_bot_inbox_if_active(&bot_id);
                 cx.notify();
             }
-            TiStateChange::InterSpaceMessageCreated { .. } => {}
+            TiStateChange::InterSpaceMessageCreated { message } => {
+                let space_map: HashMap<String, (String, String)> = self
+                    .spaces
+                    .iter()
+                    .map(|s| {
+                        let icon = if s.id == self.active_space_id {
+                            self.bots
+                                .first()
+                                .map(|b| b.icon.clone())
+                                .unwrap_or_default()
+                        } else if s.id == self.ti_bot.space_id {
+                            self.ti_bot.icon.clone()
+                        } else {
+                            String::new()
+                        };
+                        (s.id.clone(), (s.name.clone(), icon))
+                    })
+                    .collect();
+                let api_msg = ti_server::convert::to_api_inter_space_message(&message, &space_map);
+                self.handle_inter_space_message_created(api_msg, cx);
+            }
         }
     }
 
@@ -27091,6 +27681,7 @@ impl Render for TiApp {
                         ActiveView::Chat => self.render_chat_view(window, cx).into_any_element(),
                         ActiveView::Bot => self.render_bot_view(window, cx).into_any_element(),
                         ActiveView::Issues => self.render_issues_view(cx).into_any_element(),
+                        ActiveView::Comms => self.render_comms_view(cx).into_any_element(),
                         ActiveView::Settings => self.render_settings_page(cx).into_any_element(),
                     })
                     .when_some(
@@ -28908,8 +29499,8 @@ fn main() {
             }
         ));
 
-        // Settings / Issues views -> NOT suppressed
-        for view in [ActiveView::Settings, ActiveView::Issues] {
+        // Settings / Issues / Comms views -> NOT suppressed
+        for view in [ActiveView::Settings, ActiveView::Issues, ActiveView::Comms] {
             let (viewing, active_id) = active_session_for_notification_suppression(
                 view,
                 Some("bot-sess-1"),
@@ -28953,6 +29544,14 @@ fn main() {
         );
         assert_eq!(
             resolve_space_only_notification_view(ActiveView::Issues, false),
+            ActiveView::Chat
+        );
+        assert_eq!(
+            resolve_space_only_notification_view(ActiveView::Comms, true),
+            ActiveView::Bot
+        );
+        assert_eq!(
+            resolve_space_only_notification_view(ActiveView::Comms, false),
             ActiveView::Chat
         );
         assert_eq!(
@@ -29022,6 +29621,16 @@ fn has_space_id(spaces: &[SpaceMeta], space_id: &str) -> bool {
     spaces.iter().any(|s| s.id == space_id)
 }
 
+fn build_comms_space_options(spaces: &[SpaceMeta]) -> Vec<SpaceOption> {
+    let mut opts = Vec::with_capacity(spaces.len() + 1);
+    opts.push(SpaceOption {
+        id: String::new(),
+        label: SharedString::from("All spaces"),
+    });
+    opts.extend(spaces.iter().map(SpaceOption::from_meta));
+    opts
+}
+
 fn active_session_for_notification_suppression<'a>(
     active_view: ActiveView,
     active_bot_session_id: Option<&'a str>,
@@ -29030,7 +29639,7 @@ fn active_session_for_notification_suppression<'a>(
     match active_view {
         ActiveView::Chat => (true, active_chat_session_id.or(active_bot_session_id)),
         ActiveView::Bot => (true, active_bot_session_id.or(active_chat_session_id)),
-        ActiveView::Issues | ActiveView::Settings => (false, None),
+        ActiveView::Issues | ActiveView::Comms | ActiveView::Settings => (false, None),
     }
 }
 
@@ -29039,7 +29648,7 @@ fn resolve_space_only_notification_view(
     has_active_bot: bool,
 ) -> ActiveView {
     match active_view {
-        ActiveView::Settings | ActiveView::Issues => {
+        ActiveView::Settings | ActiveView::Issues | ActiveView::Comms => {
             if has_active_bot {
                 ActiveView::Bot
             } else {
