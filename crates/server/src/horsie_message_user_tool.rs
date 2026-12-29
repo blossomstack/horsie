@@ -39,6 +39,34 @@ fn non_empty_trimmed(s: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Resolves `(space_name, sender_icon)` for Comms feed items emitted on behalf of a space
+/// (including the Horsie root space), matching `horsie_message_user` sender attribution.
+pub(crate) fn resolve_space_comms_sender(
+    store: &SessionStore,
+    space_id: &str,
+) -> (String, Option<String>) {
+    let is_root = space_id == ROOT_SPACE_ID;
+    let space_name = store
+        .get_space(space_id)
+        .ok()
+        .flatten()
+        .map(|s| s.name)
+        .unwrap_or_else(|| {
+            if is_root {
+                ROOT_SPACE_NAME.to_string()
+            } else {
+                space_id.to_string()
+            }
+        });
+    let sender_icon = store
+        .get_space_bot(space_id)
+        .ok()
+        .flatten()
+        .and_then(|b| non_empty_trimmed(&b.icon))
+        .or_else(|| is_root.then(|| "🤖".to_string()));
+    (space_name, sender_icon)
+}
+
 /// Authorizes `session_id` for `horsie_message_user`.
 ///
 /// Allowed ONLY for Space Maintainers (`bot-space-bot-*`) and the built-in Horsie root bot
