@@ -544,9 +544,8 @@ fn is_strictly_read_only_simple_command(cmd: &str, working_dir: &Path) -> bool {
 
     match prog {
         "ls" | "pwd" | "which" | "whoami" | "uname" | "uptime" | "df" | "du" | "ps" | "wc"
-        | "file" | "stat" | "tree" | "rg" | "grep" | "head" | "tail" | "cat" | "echo" | "jq" => {
-            true
-        }
+        | "file" | "stat" | "tree" | "head" | "tail" | "cat" | "echo" => true,
+        "rg" | "grep" | "jq" => !has_file_input_flag(&args),
         "date" => !args.iter().any(|a| *a == "-s" || a.starts_with("--set")),
         "find" => !args.iter().any(|a| {
             matches!(
@@ -568,9 +567,66 @@ fn is_strictly_read_only_simple_command(cmd: &str, working_dir: &Path) -> bool {
     }
 }
 
+/// Returns `true` if `args` contains a file-reading pattern/filter flag (`-f`, `--file`,
+/// `--from-file`, attached `-f<path>`, bundled short flags containing `f`, or `--file=` /
+/// `--from-file=`).
+fn has_file_input_flag(args: &[&str]) -> bool {
+    args.iter().any(|a| {
+        *a == "-f"
+            || *a == "--file"
+            || *a == "--from-file"
+            || a.starts_with("--file=")
+            || a.starts_with("--from-file=")
+            || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('f'))
+    })
+}
+
+/// Extracts candidate path arguments from a read-only shell command using the quote-aware
+/// tokenizer, stripping attached `git -C<path>`, `--git-dir=<path>`, `--work-tree=<path>`,
+/// and generic `--flag=<val>` prefixes so space-isolation gates see every path target.
+/// Returns `None` if any subcommand fails strict tokenization.
+pub fn extract_read_only_bash_path_args(raw_cmd: &str) -> Option<Vec<String>> {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for sub in trimmed.split("&&").map(str::trim).filter(|s| !s.is_empty()) {
+        let tokens = split_shell_tokens(sub)?;
+        let Some(prog) = tokens.first().map(String::as_str) else {
+            return None;
+        };
+        for tok in &tokens[1..] {
+            if !tok.starts_with('-') {
+                out.push(tok.clone());
+            } else if let Some(val) = tok
+                .strip_prefix("--git-dir=")
+                .or_else(|| tok.strip_prefix("--work-tree="))
+            {
+                if !val.is_empty() {
+                    out.push(val.to_string());
+                }
+            } else if let Some((_, val)) = tok.split_once('=') {
+                if !val.is_empty() {
+                    out.push(val.to_string());
+                }
+            } else if prog == "git" {
+                if let Some(path) = tok.strip_prefix("-C") {
+                    if !path.is_empty() {
+                        out.push(path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Splits a simple shell command into whitespace-delimited tokens, respecting single/double
-/// quotes and backslash escapes. Returns `None` on unterminated quotes or trailing escape.
-fn split_shell_tokens(cmd: &str) -> Option<Vec<String>> {
+/// quotes and backslash escapes. Rejects unescaped `$` outside single quotes (blocking
+/// `$'...'`, `$"..."`, `${...}`, and `$VAR` expansion bypasses), unterminated quotes, and
+/// trailing escapes.
+pub fn split_shell_tokens(cmd: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -600,6 +656,9 @@ fn split_shell_tokens(cmd: &str) -> Option<Vec<String>> {
                         closed = true;
                         break;
                     }
+                    if c == '$' {
+                        return None;
+                    }
                     if c == '\\' {
                         let next = chars.next()?;
                         if matches!(next, '"' | '\\' | '$' | '`') {
@@ -615,6 +674,9 @@ fn split_shell_tokens(cmd: &str) -> Option<Vec<String>> {
                 if !closed {
                     return None;
                 }
+            }
+            '$' => {
+                return None;
             }
             '\\' => {
                 in_token = true;
@@ -690,7 +752,7 @@ fn is_read_only_git_command(args: &[&str]) -> bool {
 
     match sub {
         "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "ls-files" | "ls-tree"
-        | "rev-list" | "merge-tree" => true,
+        | "rev-list" => true,
         // `git worktree` allows only `list` (blocks add/remove/prune/move/lock/unlock/repair).
         "worktree" => {
             matches!(rest.first().copied(), Some("list"))
@@ -1908,7 +1970,6 @@ mod tests {
             "git -C /path/to/repo ls-files",
             "git -C /path/to/repo ls-tree HEAD",
             "git -C /path/to/repo rev-list --count HEAD",
-            "git -C /path/to/repo merge-tree HEAD main",
             "git --no-pager -C /path/to/repo log -n 5",
             "git --git-dir=/path/to/repo/.git --work-tree=/path/to/repo status",
             "git --git-dir /path/to/repo/.git --work-tree /path/to/repo diff",
@@ -1929,6 +1990,8 @@ mod tests {
             "git -C /path worktree add /tmp/wt",
             "git -C /path worktree remove /tmp/wt",
             "git -C /path worktree prune",
+            "git -C /path/to/repo merge-tree HEAD main",
+            "git merge-tree HEAD main",
             "git -c core.sshCommand=evil status",
             "git -c core.fsmonitor=evil status",
             "git --config-env=core.sshCommand=EVIL status",
@@ -1936,6 +1999,8 @@ mod tests {
             "git -C",
             "git --git-dir=",
             "git -C /path diff --output=/tmp/pwn",
+            "git diff $'--output=/tmp/pwn'",
+            "git diff $\"--output=/tmp/pwn\"",
         ] {
             assert!(
                 !is_read_only_bash_command(blocked, &ws),
@@ -1968,7 +2033,9 @@ mod tests {
             "ls -la",
             "find . -maxdepth 2 -name '*.rs'",
             "rg TODO src",
+            "rg '^end$' src",
             "grep -n main src/lib.rs",
+            "grep 'foo$' Cargo.toml",
             "jq -r .version package.json",
             "date -u && df -h / && ps aux",
         ] {
@@ -1982,11 +2049,30 @@ mod tests {
             "date > /tmp/x",
             "date -s '2026-01-01'",
             "date --set='2026-01-01'",
+            "date ${a}-s '2026-01-01'",
             "df -h / && rm -rf /tmp/x",
             "df -h / >> /tmp/x",
             "ps aux | tee /tmp/x",
             "find . -delete",
+            "find . ${a}-delete",
             "find . -exec rm {} ;",
+            "cat $'/etc/passwd'",
+            "cat $'\\x2eenv'",
+            "cat \"$HOME/.ssh/id_rsa\"",
+            "cat $VAR",
+            "jq -f/etc/passwd",
+            "jq -f .env",
+            "jq -rf.env",
+            "jq --from-file=/etc/passwd",
+            "jq --from-file .env",
+            "grep -f.env foo",
+            "grep -f .env foo",
+            "grep -if.env foo",
+            "grep --file=.env foo",
+            "grep --file .env foo",
+            "rg -f.env foo",
+            "rg -f .env foo",
+            "rg --file=.env foo",
             "sqlite3 /tmp/test.db 'SELECT 1'",
             "sqlite3 -readonly /tmp/test.db '.shell id'",
             "echo $(id)",
@@ -2070,5 +2156,31 @@ mod tests {
                 "expected mutating/unsafe curl command to be blocked: '{blocked}'"
             );
         }
+    }
+
+    #[test]
+    fn extract_read_only_bash_path_args_strips_attached_git_prefixes_and_quotes() {
+        assert_eq!(
+            extract_read_only_bash_path_args("git -C../other_space status").unwrap(),
+            vec!["../other_space", "status"]
+        );
+        assert_eq!(
+            extract_read_only_bash_path_args("git -C~/.horsie/workspaces/other status").unwrap(),
+            vec!["~/.horsie/workspaces/other", "status"]
+        );
+        assert_eq!(
+            extract_read_only_bash_path_args("git -C\"/abs/with spaces/other\" status").unwrap(),
+            vec!["/abs/with spaces/other", "status"]
+        );
+        assert_eq!(
+            extract_read_only_bash_path_args(
+                "git --git-dir=/other/.git --work-tree=\"/other/wt\" status"
+            )
+            .unwrap(),
+            vec!["/other/.git", "/other/wt", "status"]
+        );
+        // Rejects shell expansion / ANSI-C quoting outside single quotes.
+        assert!(extract_read_only_bash_path_args("git -C $OTHER status").is_none());
+        assert!(extract_read_only_bash_path_args("cat $'/etc/passwd'").is_none());
     }
 }
