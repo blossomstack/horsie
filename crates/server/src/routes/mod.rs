@@ -159,8 +159,10 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         )
         .route("/pages/{page_id}/submit", post(pages::submit_page))
         .route("/pages/{page_id}/reopen", post(pages::reopen_page))
-        // 6c. Inter-Space Comms Feed (read-only)
+        // 6c. Inter-Space Comms Feed & Unified Group Chat
         .route("/comms/messages", get(comms::list_comms_messages))
+        .route("/comms/feed", get(comms::list_comms_feed))
+        .route("/comms/send", axum::routing::post(comms::send_comms_message))
         // 7. Space Maintainer Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))
         .route(

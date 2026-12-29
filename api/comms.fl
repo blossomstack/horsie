@@ -32,3 +32,64 @@ struct InterSpaceMessage {
 struct InterSpaceMessageListResponse {
     messages: Vec<InterSpaceMessage>,
 }
+
+struct CommsFeedItem {
+    id: String,
+    source_kind: String,
+    created_at: String,
+    sender_type: String,
+    sender_name: String,
+    #[skip_if_none]
+    sender_icon: Option<String>,
+    #[skip_if_none]
+    sender_space_id: Option<String>,
+    #[skip_if_none]
+    sender_space_name: Option<String>,
+    recipient_alias: String,
+    #[skip_if_none]
+    recipient_space_id: Option<String>,
+    #[skip_if_none]
+    recipient_space_name: Option<String>,
+    #[skip_if_none]
+    recipient_session_id: Option<String>,
+    #[skip_if_none]
+    recipient_session_title: Option<String>,
+    #[skip_if_none]
+    subject: Option<String>,
+    body: String,
+    #[skip_if_none]
+    kind: Option<String>,
+    #[skip_if_none]
+    thread_id: Option<String>,
+    #[skip_if_none]
+    hop_count: Option<i64>,
+}
+
+struct CommsFeedResponse {
+    items: Vec<CommsFeedItem>,
+}
+
+struct SendCommsMessageRequest {
+    #[skip_if_none]
+    target_space_id: Option<String>,
+    #[skip_if_none]
+    target_space_ids: Option<Vec<String>>,
+    #[skip_if_none]
+    target_alias: Option<String>,
+    #[skip_if_none]
+    broadcast_all: Option<bool>,
+    message: String,
+}
+
+struct CommsSendDelivery {
+    session_id: String,
+    space_id: String,
+    space_name: String,
+    delivery_mode: String,
+    item: CommsFeedItem,
+}
+
+struct SendCommsMessageResponse {
+    ok: bool,
+    deliveries: Vec<CommsSendDelivery>,
+}
