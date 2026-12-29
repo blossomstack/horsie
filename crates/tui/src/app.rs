@@ -1074,11 +1074,16 @@ async fn handle_normal_key(
     key: KeyEvent,
 ) -> Option<AppCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     if state.show_help {
         if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
             state.show_help = false;
         }
+        return None;
+    }
+
+    if alt {
         return None;
     }
 
@@ -1244,20 +1249,20 @@ async fn handle_normal_key(
             let len = visible.len();
             let selected_session = visible.get(state.selected_index).map(|s| ((*s).id.clone(), s.is_running, s.archived_at.is_some()));
             match key.code {
-                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                KeyCode::Down | KeyCode::Char('j') if !ctrl && len > 0 => {
                     state.selected_index = (state.selected_index + 1).min(len - 1);
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up | KeyCode::Char('k') if !ctrl => {
                     state.selected_index = state.selected_index.saturating_sub(1);
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if !ctrl => {
                     if let Some((sess_id, _, _)) = selected_session {
                         return Some(AppCommand::OpenSession {
                             session_id: sess_id,
                         });
                     }
                 }
-                KeyCode::Char('x') => {
+                KeyCode::Char('x') if !ctrl => {
                     if let Some((sess_id, is_running, _)) = selected_session {
                         if is_running {
                             return Some(AppCommand::StopSession {
@@ -1268,7 +1273,7 @@ async fn handle_normal_key(
                         }
                     }
                 }
-                KeyCode::Char('a') => {
+                KeyCode::Char('a') if !ctrl => {
                     if let Some((sess_id, _, is_archived)) = selected_session {
                         if !is_archived {
                             return Some(AppCommand::ArchiveSession {
@@ -1279,15 +1284,15 @@ async fn handle_normal_key(
                         }
                     }
                 }
-                KeyCode::Char('A') => {
+                KeyCode::Char('A') if !ctrl => {
                     state.show_archived_sessions = !state.show_archived_sessions;
                     return Some(AppCommand::ShowSessions { space: None });
                 }
-                KeyCode::Char('n') => {
+                KeyCode::Char('n') if !ctrl => {
                     state.input_mode = InputMode::NewSessionPrompt;
                     state.clear_input();
                 }
-                KeyCode::Char('i') => return Some(AppCommand::ShowIssues { space: None }),
+                KeyCode::Char('i') if !ctrl => return Some(AppCommand::ShowIssues { space: None }),
                 _ => {}
             }
         }
@@ -1296,22 +1301,22 @@ async fn handle_normal_key(
             let len = filtered.len();
             let selected_issue_id = filtered.get(state.selected_index).map(|i| i.id.clone());
             match key.code {
-                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                KeyCode::Down | KeyCode::Char('j') if !ctrl && len > 0 => {
                     state.selected_index = (state.selected_index + 1).min(len - 1);
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up | KeyCode::Char('k') if !ctrl => {
                     state.selected_index = state.selected_index.saturating_sub(1);
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if !ctrl => {
                     if let Some(issue_id) = selected_issue_id {
                         return Some(AppCommand::OpenIssue { issue_id });
                     }
                 }
-                KeyCode::Char('n') => {
+                KeyCode::Char('n') if !ctrl => {
                     state.input_mode = InputMode::NewIssuePrompt;
                     state.clear_input();
                 }
-                KeyCode::Char('s') => return Some(AppCommand::ShowSessions { space: None }),
+                KeyCode::Char('s') if !ctrl => return Some(AppCommand::ShowSessions { space: None }),
                 _ => {}
             }
         }
@@ -1319,21 +1324,21 @@ async fn handle_normal_key(
         ViewKind::PagesList => {
             let len = state.active_space_pages().len();
             match key.code {
-                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                KeyCode::Down | KeyCode::Char('j') if !ctrl && len > 0 => {
                     state.selected_index = (state.selected_index + 1).min(len - 1);
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up | KeyCode::Char('k') if !ctrl => {
                     state.selected_index = state.selected_index.saturating_sub(1);
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if !ctrl => {
                     if let Some(page) = state.active_space_pages().get(state.selected_index) {
                         return Some(AppCommand::OpenPage {
                             page_id: page.id.clone(),
                         });
                     }
                 }
-                KeyCode::Char('s') => return Some(AppCommand::ShowSessions { space: None }),
-                KeyCode::Char('i') => return Some(AppCommand::ShowIssues { space: None }),
+                KeyCode::Char('s') if !ctrl => return Some(AppCommand::ShowSessions { space: None }),
+                KeyCode::Char('i') if !ctrl => return Some(AppCommand::ShowIssues { space: None }),
                 _ => {}
             }
         }
@@ -1417,6 +1422,10 @@ fn handle_issues_action_key(state: &mut AppState, key: KeyEvent) -> Option<AppCo
 
 fn handle_issue_detail_key(state: &mut AppState, key: KeyEvent) -> Option<AppCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if alt {
+        return None;
+    }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
             state.active_view = ViewKind::IssuesList;
@@ -1470,6 +1479,10 @@ async fn handle_page_viewer_key(
     key: KeyEvent,
 ) -> Option<AppCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if alt {
+        return None;
+    }
 
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
@@ -2006,6 +2019,44 @@ mod tests {
             handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('A'))).await;
         assert_eq!(toggle_cmd, Some(AppCommand::ShowSessions { space: None }));
         assert!(state.show_archived_sessions);
+
+        // Ctrl+A / Ctrl+X / Alt+a / Alt+x must NOT archive or stop
+        assert_eq!(
+            handle_normal_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            handle_normal_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            handle_normal_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            handle_normal_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)
+            )
+            .await,
+            None
+        );
     }
 
     #[tokio::test]

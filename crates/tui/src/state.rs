@@ -905,15 +905,24 @@ impl AppState {
                     .iter()
                     .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
                     .count() as u64;
+                if self.active_view == ViewKind::IssuesList {
+                    let max_idx = self.filtered_issues().len().saturating_sub(1);
+                    self.selected_index = self.selected_index.min(max_idx);
+                }
                 SseFollowUp::None
             }
             ServerEvent::IssueDeleted(ev) => {
-                if self
+                let closed_open_detail = self
                     .active_issue_detail
                     .as_ref()
-                    .is_some_and(|d| d.issue.id == ev.issue_id)
-                {
+                    .is_some_and(|d| d.issue.id == ev.issue_id);
+                if closed_open_detail {
                     self.active_issue_detail = None;
+                    if self.active_view == ViewKind::IssueDetail {
+                        self.active_view = ViewKind::IssuesList;
+                        self.detail_scroll = 0;
+                        self.status_notice = Some("Issue was deleted".to_string());
+                    }
                 }
                 if let Some(entry) = self.space_cache.get_mut(&ev.space_id) {
                     entry.issues.retain(|i| i.id != ev.issue_id);
@@ -922,6 +931,10 @@ impl AppState {
                         .iter()
                         .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
                         .count() as u64;
+                }
+                if self.active_view == ViewKind::IssuesList {
+                    let max_idx = self.filtered_issues().len().saturating_sub(1);
+                    self.selected_index = self.selected_index.min(max_idx);
                 }
                 SseFollowUp::None
             }
@@ -944,7 +957,13 @@ impl AppState {
                     self.page_drafts.clear();
                     if self.active_view == ViewKind::PageViewer {
                         self.active_view = ViewKind::PagesList;
+                        self.page_scroll = 0;
+                        self.status_notice = Some("Page was deleted".to_string());
                     }
+                }
+                if self.active_view == ViewKind::PagesList {
+                    let max_idx = self.active_space_pages().len().saturating_sub(1);
+                    self.selected_index = self.selected_index.min(max_idx);
                 }
                 SseFollowUp::None
             }
@@ -1317,5 +1336,39 @@ mod tests {
             multi.response.selected.as_deref(),
             Some(&["m-1".to_string(), "m-2".to_string()][..])
         );
+    }
+
+    #[test]
+    fn sse_issue_deleted_exits_detail_and_clamps_selected_index() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_space_id = Some("s1".into());
+        let mk_issue = |id: &str, num: i64| Issue {
+            id: id.into(),
+            space_id: "s1".into(),
+            number: num,
+            title: format!("Issue {num}"),
+            description: String::new(),
+            status: IssueStatus::Todo,
+            position: num,
+            assigned_bot_id: None,
+            image_paths: vec![],
+            created_at: "2026-12-29T00:00:00Z".into(),
+            updated_at: "2026-12-29T00:00:00Z".into(),
+            labels: None,
+        };
+        let i1 = mk_issue("i1", 1);
+        let i2 = mk_issue("i2", 2);
+        state.apply_space_issues("s1", vec![i1.clone(), i2.clone()]);
+        state.selected_index = 1;
+        state.active_view = ViewKind::IssueDetail;
+        state.active_issue_detail = Some(IssueDetail::new(i2, vec![], vec![]));
+
+        state.apply_sse_event(ServerEvent::IssueDeleted(
+            ti_api::events::IssueDeletedEvent::new("s1".into(), "i2".into()),
+        ));
+        assert_eq!(state.active_view, ViewKind::IssuesList);
+        assert!(state.active_issue_detail.is_none());
+        assert_eq!(state.status_notice.as_deref(), Some("Issue was deleted"));
+        assert_eq!(state.selected_index, 0);
     }
 }

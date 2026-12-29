@@ -1828,8 +1828,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: b
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
-    let width = 76u16.min(area.width.saturating_sub(4)).max(20);
-    let height = 25u16.min(area.height.saturating_sub(2)).max(8);
+    let width = 72u16.min(area.width.saturating_sub(4)).max(20);
+    let height = 22u16.min(area.height.saturating_sub(2)).max(8);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     let popup = Rect::new(x, y, width, height);
@@ -1847,7 +1847,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let row = |keys: &'static str, desc: &'static str| {
         Line::from(vec![
             Span::styled(
-                format!("   {keys:<20}"),
+                format!("   {keys:<18}"),
                 Style::default()
                     .fg(ACCENT_YELLOW)
                     .add_modifier(Modifier::BOLD),
@@ -1858,25 +1858,23 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
 
     let lines = vec![
         section("Navigation"),
-        row("g / m / s / i / p", "Spaces · Maintainer · Sessions · Issues · Pages"),
-        row("j/k / ↑/↓ / Enter", "Move selection · Open item"),
-        row("r / q", "Refresh · Quit (Esc/q back in detail/pages)"),
+        row("g/m/s/i/p", "Spaces · Maint · Sess · Issues · Pages"),
+        row("j/k/↑/↓ Enter", "Select · Open · r refresh · q quit/back"),
         section("Issues & Sessions"),
-        row("f / Enter / 1-4 / m", "Issues: filter · detail · move status / cycle"),
-        row("x / a / A", "Sessions: stop · archive · toggle archived"),
+        row("f Enter 1-4/m", "Filter · Detail · Move status / cycle"),
+        row("x / a / A", "Stop · Archive · Toggle archived"),
         section("Pages Viewer"),
         row("h/l / j/k", "Step sections · Scroll content"),
-        row("Tab/n/p / 1-9/Space", "Select choice block · Pick/toggle option"),
-        row("y/n / i / N", "Confirm · Enter text · Add note"),
-        row("u / Ctrl+S / S / R", "Use defaults · Submit · Reopen"),
-        section("Session / Chat & Composer"),
-        row("t / j/k / G / Esc", "Thinking · Scroll · Bottom · Interrupt"),
-        row("Enter / c / Tab", "Compose (Ctrl+J newline · Tab draft · Esc clear)"),
+        row("Tab/n/p 1-9/Spc", "Select choice · Pick / toggle option"),
+        row("y/n / i / N", "Confirm · Text input · Add note"),
+        row("u Ctrl+S/S R", "Use defaults · Submit · Reopen"),
+        section("Chat & Composer"),
+        row("t / j/k / G/Esc", "Thinking · Scroll · Bottom · Interrupt"),
+        row("Enter / c / Tab", "Compose (Ctrl+J nl · Tab draft)"),
         section("Approvals & Questions"),
-        row("y / s / n", "Allow once · Allow session · Deny"),
-        row("1-9 / Enter / a / d", "Select/toggle · Submit multi · Freeform · Decline"),
+        row("y/s/n | 1-9/a/d", "Approve/deny · Answer/decline"),
         section("Commands"),
-        row(":space :sessions", ":issues :pages :new-session :new-issue :send :stop :help"),
+        row(":space :sessions", ":issues :pages :new-issue :stop :help"),
         Line::from(Span::styled(
             "   Press ? or Esc to close",
             Style::default().fg(FG_MUTED),
@@ -3001,5 +2999,26 @@ mod tests {
         assert!(joined.contains("Ship mode"), "{joined}");
         assert!(joined.contains("[Default]"), "{joined}");
         assert!(joined.contains("PR first"), "{joined}");
+    }
+
+    #[test]
+    fn help_overlay_fits_cleanly_at_72x24_and_80x24() {
+        for (w, h) in [(72, 24), (80, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("terminal");
+            let mut state = AppState::new("http://127.0.0.1:7420".into());
+            state.show_help = true;
+
+            terminal.draw(|f| render(f, &state)).expect("render frame");
+            let joined = buffer_rows(&terminal).join("\n");
+            assert!(
+                joined.contains(":pages"),
+                "{w}x{h} help overlay missing :pages:\n{joined}"
+            );
+            assert!(
+                joined.contains("Press ? or Esc to close"),
+                "{w}x{h} help overlay clipped footer:\n{joined}"
+            );
+        }
     }
 }
