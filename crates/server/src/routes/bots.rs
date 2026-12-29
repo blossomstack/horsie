@@ -10,15 +10,15 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
-use ti_api::bots::{
+use horsie_api::bots::{
     AckInboxRequest, AckInboxResponse, AgentMdResponse, Bot, BotInboxSettings, BotListResponse,
     CreateBotRequest, CreateScheduleRequest, InboxMessageListResponse, ScheduleListResponse,
     ScheduledTask, UpdateAgentMdRequest, UpdateBotInboxSettingsRequest, UpdateBotRequest,
 };
-use ti_api::common::{MemoryFilesResponse, OkResponse};
-use ti_core::{InboxSeverity, ThinkingLevel, new_id};
-use ti_extensions::scheduler::{CronExpr, MIN_INTERVAL_SECS};
-use ti_extensions::{ScheduleKind, ScheduledTask as DomainScheduledTask, SessionStore, normalize_memory_path};
+use horsie_api::common::{MemoryFilesResponse, OkResponse};
+use horsie_core::{InboxSeverity, ThinkingLevel, new_id};
+use horsie_extensions::scheduler::{CronExpr, MIN_INTERVAL_SECS};
+use horsie_extensions::{ScheduleKind, ScheduledTask as DomainScheduledTask, SessionStore, normalize_memory_path};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -158,7 +158,7 @@ pub async fn delete_bot(
         .store
         .get_bot(&bot_id)?
         .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
-    if bot.id != ti_extensions::BUILTIN_TI_BOT_ID && bot.space_id == ti_extensions::ROOT_SPACE_ID {
+    if bot.id != horsie_extensions::BUILTIN_TI_BOT_ID && bot.space_id == horsie_extensions::ROOT_SPACE_ID {
         state.cancel_session_and_wait(&bot.session_id).await;
     }
     state.store.delete_bot(&bot_id)?;

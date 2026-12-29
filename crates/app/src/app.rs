@@ -24,14 +24,14 @@ use crate::user_inbox::{
     UrgencyTone, UserInboxState, UserInboxStatusFilter, kind_label, link_button_label,
     status_label, urgency_label, urgency_tone,
 };
-use ti_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
-use ti_api::pages::{
+use horsie_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
+use horsie_api::pages::{
     CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
 };
-use ti_api::user_inbox::{UserInboxItem, UserInboxStatus};
-use ti_server::bot_inbox_tool::turn_end_failure_notice;
-use ti_server::notifications::NotificationPayload;
-use ti_server::ti_tools::TiStateChange;
+use horsie_api::user_inbox::{UserInboxItem, UserInboxStatus};
+use horsie_server::bot_inbox_tool::turn_end_failure_notice;
+use horsie_server::notifications::NotificationPayload;
+use horsie_server::ti_tools::TiStateChange;
 use crate::quick_switcher::{
     QuickSettingsTab, QuickSwitchItem, QuickSwitchKind, QuickSwitchTarget, QuickSwitcherWindow,
     register_keybindings as register_quick_switcher_keybindings,
@@ -73,28 +73,28 @@ use base64::Engine as _;
 use chrono::{DateTime, Local, Utc};
 use futures::StreamExt;
 use futures::channel::mpsc as futures_mpsc;
-use ti_api::bots::{AckInboxRequest, CreateBotRequest, UpdateBotRequest};
-use ti_api::events::{SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest};
-use ti_api::issues::{
+use horsie_api::bots::{AckInboxRequest, CreateBotRequest, UpdateBotRequest};
+use horsie_api::events::{SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest};
+use horsie_api::issues::{
     CreateIssueCommentRequest, CreateIssueLinkRequest, CreateIssueRequest, MoveIssueRequest,
     SetIssueLabelsRequest, UpdateIssueRequest,
 };
-use ti_api::sessions::{
+use horsie_api::sessions::{
     CreateSessionRequest, ForkSessionRequest, SendMessageRequest, UpdateSessionRequest,
 };
-use ti_api::settings::{
+use horsie_api::settings::{
     ProviderConfig, ProviderInfo, ProviderKind, Settings as ApiSettings,
     UpdateProviderConfigRequest, UpdateSettingsRequest,
 };
-use ti_server::convert::{
+use horsie_server::convert::{
     from_api_agent_target, from_api_classifier_config, from_api_external_agents_config,
     from_api_permission_mode, from_api_thinking_level, from_api_title_model_config,
 };
-use ti_api::spaces::{
+use horsie_api::spaces::{
     CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
-use ti_client::{ConnectionState, TiClient};
-use ti_server::ServerHandle;
+use horsie_client::{ConnectionState, TiClient};
+use horsie_server::ServerHandle;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
     FocusHandle, ImageFormat, KeyBinding, ListAlignment, ListOffset, ListState, Menu,
@@ -141,7 +141,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, Theme, ThemeMode,
     TitleBar, WindowExt as _,
 };
-use ti_core::{
+use horsie_core::{
     AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentsConfig, FileAttachment,
     ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueFilter, IssueLabel, IssueMeta,
@@ -158,7 +158,7 @@ use crate::computer_control::{
     check_computer_control_permissions, open_macos_privacy_settings,
     request_computer_control_permissions,
 };
-use ti_extensions::{
+use horsie_extensions::{
     DiscoveredPlugin, McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask,
 };
 use std::collections::{HashMap, HashSet};
@@ -634,9 +634,9 @@ impl ModelOption {
 fn target_from_option_value((id, model): &(String, String)) -> AgentTarget {
     let model_opt = (!model.trim().is_empty()).then(|| model.clone());
     match id.as_str() {
-        ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(model_opt),
-        ti_core::RUNTIME_PI => AgentTarget::pi(model_opt),
-        ti_core::RUNTIME_AGY => AgentTarget::agy(model_opt),
+        horsie_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(model_opt),
+        horsie_core::RUNTIME_PI => AgentTarget::pi(model_opt),
+        horsie_core::RUNTIME_AGY => AgentTarget::agy(model_opt),
         _ => AgentTarget::native(id.clone(), model.clone()),
     }
 }
@@ -1537,9 +1537,9 @@ pub struct TiApp {
 
     // Navigation & Appearance
     active_view: ActiveView,
-    stats_time_range: ti_core::MetricsTimeRange,
+    stats_time_range: horsie_core::MetricsTimeRange,
     stats_space_id: Option<String>,
-    stats_summary: ti_core::MetricsSummary,
+    stats_summary: horsie_core::MetricsSummary,
     settings_tab: SettingsTab,
     revealed_providers: HashSet<&'static str>,
     theme_mode: String, // "dark" | "light"
@@ -1549,7 +1549,7 @@ pub struct TiApp {
     title_model: TitleModelConfig,
     default_target: Option<AgentTarget>,
     external_agents: ExternalAgentsConfig,
-    external_agent_probes: HashMap<String, ti_core::RuntimeProbeInfo>,
+    external_agent_probes: HashMap<String, horsie_core::RuntimeProbeInfo>,
     external_agents_probing: bool,
     cc_advanced_expanded: bool,
     pi_advanced_expanded: bool,
@@ -1557,7 +1557,7 @@ pub struct TiApp {
     agy_auth_signed_in: Option<bool>,
     agy_auth_busy: bool,
     agy_auth_error: Option<String>,
-    agy_sign_in_attempt: Option<ti_api::settings::StartAgySignInResponse>,
+    agy_sign_in_attempt: Option<horsie_api::settings::StartAgySignInResponse>,
     archive_retention_days: u32,
     max_subagents_per_session: usize,
 
@@ -1860,7 +1860,7 @@ impl TiApp {
 
     pub fn register_menus(cx: &mut App) {
         cx.on_action(|_: &QuitApp, cx| {
-            ti_core::remove_pid_file(&ti_core::data_dir(), std::process::id());
+            horsie_core::remove_pid_file(&horsie_core::data_dir(), std::process::id());
             mark_allow_quit();
             cx.quit();
         });
@@ -1941,11 +1941,11 @@ impl TiApp {
         let initial_archive_retention_days = initial_server_settings
             .as_ref()
             .map(|s| s.archive_retention_days)
-            .unwrap_or(ti_server::settings::DEFAULT_ARCHIVE_RETENTION_DAYS);
+            .unwrap_or(horsie_server::settings::DEFAULT_ARCHIVE_RETENTION_DAYS);
         let initial_max_subagents_per_session = initial_server_settings
             .as_ref()
             .map(|s| s.max_subagents_per_session as usize)
-            .unwrap_or(ti_core::DEFAULT_MAX_SUBAGENTS_PER_SESSION);
+            .unwrap_or(horsie_core::DEFAULT_MAX_SUBAGENTS_PER_SESSION);
         let initial_title_model = initial_server_settings
             .as_ref()
             .and_then(|s| s.title_model.as_ref())
@@ -2954,7 +2954,7 @@ impl TiApp {
         );
         let ti_bot = root_bot_opt.unwrap_or_else(|| BotMeta {
             id: "ti".to_string(),
-            space_id: ti_extensions::ROOT_SPACE_ID.to_string(),
+            space_id: horsie_extensions::ROOT_SPACE_ID.to_string(),
             name: "Ti Agent".to_string(),
             icon: "🤖".to_string(),
             session_id: "ti-session".to_string(),
@@ -3192,7 +3192,7 @@ impl TiApp {
                     }
                     TrayCommand::Quit => {
                         app.flush_drafts_now();
-                        ti_core::remove_pid_file(&app.data_dir, std::process::id());
+                        horsie_core::remove_pid_file(&app.data_dir, std::process::id());
                         mark_allow_quit();
                         cx.quit();
                     }
@@ -3232,7 +3232,7 @@ impl TiApp {
             let current_pid = std::process::id();
             loop {
                 ticker.tick().await;
-                if ti_core::has_graceful_shutdown_request(&shutdown_data_dir, current_pid)
+                if horsie_core::has_graceful_shutdown_request(&shutdown_data_dir, current_pid)
                     && shutdown_tx.unbounded_send(()).is_err()
                 {
                     return;
@@ -3253,8 +3253,8 @@ impl TiApp {
                             "graceful shutdown requested and no active turns running; exiting"
                         );
                         app.flush_drafts_now();
-                        ti_core::clear_graceful_shutdown_request(&app.data_dir);
-                        ti_core::remove_pid_file(&app.data_dir, std::process::id());
+                        horsie_core::clear_graceful_shutdown_request(&app.data_dir);
+                        horsie_core::remove_pid_file(&app.data_dir, std::process::id());
                         mark_allow_quit();
                         cx.quit();
                     } else {
@@ -3507,9 +3507,9 @@ impl TiApp {
                 if let SelectEvent::Confirm(Some((rt, mid))) = event {
                     let m_opt = (!mid.trim().is_empty()).then(|| mid.clone());
                     let next = match rt.as_str() {
-                        ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
-                        ti_core::RUNTIME_PI => AgentTarget::pi(m_opt),
-                        ti_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
+                        horsie_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
+                        horsie_core::RUNTIME_PI => AgentTarget::pi(m_opt),
+                        horsie_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
                         _ => return,
                     };
                     this.switch_active_session_target(next, window, cx);
@@ -3523,9 +3523,9 @@ impl TiApp {
                 if let SelectEvent::Confirm(Some((rt, mid))) = event {
                     let m_opt = (!mid.trim().is_empty()).then(|| mid.clone());
                     let next = match rt.as_str() {
-                        ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
-                        ti_core::RUNTIME_PI => AgentTarget::pi(m_opt),
-                        ti_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
+                        horsie_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
+                        horsie_core::RUNTIME_PI => AgentTarget::pi(m_opt),
+                        horsie_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
                         _ => return,
                     };
                     this.switch_active_session_target(next, window, cx);
@@ -3539,9 +3539,9 @@ impl TiApp {
                 if let SelectEvent::Confirm(Some((rt, mid))) = event {
                     let m_opt = (!mid.trim().is_empty()).then(|| mid.clone());
                     let next = match rt.as_str() {
-                        ti_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
-                        ti_core::RUNTIME_PI => AgentTarget::pi(m_opt),
-                        ti_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
+                        horsie_core::RUNTIME_CLAUDE_CODE => AgentTarget::claude_code(m_opt),
+                        horsie_core::RUNTIME_PI => AgentTarget::pi(m_opt),
+                        horsie_core::RUNTIME_AGY => AgentTarget::agy(m_opt),
                         _ => return,
                     };
                     this.set_active_bot_target(Some(next), cx);
@@ -3571,9 +3571,9 @@ impl TiApp {
             custom_openai,
             extension_names,
             active_view: initial_view,
-            stats_time_range: ti_core::MetricsTimeRange::Last7d,
+            stats_time_range: horsie_core::MetricsTimeRange::Last7d,
             stats_space_id: None,
-            stats_summary: ti_core::MetricsSummary::default(),
+            stats_summary: horsie_core::MetricsSummary::default(),
             settings_tab: SettingsTab::default(),
             revealed_providers: HashSet::new(),
             theme_mode: initial_theme,
@@ -4018,7 +4018,7 @@ impl TiApp {
     fn apply_provider_change<F, Fut>(&mut self, call: F) -> bool
     where
         F: FnOnce(TiClient) -> Fut,
-        Fut: std::future::Future<Output = ti_client::ClientResult<ProviderConfig>>,
+        Fut: std::future::Future<Output = horsie_client::ClientResult<ProviderConfig>>,
     {
         let Some(client) = self.server_client.clone() else {
             self.settings_feedback = Some("Not connected to a ti-server.".to_string());
@@ -4236,9 +4236,9 @@ impl TiApp {
         };
 
         // Claude Code settings selects
-        let cc_disc = self.discovered_external_models(ti_core::RUNTIME_CLAUDE_CODE);
+        let cc_disc = self.discovered_external_models(horsie_core::RUNTIME_CLAUDE_CODE);
         let cc_add_opts = build_candidate_add_opts(
-            ti_core::RUNTIME_CLAUDE_CODE,
+            horsie_core::RUNTIME_CLAUDE_CODE,
             cc_disc,
             &self.external_agents.claude_code.models,
         );
@@ -4249,11 +4249,11 @@ impl TiApp {
 
         let cc_def_val = self.external_agents.claude_code.default_model.clone();
         let cc_def_models = self.available_external_models(
-            ti_core::RUNTIME_CLAUDE_CODE,
+            horsie_core::RUNTIME_CLAUDE_CODE,
             cc_def_val.as_deref(),
         );
         let cc_def_opts = build_picker_opts(
-            ti_core::RUNTIME_CLAUDE_CODE,
+            horsie_core::RUNTIME_CLAUDE_CODE,
             cc_def_models,
             "CLI Default",
         );
@@ -4281,9 +4281,9 @@ impl TiApp {
         });
 
         // Pi Agent settings selects
-        let pi_disc = self.discovered_external_models(ti_core::RUNTIME_PI);
+        let pi_disc = self.discovered_external_models(horsie_core::RUNTIME_PI);
         let pi_add_opts = build_candidate_add_opts(
-            ti_core::RUNTIME_PI,
+            horsie_core::RUNTIME_PI,
             pi_disc,
             &self.external_agents.pi.models,
         );
@@ -4294,8 +4294,8 @@ impl TiApp {
 
         let pi_def_val = self.external_agents.pi.default_model.clone();
         let pi_def_models =
-            self.available_external_models(ti_core::RUNTIME_PI, pi_def_val.as_deref());
-        let pi_def_opts = build_picker_opts(ti_core::RUNTIME_PI, pi_def_models, "CLI Default");
+            self.available_external_models(horsie_core::RUNTIME_PI, pi_def_val.as_deref());
+        let pi_def_opts = build_picker_opts(horsie_core::RUNTIME_PI, pi_def_models, "CLI Default");
         let pi_def_ix = match pi_def_val.as_deref() {
             Some(m) => pi_def_opts
                 .iter()
@@ -4319,9 +4319,9 @@ impl TiApp {
         });
 
         // Antigravity (agy) settings selects
-        let agy_disc = self.discovered_external_models(ti_core::RUNTIME_AGY);
+        let agy_disc = self.discovered_external_models(horsie_core::RUNTIME_AGY);
         let agy_add_opts = build_candidate_add_opts(
-            ti_core::RUNTIME_AGY,
+            horsie_core::RUNTIME_AGY,
             agy_disc,
             &self.external_agents.agy.models,
         );
@@ -4332,8 +4332,8 @@ impl TiApp {
 
         let agy_def_val = self.external_agents.agy.default_model.clone();
         let agy_def_models =
-            self.available_external_models(ti_core::RUNTIME_AGY, agy_def_val.as_deref());
-        let agy_def_opts = build_picker_opts(ti_core::RUNTIME_AGY, agy_def_models, "CLI Default");
+            self.available_external_models(horsie_core::RUNTIME_AGY, agy_def_val.as_deref());
+        let agy_def_opts = build_picker_opts(horsie_core::RUNTIME_AGY, agy_def_models, "CLI Default");
         let agy_def_ix = match agy_def_val.as_deref() {
             Some(m) => agy_def_opts
                 .iter()
@@ -4359,10 +4359,10 @@ impl TiApp {
         // Active session external model selects (Composer Bar + Empty Session Setup)
         let active_ext = self.active_session.as_ref().and_then(|s| match &s.target {
             AgentTarget::ClaudeCode { model } => {
-                Some((ti_core::RUNTIME_CLAUDE_CODE, model.clone()))
+                Some((horsie_core::RUNTIME_CLAUDE_CODE, model.clone()))
             }
-            AgentTarget::Pi { model } => Some((ti_core::RUNTIME_PI, model.clone())),
-            AgentTarget::Agy { model } => Some((ti_core::RUNTIME_AGY, model.clone())),
+            AgentTarget::Pi { model } => Some((horsie_core::RUNTIME_PI, model.clone())),
+            AgentTarget::Agy { model } => Some((horsie_core::RUNTIME_AGY, model.clone())),
             AgentTarget::Native { .. } => None,
         });
         if let Some((rt, cur_model)) = active_ext {
@@ -4380,10 +4380,10 @@ impl TiApp {
         // Active bot external model select (Bot Settings)
         let bot_ext = self.settings_target_bot().and_then(|b| match b.target {
             Some(AgentTarget::ClaudeCode { model }) => {
-                Some((ti_core::RUNTIME_CLAUDE_CODE, model))
+                Some((horsie_core::RUNTIME_CLAUDE_CODE, model))
             }
-            Some(AgentTarget::Pi { model }) => Some((ti_core::RUNTIME_PI, model)),
-            Some(AgentTarget::Agy { model }) => Some((ti_core::RUNTIME_AGY, model)),
+            Some(AgentTarget::Pi { model }) => Some((horsie_core::RUNTIME_PI, model)),
+            Some(AgentTarget::Agy { model }) => Some((horsie_core::RUNTIME_AGY, model)),
             Some(AgentTarget::Native { .. }) | None => None,
         });
         if let Some((rt, cur_model)) = bot_ext {
@@ -4534,7 +4534,7 @@ impl TiApp {
     }
 
     fn save_active_space_tags(&mut self, tags: Vec<String>, cx: &mut Context<Self>) -> bool {
-        let normalized = match ti_core::normalize_space_tags(&tags) {
+        let normalized = match horsie_core::normalize_space_tags(&tags) {
             Ok(n) => n,
             Err(err) => {
                 self.space_tag_error = Some(err);
@@ -5117,7 +5117,7 @@ impl TiApp {
         }
     }
 
-    fn apply_space_view(&mut self, ws: ti_api::spaces::SpaceViewResponse) {
+    fn apply_space_view(&mut self, ws: horsie_api::spaces::SpaceViewResponse) {
         let mut spaces: Vec<SpaceMeta> = ws.spaces.into_iter().map(from_api_space).collect();
         order_spaces_root_first(&mut spaces);
         self.spaces = spaces;
@@ -6081,7 +6081,7 @@ impl TiApp {
 
     fn sync_page_input_entities(
         &mut self,
-        page: &ti_api::pages::Page,
+        page: &horsie_api::pages::Page,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8710,7 +8710,7 @@ impl TiApp {
             };
             self.bot_settings_feedback = Some(if updated.working_hours.enabled {
                 let in_working =
-                    ti_core::is_in_working_hours(&updated.working_hours, chrono::Local::now());
+                    horsie_core::is_in_working_hours(&updated.working_hours, chrono::Local::now());
                 let state_label = if in_working {
                     "Active now"
                 } else {
@@ -9073,7 +9073,7 @@ impl TiApp {
                             .and_then(|n| n.to_str())
                             .unwrap_or("attachment")
                             .to_string();
-                        let guessed = ti_core::guess_media_type(&path);
+                        let guessed = horsie_core::guess_media_type(&path);
                         let media_type = if guessed.is_empty() {
                             "application/octet-stream".to_string()
                         } else {
@@ -9081,7 +9081,7 @@ impl TiApp {
                         };
                         let is_image = is_safe_raster_image_mime(&media_type);
                         app.comms.add_pending_attachment(PendingCommsAttachment {
-                            id: ti_core::new_id(),
+                            id: horsie_core::new_id(),
                             filename,
                             media_type,
                             size_bytes: meta.len() as i64,
@@ -9125,7 +9125,7 @@ impl TiApp {
                     ImageFormat::Ico => ("ico", "image/x-icon"),
                     ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
                 };
-                let id = ti_core::new_id();
+                let id = horsie_core::new_id();
                 let filename = format!("pasted-{}.{ext}", &id[..8]);
                 let attachments_dir = self.data_dir.join("attachments");
                 let source_path = if std::fs::create_dir_all(&attachments_dir).is_ok() {
@@ -9201,16 +9201,16 @@ impl TiApp {
                         .spawn(async move {
                             let bytes = client.download_comms_attachment(&att_id).await?;
                             std::fs::create_dir_all(&cache_dir).map_err(|e| {
-                                ti_client::ClientError::Decode(format!(
+                                horsie_client::ClientError::Decode(format!(
                                     "failed to create comms cache dir: {e}"
                                 ))
                             })?;
                             std::fs::write(&cache_path, &bytes).map_err(|e| {
-                                ti_client::ClientError::Decode(format!(
+                                horsie_client::ClientError::Decode(format!(
                                     "failed to cache comms attachment: {e}"
                                 ))
                             })?;
-                            Ok::<(String, PathBuf), ti_client::ClientError>((att_id, cache_path))
+                            Ok::<(String, PathBuf), horsie_client::ClientError>((att_id, cache_path))
                         })
                         .await;
                     let _ = this.update(cx, |app, cx| {
@@ -11320,10 +11320,10 @@ impl TiApp {
             return;
         };
         let range = match self.stats_time_range {
-            ti_core::MetricsTimeRange::Last24h => Some("24h"),
-            ti_core::MetricsTimeRange::Last7d => Some("7d"),
-            ti_core::MetricsTimeRange::Last30d => Some("30d"),
-            ti_core::MetricsTimeRange::All => Some("all"),
+            horsie_core::MetricsTimeRange::Last24h => Some("24h"),
+            horsie_core::MetricsTimeRange::Last7d => Some("7d"),
+            horsie_core::MetricsTimeRange::Last30d => Some("30d"),
+            horsie_core::MetricsTimeRange::All => Some("all"),
         };
         match self
             .runtime
@@ -11342,7 +11342,7 @@ impl TiApp {
         let view = cx.entity().downgrade();
         let on_select_range = {
             let view = view.clone();
-            std::rc::Rc::new(move |range: ti_core::MetricsTimeRange, cx: &mut App| {
+            std::rc::Rc::new(move |range: horsie_core::MetricsTimeRange, cx: &mut App| {
                 let _ = view.update(cx, |this, cx| {
                     this.stats_time_range = range;
                     this.refresh_stats_summary();
@@ -11630,7 +11630,7 @@ impl TiApp {
                 Ok(_) => {
                     self.issue_label_error = None;
                 }
-                Err(ti_client::ClientError::Api { message, .. }) => {
+                Err(horsie_client::ClientError::Api { message, .. }) => {
                     self.issue_label_error = Some(message);
                 }
                 Err(err) => {
@@ -11679,7 +11679,7 @@ impl TiApp {
                 self.refresh_issues();
                 cx.notify();
             }
-            Some(Err(ti_client::ClientError::Api { message, .. })) => {
+            Some(Err(horsie_client::ClientError::Api { message, .. })) => {
                 self.issue_label_error = Some(message);
                 cx.notify();
             }
@@ -12446,9 +12446,9 @@ impl TiApp {
         }
 
         let configured: &[String] = match runtime_id {
-            ti_core::RUNTIME_CLAUDE_CODE => &self.external_agents.claude_code.models,
-            ti_core::RUNTIME_PI => &self.external_agents.pi.models,
-            ti_core::RUNTIME_AGY => &self.external_agents.agy.models,
+            horsie_core::RUNTIME_CLAUDE_CODE => &self.external_agents.claude_code.models,
+            horsie_core::RUNTIME_PI => &self.external_agents.pi.models,
+            horsie_core::RUNTIME_AGY => &self.external_agents.agy.models,
             _ => &[],
         };
         for m in configured {
@@ -12458,14 +12458,14 @@ impl TiApp {
             }
         }
 
-        if models.is_empty() && runtime_id == ti_core::RUNTIME_CLAUDE_CODE {
+        if models.is_empty() && runtime_id == horsie_core::RUNTIME_CLAUDE_CODE {
             models = vec![
                 "sonnet".to_string(),
                 "opus".to_string(),
                 "haiku".to_string(),
             ];
-        } else if models.is_empty() && runtime_id == ti_core::RUNTIME_AGY {
-            models = ti_core::AGY_STANDARD_MODELS
+        } else if models.is_empty() && runtime_id == horsie_core::RUNTIME_AGY {
+            models = horsie_core::AGY_STANDARD_MODELS
                 .iter()
                 .map(|m| m.to_string())
                 .collect();
@@ -12489,29 +12489,29 @@ impl TiApp {
             .unwrap_or(&[]);
 
         let mut models = match runtime_id {
-            ti_core::RUNTIME_CLAUDE_CODE => self
+            horsie_core::RUNTIME_CLAUDE_CODE => self
                 .external_agents
                 .claude_code
                 .curated_or_discovered_models(discovered, active_model),
-            ti_core::RUNTIME_PI => self
+            horsie_core::RUNTIME_PI => self
                 .external_agents
                 .pi
                 .curated_or_discovered_models(discovered, active_model),
-            ti_core::RUNTIME_AGY => self
+            horsie_core::RUNTIME_AGY => self
                 .external_agents
                 .agy
                 .curated_or_discovered_models(discovered, active_model),
             _ => Vec::new(),
         };
 
-        if models.is_empty() && runtime_id == ti_core::RUNTIME_CLAUDE_CODE {
+        if models.is_empty() && runtime_id == horsie_core::RUNTIME_CLAUDE_CODE {
             models = vec![
                 "sonnet".to_string(),
                 "opus".to_string(),
                 "haiku".to_string(),
             ];
-        } else if models.is_empty() && runtime_id == ti_core::RUNTIME_AGY {
-            models = ti_core::AGY_STANDARD_MODELS
+        } else if models.is_empty() && runtime_id == horsie_core::RUNTIME_AGY {
+            models = horsie_core::AGY_STANDARD_MODELS
                 .iter()
                 .map(|m| m.to_string())
                 .collect();
@@ -12555,7 +12555,7 @@ impl TiApp {
 
         self.refresh_agy_auth(window, cx);
 
-        let (tx, mut rx) = futures_mpsc::unbounded::<Vec<ti_core::RuntimeProbeInfo>>();
+        let (tx, mut rx) = futures_mpsc::unbounded::<Vec<horsie_core::RuntimeProbeInfo>>();
         let client_opt = self.server_client.clone();
 
         self.runtime.spawn(async move {
@@ -12577,7 +12577,7 @@ impl TiApp {
                 app.external_agents_probing = false;
                 if let Some(list) = probes {
                     for probe in list {
-                        if probe.runtime_id == ti_core::RUNTIME_NATIVE {
+                        if probe.runtime_id == horsie_core::RUNTIME_NATIVE {
                             continue;
                         }
                         app.external_agent_probes
@@ -12596,7 +12596,7 @@ impl TiApp {
             return;
         };
         let (tx, mut rx) =
-            futures_mpsc::unbounded::<Result<ti_api::settings::AgyAuthStatus, String>>();
+            futures_mpsc::unbounded::<Result<horsie_api::settings::AgyAuthStatus, String>>();
         self.runtime.spawn(async move {
             let res = client.get_agy_auth().await.map_err(|e| e.to_string());
             let _ = tx.unbounded_send(res);
@@ -12624,7 +12624,7 @@ impl TiApp {
         cx.notify();
 
         let (tx, mut rx) =
-            futures_mpsc::unbounded::<Result<ti_api::settings::StartAgySignInResponse, String>>();
+            futures_mpsc::unbounded::<Result<horsie_api::settings::StartAgySignInResponse, String>>();
         self.runtime.spawn(async move {
             let res = client.start_agy_sign_in().await.map_err(|e| e.to_string());
             let _ = tx.unbounded_send(res);
@@ -12679,7 +12679,7 @@ impl TiApp {
         cx.notify();
 
         let (tx, mut rx) =
-            futures_mpsc::unbounded::<Result<ti_api::settings::AgyAuthStatus, String>>();
+            futures_mpsc::unbounded::<Result<horsie_api::settings::AgyAuthStatus, String>>();
         self.runtime.spawn(async move {
             let res = client
                 .submit_agy_sign_in_code(&attempt.sign_in_id, code)
@@ -12741,7 +12741,7 @@ impl TiApp {
         cx.notify();
 
         let (tx, mut rx) =
-            futures_mpsc::unbounded::<Result<ti_api::settings::AgyAuthStatus, String>>();
+            futures_mpsc::unbounded::<Result<horsie_api::settings::AgyAuthStatus, String>>();
         self.runtime.spawn(async move {
             let res = client.sign_out_agy().await.map_err(|e| e.to_string());
             let _ = tx.unbounded_send(res);
@@ -13019,7 +13019,7 @@ impl TiApp {
                             if !models.is_empty() {
                                 let current = app.provider_config("openai").models;
                                 let default_models =
-                                    ti_providers::OpenAiConfig::default().models;
+                                    horsie_providers::OpenAiConfig::default().models;
                                 let is_stale_default = current.is_empty()
                                     || (current == default_models
                                         && !current.iter().any(|m| models.contains(m)));
@@ -13192,7 +13192,7 @@ impl TiApp {
                     ImageFormat::Ico => ("ico", "image/x-icon"),
                     ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
                 };
-                let id = ti_core::new_id();
+                let id = horsie_core::new_id();
                 let filename = format!("pasted-{}.{ext}", &id[..8]);
                 let attachments_dir = self.data_dir.join("attachments");
                 let source_path = if std::fs::create_dir_all(&attachments_dir).is_ok() {
@@ -14418,7 +14418,7 @@ impl TiApp {
                 self.handle_agent_event(agent_event, cx);
             }
             ClientEvent::StateChange(state_event) => {
-                use ti_api::events::ServerEvent;
+                use horsie_api::events::ServerEvent;
                 match state_event {
                     ServerEvent::SpacesUpdated(_) => {
                         self.refresh_spaces();
@@ -14875,7 +14875,7 @@ impl TiApp {
                 if let Some(run) = self.session_runs.get_mut(&session_id) {
                     run.live_running_tool = None;
                 }
-                if result.tool_name == ti_server::bot_inbox_tool::BOT_INBOX_TOOL_NAME
+                if result.tool_name == horsie_server::bot_inbox_tool::BOT_INBOX_TOOL_NAME
                     && self
                         .active_bot
                         .as_ref()
@@ -16131,18 +16131,18 @@ impl TiApp {
 
         let cc_probe = self
             .external_agent_probes
-            .get(ti_core::RUNTIME_CLAUDE_CODE)
+            .get(horsie_core::RUNTIME_CLAUDE_CODE)
             .cloned();
         let pi_probe = self
             .external_agent_probes
-            .get(ti_core::RUNTIME_PI)
+            .get(horsie_core::RUNTIME_PI)
             .cloned();
         let agy_probe = self
             .external_agent_probes
-            .get(ti_core::RUNTIME_AGY)
+            .get(horsie_core::RUNTIME_AGY)
             .cloned();
 
-        let probe_badge = |probe: &Option<ti_core::RuntimeProbeInfo>| -> AnyElement {
+        let probe_badge = |probe: &Option<horsie_core::RuntimeProbeInfo>| -> AnyElement {
             let (label, tone) = match probe {
                 None if is_probing => ("Probing...".to_string(), StatusBadgeTone::Muted),
                 None => ("Not checked".to_string(), StatusBadgeTone::Muted),
@@ -16158,7 +16158,7 @@ impl TiApp {
             settings_status_badge(label, tone, &theme).into_any_element()
         };
 
-        let probe_meta_line = |probe: &Option<ti_core::RuntimeProbeInfo>| -> AnyElement {
+        let probe_meta_line = |probe: &Option<horsie_core::RuntimeProbeInfo>| -> AnyElement {
             match probe {
                 None if is_probing => div()
                     .text_xs()
@@ -16248,12 +16248,12 @@ impl TiApp {
                                 .hover(|s| s.text_color(theme.foreground))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     match runtime_id {
-                                        ti_core::RUNTIME_PI => {
+                                        horsie_core::RUNTIME_PI => {
                                             this.external_agents
                                                 .pi
                                                 .toggle_candidate_model(&m_remove);
                                         }
-                                        ti_core::RUNTIME_AGY => {
+                                        horsie_core::RUNTIME_AGY => {
                                             this.external_agents
                                                 .agy
                                                 .toggle_candidate_model(&m_remove);
@@ -16275,7 +16275,7 @@ impl TiApp {
         };
 
         let cc_discovered_count = self
-            .discovered_external_models(ti_core::RUNTIME_CLAUDE_CODE)
+            .discovered_external_models(horsie_core::RUNTIME_CLAUDE_CODE)
             .len();
         let cc_curated: Vec<String> = self
             .external_agents
@@ -16393,7 +16393,7 @@ impl TiApp {
                             .child(render_curated_pills(
                                 "cc",
                                 cc_curated,
-                                ti_core::RUNTIME_CLAUDE_CODE,
+                                horsie_core::RUNTIME_CLAUDE_CODE,
                                 cx,
                             )),
                     )
@@ -16520,7 +16520,7 @@ impl TiApp {
         };
 
         let pi_discovered_count = self
-            .discovered_external_models(ti_core::RUNTIME_PI)
+            .discovered_external_models(horsie_core::RUNTIME_PI)
             .len();
         let pi_curated: Vec<String> = self
             .external_agents
@@ -16634,7 +16634,7 @@ impl TiApp {
                                         ),
                                     ),
                             )
-                            .child(render_curated_pills("pi", pi_curated, ti_core::RUNTIME_PI, cx)),
+                            .child(render_curated_pills("pi", pi_curated, horsie_core::RUNTIME_PI, cx)),
                     )
                     .child(
                         div()
@@ -16758,7 +16758,7 @@ impl TiApp {
             )
         };
 
-        let agy_discovered_count = self.discovered_external_models(ti_core::RUNTIME_AGY).len();
+        let agy_discovered_count = self.discovered_external_models(horsie_core::RUNTIME_AGY).len();
         let agy_curated: Vec<String> = self
             .external_agents
             .agy
@@ -17040,7 +17040,7 @@ impl TiApp {
                             .child(render_curated_pills(
                                 "agy",
                                 agy_curated,
-                                ti_core::RUNTIME_AGY,
+                                horsie_core::RUNTIME_AGY,
                                 cx,
                             )),
                     )
@@ -19423,7 +19423,7 @@ impl TiApp {
 
     fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let extensions = self.extension_names.get().cloned().unwrap_or_default();
-        let db_path = self.data_dir.join("ti.db");
+        let db_path = horsie_core::resolve_db_path(&self.data_dir);
         let jsonl_dir = self.data_dir.join("sessions");
         let settings_path = AppSettings::file_path(&self.data_dir);
         let archived_count = self
@@ -27968,7 +27968,7 @@ impl TiApp {
                         (s.id.clone(), (s.name.clone(), icon))
                     })
                     .collect();
-                let api_msg = ti_server::convert::to_api_inter_space_message(&message, &space_map);
+                let api_msg = horsie_server::convert::to_api_inter_space_message(&message, &space_map);
                 self.handle_inter_space_message_created(api_msg, cx);
             }
         }
@@ -29325,7 +29325,7 @@ impl TiApp {
             let req = CreateSessionRequest::new(space_id.clone(), None, None);
             match self.runtime.block_on(client.create_session(&req)) {
                 Ok(sess) => Some(from_api_session(sess)),
-                Err(ti_client::ClientError::Api { message, .. }) => {
+                Err(horsie_client::ClientError::Api { message, .. }) => {
                     self.push_toast(NotificationType::Error, message, window, cx);
                     None
                 }
@@ -30179,7 +30179,7 @@ fn classify_inbox_waiting_reason(
     if settings.is_event_muted(&msg.event_type) {
         return InboxWaitingReason::EventMuted;
     }
-    if ti_server::oversight::wakes_immediately(settings, msg) {
+    if horsie_server::oversight::wakes_immediately(settings, msg) {
         if bot_is_busy {
             InboxWaitingReason::QueuedBotBusy
         } else {
@@ -30655,7 +30655,14 @@ fn find_markdown_link_end(line: &str, open_bracket: usize) -> Option<usize> {
 }
 
 fn starts_with_url_scheme(s: &str) -> bool {
-    const SCHEMES: [&str; 5] = ["http://", "https://", "ti://", "mailto:", "file://"];
+    const SCHEMES: [&str; 6] = [
+        "http://",
+        "https://",
+        "horsie://",
+        "ti://",
+        "mailto:",
+        "file://",
+    ];
     SCHEMES.iter().any(|scheme| {
         s.len() >= scheme.len() && s.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
     })
@@ -30677,11 +30684,11 @@ mod tests {
     };
     use std::collections::HashSet;
     use chrono::{FixedOffset, TimeZone, Utc};
-    use ti_core::{
+    use horsie_core::{
         BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, IssueLabel,
         TiLink, Message, Role,
     };
-    use ti_extensions::{ScheduleKind, ScheduledTask};
+    use horsie_extensions::{ScheduleKind, ScheduledTask};
 
     #[test]
     fn message_has_content_checks_text_and_attachments() {
@@ -31498,7 +31505,7 @@ fn main() {
         );
         assert_eq!(
             out,
-            "Depends on [#Ti/50](ti://issue/Ti/50), [#ti/1](ti://issue/Ti/1), [Ti#49](ti://issue/Ti/49) (see [TI#2](ti://issue/Ti/2))."
+            "Depends on [#Ti/50](horsie://issue/Ti/50), [#ti/1](horsie://issue/Ti/1), [Ti#49](horsie://issue/Ti/49) (see [TI#2](horsie://issue/Ti/2))."
         );
 
         // Bare `#N` and GitHub PR/issue references MUST NOT be auto-linked.
@@ -31518,12 +31525,12 @@ fn main() {
         // Spaces with whitespace in name are URL-encoded cleanly (both canonical and legacy).
         assert_eq!(
             autolink_issue_refs_markdown("Track #My Space/1 and My Space#2 here.", "My Space", &existing),
-            "Track [#My Space/1](ti://issue/My%20Space/1) and [My Space#2](ti://issue/My%20Space/2) here."
+            "Track [#My Space/1](horsie://issue/My%20Space/1) and [My Space#2](horsie://issue/My%20Space/2) here."
         );
 
         // Fenced code blocks, inline code, existing Markdown links, and URLs are skipped.
         let complex = concat!(
-            "Inline `#Ti/50` and [#Ti/2](ti://issue/Ti/2) and ",
+            "Inline `#Ti/50` and [#Ti/2](horsie://issue/Ti/2) and ",
             "https://example.com/#Ti/50 and https://example.com/Ti#1 stay untouched.\n",
             "```rust\n",
             "// #Ti/50 and Ti#49 inside fenced code block\n",
@@ -31531,12 +31538,12 @@ fn main() {
             "Outside #Ti/50 and Ti#49 are linked, but PR #49 is not."
         );
         let expected = concat!(
-            "Inline `#Ti/50` and [#Ti/2](ti://issue/Ti/2) and ",
+            "Inline `#Ti/50` and [#Ti/2](horsie://issue/Ti/2) and ",
             "https://example.com/#Ti/50 and https://example.com/Ti#1 stay untouched.\n",
             "```rust\n",
             "// #Ti/50 and Ti#49 inside fenced code block\n",
             "```\n",
-            "Outside [#Ti/50](ti://issue/Ti/50) and [Ti#49](ti://issue/Ti/49) are linked, but PR #49 is not."
+            "Outside [#Ti/50](horsie://issue/Ti/50) and [Ti#49](horsie://issue/Ti/49) are linked, but PR #49 is not."
         );
         assert_eq!(
             autolink_issue_refs_markdown(complex, "Ti", &existing),
@@ -31568,7 +31575,7 @@ fn main() {
         );
         assert_eq!(
             out,
-            "Link [#Ti/50](ti://issue/Ti/50), [Ti#49](ti://issue/Ti/49), [#OtherSpace/5](ti://issue/OtherSpace/5), [#My Space/1](ti://issue/My%20Space/1), and [#My/1](ti://issue/My/1) — but leave PR #49 and #5 alone."
+            "Link [#Ti/50](horsie://issue/Ti/50), [Ti#49](horsie://issue/Ti/49), [#OtherSpace/5](horsie://issue/OtherSpace/5), [#My Space/1](horsie://issue/My%20Space/1), and [#My/1](horsie://issue/My/1) — but leave PR #49 and #5 alone."
         );
     }
 
@@ -31578,7 +31585,7 @@ fn main() {
             AsyncSubagentParentRoute, decide_async_subagent_parent_route,
             format_subagent_completion_message,
         };
-        use ti_core::StopReason;
+        use horsie_core::StopReason;
 
         // Missing or archived parent -> Ignore
         assert_eq!(

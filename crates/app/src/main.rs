@@ -23,17 +23,17 @@ use gpui::{
 };
 use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
-use ti_client::TiClient;
-use ti_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
+use horsie_client::TiClient;
+use horsie_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
 use computer_control::ComputerControlExtension;
-use ti_extensions::{
+use horsie_extensions::{
     McpManager, SessionStore, SqliteMetricsStore,
     backfill_metrics_from_session_store, resolve_session_subagent_profile,
 };
-use ti_server::runtime::{ServerState, register_engine_extensions};
-use ti_server::settings::SettingsService;
-use ti_server::ti_tools::{TiAdminContext, TiStateChange};
-use ti_server::{ServerHandle, start_server_with_state};
+use horsie_server::runtime::{ServerState, register_engine_extensions};
+use horsie_server::settings::SettingsService;
+use horsie_server::ti_tools::{TiAdminContext, TiStateChange};
+use horsie_server::{ServerHandle, start_server_with_state};
 use settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,13 +78,76 @@ impl AssetSource for TiAssets {
     }
 }
 
+fn maybe_run_migrate_subcommand() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("migrate-from-ti") {
+        return None;
+    }
+    let mut from_arg: Option<String> = None;
+    let mut to_arg: Option<String> = None;
+    while let Some(arg) = args.next() {
+        if arg == "--from" {
+            from_arg = args.next();
+        } else if let Some(val) = arg.strip_prefix("--from=") {
+            from_arg = Some(val.to_string());
+        } else if arg == "--to" {
+            to_arg = args.next();
+        } else if let Some(val) = arg.strip_prefix("--to=") {
+            to_arg = Some(val.to_string());
+        } else if arg == "-h" || arg == "--help" {
+            println!(
+                "Usage: horsie migrate-from-ti [--from <dir>] [--to <dir>]\n\
+                 Non-destructively copies a legacy ~/.ti directory into ~/.horsie."
+            );
+            return Some(0);
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    let from_dir = horsie_core::expand_and_normalize_path(
+        from_arg.as_deref().unwrap_or("~/.ti"),
+        home.as_deref(),
+        cwd.as_deref(),
+    );
+    let to_dir = horsie_core::expand_and_normalize_path(
+        to_arg.as_deref().unwrap_or("~/.horsie"),
+        home.as_deref(),
+        cwd.as_deref(),
+    );
+    match horsie_extensions::migrate_from_ti(&from_dir, &to_dir) {
+        Ok(report) => {
+            println!(
+                "Migrated {} -> {} ({} files copied, db: {}, root_migrated={})",
+                report.from_dir.display(),
+                report.to_dir.display(),
+                report.files_copied,
+                report.db_path.display(),
+                report.root_migrated
+            );
+            Some(0)
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
+    if let Some(code) = maybe_run_migrate_subcommand() {
+        std::process::exit(code);
+    }
+
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // An app opened from Finder has no terminal, so stdout logs are lost; TI_LOG_FILE keeps them.
-    let log_file = std::env::var_os("TI_LOG_FILE").and_then(|path| {
-        std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
-    });
+    // An app opened from Finder has no terminal, so stdout logs are lost; HORSIE_LOG_FILE keeps them.
+    let log_file = std::env::var_os("HORSIE_LOG_FILE")
+        .or_else(|| std::env::var_os("TI_LOG_FILE"))
+        .and_then(|path| {
+            std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+        });
     match log_file {
         Some(file) => tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -101,8 +164,8 @@ fn main() {
             .expect("failed to build tokio runtime"),
     );
 
-    let instance = ti_core::resolve_instance_config();
-    ti_core::set_data_dir(instance.data_dir.clone());
+    let instance = horsie_core::resolve_instance_config();
+    horsie_core::set_data_dir(instance.data_dir.clone());
     let data_dir = instance.data_dir;
     let window_title = instance.window_title;
     tracing::info!(
@@ -131,7 +194,7 @@ fn main() {
             }
         });
     }
-    let _pid_guard = match ti_core::InstancePidGuard::acquire(&data_dir) {
+    let _pid_guard = match horsie_core::InstancePidGuard::acquire(&data_dir) {
         Ok(guard) => {
             tracing::debug!(
                 pid = guard.pid(),
@@ -228,7 +291,7 @@ fn main() {
                     server_settings,
                     true,
                 );
-                server_state.set_server_mode(ti_server::server_control::ServerRunMode::DesktopLocal);
+                server_state.set_server_mode(horsie_server::server_control::ServerRunMode::DesktopLocal);
                 server_state.bind_admin_context(&admin_ctx);
                 server_state.spawn_ti_state_bridge(state_rx, false);
                 server_state.notifications.set_local_hook(
@@ -499,7 +562,7 @@ fn build_local_engine(
     }));
     let mcp_manager = McpManager::with_secret_resolver(
         store,
-        Some(ti_server::runtime::build_secret_resolver()),
+        Some(horsie_server::runtime::build_secret_resolver()),
     );
     agent.set_session_tool_provider(mcp_manager.clone());
     LocalEngine {

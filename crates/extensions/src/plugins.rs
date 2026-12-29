@@ -26,7 +26,7 @@ use crate::skills::{
     split_flow_items, split_key_value, unquote_key,
 };
 use async_trait::async_trait;
-use ti_core::{
+use horsie_core::{
     AgentEvent, Extension, ExtensionContext, Hook, HookAction, Message, Result, Role, SessionMeta,
     SubagentProfile, ToolCall, ToolResult,
 };
@@ -146,7 +146,7 @@ pub fn save_plugin_state_to_store(
     state: &PluginState,
 ) -> Result<()> {
     let json = serde_json::to_string_pretty(state)
-        .map_err(|e| ti_core::AgentError::Storage(format!("failed to serialize plugin state: {e}")))?;
+        .map_err(|e| horsie_core::AgentError::Storage(format!("failed to serialize plugin state: {e}")))?;
     store.set_plugin_state(profile_id, &json)
 }
 
@@ -1165,6 +1165,7 @@ pub async fn execute_command_hook(
     let expanded_cmd = hook
         .command
         .replace("${CLAUDE_PLUGIN_ROOT}", &root_str)
+        .replace("${HORSIE_PLUGIN_ROOT}", &root_str)
         .replace("${TI_PLUGIN_ROOT}", &root_str);
 
     #[cfg(windows)]
@@ -1184,6 +1185,7 @@ pub async fn execute_command_hook(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
+        .env("HORSIE_PLUGIN_ROOT", &hook.plugin_root)
         .env("TI_PLUGIN_ROOT", &hook.plugin_root)
         .env("CLAUDE_PLUGIN_ROOT", &hook.plugin_root);
 
@@ -2079,7 +2081,7 @@ pub fn install_plugin_from_source_to_store(
         if is_git_url(trimmed) {
             let bundle_name = derive_repo_name_from_url(trimmed)
                 .ok_or_else(|| format!("Could not derive a valid plugin name from URL '{trimmed}'."))?;
-            let staging = std::env::temp_dir().join(format!("ti-plugin-install-{}", ti_core::new_id()));
+            let staging = std::env::temp_dir().join(format!("ti-plugin-install-{}", horsie_core::new_id()));
             let output = std::process::Command::new("git")
                 .arg("clone")
                 .arg("--depth")
@@ -2101,7 +2103,7 @@ pub fn install_plugin_from_source_to_store(
         } else {
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let cwd = std::env::current_dir().ok();
-            let src_path = ti_core::expand_and_normalize_path(
+            let src_path = horsie_core::expand_and_normalize_path(
                 trimmed,
                 home.as_deref(),
                 cwd.as_deref(),
@@ -2255,9 +2257,9 @@ pub fn materialize_ephemeral_plugins(
         return Ok(None);
     }
 
-    let root = std::env::temp_dir().join(format!("ti-plugins-{}", ti_core::new_id()));
+    let root = std::env::temp_dir().join(format!("ti-plugins-{}", horsie_core::new_id()));
     std::fs::create_dir_all(&root).map_err(|e| {
-        ti_core::AgentError::Provider(format!("failed to create ephemeral plugins dir: {e}"))
+        horsie_core::AgentError::Provider(format!("failed to create ephemeral plugins dir: {e}"))
     })?;
     #[cfg(unix)]
     {
@@ -2270,7 +2272,7 @@ pub fn materialize_ephemeral_plugins(
         let bundle_dir = root.join(&bundle_id);
         std::fs::create_dir_all(&bundle_dir).map_err(|e| {
             let _ = std::fs::remove_dir_all(&root);
-            ti_core::AgentError::Provider(format!(
+            horsie_core::AgentError::Provider(format!(
                 "failed to create ephemeral plugin bundle dir '{bundle_id}': {e}"
             ))
         })?;
@@ -2289,14 +2291,14 @@ pub fn materialize_ephemeral_plugins(
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     let _ = std::fs::remove_dir_all(&root);
-                    ti_core::AgentError::Provider(format!(
+                    horsie_core::AgentError::Provider(format!(
                         "failed to create ephemeral plugin parent dir: {e}"
                     ))
                 })?;
             }
             std::fs::write(&target, content).map_err(|e| {
                 let _ = std::fs::remove_dir_all(&root);
-                ti_core::AgentError::Provider(format!(
+                horsie_core::AgentError::Provider(format!(
                     "failed to write ephemeral plugin file '{rel_path}': {e}"
                 ))
             })?;
@@ -2462,7 +2464,7 @@ fn install_plugin_from_local_dir(
 ) -> std::result::Result<String, String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
-    let src_path = ti_core::expand_and_normalize_path(
+    let src_path = horsie_core::expand_and_normalize_path(
         raw_path,
         home.as_deref(),
         cwd.as_deref(),
@@ -2553,7 +2555,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::skills::{discover_bot_session_skills, discover_coding_session_skills};
-    use ti_core::{AgentRunConfig, ClassifierConfig, PermissionMode, new_id};
+    use horsie_core::{AgentRunConfig, ClassifierConfig, PermissionMode, new_id};
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ti-plugins-{label}-{}", new_id()));
@@ -2824,7 +2826,7 @@ Explore files quickly.
             .create_session_in_space(&space_b.id, None, "p", "m")
             .unwrap();
         let bot_a = store
-            .ensure_space_bot(&space_a.id, ti_core::ThinkingLevel::Off)
+            .ensure_space_bot(&space_a.id, horsie_core::ThinkingLevel::Off)
             .unwrap();
 
         // Install a blocking PreToolUse hook ONLY in Space A's profile (SQLite)
@@ -3096,8 +3098,8 @@ Explore files quickly.
             .unwrap();
 
         // Bypass store validation with raw SQLite inserts simulating DB tampering.
-        let escape_marker = format!("ti-escape-{}.txt", ti_core::new_id());
-        let db_path = data_dir.join("ti.db");
+        let escape_marker = format!("ti-escape-{}.txt", horsie_core::new_id());
+        let db_path = horsie_core::resolve_db_path(&data_dir);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let now = chrono::Utc::now().to_rfc3339();
         for bad_path in [

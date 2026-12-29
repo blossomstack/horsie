@@ -2,17 +2,17 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-use ti_api::events::ServerEvent;
-use ti_core::Role;
-use ti_extensions::{ChoiceKind, ChoiceOption, PageBlock, PageSection};
-use ti_server::{ServerConfig, start_server};
+use horsie_api::events::ServerEvent;
+use horsie_core::Role;
+use horsie_extensions::{ChoiceKind, ChoiceOption, PageBlock, PageSection};
+use horsie_server::{ServerConfig, start_server};
 use tokio::sync::broadcast;
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -219,7 +219,7 @@ async fn pages_http_crud_submit_wakes_session_and_emits_sse() {
         .content
         .iter()
         .filter_map(|b| match b {
-            ti_core::ContentBlock::Text { text } => Some(text.as_str()),
+            horsie_core::ContentBlock::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

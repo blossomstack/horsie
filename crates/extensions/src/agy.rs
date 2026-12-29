@@ -38,7 +38,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
-use ti_core::{
+use horsie_core::{
     AGY_STANDARD_MODELS, Agent, AgentError, AgentEvent, AgentRunConfig, AgentRuntime,
     ApprovalBroker, ApprovalDecision, ApprovalRequest, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionBroker, RUNTIME_AGY,
@@ -51,7 +51,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// Name of Ti's MCP bridge server as registered with agy.
-const TI_MCP_SERVER: &str = "ti";
+const TI_MCP_SERVER: &str = "horsie";
 /// How long a cancelled turn may take to report `cancelled` before the process is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Timeout for setup requests (`initialize`, `session/new`, ...), which start agy's backend.
@@ -661,7 +661,7 @@ impl AgyRuntime {
             return Some(from_run.to_string());
         }
         if let Ok(Some(meta)) = self.store.get_session(&config.session_id)
-            && let ti_core::AgentTarget::Agy { model: Some(m) } = meta.target
+            && let horsie_core::AgentTarget::Agy { model: Some(m) } = meta.target
         {
             let m = m.trim();
             if !m.is_empty() && m != "default" {
@@ -1102,7 +1102,7 @@ async fn load_session_draining_replay(
 /// Formats prior Ti session messages into a bounded handoff block when starting a fresh agy
 /// conversation for an existing session (e.g. after switching from Claude Code or Native).
 pub fn format_prior_history_handoff(prior_history: &[Message]) -> Option<String> {
-    use ti_core::{ContentBlock, Role};
+    use horsie_core::{ContentBlock, Role};
 
     let mut entries: Vec<String> = Vec::new();
     for msg in prior_history {
@@ -1952,12 +1952,12 @@ mod tests {
     use crate::session_context::SessionContextExtension;
     use crate::session_store::SessionStoreExtension;
     use std::path::Path;
-    use ti_core::{AgentTarget, ContentBlock, ProviderRegistry, Role, ToolRegistry};
+    use horsie_core::{AgentTarget, ContentBlock, ProviderRegistry, Role, ToolRegistry};
 
     #[test]
     fn ti_bridge_tools_are_always_allowed() {
-        let eager = json!({"name": "mcp_ti_space_issues", "rawInput": {"action": "delete"}});
-        let lazy = json!({"name": "call_mcp_tool", "rawInput": {"ServerName": "ti", "ToolName": "ti_spaces"}});
+        let eager = json!({"name": "mcp_horsie_space_issues", "rawInput": {"action": "delete"}});
+        let lazy = json!({"name": "call_mcp_tool", "rawInput": {"ServerName": "horsie", "ToolName": "horsie_spaces"}});
         let other_mcp = json!({"name": "call_mcp_tool", "rawInput": {"ServerName": "github"}});
         let shell = json!({"name": "run_command", "rawInput": {"CommandLine": "rm -rf x"}});
         for mode in [
@@ -2075,7 +2075,7 @@ while IFS= read -r line; do
           echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking..."}}}}'
           echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}'
           echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"run_command","title":"ls","status":"pending","rawInput":{"CommandLine":"ls"}}}}'
-          echo '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"agy-sess-1","toolCall":{"toolCallId":"c1","name":"mcp_ti_space_issues","rawInput":{}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
+          echo '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"agy-sess-1","toolCall":{"toolCallId":"c1","name":"mcp_horsie_space_issues","rawInput":{}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
           ;;
       esac ;;
     *'"id":900'*)
@@ -3267,7 +3267,7 @@ for line in sys.stdin:
 
         // Register a pending question so is_waiting_for_input() is true.
         let q_cancel = CancellationToken::new();
-        let q_req = ti_core::QuestionRequest {
+        let q_req = horsie_core::QuestionRequest {
             id: new_id(),
             session_id: session_id.clone(),
             tool_call_id: "q-tc".into(),

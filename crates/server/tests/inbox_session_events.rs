@@ -5,13 +5,13 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use ti_core::{
+use horsie_core::{
     AgentTarget, BotMeta, ContentBlock, InboxMessage, InboxSeverity, QuestionBroker, SessionMeta,
     ThinkingLevel, ToolCall, ToolContext,
 };
-use ti_api::events::ServerEvent;
-use ti_server::runtime::ServerState;
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_api::events::ServerEvent;
+use horsie_server::runtime::ServerState;
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +19,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -257,7 +257,7 @@ fn assistant_messages(state: &ServerState, session_id: &str) -> usize {
         .load_messages(session_id)
         .unwrap()
         .iter()
-        .filter(|m| m.role == ti_core::Role::Assistant)
+        .filter(|m| m.role == horsie_core::Role::Assistant)
         .count()
 }
 
@@ -374,8 +374,8 @@ async fn user_issue_edits_reach_the_maintainer_inbox() {
     client
         .post(format!("{base}/api/v1/issues/{issue_id}/move"))
         .bearer_auth(TOKEN)
-        .json(&ti_api::issues::MoveIssueRequest::new(
-            ti_api::issues::IssueStatus::InProgress,
+        .json(&horsie_api::issues::MoveIssueRequest::new(
+            horsie_api::issues::IssueStatus::InProgress,
             None,
         ))
         .send()
@@ -484,7 +484,7 @@ async fn low_events_never_wake_the_maintainer_on_their_own() {
     let client = reqwest::Client::new();
     let issue = state
         .store
-        .create_issue(&space_id, "Groom me", String::new(), ti_core::IssueStatus::Todo, None)
+        .create_issue(&space_id, "Groom me", String::new(), horsie_core::IssueStatus::Todo, None)
         .unwrap();
     client
         .patch(format!("{base}/api/v1/issues/{}", issue.id))

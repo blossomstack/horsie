@@ -5,11 +5,11 @@ use crate::ti_tools::{TiAdminContext, TiStateChange};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
-use ti_core::{
+use horsie_core::{
     Extension, ExtensionContext, InboxSeverity, PermissionMode, ROOT_SPACE_ID, Result, RuleOutcome,
     SpaceMeta, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult, ToolRisk, new_id,
 };
-use ti_extensions::{
+use horsie_extensions::{
     BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CheckedInsertOptions, DEFAULT_COMMS_LIST_LIMIT,
     INTER_SPACE_HOP_WINDOW_SECS, InsertInterSpaceMessageError, InterSpaceMessageKind,
     MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS, NewInterSpaceMessage, SessionStore,

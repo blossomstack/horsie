@@ -1,13 +1,13 @@
 [package]
-name = "ti-client"
+name = "horsie-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Typed Fluorite HTTP/SSE client for ti-server"
+description = "Typed Fluorite HTTP/SSE client for horsie-server"
 
 [dependencies]
 futures = { workspace = true }
-ti-api = { path = "../api" }
+horsie-api = { path = "../api" }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -17,7 +17,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-ti-core = { path = "../core" }
-ti-extensions = { path = "../extensions" }
-ti-server = { path = "../server" }
+horsie-core = { path = "../core" }
+horsie-extensions = { path = "../extensions" }
+horsie-server = { path = "../server" }
 uuid = { workspace = true }

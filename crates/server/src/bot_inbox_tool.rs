@@ -1,12 +1,12 @@
 #![allow(dead_code)]
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ti_core::{
+use horsie_core::{
     BotInboxSettings, BotMeta, ROOT_SPACE_ID, Extension, ExtensionContext, Hook, HookAction, InboxMessage, InboxSeverity, IssueMeta,
     IssueStatus, Message, ModelRequest, Result, Role, SessionMeta, StopReason, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{ScheduledTask, SessionStore};
+use horsie_extensions::{ScheduledTask, SessionStore};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -1526,18 +1526,18 @@ impl Extension for BotInboxExtension {
 mod tests {
     use super::*;
     use chrono::Duration;
-    use ti_core::{
+    use horsie_core::{
         BotInboxSettings, ExtensionHost, ProviderRegistry, QuestionBroker, ThinkingLevel,
         ToolRegistry,
     };
-    use ti_extensions::{BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID};
+    use horsie_extensions::{BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID};
     use std::path::PathBuf;
     use tokio_util::sync::CancellationToken;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ti_bot_inbox_test_{name}_{}",
-            ti_core::new_id()
+            horsie_core::new_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2186,7 +2186,7 @@ mod tests {
         assert!(enqueued_bot_ids.contains(&ti_bot.id.as_str()));
         let ti_msgs = store.list_bot_inbox_messages(&ti_bot.id, true, 10).unwrap();
         assert_eq!(ti_msgs.len(), 1);
-        assert!(ti_msgs[0].body.contains("space 'Ti'"));
+        assert!(ti_msgs[0].body.contains("space 'Horsie'"));
 
         // Verify payload & metadata for one Space Maintainer bot
         let bot_a_msgs = store.list_bot_inbox_messages(&bot_a.id, true, 10).unwrap();
@@ -3127,7 +3127,7 @@ mod tests {
     #[test]
     fn bot_schedule_fired_routes_through_inbox_respecting_severity_muting_pause_and_non_bot_sessions() {
         use chrono::Duration;
-        use ti_extensions::ScheduleKind;
+        use horsie_extensions::ScheduleKind;
 
         let dir = temp_dir("schedule_fired_inbox_routing");
         let store = SessionStore::open(&dir).unwrap();
@@ -3340,11 +3340,11 @@ mod tests {
 
     #[test]
     fn extract_session_finish_snippet_uses_last_assistant_text_and_caps_it() {
-        use ti_core::ToolCall as Call;
+        use horsie_core::ToolCall as Call;
         let summary = "Detailed summary ".repeat(30);
         let tool_only = Message::new(
             Role::Assistant,
-            vec![ti_core::ContentBlock::ToolCall(Call {
+            vec![horsie_core::ContentBlock::ToolCall(Call {
                 id: "call_1".to_string(),
                 name: "read".to_string(),
                 arguments: json!({ "path": "Cargo.toml" }),
@@ -3353,19 +3353,19 @@ mod tests {
         );
         let messages = vec![
             Message::user_text("Run checks"),
-            Message::assistant(vec![ti_core::ContentBlock::Text {
+            Message::assistant(vec![horsie_core::ContentBlock::Text {
                 text: format!("\n  {summary}  \n"),
             }]),
             tool_only,
         ];
         assert_eq!(extract_session_finish_snippet(&messages), summary.trim());
 
-        let blank = vec![Message::assistant(vec![ti_core::ContentBlock::Text {
+        let blank = vec![Message::assistant(vec![horsie_core::ContentBlock::Text {
             text: "  \n\t ".to_string(),
         }])];
         assert!(extract_session_finish_snippet(&blank).is_empty());
 
-        let long = vec![Message::assistant(vec![ti_core::ContentBlock::Text {
+        let long = vec![Message::assistant(vec![horsie_core::ContentBlock::Text {
             text: "x".repeat(SESSION_FINISH_SUMMARY_MAX_CHARS + 50),
         }])];
         let capped = extract_session_finish_snippet(&long);

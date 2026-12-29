@@ -5,10 +5,10 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
-use ti_api::events::{
+use horsie_api::events::{
     BrokerSubmitResponse, ServerEvent, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
-use ti_core::QuestionAnswer;
+use horsie_core::QuestionAnswer;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::sync::Arc;

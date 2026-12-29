@@ -1,6 +1,6 @@
 use crate::mcp::MCP_PROTOCOL_VERSION;
 use async_trait::async_trait;
-use ti_core::{
+use horsie_core::{
     Agent, AgentError, AgentRunConfig, ContentBlock, ExtensionHost, Message, ModelRequest,
     PolicyDenials, Result, Tool, ToolCall, ToolContext, new_id,
 };
@@ -422,10 +422,10 @@ impl Drop for LocalMcpBridge {
 }
 
 fn write_temp_mcp_config(url: &str, bearer_token: &str) -> Result<PathBuf> {
-    let path = std::env::temp_dir().join(format!("ti-mcp-bridge-{}.json", new_id()));
+    let path = std::env::temp_dir().join(format!("horsie-mcp-bridge-{}.json", new_id()));
     let config = json!({
         "mcpServers": {
-            "ti": {
+            "horsie": {
                 "type": "http",
                 "url": url,
                 "headers": {
@@ -970,7 +970,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use ti_core::{
+    use horsie_core::{
         AgentEvent, ApprovalDecision, ClassifierConfig, Extension, ExtensionContext, Hook,
         HookAction, PermissionMode, ProviderRegistry, QuestionBroker, RuleOutcome, ToolDefinition,
         ToolRegistry, ToolResult, ToolRisk,
@@ -1123,7 +1123,7 @@ mod tests {
 
     async fn next_approval(
         rx: &mut broadcast::Receiver<AgentEvent>,
-    ) -> ti_core::ApprovalRequest {
+    ) -> horsie_core::ApprovalRequest {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let AgentEvent::ApprovalRequested { request } = rx.recv().await.expect("events") {
@@ -1380,8 +1380,8 @@ mod tests {
         assert!(config_path.exists());
         let cfg_text = std::fs::read_to_string(&config_path).expect("read config");
         let cfg_json: Value = serde_json::from_str(&cfg_text).expect("valid json");
-        assert_eq!(cfg_json["mcpServers"]["ti"]["type"], "http");
-        assert_eq!(cfg_json["mcpServers"]["ti"]["url"], bridge.url());
+        assert_eq!(cfg_json["mcpServers"]["horsie"]["type"], "http");
+        assert_eq!(cfg_json["mcpServers"]["horsie"]["url"], bridge.url());
 
         let client = reqwest::Client::new();
 
@@ -1603,7 +1603,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_bridge_ask_user_triggers_question_broker_and_returns_answer() {
-        use ti_core::{AgentEvent, QuestionAnswer};
+        use horsie_core::{AgentEvent, QuestionAnswer};
 
         let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
         host.register_extension(Arc::new(crate::CoreToolsExtension))

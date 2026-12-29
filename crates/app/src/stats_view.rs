@@ -4,7 +4,7 @@ use gpui::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
-use ti_core::{
+use horsie_core::{
     MetricsSummary, MetricsTimeRange, ModelUsageBreakdown, SourceUsageBreakdown,
     SpaceMeta, SpaceUsageBreakdown, format_duration_secs,
 };

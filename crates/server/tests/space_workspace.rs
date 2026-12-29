@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ti_api::{common, settings};
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_api::{common, settings};
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
 
 const TOKEN: &str = "space-workspace-test-token";
@@ -174,10 +174,10 @@ async fn creating_a_space_needs_only_a_name_and_makes_its_workspace() {
     // workspace.
     let spaces = api.get("spaces").await;
     let root = &spaces["spaces"][0];
-    assert_eq!(root["id"], "__ti_root__");
+    assert_eq!(root["id"], "__horsie_root__");
     assert_eq!(root["isRoot"], true);
-    assert_eq!(root["name"], "Ti");
-    assert!(api.workspace("__ti_root__").is_dir());
+    assert_eq!(root["name"], "Horsie");
+    assert!(api.workspace("__horsie_root__").is_dir());
     let first = &spaces["spaces"][1];
     assert!(first.get("isRoot").is_none());
     let first_id = first["id"].as_str().unwrap();

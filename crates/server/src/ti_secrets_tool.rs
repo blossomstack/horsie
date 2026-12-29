@@ -2,16 +2,16 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::str::FromStr;
 use std::sync::Arc;
-use ti_core::policy::RuleOutcome;
-use ti_core::{
+use horsie_core::policy::RuleOutcome;
+use horsie_core::{
     Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{
+use horsie_extensions::{
     BUILTIN_TI_SESSION_ID, SecretBackend, SecretPolicy, SecretPolicyUpsert, SessionStore,
 };
 
-pub const TI_SECRETS_TOOL_NAME: &str = "ti_secrets";
+pub const TI_SECRETS_TOOL_NAME: &str = "horsie_secrets";
 
 /// Returns `true` for `ti_secrets` actions that mutate policy metadata.
 pub(crate) fn is_ti_secrets_write_action(action: &str) -> bool {
@@ -479,17 +479,17 @@ mod tests {
     use crate::{ServerConfig, start_server};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use ti_core::{
+    use horsie_core::{
         ExtensionHost, HookAction, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
-    use ti_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
+    use horsie_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ti-secrets-tool-test-{label}-{}",
-            ti_core::new_id()
+            horsie_core::new_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -509,7 +509,7 @@ mod tests {
 
     fn call(args: Value) -> ToolCall {
         ToolCall {
-            id: ti_core::new_id(),
+            id: horsie_core::new_id(),
             name: TI_SECRETS_TOOL_NAME.to_string(),
             arguments: args,
             provider_meta: Default::default(),
@@ -571,7 +571,7 @@ mod tests {
             let name = name.to_string();
             async move {
                 let mut c = ToolCall {
-                    id: ti_core::new_id(),
+                    id: horsie_core::new_id(),
                     name,
                     arguments: args,
                     provider_meta: Default::default(),

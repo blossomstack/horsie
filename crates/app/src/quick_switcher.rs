@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState, Paste};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
-use ti_core::ImageAttachment;
+use horsie_core::ImageAttachment;
 use std::cmp::Reverse;
 use std::path::PathBuf;
 
@@ -891,7 +891,7 @@ impl QuickSwitcherWindow {
                     ImageFormat::Ico => ("ico", "image/x-icon"),
                     ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
                 };
-                let id = ti_core::new_id();
+                let id = horsie_core::new_id();
                 let filename = format!("pasted-{}.{ext}", &id[..8]);
                 let attachments_dir = self.data_dir.join("attachments");
                 let source_path = if std::fs::create_dir_all(&attachments_dir).is_ok() {

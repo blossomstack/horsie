@@ -1,6 +1,6 @@
-use ti_core::Message;
+use horsie_core::Message;
 
-pub use ti_server::pricing::estimate_turn_cost_usd;
+pub use horsie_server::pricing::estimate_turn_cost_usd;
 
 /// Aggregated token, context-window, caching, and estimated cost metrics for a session.
 #[derive(Debug, Clone, Default)]
@@ -235,7 +235,7 @@ pub fn decide_bot_autocompact(input: BotAutoCompactInput) -> Option<BotAutoCompa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_core::{ContentBlock, Role, Usage};
+    use horsie_core::{ContentBlock, Role, Usage};
 
     fn assistant_msg_with_usage(usage: Usage) -> Message {
         let mut m = Message::new(Role::Assistant, vec![ContentBlock::Text { text: "ok".into() }]);

@@ -1,6 +1,6 @@
-package ti.notifications;
+package horsie.notifications;
 
-use ti.bots.InboxSeverity;
+use horsie.bots.InboxSeverity;
 
 enum DevicePlatform {
     Ios,

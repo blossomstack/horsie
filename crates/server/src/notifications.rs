@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use ti_core::{InboxMessage, InboxSeverity, ROOT_SPACE_ID, SessionMeta};
-use ti_extensions::{NotificationDeviceRecord, SessionStore};
+use horsie_core::{InboxMessage, InboxSeverity, ROOT_SPACE_ID, SessionMeta};
+use horsie_extensions::{NotificationDeviceRecord, SessionStore};
 use tokio::sync::Semaphore;
 
 /// Maximum time allowed for a single channel HTTP request.

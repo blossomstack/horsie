@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::Utc;
-use ti_core::{
+use horsie_core::{
     ContentBlock, Extension, ExtensionContext, Hook, HookAction, ImageAttachment, Message,
     ModelRequest, PermissionMode, Result, Role, RuleOutcome, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, ToolRisk, new_id,
@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use ti_extensions::SessionStore;
-use ti_server::runtime::COMPUTER_CONTROL_TOOL_NAME;
+use horsie_extensions::SessionStore;
+use horsie_server::runtime::COMPUTER_CONTROL_TOOL_NAME;
 use tokio_util::sync::CancellationToken;
 
 /// Maximum number of `computer_control` screenshot images retained in a single `ModelRequest`
@@ -1559,7 +1559,7 @@ impl Extension for ComputerControlExtension {
 
 fn screenshot_output_path(format: ImageOutputFormat) -> std::result::Result<PathBuf, String> {
     let ext = format.extension();
-    let dir = ti_core::data_dir().join("screenshots");
+    let dir = horsie_core::data_dir().join("screenshots");
     if let Err(e) = std::fs::create_dir_all(&dir) {
         let fallback = std::env::temp_dir().join("ti_screenshots");
         std::fs::create_dir_all(&fallback)
@@ -3669,7 +3669,7 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
+    use horsie_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
     use tokio::sync::broadcast;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -4084,7 +4084,7 @@ mod tests {
             HookAction::Block(_)
         ));
         assert!(matches!(
-            hook.before_tool_call(ti_extensions::BUILTIN_TI_SESSION_ID, &mut call)
+            hook.before_tool_call(horsie_extensions::BUILTIN_TI_SESSION_ID, &mut call)
                 .await
                 .unwrap(),
             HookAction::Block(_)
@@ -4109,7 +4109,7 @@ mod tests {
             )
             .unwrap();
         let space_bot = store
-            .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Medium)
+            .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Medium)
             .unwrap();
 
         let tools = ToolRegistry::new();
@@ -4245,7 +4245,7 @@ mod tests {
 
         assert_eq!(allowed_apps_for_session(&store, &session.id), vec!["Safari"]);
         assert!(allowed_apps_for_session(&store, "nonexistent-session").is_empty());
-        assert!(allowed_apps_for_session(&store, ti_extensions::BUILTIN_TI_SESSION_ID).is_empty());
+        assert!(allowed_apps_for_session(&store, horsie_extensions::BUILTIN_TI_SESSION_ID).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

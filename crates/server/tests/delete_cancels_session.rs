@@ -6,13 +6,13 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use ti_core::{
+use horsie_core::{
     AgentTarget, BotMeta, ContentBlock, InboxMessage, QuestionBroker, SessionMeta, ThinkingLevel,
     ToolCall, ToolContext,
 };
-use ti_server::runtime::ServerState;
-use ti_server::ti_tools::TiStateChange;
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_server::runtime::ServerState;
+use horsie_server::ti_tools::TiStateChange;
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -20,7 +20,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }

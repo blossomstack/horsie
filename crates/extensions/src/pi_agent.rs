@@ -6,7 +6,7 @@ use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use chrono::Utc;
-use ti_core::{
+use horsie_core::{
     Agent, AgentError, AgentEvent, AgentRunConfig, AgentRuntime, ApprovalBroker, ApprovalDecision,
     ApprovalRequest, ContentBlock, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionAnswer, QuestionBroker,
@@ -112,7 +112,7 @@ impl PiAgentRuntime {
             return Some(from_run.to_string());
         }
         if let Ok(Some(meta)) = self.store.get_session(&config.session_id)
-            && let ti_core::AgentTarget::Pi { model: Some(m) } = meta.target
+            && let horsie_core::AgentTarget::Pi { model: Some(m) } = meta.target
         {
             let trimmed = m.trim();
             if !trimmed.is_empty() && trimmed != "default" {
@@ -1478,7 +1478,7 @@ async fn write_jsonl_line(stdin: &mut ChildStdin, payload: &Value) -> std::io::R
 mod tests {
     use super::*;
     use crate::session_store::SessionStoreExtension;
-    use ti_core::{AgentTarget, ProviderRegistry, ToolRegistry};
+    use horsie_core::{AgentTarget, ProviderRegistry, ToolRegistry};
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));

@@ -1,26 +1,26 @@
-use ti_api::bots::{
+use horsie_api::bots::{
     AckInboxRequest, CreateBotRequest, CreateScheduleRequest, InboxSeverity,
     UpdateBotInboxSettingsRequest, UpdateBotRequest,
 };
-use ti_api::events::{
+use horsie_api::events::{
     ApprovalDecision, ServerEvent, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
-use ti_api::issues::{
+use horsie_api::issues::{
     CreateIssueCommentRequest, CreateIssueRequest, IssueStatus, MoveIssueRequest,
     ReorderIssueRequest, UpdateIssueRequest,
 };
-use ti_api::common::{AgentTarget, NativeAgentTarget};
-use ti_api::sessions::{CreateSessionRequest, UpdateSessionRequest};
-use ti_api::settings::UpdateSettingsRequest;
-use ti_api::spaces::{
+use horsie_api::common::{AgentTarget, NativeAgentTarget};
+use horsie_api::sessions::{CreateSessionRequest, UpdateSessionRequest};
+use horsie_api::settings::UpdateSettingsRequest;
+use horsie_api::spaces::{
     CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
-use ti_client::{ConnectionState, TiClient, StreamItem};
-use ti_core::{
+use horsie_client::{ConnectionState, TiClient, StreamItem};
+use horsie_core::{
     ApprovalDecision as CoreApprovalDecision, ApprovalRequest, PolicyDecisionSource,
     QuestionOption, QuestionRequest,
 };
-use ti_server::{ServerConfig, start_server};
+use horsie_server::{ServerConfig, start_server};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -753,7 +753,7 @@ async fn spawn_models_endpoint(
 
 #[tokio::test]
 async fn client_provider_configs_mask_keys_and_edit_through_the_server() {
-    use ti_api::settings::{ProviderKind, UpdateProviderConfigRequest};
+    use horsie_api::settings::{ProviderKind, UpdateProviderConfigRequest};
 
     let dir = TempDir::new("ti-client-providers");
     // Pin Anthropic unconfigured so an ANTHROPIC_API_KEY in the env can't leak in.
@@ -885,8 +885,8 @@ async fn client_uploads_attachment() {
         .create_session(&CreateSessionRequest::new(
             space.id,
             Some("Upload Session".to_string()),
-            Some(ti_api::common::AgentTarget::Native(
-                ti_api::common::NativeAgentTarget::new(
+            Some(horsie_api::common::AgentTarget::Native(
+                horsie_api::common::NativeAgentTarget::new(
                     "demo".to_string(),
                     "demo-default".to_string(),
                 ),

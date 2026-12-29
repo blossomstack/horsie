@@ -4,7 +4,7 @@ use chrono::{
     DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat,
     TimeZone, Timelike, Utc,
 };
-use ti_core::{
+use horsie_core::{
     Extension, ExtensionContext, InboxSeverity, Result, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, new_id,
 };

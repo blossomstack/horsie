@@ -4,10 +4,10 @@ use reqwest::{Client, StatusCode};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ti_api::events::ServerEvent;
-use ti_api::{common, settings};
-use ti_extensions::{AgySignIn, AgySignInError, AgySignInTimings};
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_api::events::ServerEvent;
+use horsie_api::{common, settings};
+use horsie_extensions::{AgySignIn, AgySignInError, AgySignInTimings};
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
 
 const TOKEN_HEADER: &str = "agy-sign-in-test-token";

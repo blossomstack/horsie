@@ -17,14 +17,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use ti_core::{
+use horsie_core::{
     Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::BUILTIN_TI_SESSION_ID;
+use horsie_extensions::BUILTIN_TI_SESSION_ID;
 
-pub const TI_SERVER_STATUS_TOOL_NAME: &str = "ti_server_status";
-pub const TI_SERVER_CONTROL_TOOL_NAME: &str = "ti_server_control";
+pub const TI_SERVER_STATUS_TOOL_NAME: &str = "horsie_server_status";
+pub const TI_SERVER_CONTROL_TOOL_NAME: &str = "horsie_server_control";
 
 const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 60;
 const MAX_DRAIN_TIMEOUT_SECS: u64 = 3600;
@@ -124,35 +124,37 @@ impl DefaultServerControlExecutor {
         }
     }
 
-    /// Resolves the deploy script path from `TI_DEPLOY_SCRIPT`, falling back to the standard ops
-    /// repo script path if present on disk.
+    /// Resolves the deploy script path from `HORSIE_DEPLOY_SCRIPT` (falling back to
+    /// `TI_DEPLOY_SCRIPT`), then the standard ops repo script path if present on disk.
     pub fn resolve_deploy_script() -> std::result::Result<PathBuf, String> {
-        if let Ok(env_path) = std::env::var("TI_DEPLOY_SCRIPT") {
-            let trimmed = env_path.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_file() {
-                    return Ok(p);
+        for var in ["HORSIE_DEPLOY_SCRIPT", "TI_DEPLOY_SCRIPT"] {
+            if let Ok(env_path) = std::env::var(var) {
+                let trimmed = env_path.trim();
+                if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    if p.is_file() {
+                        return Ok(p);
+                    }
+                    return Err(format!(
+                        "{var} is set to '{}', but that file does not exist.",
+                        p.display()
+                    ));
                 }
-                return Err(format!(
-                    "TI_DEPLOY_SCRIPT is set to '{}', but that file does not exist.",
-                    p.display()
-                ));
             }
         }
 
         if let Ok(home) = std::env::var("HOME") {
             let standard = PathBuf::from(home)
-                .join("works/repos/bloomstack/jarvis-dev-ops/scripts/ti-desktop-deploy.sh");
+                .join("works/repos/bloomstack/jarvis-dev-ops/scripts/horsie-desktop-deploy.sh");
             if standard.is_file() {
                 return Ok(standard);
             }
         }
 
         Err(
-            "Deploy script not configured or not found. Set the TI_DEPLOY_SCRIPT environment \
-             variable to the path of ti-desktop-deploy.sh (or place it at \
-             ~/works/repos/bloomstack/jarvis-dev-ops/scripts/ti-desktop-deploy.sh)."
+            "Deploy script not configured or not found. Set the HORSIE_DEPLOY_SCRIPT environment \
+             variable to the path of horsie-desktop-deploy.sh (or place it at \
+             ~/works/repos/bloomstack/jarvis-dev-ops/scripts/horsie-desktop-deploy.sh)."
                 .to_string(),
         )
     }

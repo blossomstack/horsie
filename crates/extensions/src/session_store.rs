@@ -1,7 +1,7 @@
 use crate::scheduler::{ScheduleKind, ScheduledTask, format_utc_sortable};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use ti_core::{
+use horsie_core::{
     ActivityEvent, ActivityKind, AgentError, AgentEvent, AgentTarget, BotInboxSettings, BotMeta,
     BotWorkingHours, ContentBlock, Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity,
     IssueComment, IssueLabel, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, TiLink, Message,
@@ -15,11 +15,19 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub use ti_core::{ROOT_SPACE_ID, ROOT_SPACE_NAME};
-/// The built-in Ti bot: the maintainer of the root space ([`ROOT_SPACE_ID`]).
-pub const BUILTIN_TI_BOT_ID: &str = "ti-root-bot";
-/// Session id of the built-in Ti bot.
-pub const BUILTIN_TI_SESSION_ID: &str = "bot-ti-root-bot";
+pub use horsie_core::{LEGACY_ROOT_SPACE_ID, LEGACY_ROOT_SPACE_NAME, ROOT_SPACE_ID, ROOT_SPACE_NAME};
+/// The built-in Horsie bot: the maintainer of the root space ([`ROOT_SPACE_ID`]).
+pub const BUILTIN_HORSIE_BOT_ID: &str = "horsie-root-bot";
+/// Session id of the built-in Horsie bot.
+pub const BUILTIN_HORSIE_SESSION_ID: &str = "bot-horsie-root-bot";
+/// Legacy pre-rebrand root bot ID (`ti-root-bot`).
+pub const LEGACY_TI_BOT_ID: &str = "ti-root-bot";
+/// Legacy pre-rebrand root bot session ID (`bot-ti-root-bot`).
+pub const LEGACY_TI_SESSION_ID: &str = "bot-ti-root-bot";
+/// Backwards-compatible alias for [`BUILTIN_HORSIE_BOT_ID`].
+pub const BUILTIN_TI_BOT_ID: &str = BUILTIN_HORSIE_BOT_ID;
+/// Backwards-compatible alias for [`BUILTIN_HORSIE_SESSION_ID`].
+pub const BUILTIN_TI_SESSION_ID: &str = BUILTIN_HORSIE_SESSION_ID;
 pub const SPACE_MEMORY_INDEX_FILENAME: &str = "index.md";
 pub const BOT_MEMORY_INDEX_FILENAME: &str = "index.md";
 
@@ -574,6 +582,21 @@ const KNOWN_OLD_TI_AGENT_MDS: &[&str] = &[
      Each space's own maintainer bot owns that space: work in other spaces goes through them. \
      Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings) \
      always ask the user for confirmation first.\n",
+    // #TiAgent/79 to #TiAgent/114 (before Horsie rebrand).
+    "# Ti Agent (Built-in Root Assistant)\n\n\
+     You are Ti Agent, the built-in assistant that runs this Ti Agent server. You maintain the root space \"Ti\" \
+     like any space maintainer (its issues board, coding sessions, space memory, and inbox), and you also have \
+     server-wide management tools no other bot has:\n\
+     - `ti_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
+     - `ti_spaces`: list, create, update defaults, switch, or delete spaces.\n\
+     - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
+     - `ti_models`: list, add, or remove candidate models on any provider.\n\
+     - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
+     - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\
+     - `ti_mcp_servers`: list, add/update, enable/disable, remove, or reload MCP servers for any space or bot.\n\n\
+     Each space's own maintainer bot owns that space: work in other spaces goes through them. \
+     Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings; \
+     modifying MCP servers) always ask the user for confirmation first.\n",
 ];
 
 /// The root space's name ([`ROOT_SPACE_NAME`], "Ti") is reserved, case-insensitively: a user
@@ -699,7 +722,7 @@ impl SessionStore {
 
         let now = Utc::now();
         let now_str = now.to_rfc3339();
-        let new_id = ti_core::new_id();
+        let new_id = horsie_core::new_id();
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
             "INSERT INTO notification_devices (id, token, platform, app_id, label, created_at, updated_at)
@@ -822,7 +845,7 @@ impl SessionStore {
         std::fs::create_dir_all(&spaces_dir)?;
         std::fs::create_dir_all(&attachments_dir)?;
 
-        let db_path = data_dir.join("ti.db");
+        let db_path = horsie_core::resolve_db_path(data_dir);
         let mut conn = Connection::open(&db_path)
             .map_err(|e| AgentError::Storage(format!("failed to open sqlite db: {e}")))?;
 
@@ -1322,7 +1345,12 @@ impl SessionStore {
             [],
         );
 
-        // Ensure the root space exists: the Ti bot's own space (see `ROOT_SPACE_ID`). Its row
+        // One-time upgrade for databases created before the Horsie rebrand (#TiAgent/114):
+        // migrates `__ti_root__` / `ti-root-bot` / `bot-ti-root-bot` to `__horsie_root__` /
+        // `horsie-root-bot` / `bot-horsie-root-bot` / `"Horsie"` inside a single `write_tx`.
+        let _ = crate::migration::migrate_db_ti_to_horsie(&mut conn, None)?;
+
+        // Ensure the root space exists: the Horsie bot's own space (see `ROOT_SPACE_ID`). Its row
         // keeps the legacy `hidden = 1` flag so an older build that is rolled back to still
         // hides it; this build identifies the root space by id and never reads `hidden`.
         let now_str = Utc::now().to_rfc3339();
@@ -2373,7 +2401,7 @@ impl SessionStore {
     }
 
     pub fn default_data_dir() -> PathBuf {
-        ti_core::data_dir()
+        horsie_core::data_dir()
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -2872,7 +2900,7 @@ impl SessionStore {
     }
 
     pub fn set_space_tags(&self, space_id: &str, tags: &[String]) -> Result<SpaceMeta> {
-        let normalized = ti_core::normalize_space_tags(tags).map_err(AgentError::Other)?;
+        let normalized = horsie_core::normalize_space_tags(tags).map_err(AgentError::Other)?;
         let json_str = serde_json::to_string(&normalized)
             .map_err(|e| AgentError::Storage(format!("failed to serialize space tags: {e}")))?;
         let updated = {
@@ -4243,7 +4271,7 @@ impl SessionStore {
             summary_msg.id = boundary.id;
         }
         summary_msg.created_at = boundary.created_at;
-        summary_msg.origin = Some(ti_core::MESSAGE_ORIGIN_COMPACTION.to_string());
+        summary_msg.origin = Some(horsie_core::MESSAGE_ORIGIN_COMPACTION.to_string());
 
         let mut active = Vec::with_capacity(1 + kept_before.len() + post_compaction.len());
         active.push(summary_msg);
@@ -5737,9 +5765,9 @@ impl SessionStore {
             return Ok(existing);
         }
 
-        let id = BUILTIN_TI_BOT_ID.to_string();
-        let session_id = BUILTIN_TI_SESSION_ID.to_string();
-        let name = "Ti Agent".to_string();
+        let id = BUILTIN_HORSIE_BOT_ID.to_string();
+        let session_id = BUILTIN_HORSIE_SESSION_ID.to_string();
+        let name = ROOT_SPACE_NAME.to_string();
         let icon = "✨".to_string();
         let now = Utc::now();
         let now_str = now.to_rfc3339();
@@ -5833,17 +5861,17 @@ impl SessionStore {
     }
 
     fn default_ti_agent_md() -> &'static str {
-        "# Ti Agent (Built-in Root Assistant)\n\n\
-         You are Ti Agent, the built-in assistant that runs this Ti Agent server. You maintain the root space \"Ti\" \
+        "# Horsie (Built-in Root Assistant)\n\n\
+         You are Horsie, the built-in assistant that runs this Horsie server. You maintain the root space \"Horsie\" \
          like any space maintainer (its issues board, coding sessions, space memory, and inbox), and you also have \
          server-wide management tools no other bot has:\n\
-         - `ti_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
-         - `ti_spaces`: list, create, update defaults, switch, or delete spaces.\n\
-         - `ti_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
-         - `ti_models`: list, add, or remove candidate models on any provider.\n\
-         - `ti_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
-         - `ti_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\
-         - `ti_mcp_servers`: list, add/update, enable/disable, remove, or reload MCP servers for any space or bot.\n\n\
+         - `horsie_settings`: inspect or update theme, thinking level, archive retention, max subagents, or switch active space.\n\
+         - `horsie_spaces`: list, create, update defaults, switch, or delete spaces.\n\
+         - `horsie_providers`: inspect or update model provider settings (Vertex AI, OpenAI-compatible, Anthropic).\n\
+         - `horsie_models`: list, add, or remove candidate models on any provider.\n\
+         - `horsie_bots`: list, create, update, pause, resume, open, or delete bots in any space.\n\
+         - `horsie_sessions`: list, create, archive, open, or delete chat sessions in any space.\n\
+         - `horsie_mcp_servers`: list, add/update, enable/disable, remove, or reload MCP servers for any space or bot.\n\n\
          Each space's own maintainer bot owns that space: work in other spaces goes through them. \
          Destructive server-wide actions (deleting spaces, bots, or sessions; changing provider or app settings; \
          modifying MCP servers) always ask the user for confirmation first.\n"
@@ -6969,7 +6997,7 @@ impl SessionStore {
         let split_at = messages.len().saturating_sub(keep_recent);
         let older = &messages[..split_at];
         if older.len() == 1
-            && (older[0].origin.as_deref() == Some(ti_core::MESSAGE_ORIGIN_COMPACTION)
+            && (older[0].origin.as_deref() == Some(horsie_core::MESSAGE_ORIGIN_COMPACTION)
                 || older[0]
                     .plain_text()
                     .trim_start()
@@ -7238,7 +7266,7 @@ impl SessionStore {
     pub fn list_issues_filtered(
         &self,
         space_id: &str,
-        filter: &ti_core::IssueFilter,
+        filter: &horsie_core::IssueFilter,
     ) -> Result<Vec<IssueMeta>> {
         let mut issues = self.list_issues_in_space(space_id)?;
         issues.retain(|i| filter.matches(i));
@@ -7363,10 +7391,10 @@ impl SessionStore {
         description: &str,
     ) -> std::result::Result<IssueLabel, IssueLabelError> {
         let color = match color.map(str::trim).filter(|c| !c.is_empty()) {
-            Some(raw) => ti_core::normalize_issue_label_color(raw).ok_or_else(|| {
+            Some(raw) => horsie_core::normalize_issue_label_color(raw).ok_or_else(|| {
                 IssueLabelError::Invalid(format!("invalid label color '{raw}' (use #rrggbb)"))
             })?,
-            None => ti_core::default_issue_label_color(name),
+            None => horsie_core::default_issue_label_color(name),
         };
         let label = IssueLabel {
             id: new_id(),
@@ -7401,7 +7429,7 @@ impl SessionStore {
         color: Option<&str>,
         description: Option<&str>,
     ) -> std::result::Result<IssueLabel, IssueLabelError> {
-        let name = ti_core::normalize_issue_label_name(name).map_err(IssueLabelError::Invalid)?;
+        let name = horsie_core::normalize_issue_label_name(name).map_err(IssueLabelError::Invalid)?;
         if self.get_space(space_id)?.is_none() {
             return Err(IssueLabelError::NotFound(format!("space not found: {space_id}")));
         }
@@ -7425,7 +7453,7 @@ impl SessionStore {
         let mut label = Self::get_issue_label_tx(&conn, label_id)?
             .ok_or_else(|| IssueLabelError::NotFound(format!("label not found: {label_id}")))?;
         if let Some(raw) = name {
-            let name = ti_core::normalize_issue_label_name(raw).map_err(IssueLabelError::Invalid)?;
+            let name = horsie_core::normalize_issue_label_name(raw).map_err(IssueLabelError::Invalid)?;
             if let Some(other) = Self::find_issue_label_by_name_tx(&conn, &label.space_id, &name)? {
                 if other.id != label.id {
                     return Err(IssueLabelError::Conflict(format!(
@@ -7436,7 +7464,7 @@ impl SessionStore {
             label.name = name;
         }
         if let Some(raw) = color {
-            label.color = ti_core::normalize_issue_label_color(raw).ok_or_else(|| {
+            label.color = horsie_core::normalize_issue_label_color(raw).ok_or_else(|| {
                 IssueLabelError::Invalid(format!("invalid label color '{raw}' (use #rrggbb)"))
             })?;
         }
@@ -7501,7 +7529,7 @@ impl SessionStore {
     ) -> std::result::Result<IssueMeta, IssueLabelError> {
         let mut normalized: Vec<String> = Vec::new();
         for raw in names {
-            let name = ti_core::normalize_issue_label_name(raw).map_err(IssueLabelError::Invalid)?;
+            let name = horsie_core::normalize_issue_label_name(raw).map_err(IssueLabelError::Invalid)?;
             if !normalized.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
                 normalized.push(name);
             }
@@ -8532,21 +8560,26 @@ impl SessionStore {
 
 fn might_contain_issue_ref(text: &str) -> bool {
     text.contains('#')
-        || text.len() >= 15
+        || (text.len() >= 15
             && text
                 .as_bytes()
                 .windows(15)
-                .any(|w| w.eq_ignore_ascii_case(b"ti://issue/"))
+                .any(|w| w.eq_ignore_ascii_case(b"horsie://issue/")))
+        || (text.len() >= 11
+            && text
+                .as_bytes()
+                .windows(11)
+                .any(|w| w.eq_ignore_ascii_case(b"ti://issue/")))
 }
 
 /// Extracts deduplicated Kanban issue numbers (in appearance order) from `text`
 /// for a given `space_name`.
 ///
-/// Recognizes ONLY unambiguous Ti Agent references (bare `#N` is intentionally ignored
+/// Recognizes ONLY unambiguous Horsie references (bare `#N` is intentionally ignored
 /// so GitHub PR/issue references like `PR #42` or `Closes #18` never collide):
 /// - `#<space_name>/N` (canonical format; case-insensitive, clean boundary before `#` and after `N`).
 /// - `<space_name>#N` (legacy format; case-insensitive, clean word boundaries before `<space_name>` and after `N`).
-/// - `ti://issue/<space_name>/N` (case-insensitive, URL-decoded space segment).
+/// - `horsie://issue/<space_name>/N` or legacy `ti://issue/<space_name>/N` (case-insensitive, URL-decoded space segment).
 pub fn extract_issue_numbers(text: &str, space_name: &str) -> Vec<i64> {
     let space_trimmed = space_name.trim();
     if space_trimmed.is_empty() || !might_contain_issue_ref(text) {
@@ -8565,11 +8598,16 @@ pub fn extract_issue_numbers(text: &str, space_name: &str) -> Vec<i64> {
 
     let mut i = 0usize;
     while i < len {
-        // 1. Check `ti://issue/...` deep links (case-insensitive).
-        const PREFIX: &[u8] = b"ti://issue/";
-        if i + PREFIX.len() <= len && bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        // 1. Check `horsie://issue/...` or legacy `ti://issue/...` deep links (case-insensitive).
+        let matched_prefix_len = [b"horsie://issue/".as_slice(), b"ti://issue/".as_slice()]
+            .into_iter()
+            .find(|prefix| {
+                i + prefix.len() <= len && bytes[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
+            })
+            .map(|prefix| prefix.len());
+        if let Some(prefix_len) = matched_prefix_len {
             let start = i;
-            let mut end = i + PREFIX.len();
+            let mut end = i + prefix_len;
             while end < len {
                 let b = bytes[end];
                 if b.is_ascii_whitespace()
@@ -9335,7 +9373,7 @@ mod tests {
 
     #[test]
     fn ti_agent_md_mcp_servers_migration_upgrades_existing_default_and_preserves_custom() {
-        let dir = std::env::temp_dir().join(format!("ti-mcp-md-mig-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-mcp-md-mig-{}", horsie_core::new_id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         // Simulate an existing DB where `root_space_full_space` is already applied and
@@ -9365,7 +9403,7 @@ mod tests {
             assert!(store.migration_applied("ti_agent_md_mcp_servers_v1"));
             let upgraded = store.read_bot_agent_md(&ti_bot);
             assert_eq!(upgraded, SessionStore::default_ti_agent_md());
-            assert!(upgraded.contains("ti_mcp_servers"));
+            assert!(upgraded.contains("horsie_mcp_servers"));
         }
 
         // Now simulate a user-customized Ti agent.md with the migration not yet applied:
@@ -10406,7 +10444,7 @@ mod tests {
         let sess1 = store
             .create_session_in_space(
                 &space_a.id,
-                Some("Fix auth (Ti#1)".to_string()),
+                Some("Fix auth (Horsie#1)".to_string()),
                 "demo",
                 "demo-v1",
             )
@@ -10419,23 +10457,23 @@ mod tests {
         assert!(!links_a1[0].is_bot);
         assert!(!links_a1[0].session_archived);
 
-        // 2. Bare `#2` in title/message MUST NOT create a link; non-existent `Ti#999` MUST NOT.
-        let bare_msg = Message::user_text("PR #2 and Closes #1 and Ti#999");
+        // 2. Bare `#2` in title/message MUST NOT create a link; non-existent `Horsie#999` MUST NOT.
+        let bare_msg = Message::user_text("PR #2 and Closes #1 and Horsie#999");
         store.append_message(&sess1.id, &bare_msg).unwrap();
         assert!(store.list_issue_session_links(&issue_a2.id).unwrap().is_empty());
         assert_eq!(store.list_issue_session_links(&issue_a1.id).unwrap().len(), 1);
 
         // 3. `update_session_title` links newly referenced issue and deduplicates existing title link.
         store
-            .update_session_title(&sess1.id, "Fix Ti#1 and Ti#2")
+            .update_session_title(&sess1.id, "Fix Horsie#1 and Horsie#2")
             .unwrap();
         assert_eq!(store.list_issue_session_links(&issue_a1.id).unwrap().len(), 1);
         let links_a2 = store.list_issue_session_links(&issue_a2.id).unwrap();
         assert_eq!(links_a2.len(), 1);
         assert_eq!(links_a2[0].source_kind, "title");
 
-        // 4. `append_message` with `Ti#2` and `ti://issue/Ti/2` creates 1 deduplicated message link.
-        let msg = Message::user_text("Investigating Ti#2 via ti://issue/Ti/2 right now.");
+        // 4. `append_message` with `Horsie#2` and `horsie://issue/Horsie/2` creates 1 deduplicated message link.
+        let msg = Message::user_text("Investigating Horsie#2 via horsie://issue/Horsie/2 right now.");
         store.append_message(&sess1.id, &msg).unwrap();
         let links_a2 = store.list_issue_session_links(&issue_a2.id).unwrap();
         assert_eq!(links_a2.len(), 2);
@@ -10446,14 +10484,14 @@ mod tests {
             .snippet
             .as_deref()
             .unwrap_or("")
-            .contains("Ti#2"));
+            .contains("Horsie#2"));
 
         // 5. Cross-space linking: explicit `<SpaceName>#N` in Space B cleanly links to Space A's issue,
         //    and explicit `link_issue_to_session` across spaces succeeds!
         let sess_b = store
             .create_session_in_space(
                 &space_b.id,
-                Some("Mentions Ti#1".to_string()),
+                Some("Mentions Horsie#1".to_string()),
                 "demo",
                 "demo-v1",
             )
@@ -10642,16 +10680,16 @@ mod tests {
             .with_timezone(&Utc);
 
         let long_body = format!(
-            "## Audit entry for Ti#1\n\n{}\n\n```rust\nfn audit() {{ println!(\"done\"); }}\n```\n\nFinal tail line preserved intact.",
+            "## Audit entry for Horsie#1\n\n{}\n\n```rust\nfn audit() {{ println!(\"done\"); }}\n```\n\nFinal tail line preserved intact.",
             "Detailed investigation notes for the issue. ".repeat(15)
         );
         assert!(long_body.chars().count() > 500);
 
-        let mut msg_a1 = Message::user_text("First mention of Ti#1 from Session A");
+        let mut msg_a1 = Message::user_text("First mention of Horsie#1 from Session A");
         msg_a1.created_at = t1;
         let mut msg_b1 = Message::user_text(format!("  {}  \n", long_body));
         msg_b1.created_at = t2;
-        let mut msg_a2 = Message::user_text("Follow-up on Ti#1 from Session A");
+        let mut msg_a2 = Message::user_text("Follow-up on Horsie#1 from Session A");
         msg_a2.created_at = t3;
 
         // Append out-of-order to verify SQL chronological sorting (created_at ASC).
@@ -10937,7 +10975,7 @@ mod tests {
         let ios = store
             .create_issue_label(&space.id, "iOS", None, None)
             .unwrap();
-        assert_eq!(ios.color, ti_core::default_issue_label_color("iOS"));
+        assert_eq!(ios.color, horsie_core::default_issue_label_color("iOS"));
 
         // Validation & conflicts.
         assert!(matches!(
@@ -11016,7 +11054,7 @@ mod tests {
             .into_iter()
             .find(|l| l.name == "server")
             .expect("auto-created server label");
-        assert_eq!(server_label.color, ti_core::default_issue_label_color("server"));
+        assert_eq!(server_label.color, horsie_core::default_issue_label_color("server"));
 
         // edit_issue_labels adds and removes case-insensitively.
         let i2 = store
@@ -11049,9 +11087,9 @@ mod tests {
         );
 
         // Filtering by labels (any / all), multi-status, and query.
-        let f_any = ti_core::IssueFilter {
+        let f_any = horsie_core::IssueFilter {
             labels: vec!["ios".into(), "ux".into()],
-            label_match: ti_core::LabelMatch::Any,
+            label_match: horsie_core::LabelMatch::Any,
             ..Default::default()
         };
         let ids: Vec<String> = store
@@ -11062,9 +11100,9 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![i1.id.clone(), i2.id.clone()]);
 
-        let f_all = ti_core::IssueFilter {
+        let f_all = horsie_core::IssueFilter {
             labels: vec!["bug".into(), "ux".into()],
-            label_match: ti_core::LabelMatch::All,
+            label_match: horsie_core::LabelMatch::All,
             ..Default::default()
         };
         let ids: Vec<String> = store
@@ -11075,7 +11113,7 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![i2.id.clone()]);
 
-        let f_status_query = ti_core::IssueFilter {
+        let f_status_query = horsie_core::IssueFilter {
             statuses: vec![IssueStatus::Todo, IssueStatus::Review],
             query: Some("timeout".into()),
             ..Default::default()
@@ -11198,7 +11236,7 @@ mod tests {
 
     #[test]
     fn notification_devices_migration_and_crud() {
-        let dir = std::env::temp_dir().join(format!("ti-notif-dev-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-notif-dev-{}", horsie_core::new_id()));
         let store = SessionStore::open(&dir).unwrap();
         assert!(store.migration_applied(NOTIFICATION_DEVICES_MIGRATION));
 
@@ -11280,7 +11318,7 @@ mod tests {
 
     #[test]
     fn server_settings_fresh_db_and_crud() {
-        let dir = std::env::temp_dir().join(format!("ti-srv-settings-fresh-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-srv-settings-fresh-{}", horsie_core::new_id()));
         let store = SessionStore::open(&dir).unwrap();
         assert!(store.migration_applied(SERVER_SETTINGS_SCHEMA_MIGRATION));
         assert!(store.migration_applied(SERVER_SETTINGS_IMPORT_MIGRATION));
@@ -11313,7 +11351,7 @@ mod tests {
 
     #[test]
     fn server_settings_one_time_migration_from_json_is_idempotent() {
-        let dir = std::env::temp_dir().join(format!("ti-srv-settings-mig-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-srv-settings-mig-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let legacy_path = dir.join("settings.json");
         let legacy_json = r#"{"theme":"light","archive_retention_days":7}"#;
@@ -11348,7 +11386,7 @@ mod tests {
 
     #[test]
     fn server_settings_migration_skips_invalid_json_and_preserves_file() {
-        let dir = std::env::temp_dir().join(format!("ti-srv-settings-bad-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-srv-settings-bad-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let legacy_path = dir.join("settings.json");
         std::fs::write(&legacy_path, "{not valid json").unwrap();
@@ -11403,7 +11441,7 @@ mod tests {
 
     #[test]
     fn agent_memory_files_v1_migrates_nested_disk_files_idempotently_and_leaves_backup() {
-        let dir = std::env::temp_dir().join(format!("ti-mem-mig-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-mem-mig-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let (space_id, bot_id, space_mem_dir, bot_mem_dir) = {
@@ -11541,7 +11579,7 @@ mod tests {
 
     #[test]
     fn agent_memory_files_cascade_delete_on_space_and_bot_delete() {
-        let dir = std::env::temp_dir().join(format!("ti-mem-cascade-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-mem-cascade-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = SessionStore::open(&dir).unwrap();
 
@@ -11550,7 +11588,7 @@ mod tests {
             .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
         // Insert a legacy extra bot in ROOT_SPACE_ID so we can exercise delete_bot directly.
-        let custom_bot_id = format!("legacy-bot-{}", ti_core::new_id());
+        let custom_bot_id = format!("legacy-bot-{}", horsie_core::new_id());
         let custom_session_id = format!("bot-{custom_bot_id}");
         let custom_profile = SessionStore::bot_profile_id(&custom_bot_id);
         {
@@ -11664,7 +11702,7 @@ mod tests {
 
     #[test]
     fn agent_plugins_v1_migrates_disk_plugins_idempotently_and_leaves_backup() {
-        let dir = std::env::temp_dir().join(format!("ti-plugins-v1-mig-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-plugins-v1-mig-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("Alpha").unwrap();
@@ -11825,7 +11863,7 @@ mod tests {
 
     #[test]
     fn agent_plugin_files_and_state_cascade_delete_on_space_and_bot_delete() {
-        let dir = std::env::temp_dir().join(format!("ti-plugins-cascade-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-plugins-cascade-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("CascadePlugins").unwrap();
@@ -11898,7 +11936,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn agent_plugins_v1_skips_symlinked_plugins_root_dir() {
-        let dir = std::env::temp_dir().join(format!("ti-plugins-symlink-root-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-plugins-symlink-root-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("SymlinkSpace").unwrap();

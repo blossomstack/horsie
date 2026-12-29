@@ -23,7 +23,7 @@ use crate::session_store::{
 };
 use crate::skills::sorted_subdirs;
 use async_trait::async_trait;
-use ti_core::{
+use horsie_core::{
     AgentError, ContentBlock, ImageAttachment, Result, SessionToolProvider, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk, new_id,
 };
@@ -141,6 +141,7 @@ pub struct DiscoveredMcpServer {
 fn expand_plugin_root_vars(raw: &str, plugin_root: &Path) -> String {
     let root_str = plugin_root.to_string_lossy();
     raw.replace("${CLAUDE_PLUGIN_ROOT}", &root_str)
+        .replace("${HORSIE_PLUGIN_ROOT}", &root_str)
         .replace("${TI_PLUGIN_ROOT}", &root_str)
 }
 
@@ -870,6 +871,7 @@ impl StdioMcpTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
+            .env("HORSIE_PLUGIN_ROOT", plugin_root)
             .env("TI_PLUGIN_ROOT", plugin_root)
             .env("CLAUDE_PLUGIN_ROOT", plugin_root);
 
@@ -2181,7 +2183,7 @@ impl SessionToolProvider for McpManager {
 mod tests {
     use super::*;
     use crate::plugins::set_plugin_enabled;
-    use ti_core::{QuestionBroker, ToolCall};
+    use horsie_core::{QuestionBroker, ToolCall};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
@@ -2461,8 +2463,8 @@ for raw in sys.stdin:
                 "Bot A",
                 "🤖",
                 "Helper",
-                Some(ti_core::AgentTarget::native("openai", "gpt-4o")),
-                ti_core::ThinkingLevel::Off,
+                Some(horsie_core::AgentTarget::native("openai", "gpt-4o")),
+                horsie_core::ThinkingLevel::Off,
             )
             .unwrap();
 

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Datelike, Local, Timelike, Utc};
-use ti_core::{
+use horsie_core::{
     ContentBlock, FileAttachment, ImageAttachment, Message, QuestionOption, QuestionRequest, Role,
     ToolCall,
 };
@@ -918,6 +918,8 @@ fn parse_ask_user_args(
 
 pub(crate) fn is_ask_user_tool_name(name: &str) -> bool {
     name == "ask_user"
+        || name == "mcp__horsie__ask_user"
+        || name == "mcp_horsie_ask_user"
         || name == "mcp__ti__ask_user"
         || name == "mcp_ti_ask_user"
         || name.ends_with("__ask_user")
@@ -1364,7 +1366,7 @@ mod tests {
 
     #[test]
     fn ask_user_is_never_grouped_and_tracks_pending_answered_declined() {
-        use ti_core::ToolResult;
+        use horsie_core::ToolResult;
         use serde_json::json;
         use std::collections::BTreeMap;
 
@@ -1454,7 +1456,7 @@ mod tests {
 
     #[test]
     fn mcp_bridged_ask_user_renders_standalone_answered_declined_and_error() {
-        use ti_core::ToolResult;
+        use horsie_core::ToolResult;
         use serde_json::json;
         use std::collections::BTreeMap;
 
@@ -1555,7 +1557,7 @@ mod tests {
 
     #[test]
     fn tool_calls_and_thoughts_after_assistant_text_form_new_group_below_message() {
-        use ti_core::ToolResult;
+        use horsie_core::ToolResult;
         use serde_json::json;
         use std::collections::BTreeMap;
 
@@ -1679,9 +1681,9 @@ mod tests {
 
     #[test]
     fn parse_bot_inbox_digest_and_urgent_wakeups() {
-        use ti_server::bot_inbox_tool::format_coalesced_wakeup;
+        use horsie_server::bot_inbox_tool::format_coalesced_wakeup;
         use chrono::Utc;
-        use ti_core::{InboxMessage, InboxSeverity};
+        use horsie_core::{InboxMessage, InboxSeverity};
 
         let msg1 = InboxMessage {
             id: "msg-1".to_string(),
@@ -1862,9 +1864,9 @@ mod tests {
 
     #[test]
     fn bot_inbox_long_digest_parses_summary_and_preserves_full_body() {
-        use ti_server::bot_inbox_tool::format_coalesced_wakeup;
+        use horsie_server::bot_inbox_tool::format_coalesced_wakeup;
         use chrono::Utc;
-        use ti_core::{InboxMessage, InboxSeverity};
+        use horsie_core::{InboxMessage, InboxSeverity};
 
         let long_summary = (1..=10)
             .map(|i| format!("- Completed subtask {i}: {}", "details ".repeat(10)))
@@ -1906,9 +1908,9 @@ mod tests {
 
     #[test]
     fn bot_inbox_summary_items_cover_all_event_types_and_multi_event_digests() {
-        use ti_server::bot_inbox_tool::format_coalesced_wakeup;
+        use horsie_server::bot_inbox_tool::format_coalesced_wakeup;
         use chrono::Utc;
-        use ti_core::{InboxMessage, InboxSeverity};
+        use horsie_core::{InboxMessage, InboxSeverity};
 
         let make_msg = |id: &str, event_type: &str, severity: InboxSeverity, title: &str, body: &str| {
             InboxMessage {
@@ -2091,8 +2093,8 @@ mod tests {
 
     #[test]
     fn parse_bot_inbox_summary_items_formats_bot_resumed_compactly() {
-        use ti_server::bot_inbox_tool::format_coalesced_wakeup;
-        use ti_core::{InboxMessage, InboxSeverity};
+        use horsie_server::bot_inbox_tool::format_coalesced_wakeup;
+        use horsie_core::{InboxMessage, InboxSeverity};
 
         let now = Utc::now();
         let make_msg = |id: &str, title: &str| InboxMessage {

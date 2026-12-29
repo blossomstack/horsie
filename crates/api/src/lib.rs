@@ -1,58 +1,58 @@
-//! Canonical Ti Agent HTTP/SSE API contract types generated at build time
+//! Canonical Horsie HTTP/SSE API contract types generated at build time
 //! from `api/*.fl` via [`blossomstack/fluorite`](https://github.com/blossomstack/fluorite).
 
 #[allow(clippy::too_many_arguments, dead_code)]
-pub mod ti {
+pub mod horsie {
     pub mod common {
-        include!(concat!(env!("OUT_DIR"), "/ti/common/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/common/mod.rs"));
     }
     pub mod comms {
-        include!(concat!(env!("OUT_DIR"), "/ti/comms/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/comms/mod.rs"));
     }
     pub mod spaces {
-        include!(concat!(env!("OUT_DIR"), "/ti/spaces/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/spaces/mod.rs"));
     }
     pub mod sessions {
-        include!(concat!(env!("OUT_DIR"), "/ti/sessions/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/sessions/mod.rs"));
     }
     pub mod events {
-        include!(concat!(env!("OUT_DIR"), "/ti/events/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/events/mod.rs"));
     }
     pub mod issues {
-        include!(concat!(env!("OUT_DIR"), "/ti/issues/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/issues/mod.rs"));
     }
     pub mod bots {
-        include!(concat!(env!("OUT_DIR"), "/ti/bots/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/bots/mod.rs"));
     }
     pub mod settings {
-        include!(concat!(env!("OUT_DIR"), "/ti/settings/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/settings/mod.rs"));
     }
     pub mod notifications {
-        include!(concat!(env!("OUT_DIR"), "/ti/notifications/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/notifications/mod.rs"));
     }
     pub mod pages {
-        include!(concat!(env!("OUT_DIR"), "/ti/pages/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/pages/mod.rs"));
     }
     pub mod secrets {
-        include!(concat!(env!("OUT_DIR"), "/ti/secrets/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/secrets/mod.rs"));
     }
     pub mod user_inbox {
-        include!(concat!(env!("OUT_DIR"), "/ti/user_inbox/mod.rs"));
+        include!(concat!(env!("OUT_DIR"), "/horsie/user_inbox/mod.rs"));
     }
 }
 
-pub use ti::bots;
-pub use ti::common;
-pub use ti::comms;
-pub use ti::events;
-pub use ti::issues;
-pub use ti::notifications;
-pub use ti::pages;
-pub use ti::secrets;
-pub use ti::sessions;
-pub use ti::settings;
-pub use ti::spaces;
-pub use ti::user_inbox;
+pub use horsie::bots;
+pub use horsie::common;
+pub use horsie::comms;
+pub use horsie::events;
+pub use horsie::issues;
+pub use horsie::notifications;
+pub use horsie::pages;
+pub use horsie::secrets;
+pub use horsie::sessions;
+pub use horsie::settings;
+pub use horsie::spaces;
+pub use horsie::user_inbox;
 
 #[cfg(test)]
 mod tests {
@@ -267,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn swift_codegen_succeeds_for_all_ti_schemas() {
+    fn swift_codegen_succeeds_for_all_horsie_schemas() {
         use fluorite_codegen::code_gen::fs::RealFileSystem;
         use fluorite_codegen::code_gen::swift::SwiftTemplateGenerator;
         use std::sync::Arc;
@@ -275,7 +275,7 @@ mod tests {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let api_dir = manifest_dir.join("../../api");
         let out_dir = std::env::temp_dir().join(format!(
-            "ti-api-swift-codegen-{}",
+            "horsie-api-swift-codegen-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&out_dir);
@@ -294,74 +294,74 @@ mod tests {
             .generate_from_schema(&schema)
             .expect("Swift codegen for api/*.fl must succeed");
 
-        assert!(out_dir.join("ti/common/HealthResponse.swift").exists());
-        assert!(out_dir.join("ti/common/AgentTarget.swift").exists());
-        assert!(out_dir.join("ti/events/ServerEvent.swift").exists());
-        assert!(out_dir.join("ti/spaces/Space.swift").exists());
-        assert!(out_dir.join("ti/spaces/SpaceViewResponse.swift").exists());
-        assert!(out_dir.join("ti/sessions/Session.swift").exists());
-        assert!(out_dir.join("ti/sessions/SessionViewResponse.swift").exists());
+        assert!(out_dir.join("horsie/common/HealthResponse.swift").exists());
+        assert!(out_dir.join("horsie/common/AgentTarget.swift").exists());
+        assert!(out_dir.join("horsie/events/ServerEvent.swift").exists());
+        assert!(out_dir.join("horsie/spaces/Space.swift").exists());
+        assert!(out_dir.join("horsie/spaces/SpaceViewResponse.swift").exists());
+        assert!(out_dir.join("horsie/sessions/Session.swift").exists());
+        assert!(out_dir.join("horsie/sessions/SessionViewResponse.swift").exists());
         assert!(
             out_dir
-                .join("ti/sessions/UploadAttachmentResponse.swift")
+                .join("horsie/sessions/UploadAttachmentResponse.swift")
                 .exists()
         );
-        assert!(out_dir.join("ti/issues/Issue.swift").exists());
-        assert!(out_dir.join("ti/issues/IssueLabel.swift").exists());
-        assert!(out_dir.join("ti/issues/SpaceBoardResponse.swift").exists());
-        assert!(out_dir.join("ti/bots/Bot.swift").exists());
-        assert!(out_dir.join("ti/bots/BotSummary.swift").exists());
-        assert!(out_dir.join("ti/settings/Settings.swift").exists());
-        assert!(out_dir.join("ti/settings/RuntimeProbeInfo.swift").exists());
+        assert!(out_dir.join("horsie/issues/Issue.swift").exists());
+        assert!(out_dir.join("horsie/issues/IssueLabel.swift").exists());
+        assert!(out_dir.join("horsie/issues/SpaceBoardResponse.swift").exists());
+        assert!(out_dir.join("horsie/bots/Bot.swift").exists());
+        assert!(out_dir.join("horsie/bots/BotSummary.swift").exists());
+        assert!(out_dir.join("horsie/settings/Settings.swift").exists());
+        assert!(out_dir.join("horsie/settings/RuntimeProbeInfo.swift").exists());
         assert!(
             out_dir
-                .join("ti/settings/ProbeExternalAgentsResponse.swift")
-                .exists()
-        );
-        assert!(
-            out_dir
-                .join("ti/notifications/NotificationsConfig.swift")
+                .join("horsie/settings/ProbeExternalAgentsResponse.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/notifications/NotificationDevice.swift")
+                .join("horsie/notifications/NotificationsConfig.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/notifications/RegisterDeviceRequest.swift")
+                .join("horsie/notifications/NotificationDevice.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/notifications/TestNotificationResponse.swift")
-                .exists()
-        );
-        assert!(out_dir.join("ti/pages/Page.swift").exists());
-        assert!(out_dir.join("ti/pages/PageSummary.swift").exists());
-        assert!(out_dir.join("ti/pages/PageBlock.swift").exists());
-        assert!(out_dir.join("ti/pages/SubmitPageResponse.swift").exists());
-        assert!(out_dir.join("ti/comms/InterSpaceMessage.swift").exists());
-        assert!(out_dir.join("ti/comms/InterSpaceMessageKind.swift").exists());
-        assert!(out_dir.join("ti/comms/InterSpaceMessageListResponse.swift").exists());
-        assert!(out_dir.join("ti/comms/CommsAttachment.swift").exists());
-        assert!(out_dir.join("ti/comms/UploadCommsAttachmentResponse.swift").exists());
-        assert!(out_dir.join("ti/comms/CommsFeedItem.swift").exists());
-        assert!(out_dir.join("ti/comms/CommsFeedResponse.swift").exists());
-        assert!(out_dir.join("ti/comms/SendCommsMessageRequest.swift").exists());
-        assert!(out_dir.join("ti/comms/CommsSendDelivery.swift").exists());
-        assert!(out_dir.join("ti/comms/SendCommsMessageResponse.swift").exists());
-        assert!(out_dir.join("ti/secrets/SecretBackend.swift").exists());
-        assert!(out_dir.join("ti/secrets/SecretPolicy.swift").exists());
-        assert!(
-            out_dir
-                .join("ti/secrets/SecretPolicyListResponse.swift")
+                .join("horsie/notifications/RegisterDeviceRequest.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/secrets/UpsertSecretPolicyRequest.swift")
+                .join("horsie/notifications/TestNotificationResponse.swift")
+                .exists()
+        );
+        assert!(out_dir.join("horsie/pages/Page.swift").exists());
+        assert!(out_dir.join("horsie/pages/PageSummary.swift").exists());
+        assert!(out_dir.join("horsie/pages/PageBlock.swift").exists());
+        assert!(out_dir.join("horsie/pages/SubmitPageResponse.swift").exists());
+        assert!(out_dir.join("horsie/comms/InterSpaceMessage.swift").exists());
+        assert!(out_dir.join("horsie/comms/InterSpaceMessageKind.swift").exists());
+        assert!(out_dir.join("horsie/comms/InterSpaceMessageListResponse.swift").exists());
+        assert!(out_dir.join("horsie/comms/CommsAttachment.swift").exists());
+        assert!(out_dir.join("horsie/comms/UploadCommsAttachmentResponse.swift").exists());
+        assert!(out_dir.join("horsie/comms/CommsFeedItem.swift").exists());
+        assert!(out_dir.join("horsie/comms/CommsFeedResponse.swift").exists());
+        assert!(out_dir.join("horsie/comms/SendCommsMessageRequest.swift").exists());
+        assert!(out_dir.join("horsie/comms/CommsSendDelivery.swift").exists());
+        assert!(out_dir.join("horsie/comms/SendCommsMessageResponse.swift").exists());
+        assert!(out_dir.join("horsie/secrets/SecretBackend.swift").exists());
+        assert!(out_dir.join("horsie/secrets/SecretPolicy.swift").exists());
+        assert!(
+            out_dir
+                .join("horsie/secrets/SecretPolicyListResponse.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("horsie/secrets/UpsertSecretPolicyRequest.swift")
                 .exists()
         );
         assert!(out_dir.join("ti/user_inbox/UserInboxKind.swift").exists());

@@ -1,7 +1,7 @@
-package ti.bots;
+package horsie.bots;
 
-use ti.common.AgentTarget;
-use ti.common.ThinkingLevel;
+use horsie.common.AgentTarget;
+use horsie.common.ThinkingLevel;
 
 struct BotWorkingHours {
     enabled: bool,

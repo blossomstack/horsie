@@ -15,19 +15,19 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
-use ti_core::{
+use horsie_core::{
     BotInboxSettings, BotMeta, Extension, ExtensionContext, Hook, HookAction, InboxMessage,
     InboxSeverity, IssueStatus, ModelRequest, ROOT_SPACE_ID, Result, SpaceMeta, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{
+use horsie_extensions::{
     CheckedInsertOptions, InsertInterSpaceMessageError, InterSpaceMessageKind,
     NewInterSpaceMessage, SessionStore,
 };
 
-pub const TI_SPACES_OVERVIEW_TOOL_NAME: &str = "ti_spaces_overview";
-pub const TI_DELEGATE_TOOL_NAME: &str = "ti_delegate";
-pub const ESCALATE_TOOL_NAME: &str = "escalate_to_ti";
+pub const TI_SPACES_OVERVIEW_TOOL_NAME: &str = "horsie_spaces_overview";
+pub const TI_DELEGATE_TOOL_NAME: &str = "horsie_delegate";
+pub const ESCALATE_TOOL_NAME: &str = "escalate_to_horsie";
 
 /// Source of space events copied into the Ti bot's inbox.
 pub const FORWARDED_SOURCE: &str = "space_event";
@@ -67,20 +67,30 @@ fn space_name(store: &SessionStore, space_id: &str) -> String {
         .map_or_else(|| space_id.to_string(), |s| s.name)
 }
 
-/// A space by id or (case-insensitive) name.
+/// A space by id or (case-insensitive) name (also accepting legacy root aliases `"Ti"` and
+/// `"__ti_root__"`).
 pub fn resolve_space(store: &SessionStore, reference: &str) -> Option<SpaceMeta> {
     let reference = reference.trim();
     if reference.is_empty() {
         return None;
     }
+    if horsie_core::is_root_space_id(reference) {
+        return store.get_space(ROOT_SPACE_ID).ok().flatten();
+    }
     if let Ok(Some(space)) = store.get_space(reference) {
         return Some(space);
     }
-    store
-        .list_spaces()
-        .ok()?
-        .into_iter()
+    let spaces = store.list_spaces().ok()?;
+    if let Some(found) = spaces
+        .iter()
         .find(|s| s.name.eq_ignore_ascii_case(reference))
+    {
+        return Some(found.clone());
+    }
+    if reference.eq_ignore_ascii_case(horsie_core::LEGACY_ROOT_SPACE_NAME) {
+        return store.get_space(ROOT_SPACE_ID).ok().flatten();
+    }
+    None
 }
 
 /// Whether `msg` wakes its bot right away. Events forwarded from other spaces never do: they
@@ -967,11 +977,11 @@ mod tests {
     use chrono::Duration;
     use std::collections::HashSet;
     use std::path::PathBuf;
-    use ti_core::{
+    use horsie_core::{
         ContentBlock, ExtensionHost, Message, ProviderRegistry, QuestionBroker, Role,
         ThinkingLevel, ToolRegistry,
     };
-    use ti_extensions::BUILTIN_TI_SESSION_ID;
+    use horsie_extensions::BUILTIN_TI_SESSION_ID;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
@@ -979,7 +989,7 @@ mod tests {
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
             std::fs::create_dir_all(&dir).expect("create temp dir");
             Self(dir)
         }
@@ -1051,7 +1061,7 @@ mod tests {
         ) -> ToolResult {
             let tool = self.host.tools.get(tool_name).expect("tool registered");
             let call = ToolCall {
-                id: format!("call-{}", ti_core::new_id()),
+                id: format!("call-{}", horsie_core::new_id()),
                 name: tool_name.to_string(),
                 arguments,
                 provider_meta: Default::default(),

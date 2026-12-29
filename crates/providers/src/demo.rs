@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use ti_core::{
+use horsie_core::{
     AgentError, ContentBlock, ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider,
     ModelRequest, ModelStreamEvent, Result, Role, StopReason, new_id,
 };

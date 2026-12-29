@@ -20,22 +20,22 @@ use crate::ti_tools::{
     TiStateChange, classify_message_delivery,
 };
 use chrono::{DateTime, Local, Utc};
-use ti_api::bots::BotSummary;
-use ti_api::events::{
+use horsie_api::bots::BotSummary;
+use horsie_api::events::{
     BotDeletedEvent, BotInboxUpdatedEvent, BotUpdatedEvent, CommsFeedItemCreatedEvent,
     InterSpaceMessageCreatedEvent,
     IssueDeletedEvent, IssueUpdatedEvent, PageDeletedEvent,
     ServerEvent, SessionDeletedEvent, SessionUpdatedEvent, StateChangePayload,
 };
-use ti_api::sessions::{ActiveSubagentInfo, SessionUsageSummary, SessionViewResponse};
-use ti_core::{
+use horsie_api::sessions::{ActiveSubagentInfo, SessionUsageSummary, SessionViewResponse};
+use horsie_core::{
     Agent, AgentEvent, AgentRunConfig, AgentTarget, BotMeta, ContentBlock, Extension,
     ExtensionHost, InboxSeverity,
     IssueMeta, Message, MetricsStore, NativeAgentRuntime, ProviderRegistry, Role, RuntimeRegistry,
     SessionMeta, StopReason, ThinkingLevel, ToolRegistry, WorkingHoursTransition,
     evaluate_working_hours_transition, is_in_working_hours,
 };
-use ti_extensions::{
+use horsie_extensions::{
     AgyRuntime, AgySignIn, ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension,
     HttpBrokerResolver, LocalSecretStore, McpManager, MetricsExtension, ParkedCliEvent,
     PiAgentRuntime, PluginHooksExtension, ScheduleExtension, ScheduledTask, SecretResolver,
@@ -84,7 +84,7 @@ const WAKE_PROMPT_MAX_ENTRIES: usize = 20;
 
 /// What `schedule_fired` events are collapsed by: the schedule id from the metadata, else the
 /// title and prompt (so unlabeled schedules, which share a default title, stay apart).
-fn schedule_key(msg: &ti_core::InboxMessage) -> String {
+fn schedule_key(msg: &horsie_core::InboxMessage) -> String {
     serde_json::from_str::<serde_json::Value>(&msg.metadata_json)
         .ok()
         .and_then(|v| v["schedule_id"].as_str().map(str::to_string))
@@ -100,12 +100,12 @@ fn schedule_key(msg: &ti_core::InboxMessage) -> String {
 /// includes; the rest stay undelivered for a later wake-up. `redelivery` adds
 /// [`REDELIVERY_NOTE`].
 fn format_coalesced_wakeup(
-    messages: &[&ti_core::InboxMessage],
+    messages: &[&horsie_core::InboxMessage],
     is_digest: bool,
     redelivery: bool,
 ) -> (String, Vec<String>) {
     // (newest message, ids it stands for, oldest time), oldest first.
-    let mut entries: Vec<(&ti_core::InboxMessage, Vec<String>, DateTime<Utc>)> = Vec::new();
+    let mut entries: Vec<(&horsie_core::InboxMessage, Vec<String>, DateTime<Utc>)> = Vec::new();
     for msg in messages {
         if msg.event_type == "schedule_fired" {
             let key = schedule_key(msg);
@@ -203,7 +203,7 @@ pub fn register_engine_extensions(
     metrics: Arc<dyn MetricsStore>,
     admin_ctx: Arc<TiAdminContext>,
     embedder_extensions: Vec<Arc<dyn Extension>>,
-) -> ti_core::Result<()> {
+) -> horsie_core::Result<()> {
     extensions.register_extension(Arc::new(SessionStoreExtension::new(store.clone())))?;
     extensions.register_extension(Arc::new(SessionContextExtension::new(store.clone())))?;
     extensions.register_extension(Arc::new(CoreToolsExtension))?;
@@ -481,7 +481,7 @@ impl ServerState {
                                         None,
                                         false,
                                         None,
-                                        Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED),
+                                        Some(horsie_core::MESSAGE_ORIGIN_BOT_DELEGATED),
                                     )
                                 {
                                     tracing::warn!(session_id = %session_id, error = %err, "failed to send delegated session message");
@@ -522,7 +522,7 @@ impl ServerState {
         let active_run_unattended = Arc::new(Mutex::new(HashMap::new()));
         let make_drainer = |drain_store: Arc<SessionStore>,
                             run_unattended: Arc<Mutex<HashMap<String, bool>>>|
-         -> ti_core::PendingMessagesDrainer {
+         -> horsie_core::PendingMessagesDrainer {
             Arc::new(move |session_id| {
                 let current_unattended = run_unattended
                     .lock()
@@ -714,7 +714,7 @@ impl ServerState {
         )));
     }
 
-    pub fn emit_comms_feed_item_created(&self, record: &ti_extensions::CommsFeedItemRecord) {
+    pub fn emit_comms_feed_item_created(&self, record: &horsie_extensions::CommsFeedItemRecord) {
         let item = crate::convert::to_api_comms_feed_item(record);
         self.emit_state_change(ServerEvent::CommsFeedItemCreated(
             CommsFeedItemCreatedEvent::new(item),
@@ -722,15 +722,15 @@ impl ServerState {
     }
 
     fn emit_user_comms_feed_item(&self, sess: &SessionMeta, msg: &Message) {
-        if !ti_extensions::is_human_user_message(msg, false) {
+        if !horsie_extensions::is_human_user_message(msg, false) {
             return;
         }
-        let body = ti_extensions::extract_visible_text(msg);
-        let attachments = ti_extensions::extract_comms_attachments(msg);
+        let body = horsie_extensions::extract_visible_text(msg);
+        let attachments = horsie_extensions::extract_comms_attachments(msg);
         if body.is_empty() && attachments.is_empty() {
             return;
         }
-        let is_maintainer = ti_extensions::is_maintainer_bot_session_id(&sess.id);
+        let is_maintainer = horsie_extensions::is_maintainer_bot_session_id(&sess.id);
         if !is_maintainer && sess.parent_session_id.is_some() {
             return;
         }
@@ -742,7 +742,7 @@ impl ServerState {
             .map(|s| s.name)
             .unwrap_or_else(|| sess.space_id.clone());
         let record = if is_maintainer {
-            ti_extensions::CommsFeedItemRecord {
+            horsie_extensions::CommsFeedItemRecord {
                 id: msg.id.clone(),
                 source_kind: "user_to_maintainer".to_string(),
                 created_at: msg.created_at.to_rfc3339(),
@@ -764,7 +764,7 @@ impl ServerState {
                 attachments,
             }
         } else {
-            ti_extensions::CommsFeedItemRecord {
+            horsie_extensions::CommsFeedItemRecord {
                 id: msg.id.clone(),
                 source_kind: "user_to_session".to_string(),
                 created_at: msg.created_at.to_rfc3339(),
@@ -803,16 +803,16 @@ impl ServerState {
         space_id: &str,
         turn_messages: &[Message],
     ) {
-        if !ti_extensions::is_maintainer_bot_session_id(session_id) {
+        if !horsie_extensions::is_maintainer_bot_session_id(session_id) {
             return;
         }
         let Some((msg, body, attachments)) = turn_messages.iter().rev().find_map(|m| {
             if m.role != Role::Assistant {
                 return None;
             }
-            let text = ti_extensions::extract_visible_text(m);
-            let atts = ti_extensions::extract_comms_attachments(m);
-            if ti_extensions::is_silent_assistant_reply(&text) && atts.is_empty() {
+            let text = horsie_extensions::extract_visible_text(m);
+            let atts = horsie_extensions::extract_comms_attachments(m);
+            if horsie_extensions::is_silent_assistant_reply(&text) && atts.is_empty() {
                 return None;
             }
             Some((m, text, atts))
@@ -830,15 +830,15 @@ impl ServerState {
                 )
             })
             .unwrap_or_else(|| {
-                let fallback = if space_id == ti_core::ROOT_SPACE_ID {
-                    ti_extensions::ROOT_SPACE_NAME.to_string()
+                let fallback = if space_id == horsie_core::ROOT_SPACE_ID {
+                    horsie_extensions::ROOT_SPACE_NAME.to_string()
                 } else {
                     space_id.to_string()
                 };
-                let icon = (space_id == ti_core::ROOT_SPACE_ID).then(|| "🤖".to_string());
+                let icon = (space_id == horsie_core::ROOT_SPACE_ID).then(|| "🤖".to_string());
                 (fallback.clone(), fallback, icon)
             });
-        let record = ti_extensions::CommsFeedItemRecord {
+        let record = horsie_extensions::CommsFeedItemRecord {
             id: msg.id.clone(),
             source_kind: "maintainer_to_user".to_string(),
             created_at: msg.created_at.to_rfc3339(),
@@ -872,7 +872,7 @@ impl ServerState {
 
     pub fn emit_inter_space_message_created(
         &self,
-        record: &ti_extensions::InterSpaceMessageRecord,
+        record: &horsie_extensions::InterSpaceMessageRecord,
     ) {
         let space_bot_map = self.store.comms_space_bot_map();
         let spaces: HashMap<String, (String, String)> = space_bot_map
@@ -891,7 +891,7 @@ impl ServerState {
         self.emit_state_change(ServerEvent::InterSpaceMessageCreated(
             InterSpaceMessageCreatedEvent::new(message),
         ));
-        let feed_item = ti_extensions::inter_space_record_to_feed_item(record, &space_bot_map);
+        let feed_item = horsie_extensions::inter_space_record_to_feed_item(record, &space_bot_map);
         self.emit_comms_feed_item_created(&feed_item);
     }
 
@@ -1057,7 +1057,7 @@ impl ServerState {
             .subagents
             .list_for_parent(&sess.id)
             .into_iter()
-            .filter(|r| r.status == ti_core::SubagentStatus::Running)
+            .filter(|r| r.status == horsie_core::SubagentStatus::Running)
             .map(|r| {
                 ActiveSubagentInfo::new(
                     r.subagent_id.clone(),
@@ -1391,7 +1391,7 @@ impl ServerState {
     /// Cancels all sessions in `space_id` (regular, archived, bot, and subagent) before space
     /// deletion, skipping spaces that `SessionStore::delete_space` would reject.
     pub async fn cancel_space_sessions_and_wait(&self, space_id: &str) {
-        if space_id == ti_extensions::ROOT_SPACE_ID {
+        if space_id == horsie_extensions::ROOT_SPACE_ID {
             return;
         }
         if self
@@ -2019,9 +2019,9 @@ impl ServerState {
                     .rev()
                     .find(|m| m.role == Role::User)
                     .is_some_and(|m| {
-                        ti_extensions::is_human_user_message(m, false)
-                            && (!ti_extensions::extract_visible_text(m).is_empty()
-                                || !ti_extensions::extract_comms_attachments(m).is_empty())
+                        horsie_extensions::is_human_user_message(m, false)
+                            && (!horsie_extensions::extract_visible_text(m).is_empty()
+                                || !horsie_extensions::extract_comms_attachments(m).is_empty())
                     });
             let history_len_before = history.len();
 
@@ -2044,11 +2044,11 @@ impl ServerState {
                             SessionTurnOutcome::from_stop_reason(&stop_reason, None)
                         }
                         // Nothing ran (an empty wake-up turn whose CLI hadn't woken).
-                        Err(ti_core::AgentError::NoTurn) => {
+                        Err(horsie_core::AgentError::NoTurn) => {
                             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
                             continue;
                         }
-                        Err(ti_core::AgentError::Interrupted) => SessionTurnOutcome::Interrupted,
+                        Err(horsie_core::AgentError::Interrupted) => SessionTurnOutcome::Interrupted,
                         Err(_) if cancel.is_cancelled() => SessionTurnOutcome::Interrupted,
                         Err(err) => {
                             tracing::warn!(
@@ -2169,7 +2169,7 @@ impl ServerState {
         &self,
         session_id: &str,
         outcome: SessionTurnOutcome,
-    ) -> Option<ti_core::InboxMessage> {
+    ) -> Option<horsie_core::InboxMessage> {
         if self.shutdown.is_cancelled() {
             return None;
         }
@@ -2197,7 +2197,7 @@ impl ServerState {
         &self,
         session_id: &str,
         kind: WaitingForInputKind,
-    ) -> Option<ti_core::InboxMessage> {
+    ) -> Option<horsie_core::InboxMessage> {
         if self.shutdown.is_cancelled() {
             return None;
         }
@@ -2212,7 +2212,7 @@ impl ServerState {
 
     /// Publishes a freshly enqueued inbox event to SSE clients and wakes its bot right away if
     /// the bot's inbox settings call for an immediate wake-up.
-    pub fn deliver_bot_inbox_event(self: &Arc<Self>, msg: Option<ti_core::InboxMessage>) {
+    pub fn deliver_bot_inbox_event(self: &Arc<Self>, msg: Option<horsie_core::InboxMessage>) {
         let Some(msg) = msg else {
             return;
         };
@@ -2225,8 +2225,8 @@ impl ServerState {
             .unwrap_or_default();
         self.notifications.dispatch_urgent_inbox(&space_id, &msg);
         // The event may also have been forwarded to the Ti bot (`oversight::forward_space_event`).
-        if space_id != ti_core::ROOT_SPACE_ID {
-            if let Ok(Some(ti)) = self.store.get_space_bot(ti_core::ROOT_SPACE_ID) {
+        if space_id != horsie_core::ROOT_SPACE_ID {
+            if let Ok(Some(ti)) = self.store.get_space_bot(horsie_core::ROOT_SPACE_ID) {
                 self.emit_bot_inbox_updated(ti.space_id, ti.id);
             }
         }
@@ -2471,7 +2471,7 @@ impl ServerState {
             None,
             true,
             None,
-            Some(ti_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
+            Some(horsie_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
         );
     }
 
@@ -2614,7 +2614,7 @@ impl ServerState {
                 None,
                 true,
                 Some(prompt_id.clone()),
-                Some(ti_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
+                Some(horsie_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
             ) {
                 Ok((_, queued, _, _)) => {
                     self.wake_hold_logged
@@ -2712,7 +2712,7 @@ impl ServerState {
     /// Every in-flight wake-up prompt that is no longer queued was consumed by this turn,
     /// whether it started the turn or was steered into it. Returns any delegation-outcome
     /// messages queued for the Ti bot so the caller can deliver them once this run is idle.
-    fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) -> Vec<ti_core::InboxMessage> {
+    fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) -> Vec<horsie_core::InboxMessage> {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
             return Vec::new();
         };
@@ -2815,9 +2815,9 @@ impl ServerState {
     fn report_delegations(
         &self,
         bot: &BotMeta,
-        consumed: &[ti_core::InboxMessage],
+        consumed: &[horsie_core::InboxMessage],
         outcome: DelegationTurnOutcome,
-    ) -> Vec<ti_core::InboxMessage> {
+    ) -> Vec<horsie_core::InboxMessage> {
         let msgs = report_delegations(&self.store, bot, consumed, &outcome);
         for msg in &msgs {
             tracing::info!(
@@ -3098,7 +3098,7 @@ impl ServerState {
         self.mcp_manager.stop_all().await;
     }
 
-    pub fn api_thinking_level_for_session(&self, session_id: &str) -> ti_api::common::ThinkingLevel {
+    pub fn api_thinking_level_for_session(&self, session_id: &str) -> horsie_api::common::ThinkingLevel {
         let level = self
             .session_thinking_levels
             .lock()
@@ -3210,7 +3210,7 @@ fn waiting_for_input_kind(ev: &AgentEvent) -> Option<WaitingForInputKind> {
 #[cfg(test)]
 mod wake_tests {
     use super::*;
-    use ti_core::{InboxMessage, InboxSeverity};
+    use horsie_core::{InboxMessage, InboxSeverity};
 
     #[test]
     fn retry_delay_doubles_and_caps_at_thirty_minutes() {
@@ -3303,14 +3303,14 @@ mod wake_tests {
         let user = Message::user_text("run the check");
         let tool_call = Message::new(
             Role::Assistant,
-            vec![ContentBlock::ToolCall(ti_core::ToolCall {
+            vec![ContentBlock::ToolCall(horsie_core::ToolCall {
                 id: "call_1".into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({"command": "true"}),
                 provider_meta: std::collections::BTreeMap::new(),
             })],
         );
-        let tool_result = Message::tool_result(ti_core::ToolResult::text("call_1", "bash", "ok"));
+        let tool_result = Message::tool_result(horsie_core::ToolResult::text("call_1", "bash", "ok"));
 
         // Tool-only turn (no text blocks) must NOT false-positive as empty_assistant_reply.
         assert_eq!(
@@ -3500,7 +3500,7 @@ mod wake_tests {
                 "bot",
                 "You are a test bot.",
                 None,
-                ti_core::ThinkingLevel::Off,
+                horsie_core::ThinkingLevel::Off,
             )
             .unwrap();
 
@@ -3534,17 +3534,17 @@ mod wake_tests {
         let (changes_tx, _) = broadcast::channel(16);
         let admin = TiAdminContext::new(state.store.clone(), state.settings.clone(), changes_tx);
         state.bind_admin_context(&admin);
-        let tools = ti_core::ToolRegistry::new();
-        let host = ti_core::ExtensionHost::new(tools.clone(), state.providers.clone());
+        let tools = horsie_core::ToolRegistry::new();
+        let host = horsie_core::ExtensionHost::new(tools.clone(), state.providers.clone());
         host.register_extension(Arc::new(TiAdminExtension::new(admin)))
             .unwrap();
-        let ti_bots = tools.get("ti_bots").expect("ti_bots tool registered");
+        let ti_bots = tools.get("horsie_bots").expect("ti_bots tool registered");
         let (events_tx, _) = broadcast::channel(8);
-        let tctx = ti_core::ToolContext {
+        let tctx = horsie_core::ToolContext {
             session_id: "root".into(),
             working_dir: dir.clone(),
             cancel: CancellationToken::new(),
-            question_broker: ti_core::QuestionBroker::new(),
+            question_broker: horsie_core::QuestionBroker::new(),
             events: events_tx,
             subagent_executor: None,
         };
@@ -3558,9 +3558,9 @@ mod wake_tests {
             let task = tokio::spawn(async move {
                 pause_tool
                     .execute(
-                        &ti_core::ToolCall {
+                        &horsie_core::ToolCall {
                             id: "pause-1".into(),
-                            name: "ti_bots".into(),
+                            name: "horsie_bots".into(),
                             arguments: serde_json::json!({
                                 "action": "pause",
                                 "bot_id": pause_bot_id,
@@ -3634,9 +3634,9 @@ mod wake_tests {
         // Resume and deliver cleanly once.
         let resume_res = ti_bots
             .execute(
-                &ti_core::ToolCall {
+                &horsie_core::ToolCall {
                     id: "resume-1".into(),
-                    name: "ti_bots".into(),
+                    name: "horsie_bots".into(),
                     arguments: serde_json::json!({
                         "action": "resume",
                         "bot_id": bot.id,
@@ -3704,7 +3704,7 @@ mod wake_tests {
                 "bot",
                 "You are a test bot.",
                 None,
-                ti_core::ThinkingLevel::Off,
+                horsie_core::ThinkingLevel::Off,
             )
             .unwrap();
 
@@ -3870,7 +3870,7 @@ mod wake_tests {
                 "bot",
                 "You are a test bot.",
                 None,
-                ti_core::ThinkingLevel::Off,
+                horsie_core::ThinkingLevel::Off,
             )
             .unwrap();
 
@@ -4053,7 +4053,7 @@ mod wake_tests {
                 "bot",
                 "You are a test bot.",
                 None,
-                ti_core::ThinkingLevel::Off,
+                horsie_core::ThinkingLevel::Off,
             )
             .unwrap();
 

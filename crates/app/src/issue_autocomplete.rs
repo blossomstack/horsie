@@ -1,4 +1,4 @@
-use ti_core::IssueStatus;
+use horsie_core::IssueStatus;
 use std::cmp::Reverse;
 
 /// Maximum number of issue suggestions shown in the composer autocomplete popup.

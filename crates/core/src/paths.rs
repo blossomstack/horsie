@@ -1,20 +1,32 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
-/// Environment variable overriding the Ti Agent data directory (default: `~/.ti`).
-pub const DATA_DIR_ENV: &str = "TI_DATA_DIR";
+/// Environment variable overriding the Horsie data directory (default: `~/.horsie`).
+pub const DATA_DIR_ENV: &str = "HORSIE_DATA_DIR";
 
-/// Environment variable overriding the Ti Agent main window title (default: `"Ti Agent"`).
-pub const WINDOW_TITLE_ENV: &str = "TI_WINDOW_TITLE";
+/// Legacy environment variable fallback for the data directory (`TI_DATA_DIR`).
+pub const LEGACY_DATA_DIR_ENV: &str = "TI_DATA_DIR";
 
-/// Default main window title when neither `--window-title` nor `TI_WINDOW_TITLE` is set.
-pub const DEFAULT_WINDOW_TITLE: &str = "Ti Agent";
+/// Environment variable overriding the Horsie main window title (default: `"Horsie"`).
+pub const WINDOW_TITLE_ENV: &str = "HORSIE_WINDOW_TITLE";
 
-/// Filename storing the running Ti Agent instance PID inside `<data_dir>`.
-pub const PID_FILENAME: &str = "ti.pid";
+/// Legacy environment variable fallback for the main window title (`TI_WINDOW_TITLE`).
+pub const LEGACY_WINDOW_TITLE_ENV: &str = "TI_WINDOW_TITLE";
+
+/// Default main window title when neither `--window-title` nor `HORSIE_WINDOW_TITLE` is set.
+pub const DEFAULT_WINDOW_TITLE: &str = "Horsie";
+
+/// Canonical SQLite database filename inside `<data_dir>`.
+pub const DB_FILENAME: &str = "horsie.db";
+
+/// Legacy SQLite database filename used by pre-rebrand Ti Agent data directories.
+pub const LEGACY_DB_FILENAME: &str = "ti.db";
+
+/// Filename storing the running Horsie instance PID inside `<data_dir>`.
+pub const PID_FILENAME: &str = "horsie.pid";
 
 /// Filename used to signal an idle-aware graceful shutdown inside `<data_dir>`.
-pub const SHUTDOWN_REQUEST_FILENAME: &str = "ti.shutdown";
+pub const SHUTDOWN_REQUEST_FILENAME: &str = "horsie.shutdown";
 
 static CONFIGURED_DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 
@@ -27,7 +39,7 @@ pub struct InstanceConfig {
 
 impl InstanceConfig {
     pub fn db_path(&self) -> PathBuf {
-        self.data_dir.join("ti.db")
+        resolve_db_path(&self.data_dir)
     }
 
     pub fn settings_path(&self) -> PathBuf {
@@ -59,7 +71,23 @@ impl InstanceConfig {
     }
 }
 
-/// Returns `<data_dir>/ti.pid`.
+/// Resolves the SQLite database path inside `data_dir`.
+///
+/// Uses `horsie.db` by default, falling back to `ti.db` only when `horsie.db` does not exist
+/// yet and a legacy `ti.db` is already present in `data_dir`.
+pub fn resolve_db_path(data_dir: &Path) -> PathBuf {
+    let canonical = data_dir.join(DB_FILENAME);
+    if canonical.exists() {
+        return canonical;
+    }
+    let legacy = data_dir.join(LEGACY_DB_FILENAME);
+    if legacy.exists() {
+        return legacy;
+    }
+    canonical
+}
+
+/// Returns `<data_dir>/horsie.pid`.
 pub fn pid_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join(PID_FILENAME)
 }
@@ -266,7 +294,7 @@ pub fn expand_and_normalize_path(
 
 /// Pure data-directory resolution with explicit inputs (ideal for unit tests).
 ///
-/// Precedence: `cli_data_dir` > `env_data_dir` > `<home_dir>/.ti` (or `./.ti`).
+/// Precedence: `cli_data_dir` > `env_data_dir` > `<home_dir>/.horsie` (or `./.horsie`).
 pub fn resolve_data_dir_with(
     cli_data_dir: Option<&str>,
     env_data_dir: Option<&str>,
@@ -286,13 +314,20 @@ pub fn resolve_data_dir_with(
         .map(Path::to_path_buf)
         .or_else(|| current_dir.map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    normalize_lexical(&default_base.join(".ti"))
+    normalize_lexical(&default_base.join(".horsie"))
 }
 
-/// Resolves the Ti Agent data directory using optional CLI override, `TI_DATA_DIR`,
-/// and default `~/.ti`.
+fn env_var_with_legacy(primary: &str, legacy: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var(legacy).ok().filter(|s| !s.trim().is_empty()))
+}
+
+/// Resolves the Horsie data directory using optional CLI override, `HORSIE_DATA_DIR`
+/// (falling back to `TI_DATA_DIR`), and default `~/.horsie`.
 pub fn resolve_data_dir(cli_data_dir: Option<&str>) -> PathBuf {
-    let env_val = std::env::var(DATA_DIR_ENV).ok();
+    let env_val = env_var_with_legacy(DATA_DIR_ENV, LEGACY_DATA_DIR_ENV);
     let home = current_home_dir();
     let cwd = std::env::current_dir().ok();
     resolve_data_dir_with(
@@ -305,7 +340,7 @@ pub fn resolve_data_dir(cli_data_dir: Option<&str>) -> PathBuf {
 
 /// Pure window-title resolution with explicit inputs.
 ///
-/// Precedence: `cli_window_title` > `env_window_title` > `"Ti Agent"`.
+/// Precedence: `cli_window_title` > `env_window_title` > `"Horsie"`.
 pub fn resolve_window_title_with(
     cli_window_title: Option<&str>,
     env_window_title: Option<&str>,
@@ -318,10 +353,10 @@ pub fn resolve_window_title_with(
         .to_string()
 }
 
-/// Resolves the Ti Agent main window title using optional CLI override, `TI_WINDOW_TITLE`,
-/// and default `"Ti Agent"`.
+/// Resolves the Horsie main window title using optional CLI override, `HORSIE_WINDOW_TITLE`
+/// (falling back to `TI_WINDOW_TITLE`), and default `"Horsie"`.
 pub fn resolve_window_title(cli_window_title: Option<&str>) -> String {
-    let env_val = std::env::var(WINDOW_TITLE_ENV).ok();
+    let env_val = env_var_with_legacy(WINDOW_TITLE_ENV, LEGACY_WINDOW_TITLE_ENV);
     resolve_window_title_with(cli_window_title, env_val.as_deref())
 }
 
@@ -356,8 +391,8 @@ where
 
 /// Resolves the current process's `InstanceConfig` from `std::env::args()` and environment variables.
 pub fn resolve_instance_config() -> InstanceConfig {
-    let env_data_dir = std::env::var(DATA_DIR_ENV).ok();
-    let env_window_title = std::env::var(WINDOW_TITLE_ENV).ok();
+    let env_data_dir = env_var_with_legacy(DATA_DIR_ENV, LEGACY_DATA_DIR_ENV);
+    let env_window_title = env_var_with_legacy(WINDOW_TITLE_ENV, LEGACY_WINDOW_TITLE_ENV);
     let home = current_home_dir();
     let cwd = std::env::current_dir().ok();
     resolve_instance_config_with(
@@ -403,7 +438,7 @@ mod tests {
         let home = Path::new("/Users/tester");
         let cwd = Path::new("/Users/tester/work");
 
-        // Default -> ~/.ti
+        // Default -> ~/.horsie
         let cfg = resolve_instance_config_with(
             Vec::<&str>::new(),
             None,
@@ -411,8 +446,8 @@ mod tests {
             Some(home),
             Some(cwd),
         );
-        assert_eq!(cfg.data_dir, PathBuf::from("/Users/tester/.ti"));
-        assert_eq!(cfg.window_title, "Ti Agent");
+        assert_eq!(cfg.data_dir, PathBuf::from("/Users/tester/.horsie"));
+        assert_eq!(cfg.window_title, "Horsie");
 
         // Env overrides default
         let cfg = resolve_instance_config_with(
@@ -450,7 +485,7 @@ mod tests {
         let home = Path::new("/Users/tester");
         let cwd = Path::new("/Users/tester/work");
 
-        // Default -> "Ti Agent"
+        // Default -> "Horsie"
         let cfg = resolve_instance_config_with(
             Vec::<&str>::new(),
             None,
@@ -458,7 +493,7 @@ mod tests {
             Some(home),
             Some(cwd),
         );
-        assert_eq!(cfg.window_title, "Ti Agent");
+        assert_eq!(cfg.window_title, "Horsie");
 
         // Env overrides default
         let cfg = resolve_instance_config_with(
@@ -498,8 +533,8 @@ mod tests {
             Some(home),
             Some(cwd),
         );
-        assert_eq!(cfg.data_dir, PathBuf::from("/Users/tester/.ti"));
-        assert_eq!(cfg.window_title, "Ti Agent");
+        assert_eq!(cfg.data_dir, PathBuf::from("/Users/tester/.horsie"));
+        assert_eq!(cfg.window_title, "Horsie");
     }
 
     #[test]
@@ -566,7 +601,7 @@ mod tests {
             data_dir: PathBuf::from("/tmp/ti-isolated"),
             window_title: "Ti Agent [TEST]".to_string(),
         };
-        assert_eq!(cfg.db_path(), PathBuf::from("/tmp/ti-isolated/ti.db"));
+        assert_eq!(cfg.db_path(), PathBuf::from("/tmp/ti-isolated/horsie.db"));
         assert_eq!(
             cfg.settings_path(),
             PathBuf::from("/tmp/ti-isolated/settings.json")
@@ -586,11 +621,11 @@ mod tests {
         );
         assert_eq!(
             cfg.pid_path(),
-            PathBuf::from("/tmp/ti-isolated/ti.pid")
+            PathBuf::from("/tmp/ti-isolated/horsie.pid")
         );
         assert_eq!(
             cfg.shutdown_request_path(),
-            PathBuf::from("/tmp/ti-isolated/ti.shutdown")
+            PathBuf::from("/tmp/ti-isolated/horsie.shutdown")
         );
     }
 

@@ -3406,6 +3406,151 @@ dependencies = [
 ]
 
 [[package]]
+name = "horsie-api"
+version = "0.1.0"
+dependencies = [
+ "derive-new",
+ "fluorite_codegen",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "horsie-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "block2 0.6.2",
+ "chrono",
+ "futures",
+ "getrandom 0.3.4",
+ "gpui-kit",
+ "horsie-api",
+ "horsie-client",
+ "horsie-core",
+ "horsie-extensions",
+ "horsie-providers",
+ "horsie-server",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "horsie-client"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "horsie-api",
+ "horsie-core",
+ "horsie-extensions",
+ "horsie-server",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "horsie-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "horsie-extensions"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "horsie-core",
+ "horsie-providers",
+ "portable-pty",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "vt100",
+]
+
+[[package]]
+name = "horsie-providers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dirs 6.0.0",
+ "futures",
+ "horsie-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "horsie-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures",
+ "horsie-api",
+ "horsie-core",
+ "horsie-extensions",
+ "horsie-providers",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "html5ever"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7134,151 +7279,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "ti-api"
-version = "0.1.0"
-dependencies = [
- "derive-new",
- "fluorite_codegen",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ti-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.22.1",
- "block2 0.6.2",
- "chrono",
- "futures",
- "getrandom 0.3.4",
- "gpui-kit",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-user-notifications",
- "serde",
- "serde_json",
- "ti-api",
- "ti-client",
- "ti-core",
- "ti-extensions",
- "ti-providers",
- "ti-server",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "ti-client"
-version = "0.1.0"
-dependencies = [
- "futures",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "ti-api",
- "ti-core",
- "ti-extensions",
- "ti-server",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ti-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "futures",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ti-extensions"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "futures",
- "portable-pty",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "ti-core",
- "ti-providers",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
- "vt100",
-]
-
-[[package]]
-name = "ti-providers"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "dirs 6.0.0",
- "futures",
- "reqwest",
- "serde",
- "serde_json",
- "ti-core",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "ti-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "chrono",
- "clap",
- "futures",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "ti-api",
- "ti-core",
- "ti-extensions",
- "ti-providers",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

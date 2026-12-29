@@ -2,17 +2,17 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-use ti_api::events::ServerEvent;
-use ti_core::{HookAction, InboxSeverity, ModelRequest, QuestionBroker, ThinkingLevel, ToolCall, ToolContext};
-use ti_extensions::{
+use horsie_api::events::ServerEvent;
+use horsie_core::{HookAction, InboxSeverity, ModelRequest, QuestionBroker, ThinkingLevel, ToolCall, ToolContext};
+use horsie_extensions::{
     BUILTIN_TI_SESSION_ID, MAX_INTER_SPACE_HOPS, MAX_INTER_SPACE_PAIR_HOPS, ROOT_SPACE_ID,
     prepare_bridge_context,
 };
-use ti_server::inter_space_tool::{
+use horsie_server::inter_space_tool::{
     SPACE_MESSAGE_EVENT_TYPE, SPACE_MESSAGE_LOOP_ALERT_EVENT_TYPE, SPACE_MESSAGE_TOOL_NAME,
 };
-use ti_server::oversight::{ESCALATE_TOOL_NAME, TI_DELEGATE_TOOL_NAME};
-use ti_server::{ServerConfig, start_server};
+use horsie_server::oversight::{ESCALATE_TOOL_NAME, TI_DELEGATE_TOOL_NAME};
+use horsie_server::{ServerConfig, start_server};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -20,7 +20,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -50,18 +50,18 @@ async fn next_matching(
 
 fn call_tool(name: &str, args: Value) -> ToolCall {
     ToolCall {
-        id: ti_core::new_id(),
+        id: horsie_core::new_id(),
         name: name.to_string(),
         arguments: args,
         provider_meta: Default::default(),
     }
 }
 
-fn result_text(res: &ti_core::ToolResult) -> String {
+fn result_text(res: &horsie_core::ToolResult) -> String {
     res.content
         .iter()
         .filter_map(|b| match b {
-            ti_core::ContentBlock::Text { text } => Some(text.as_str()),
+            horsie_core::ContentBlock::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -134,7 +134,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
             legacy_dir.display()
         );
         let status = std::process::Command::new("sqlite3")
-            .arg(dir.0.join("ti.db"))
+            .arg(horsie_core::resolve_db_path(&dir.0))
             .arg(sql)
             .status()
             .expect("run sqlite3");

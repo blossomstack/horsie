@@ -1,7 +1,7 @@
 use crate::sse::parse_sse_stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use ti_core::{
+use horsie_core::{
     AgentError, ContentBlock, Message, ModelCapabilities, ModelEventStream, ModelInfo,
     ModelProvider, ModelRequest, ModelStreamEvent, Result, Role, StopReason, ThinkingLevel, Usage,
     new_id,
@@ -1045,7 +1045,7 @@ fn sanitize_vertex_schema(schema: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_core::{ToolCall, ToolResult};
+    use horsie_core::{ToolCall, ToolResult};
     use std::collections::BTreeMap;
 
     #[test]
@@ -1184,7 +1184,7 @@ mod tests {
                     ContentBlock::Text {
                         text: r#"{"ok":true,"width":1920,"height":1080}"#.to_string(),
                     },
-                    ContentBlock::Image(ti_core::ImageAttachment {
+                    ContentBlock::Image(horsie_core::ImageAttachment {
                         id: "img_1".to_string(),
                         filename: Some("screenshot.jpg".to_string()),
                         media_type: "image/jpeg".to_string(),
@@ -1253,7 +1253,7 @@ mod tests {
                     ContentBlock::Text {
                         text: r#"{"ok":true}"#.to_string(),
                     },
-                    ContentBlock::Image(ti_core::ImageAttachment {
+                    ContentBlock::Image(horsie_core::ImageAttachment {
                         id: "img_2".to_string(),
                         filename: Some("screenshot.png".to_string()),
                         media_type: "image/png".to_string(),
@@ -1355,14 +1355,14 @@ mod tests {
                     ContentBlock::Text {
                         text: "Also look at this screenshot and log".to_string(),
                     },
-                    ContentBlock::Image(ti_core::ImageAttachment {
+                    ContentBlock::Image(horsie_core::ImageAttachment {
                         id: "img1".to_string(),
                         media_type: "image/png".to_string(),
                         data_base64: "AAAA".to_string(),
                         filename: Some("shot.png".to_string()),
                         source_path: None,
                     }),
-                    ContentBlock::File(ti_core::FileAttachment {
+                    ContentBlock::File(horsie_core::FileAttachment {
                         id: "f1".to_string(),
                         filename: "app.log".to_string(),
                         media_type: "text/plain".to_string(),

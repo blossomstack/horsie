@@ -8,7 +8,7 @@ use crate::plugins::{EphemeralPluginDir, materialize_ephemeral_plugins_for_sessi
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use chrono::Utc;
-use ti_core::{
+use horsie_core::{
     Agent, AgentError, AgentEvent, AgentRunConfig, AgentRuntime, ApprovalBroker, ApprovalDecision,
     ApprovalRequest, ContentBlock, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionAnswer, QuestionBroker,
@@ -67,7 +67,7 @@ struct KeepAliveTimings {
 /// External [`AgentRuntime`] backed by the locally installed `claude` CLI (`stream-json`).
 pub struct ClaudeCodeRuntime {
     store: Arc<SessionStore>,
-    /// Confirms always-ask bridged calls ([`ti_core::Tool::confirmation_required`]).
+    /// Confirms always-ask bridged calls ([`horsie_core::Tool::confirmation_required`]).
     agent: Arc<Agent>,
     extensions: Arc<ExtensionHost>,
     question_broker: Arc<QuestionBroker>,
@@ -461,7 +461,7 @@ impl ClaudeCodeRuntime {
             return Some(from_run.to_string());
         }
         if let Ok(Some(meta)) = self.store.get_session(&config.session_id)
-            && let ti_core::AgentTarget::ClaudeCode { model: Some(m) } = meta.target
+            && let horsie_core::AgentTarget::ClaudeCode { model: Some(m) } = meta.target
         {
             let trimmed = m.trim();
             if !trimmed.is_empty() && trimmed != "default" {
@@ -1795,21 +1795,24 @@ impl ClaudeCodeRuntime {
     }
 }
 
-/// Pre-allows Ti's own MCP bridge tools (`mcp__ti__*`) in Claude Code so Claude Code
+/// Pre-allows Horsie's own MCP bridge tools (`mcp__horsie__*`) in Claude Code so Claude Code
 /// forwards them to `LocalMcpBridge` instead of denying them in Ask/dontAsk mode.
-/// Ti's full [`BridgePolicy`] enforces permissions inside the bridge; non-Ti tools
+/// Horsie's full [`BridgePolicy`] enforces permissions inside the bridge; non-Horsie tools
 /// (`Bash`, `Edit`, `Write`, other MCP servers) remain governed by Claude Code's mode.
 fn bridge_allowed_tools(tool_names: &[String]) -> Option<String> {
-    (!tool_names.is_empty()).then(|| "mcp__ti__*".to_string())
+    (!tool_names.is_empty()).then(|| "mcp__horsie__*".to_string())
 }
 
 /// True when `tool_name` refers to a tool served by the session's [`LocalMcpBridge`]
-/// (`mcp__ti__<name>`).
+/// (`mcp__horsie__<name>` or legacy `mcp__ti__<name>`).
 fn is_bridged_ti_tool(bridge: Option<&LocalMcpBridge>, tool_name: &str) -> bool {
     let Some(bridge) = bridge else {
         return false;
     };
-    let Some(name) = tool_name.strip_prefix("mcp__ti__") else {
+    let Some(name) = tool_name
+        .strip_prefix("mcp__horsie__")
+        .or_else(|| tool_name.strip_prefix("mcp__ti__"))
+    else {
         return false;
     };
     bridge.tool_names().iter().any(|t| t == name)
@@ -2085,7 +2088,7 @@ fn build_control_response_error(request_id: &str, error: &str) -> Value {
 mod tests {
     use super::*;
     use crate::session_store::SessionStoreExtension;
-    use ti_core::{ClassifierConfig, ProviderRegistry, ToolRegistry};
+    use horsie_core::{ClassifierConfig, ProviderRegistry, ToolRegistry};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
@@ -2096,8 +2099,8 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         let allowed = bridge_allowed_tools(&names);
-        assert_eq!(allowed.as_deref(), Some("mcp__ti__*"));
-        assert_eq!(bridge_allowed_tools(&names[1..]).as_deref(), Some("mcp__ti__*"));
+        assert_eq!(allowed.as_deref(), Some("mcp__horsie__*"));
+        assert_eq!(bridge_allowed_tools(&names[1..]).as_deref(), Some("mcp__horsie__*"));
         assert_eq!(bridge_allowed_tools(&[]), None);
         let allowed_str = allowed.unwrap();
         assert!(!allowed_str.contains("Bash"));
@@ -3211,7 +3214,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-eff-1","
     #[tokio::test]
     async fn claude_code_ask_mode_pre_allows_ti_mcp_and_enforces_full_bridge_policy() {
         use std::sync::atomic::AtomicUsize;
-        use ti_core::{Tool, ToolDefinition, ToolRisk};
+        use horsie_core::{Tool, ToolDefinition, ToolRisk};
 
         struct ProbeReadTool {
             runs: Arc<AtomicUsize>,
@@ -3283,7 +3286,7 @@ with open({args_log:?}, "w") as f:
 mcp_cfg_path = args[args.index("--mcp-config") + 1]
 with open(mcp_cfg_path) as f:
     mcp_cfg = json.load(f)
-ti_srv = mcp_cfg["mcpServers"]["ti"]
+ti_srv = mcp_cfg["mcpServers"]["horsie"]
 url = ti_srv["url"]
 auth = ti_srv["headers"]["Authorization"]
 
@@ -3452,7 +3455,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ask-1","
         let perm_idx = args.iter().position(|a| a == "--permission-mode").unwrap();
         assert_eq!(args[perm_idx + 1], "manual");
         let allowed_idx = args.iter().position(|a| a == "--allowedTools").unwrap();
-        assert_eq!(args[allowed_idx + 1], "mcp__ti__*");
+        assert_eq!(args[allowed_idx + 1], "mcp__horsie__*");
         assert!(!args.iter().any(|a| a == "Bash" || a == "Edit" || a == "Write" || a == "*"));
 
         let res: Value =
@@ -3487,7 +3490,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ask-1","
         let perm_idx2 = args2.iter().position(|a| a == "--permission-mode").unwrap();
         assert_eq!(args2[perm_idx2 + 1], "dontAsk");
         let allowed_idx2 = args2.iter().position(|a| a == "--allowedTools").unwrap();
-        assert_eq!(args2[allowed_idx2 + 1], "mcp__ti__*");
+        assert_eq!(args2[allowed_idx2 + 1], "mcp__horsie__*");
 
         let res2: Value =
             serde_json::from_str(&std::fs::read_to_string(&results_log).unwrap()).unwrap();
@@ -3694,7 +3697,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-gate-1",
     #[tokio::test]
     async fn parked_cli_blocks_always_ask_calls_as_unattended_until_next_attended_turn() {
         use std::sync::atomic::AtomicUsize;
-        use ti_core::{Tool, ToolDefinition, ToolRisk};
+        use horsie_core::{Tool, ToolDefinition, ToolRisk};
 
         struct DestructiveTiTool {
             runs: Arc<AtomicUsize>,
@@ -3740,7 +3743,7 @@ import urllib.request
 args = sys.argv[1:]
 mcp_cfg_path = args[args.index("--mcp-config") + 1]
 with open(mcp_cfg_path) as f:
-    ti_srv = json.load(f)["mcpServers"]["ti"]
+    ti_srv = json.load(f)["mcpServers"]["horsie"]
 url = ti_srv["url"]
 auth = ti_srv["headers"]["Authorization"]
 

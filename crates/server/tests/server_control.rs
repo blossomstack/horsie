@@ -6,15 +6,15 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use ti_core::{
+use horsie_core::{
     AgentRunConfig, AgentTarget, ApprovalDecision, ClassifierConfig, ContentBlock, HookAction,
     ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent,
     PermissionMode, QuestionBroker, ROOT_SPACE_ID, Result, StopReason, ThinkingLevel, ToolCall,
     ToolContext, ToolResult, ToolRisk,
 };
-use ti_extensions::BUILTIN_TI_SESSION_ID;
-use ti_server::runtime::ServerState;
-use ti_server::server_control::{
+use horsie_extensions::BUILTIN_TI_SESSION_ID;
+use horsie_server::runtime::ServerState;
+use horsie_server::server_control::{
     ControlActionOutcome, DeployRequest, RestartRequest, ServerControlExecutor, ServerRunMode,
     TI_SERVER_CONTROL_TOOL_NAME, TI_SERVER_STATUS_TOOL_NAME,
 };
@@ -25,7 +25,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -229,7 +229,7 @@ async fn execute_tool_raw(
         .get(tool_name)
         .expect("tool registered");
     let call = ToolCall {
-        id: format!("call-{}", ti_core::new_id()),
+        id: format!("call-{}", horsie_core::new_id()),
         name: tool_name.to_string(),
         arguments,
         provider_meta: Default::default(),
@@ -446,7 +446,7 @@ async fn ti_server_status_reports_metadata_runtimes_and_running_sessions() {
     assert!(
         payload["runtimes"]
             .as_array()
-            .is_some_and(|arr| arr.iter().any(|r| r["runtime_id"] == ti_core::RUNTIME_NATIVE)),
+            .is_some_and(|arr| arr.iter().any(|r| r["runtime_id"] == horsie_core::RUNTIME_NATIVE)),
         "runtimes should include native runtime: {payload}"
     );
     assert_eq!(payload["running_sessions"]["total"], 2);
@@ -557,10 +557,10 @@ async fn ti_server_control_restart_waits_for_active_turn_and_rejects_new_turns_w
 
     // While draining, restart executor must not have fired yet, and send_message returns 503.
     assert!(executor.restarts().is_empty());
-    let send_err = ti_server::routes::sessions::send_message(
+    let send_err = horsie_server::routes::sessions::send_message(
         axum::extract::State(state.clone()),
         axum::extract::Path(other_sess.id.clone()),
-        axum::Json(ti_api::sessions::SendMessageRequest::new(
+        axum::Json(horsie_api::sessions::SendMessageRequest::new(
             "should be rejected".to_string(),
             None,
             None,
@@ -938,19 +938,19 @@ async fn draining_defers_due_schedules_without_dropping_them() {
         .expect("create space maintainer");
 
     let now = chrono::Utc::now();
-    let task = ti_extensions::ScheduledTask {
-        id: format!("sched-{}", ti_core::new_id()),
+    let task = horsie_extensions::ScheduledTask {
+        id: format!("sched-{}", horsie_core::new_id()),
         session_id: bot.session_id.clone(),
         label: Some("One-shot check".to_string()),
         prompt: "run check".to_string(),
-        kind: ti_extensions::ScheduleKind::Once,
+        kind: horsie_extensions::ScheduleKind::Once,
         next_run_at: Some(now - chrono::Duration::seconds(5)),
         last_run_at: None,
         run_count: 0,
         max_runs: Some(1),
         enabled: true,
         paused_by_bot: false,
-        severity: ti_core::InboxSeverity::Urgent,
+        severity: horsie_core::InboxSeverity::Urgent,
         created_at: now - chrono::Duration::seconds(10),
     };
     state

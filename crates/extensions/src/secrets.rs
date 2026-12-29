@@ -21,7 +21,7 @@ use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ti_core::AgentError;
+use horsie_core::AgentError;
 use tokio::sync::RwLock as TokioRwLock;
 
 use crate::session_store::{SessionStore, write_tx};
@@ -42,9 +42,13 @@ pub const MAX_BROKER_TTL_SECS: u64 = 3600;
 pub const DEFAULT_BROKER_TIMEOUT_SECS: u64 = 10;
 
 /// Environment variable specifying the secret broker base URL.
-pub const BROKER_URL_ENV: &str = "TI_SECRET_BROKER_URL";
+pub const BROKER_URL_ENV: &str = "HORSIE_SECRET_BROKER_URL";
+/// Legacy environment variable fallback for the secret broker base URL.
+pub const LEGACY_BROKER_URL_ENV: &str = "TI_SECRET_BROKER_URL";
 /// Environment variable specifying the secret broker service bearer token.
-pub const BROKER_TOKEN_ENV: &str = "TI_SECRET_BROKER_TOKEN";
+pub const BROKER_TOKEN_ENV: &str = "HORSIE_SECRET_BROKER_TOKEN";
+/// Legacy environment variable fallback for the secret broker service bearer token.
+pub const LEGACY_BROKER_TOKEN_ENV: &str = "TI_SECRET_BROKER_TOKEN";
 
 /// Errors produced by secret parsing, policy evaluation, storage, or resolution.
 ///
@@ -1046,11 +1050,26 @@ impl HttpBrokerResolver {
         })
     }
 
-    /// Constructs an `HttpBrokerResolver` from `TI_SECRET_BROKER_URL` and `TI_SECRET_BROKER_TOKEN`
-    /// environment variables if both are set. Returns `Ok(None)` if neither is set.
+    /// Constructs an `HttpBrokerResolver` from `HORSIE_SECRET_BROKER_URL` and
+    /// `HORSIE_SECRET_BROKER_TOKEN` (falling back to `TI_SECRET_BROKER_URL` and
+    /// `TI_SECRET_BROKER_TOKEN`) if both are set. Returns `Ok(None)` if neither is set.
     pub fn from_env() -> Result<Option<Self>, SecretError> {
-        let url = std::env::var(BROKER_URL_ENV).ok().filter(|v| !v.trim().is_empty());
-        let token = std::env::var(BROKER_TOKEN_ENV).ok().filter(|v| !v.is_empty());
+        let url = std::env::var(BROKER_URL_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var(LEGACY_BROKER_URL_ENV)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let token = std::env::var(BROKER_TOKEN_ENV)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                std::env::var(LEGACY_BROKER_TOKEN_ENV)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            });
         match (url, token) {
             (None, None) => Ok(None),
             (Some(u), Some(t)) => Ok(Some(Self::new(u, SecretValue::new(t))?)),

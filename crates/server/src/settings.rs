@@ -1,9 +1,9 @@
 use crate::ti_tools::TiStateChange;
-use ti_core::{
+use horsie_core::{
     AgentTarget, ClassifierConfig, DEFAULT_MAX_SUBAGENTS_PER_SESSION, ExternalAgentsConfig,
     ModelProvider, PermissionMode, ProviderRegistry, SpaceMeta, ThinkingLevel, TitleModelConfig,
 };
-use ti_providers::{
+use horsie_providers::{
     AnthropicConfig, AnthropicProvider, DemoProvider, OpenAiCompatibleProvider, OpenAiConfig,
     VertexConfig, VertexProvider,
 };
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use ti_extensions::{SERVER_SETTINGS_KEY, SessionStore};
+use horsie_extensions::{SERVER_SETTINGS_KEY, SessionStore};
 use tokio::sync::broadcast;
 
 pub const DEFAULT_ARCHIVE_RETENTION_DAYS: u32 = 30;

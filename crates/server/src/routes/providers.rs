@@ -5,13 +5,13 @@ use crate::settings::ServerSettings;
 use axum::Json;
 use axum::extract::{Path, State};
 use std::sync::Arc;
-use ti_api::common::OkResponse;
-use ti_api::settings::{
+use horsie_api::common::OkResponse;
+use horsie_api::settings::{
     CreateCustomProviderRequest, DiscoverModelsRequest, DiscoverModelsResponse,
     ProviderAuthTestResponse, ProviderConfig, ProviderConfigListResponse, ProviderModelRequest,
     UpdateProviderConfigRequest,
 };
-use ti_providers::OpenAiConfig;
+use horsie_providers::OpenAiConfig;
 
 fn configs(state: &ServerState) -> Vec<ProviderConfig> {
     state

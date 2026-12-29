@@ -9,17 +9,17 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use ti_api::bots::InboxSeverity as ApiInboxSeverity;
-use ti_api::notifications::{
+use horsie_api::bots::InboxSeverity as ApiInboxSeverity;
+use horsie_api::notifications::{
     DevicePlatform, NotificationDevice, NotificationDeviceListResponse, NotificationEventRules,
     NotificationHeader, NotificationsConfig, NtfyChannelConfig, RegisterDeviceRequest,
     SpaceNotificationOverride, TestNotificationRequest, TestNotificationResponse,
     WebhookChannelConfig,
 };
-use ti_api::sessions::SendMessageRequest;
-use ti_api::settings::{Settings, UpdateSettingsRequest};
-use ti_core::{AgentEvent, QuestionRequest};
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_api::sessions::SendMessageRequest;
+use horsie_api::settings::{Settings, UpdateSettingsRequest};
+use horsie_core::{AgentEvent, QuestionRequest};
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use tokio::net::TcpListener;
 
 const TOKEN: &str = "test-notif-token";
@@ -28,7 +28,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -663,8 +663,8 @@ async fn unreachable_channel_fails_cleanly_without_blocking_session_turn() {
 #[tokio::test]
 async fn local_desktop_hook_receives_matching_events_and_respects_rules() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use ti_server::bot_inbox_tool::{SessionTurnOutcome, WaitingForInputKind};
-    use ti_server::notifications::NotificationPayload;
+    use horsie_server::bot_inbox_tool::{SessionTurnOutcome, WaitingForInputKind};
+    use horsie_server::notifications::NotificationPayload;
 
     let data = TempDir::new("ti-notif-local-hook");
     let handle = start(&data).await;

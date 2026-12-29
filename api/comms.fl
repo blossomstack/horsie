@@ -1,4 +1,4 @@
-package ti.comms;
+package horsie.comms;
 
 enum InterSpaceMessageKind {
     Request,

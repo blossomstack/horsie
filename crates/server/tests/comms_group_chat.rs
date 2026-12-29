@@ -1,18 +1,18 @@
 use reqwest::Client;
 use std::path::PathBuf;
 use std::time::Duration;
-use ti_api::comms::{CommsFeedResponse, SendCommsMessageRequest, SendCommsMessageResponse};
-use ti_api::events::ServerEvent;
-use ti_core::ThinkingLevel;
-use ti_extensions::{InterSpaceMessageKind, NewInterSpaceMessage, ROOT_SPACE_ID};
-use ti_server::{ServerConfig, start_server};
+use horsie_api::comms::{CommsFeedResponse, SendCommsMessageRequest, SendCommsMessageResponse};
+use horsie_api::events::ServerEvent;
+use horsie_core::ThinkingLevel;
+use horsie_extensions::{InterSpaceMessageKind, NewInterSpaceMessage, ROOT_SPACE_ID};
+use horsie_server::{ServerConfig, start_server};
 use tokio::sync::broadcast;
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -214,7 +214,7 @@ async fn comms_send_single_multi_all_and_live_sse() {
     let root_resp: SendCommsMessageResponse = resp.json().await.expect("parse root response");
     assert_eq!(root_resp.deliveries.len(), 1);
     assert_eq!(root_resp.deliveries[0].session_id, ti_bot.session_id);
-    assert_eq!(root_resp.deliveries[0].item.recipient_alias, "@Ti");
+    assert_eq!(root_resp.deliveries[0].item.recipient_alias, "@Horsie");
 
     // 7. Inter-space message emits CommsFeedItemCreated too
     let rec = store
@@ -310,13 +310,13 @@ async fn comms_feed_excludes_bot_delegated_and_legacy_session_prompts() {
     let (delegated_id, _, _, _) = state
         .send_or_queue_content_message_with_origin(
             &coding_sess.id,
-            vec![ti_core::ContentBlock::Text {
+            vec![horsie_core::ContentBlock::Text {
                 text: "Delegated by maintainer".to_string(),
             }],
             None,
             false,
             None,
-            Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED),
+            Some(horsie_core::MESSAGE_ORIGIN_BOT_DELEGATED),
         )
         .expect("send delegated message");
 
@@ -339,7 +339,7 @@ async fn comms_feed_excludes_bot_delegated_and_legacy_session_prompts() {
     );
 
     // 3. Persist legacy untagged message directly to verify feed filtering
-    let legacy_msg = ti_core::Message::user_text("Legacy untagged prompt");
+    let legacy_msg = horsie_core::Message::user_text("Legacy untagged prompt");
     store
         .append_message(&coding_sess.id, &legacy_msg)
         .expect("append legacy msg");
@@ -369,7 +369,7 @@ async fn comms_feed_excludes_bot_delegated_and_legacy_session_prompts() {
 #[tokio::test]
 async fn comms_attachments_upload_serve_send_and_feed() {
     use reqwest::header;
-    use ti_api::comms::UploadCommsAttachmentResponse;
+    use horsie_api::comms::UploadCommsAttachmentResponse;
 
     let dir = TempDir::new("ti-comms-attachments");
     let handle = start_server(ServerConfig::local_ephemeral(
@@ -396,7 +396,7 @@ async fn comms_attachments_upload_serve_send_and_feed() {
         .expect("ensure mkt bot");
 
     // Configure demo target so bot turns execute and persist user messages with attachments.
-    let demo_target = ti_core::AgentTarget::native("demo", "demo-default");
+    let demo_target = horsie_core::AgentTarget::native("demo", "demo-default");
     for sess_id in [&_ti_bot.session_id, &infra_bot.session_id, &mkt_bot.session_id] {
         store
             .set_session_target(sess_id, &demo_target)
@@ -662,7 +662,7 @@ async fn comms_attachments_upload_serve_send_and_feed() {
     };
     assert!(found_img_msg.content.iter().any(|b| matches!(
         b,
-        ti_core::ContentBlock::Image(i) if i.id == img.id && i.media_type == "image/png"
+        horsie_core::ContentBlock::Image(i) if i.id == img.id && i.media_type == "image/png"
     )));
 
     // 8. Send @all + file attachment with caption text -> delivered to all 3 bots
@@ -701,7 +701,7 @@ async fn comms_attachments_upload_serve_send_and_feed() {
             m.content.iter().any(|b| {
                 matches!(
                     b,
-                    ti_core::ContentBlock::File(f) if f.id == txt.id && f.filename == "deploy.txt"
+                    horsie_core::ContentBlock::File(f) if f.id == txt.id && f.filename == "deploy.txt"
                 )
             })
         }) {
@@ -809,9 +809,9 @@ async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
     .await;
 
     // Seed enough messages in JSONL + a persisted maintainer reply so compaction compacts older turns.
-    let reply_msg = ti_core::Message::new(
-        ti_core::Role::Assistant,
-        vec![ti_core::ContentBlock::Text {
+    let reply_msg = horsie_core::Message::new(
+        horsie_core::Role::Assistant,
+        vec![horsie_core::ContentBlock::Text {
             text: "Staging is green and ready.".into(),
         }],
     );
@@ -820,7 +820,7 @@ async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
         .append_message(&infra_bot.session_id, &reply_msg)
         .expect("append reply");
     store
-        .insert_comms_feed_item(&ti_extensions::CommsFeedItemRecord {
+        .insert_comms_feed_item(&horsie_extensions::CommsFeedItemRecord {
             id: reply_id.clone(),
             source_kind: "maintainer_to_user".into(),
             created_at: reply_msg.created_at.to_rfc3339(),
@@ -844,8 +844,8 @@ async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
         .expect("insert reply feed item");
 
     for i in 0..4 {
-        let mut sys_msg = ti_core::Message::user_text(format!("System wake-up {i}"));
-        sys_msg.origin = Some(ti_core::MESSAGE_ORIGIN_SYSTEM_INBOX.to_string());
+        let mut sys_msg = horsie_core::Message::user_text(format!("System wake-up {i}"));
+        sys_msg.origin = Some(horsie_core::MESSAGE_ORIGIN_SYSTEM_INBOX.to_string());
         store
             .append_message(&infra_bot.session_id, &sys_msg)
             .expect("append sys msg");
@@ -855,13 +855,13 @@ async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
     let (sys_live_id, _, _, _) = state
         .send_or_queue_content_message_with_origin(
             &infra_bot.session_id,
-            vec![ti_core::ContentBlock::Text {
+            vec![horsie_core::ContentBlock::Text {
                 text: "Automated system inbox notification".into(),
             }],
             None,
             false,
             None,
-            Some(ti_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
+            Some(horsie_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
         )
         .expect("send system_inbox message");
 
@@ -949,7 +949,7 @@ async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
 
     // 5. Verify GET /api/v1/sessions/{id}/messages still returns ALL pre-compaction messages
     //    intact (append-only JSONL), while load_active_context returns only the compacted window.
-    let msgs_resp: ti_api::sessions::MessageListResponse = http
+    let msgs_resp: horsie_api::sessions::MessageListResponse = http
         .get(format!(
             "{base_url}/api/v1/sessions/{}/messages",
             infra_bot.session_id
@@ -979,7 +979,7 @@ async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
     assert_eq!(active_ctx.len(), 3, "1 compaction summary + 2 keep_recent");
     assert_eq!(
         active_ctx[0].origin.as_deref(),
-        Some(ti_core::MESSAGE_ORIGIN_COMPACTION)
+        Some(horsie_core::MESSAGE_ORIGIN_COMPACTION)
     );
     assert!(active_ctx.iter().all(|m| m.id != reply_id));
 
@@ -1009,7 +1009,7 @@ async fn ti_state_bridge_dispatches_bot_delegated_prompt_even_when_drive_session
     let (tx, rx) = tokio::sync::broadcast::channel(16);
     state.spawn_ti_state_bridge(rx, false);
 
-    tx.send(ti_server::ti_tools::TiStateChange::SendSessionMessage {
+    tx.send(horsie_server::ti_tools::TiStateChange::SendSessionMessage {
         space_id: infra.id.clone(),
         session_id: coding_sess.id.clone(),
         prompt: "Implement delegated feature".to_string(),
@@ -1021,8 +1021,8 @@ async fn ti_state_bridge_dispatches_bot_delegated_prompt_even_when_drive_session
     let delegated_msg = loop {
         let msgs = store.load_messages(&coding_sess.id).unwrap_or_default();
         if let Some(m) = msgs.into_iter().find(|m| {
-            m.role == ti_core::Role::User
-                && ti_extensions::extract_visible_text(m) == "Implement delegated feature"
+            m.role == horsie_core::Role::User
+                && horsie_extensions::extract_visible_text(m) == "Implement delegated feature"
         }) {
             break m;
         }
@@ -1034,7 +1034,7 @@ async fn ti_state_bridge_dispatches_bot_delegated_prompt_even_when_drive_session
     };
     assert_eq!(
         delegated_msg.origin.as_deref(),
-        Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED)
+        Some(horsie_core::MESSAGE_ORIGIN_BOT_DELEGATED)
     );
 
     // Must NOT emit a CommsFeedItemCreated SSE event for the bot-delegated prompt.

@@ -1,14 +1,14 @@
 use chrono::{DateTime, Local, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use ti_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessageKind};
+use horsie_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessageKind};
 
 /// Maximum characters shown in a collapsed comms message preview.
 pub const COMMS_BODY_PREVIEW_MAX_CHARS: usize = 320;
 /// Maximum lines shown in a collapsed comms message preview.
 pub const COMMS_BODY_PREVIEW_MAX_LINES: usize = 5;
-/// Root space ID used by Ti orchestrator bot.
-pub const TI_ROOT_SPACE_ID: &str = "__ti_root__";
+/// Root space ID used by Horsie orchestrator bot.
+pub const TI_ROOT_SPACE_ID: &str = horsie_core::ROOT_SPACE_ID;
 
 /// A selectable `@mention` target shown in the Comms composer autocomplete popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
