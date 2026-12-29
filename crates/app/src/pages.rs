@@ -1,5 +1,5 @@
 //! Pure state, detection, draft/default helpers, and view-model builders for
-//! Ti Agent **Pages** (Phase 2 Desktop UI).
+//! Horsie **Pages** (Phase 2 Desktop UI).
 
 use crate::timeline::ActivityEntry;
 use serde_json::Value;

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Isolated Ti Agent test-instance lifecycle helper.
-# Makes spinning up, inspecting, stopping, and cleaning up an isolated Ti Agent
-# instance (--data-dir /tmp/ti-test --window-title "Ti Agent [TEST]")
+# Isolated Horsie test-instance lifecycle helper.
+# Makes spinning up, inspecting, stopping, and cleaning up an isolated Horsie
+# instance (--data-dir /tmp/horsie-test --window-title "Horsie [TEST]")
 # effortless and leak-free during self-development and UI verification.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,8 +13,8 @@ ACTION=""
 PROFILE="debug"
 BUILD=0
 BINARY=""
-DATA_DIR="/tmp/ti-test"
-WINDOW_TITLE="Ti Agent [TEST]"
+DATA_DIR="/tmp/horsie-test"
+WINDOW_TITLE="Horsie [TEST]"
 TIMEOUT=15
 FORCE=0
 CLEAN=0
@@ -24,7 +24,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/test-instance.sh <start|stop|status|clean> [OPTIONS]
 
-Manage an isolated Ti Agent test instance for visual & interactive verification.
+Manage an isolated Horsie test instance for visual & interactive verification.
 
 Commands:
   start                       Launch an isolated test instance
@@ -33,11 +33,11 @@ Commands:
   clean                       Stop the test instance (if running) and delete --data-dir
 
 Options:
-  --build                     Run `cargo build` for ti-app before starting
+  --build                     Run `cargo build` for horsie-app before starting
   --profile <debug|release>   Cargo profile to build/launch (default: debug)
-  --binary <path>             Use an explicit ti binary path
-  --data-dir <path>           Isolated test data directory (default: /tmp/ti-test)
-  --title <title>             Window title for the test instance (default: "Ti Agent [TEST]")
+  --binary <path>             Use an explicit horsie binary path
+  --data-dir <path>           Isolated test data directory (default: /tmp/horsie-test)
+  --title <title>             Window title for the test instance (default: "Horsie [TEST]")
   --window-title <title>      Alias for --title
   --timeout <secs>            Graceful stop timeout in seconds (default: 15)
   --force                     Allow SIGKILL if graceful stop times out
@@ -46,7 +46,7 @@ Options:
   -h, --help                  Show this help message
 
 Safety:
-  Refuses to run against the live Ti Agent data directory (~/.ti), $HOME, or /.
+  Refuses to run against the live Horsie or legacy Ti Agent data directories (~/.horsie, ~/.ti), $HOME, or /.
 EOF
 }
 
@@ -92,19 +92,21 @@ is_ti_pid() {
     fi
     local comm
     comm="$(ps -p "$pid" -o comm= 2>/dev/null | awk '{print $1}' || true)"
-    [ -n "$comm" ] && [ "$(basename -- "$comm")" = "ti" ]
+    local base
+    base="$(basename -- "$comm")"
+    [ -n "$comm" ] && { [ "$base" = "horsie" ] || [ "$base" = "ti" ]; }
 }
 
 assert_safe_test_data_dir() {
     local dir="$1"
-    local live_dir
-    live_dir="$(normalize_path "$HOME/.ti")"
-    local home_dir
+    local live_dir legacy_live_dir home_dir
+    live_dir="$(normalize_path "$HOME/.horsie")"
+    legacy_live_dir="$(normalize_path "$HOME/.ti")"
     home_dir="$(normalize_path "$HOME")"
 
-    if [ -z "$dir" ] || [ "$dir" = "/" ] || [ "$dir" = "$home_dir" ] || [ "$dir" = "$live_dir" ]; then
+    if [ -z "$dir" ] || [ "$dir" = "/" ] || [ "$dir" = "$home_dir" ] || [ "$dir" = "$live_dir" ] || [ "$dir" = "$legacy_live_dir" ]; then
         echo "Error: refusing to operate on unsafe/live data dir: '$dir'" >&2
-        echo "Please pass an isolated test directory (e.g. --data-dir /tmp/ti-test)." >&2
+        echo "Please pass an isolated test directory (e.g. --data-dir /tmp/horsie-test)." >&2
         exit 1
     fi
 }
@@ -265,7 +267,7 @@ DATA_DIR="$(normalize_path "$DATA_DIR")"
 assert_safe_test_data_dir "$DATA_DIR"
 
 if [ -z "$BINARY" ]; then
-    BINARY="$REPO_ROOT/target/$PROFILE/ti"
+    BINARY="$REPO_ROOT/target/$PROFILE/horsie"
 else
     BINARY="$(normalize_path "$BINARY")"
 fi
@@ -275,7 +277,7 @@ stop_instance() {
     pid="$(find_instance_pid "$DATA_DIR" || true)"
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        echo "=== Ti Agent Test Instance: stop (dry-run) ==="
+        echo "=== Horsie Test Instance: stop (dry-run) ==="
         echo "Data dir:       $DATA_DIR"
         if [ -n "$pid" ]; then
             echo "Target PID:     $pid"
@@ -348,14 +350,14 @@ case "$ACTION" in
         APP_LOG="$LOG_DIR/ti-$TIMESTAMP.log"
 
         if [ "$DRY_RUN" -eq 1 ]; then
-            echo "=== Ti Agent Test Instance: start (dry-run) ==="
+            echo "=== Horsie Test Instance: start (dry-run) ==="
             echo "Repo root:      $REPO_ROOT"
             echo "Profile:        $PROFILE"
             if [ "$BUILD" -eq 1 ]; then
                 if [ "$PROFILE" = "release" ]; then
-                    echo "Build step:     cargo build --release -p ti-app"
+                    echo "Build step:     cargo build --release -p horsie-app"
                 else
-                    echo "Build step:     cargo build -p ti-app"
+                    echo "Build step:     cargo build -p horsie-app"
                 fi
             else
                 echo "Build step:     SKIPPED (pass --build to compile first)"
@@ -376,16 +378,16 @@ case "$ACTION" in
 
         if [ "$BUILD" -eq 1 ]; then
             if [ "$PROFILE" = "release" ]; then
-                echo "[test-instance] Building release binary: cargo build --release -p ti-app"
-                (cd "$REPO_ROOT" && cargo build --release -p ti-app)
+                echo "[test-instance] Building release binary: cargo build --release -p horsie-app"
+                (cd "$REPO_ROOT" && cargo build --release -p horsie-app)
             else
-                echo "[test-instance] Building debug binary: cargo build -p ti-app"
-                (cd "$REPO_ROOT" && cargo build -p ti-app)
+                echo "[test-instance] Building debug binary: cargo build -p horsie-app"
+                (cd "$REPO_ROOT" && cargo build -p horsie-app)
             fi
         fi
 
         if [ ! -f "$BINARY" ] || [ ! -x "$BINARY" ]; then
-            echo "Error: Ti Agent binary not found or not executable at: $BINARY" >&2
+            echo "Error: Horsie binary not found or not executable at: $BINARY" >&2
             echo "Re-run with --build to compile it first." >&2
             exit 1
         fi
@@ -393,7 +395,7 @@ case "$ACTION" in
         mkdir -p "$LOG_DIR"
         rm -f "$DATA_DIR/ti.shutdown"
 
-        echo "[test-instance] Launching isolated Ti Agent test instance..."
+        echo "[test-instance] Launching isolated Horsie test instance..."
         nohup "$BINARY" \
             --data-dir "$DATA_DIR" \
             --window-title "$WINDOW_TITLE" \

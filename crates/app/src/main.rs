@@ -171,7 +171,7 @@ fn main() {
     tracing::info!(
         data_dir = %data_dir.display(),
         window_title = %window_title,
-        "starting Ti Agent instance"
+        "starting Horsie instance"
     );
 
     let store = SessionStore::open(&data_dir).expect("failed to initialize session store");
@@ -199,7 +199,7 @@ fn main() {
             tracing::debug!(
                 pid = guard.pid(),
                 pid_file = %guard.pid_path().display(),
-                "recorded Ti Agent instance PID file"
+                "recorded Horsie instance PID file"
             );
             Some(guard)
         }
@@ -207,7 +207,7 @@ fn main() {
             tracing::warn!(
                 data_dir = %data_dir.display(),
                 error = %err,
-                "failed to write Ti Agent instance PID file"
+                "failed to write Horsie instance PID file"
             );
             None
         }

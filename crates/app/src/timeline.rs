@@ -415,11 +415,12 @@ fn extract_bot_inbox_key_param(event_type: &str, clean_title: &str) -> Option<St
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        "app_started" => strip_prefix_ignore_ascii_case(clean, "Ti Agent started (")
+        "app_started" => strip_prefix_ignore_ascii_case(clean, "Horsie started (")
+            .or_else(|| strip_prefix_ignore_ascii_case(clean, "Ti Agent started ("))
             .and_then(|s| s.strip_suffix(')'))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|ver| format!("Ti Agent {ver}")),
+            .map(|ver| format!("Horsie {ver}")),
         "bot_resumed" => strip_prefix_ignore_ascii_case(clean, "Bot resumed:")
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1989,8 +1990,8 @@ mod tests {
                 "m9",
                 "app_started",
                 InboxSeverity::Urgent,
-                "Ti Agent started (v0.1.0)",
-                "Ti Agent v0.1.0 started.",
+                "Horsie started (v0.1.0)",
+                "Horsie v0.1.0 started.",
             ),
             make_msg(
                 "m10",
@@ -2058,12 +2059,12 @@ mod tests {
                 BotInboxSummaryItem {
                     severity: "URGENT".to_string(),
                     event_type: "app_started".to_string(),
-                    key_param: Some("Ti Agent v0.1.0".to_string()),
+                    key_param: Some("Horsie v0.1.0".to_string()),
                 },
                 BotInboxSummaryItem {
                     severity: "URGENT".to_string(),
                     event_type: "app_started".to_string(),
-                    key_param: Some("Ti Agent v0.1.0 (abc1234)".to_string()),
+                    key_param: Some("Horsie v0.1.0 (abc1234)".to_string()),
                 },
                 BotInboxSummaryItem {
                     severity: "WARNING".to_string(),
@@ -2087,7 +2088,7 @@ mod tests {
         assert_eq!(parsed_urgent.bot_inbox_items[1].event_type, "app_started");
         assert_eq!(
             parsed_urgent.bot_inbox_items[1].key_param.as_deref(),
-            Some("Ti Agent v0.1.0")
+            Some("Horsie v0.1.0")
         );
     }
 

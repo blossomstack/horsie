@@ -1872,7 +1872,7 @@ mod platform {
         if !trusted {
             return Err(
                 "macOS Accessibility permission is required for mouse, keyboard, and UI inspection. \
-                 Grant access to Ti Agent (or your terminal/host app) in System Settings → \
+                 Grant access to Horsie (or your terminal/host app) in System Settings → \
                  Privacy & Security → Accessibility, then retry."
                     .to_string(),
             );
@@ -1885,8 +1885,8 @@ mod platform {
         if !allowed {
             return Err(
                 "macOS Screen Recording permission is required to capture screenshots. \
-                 Grant access to Ti Agent (or your terminal/host app) in System Settings → \
-                 Privacy & Security → Screen & System Audio Recording, then restart Ti Agent."
+                 Grant access to Horsie (or your terminal/host app) in System Settings → \
+                 Privacy & Security → Screen & System Audio Recording, then restart Horsie."
                     .to_string(),
             );
         }

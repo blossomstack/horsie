@@ -328,7 +328,7 @@ pub fn sender_display_icon(item: &CommsFeedItem) -> String {
         return icon.to_string();
     }
     match item.sender_type.trim().to_ascii_lowercase().as_str() {
-        "ti" => "🤖".to_string(),
+        "ti" | "horsie" => "🤖".to_string(),
         "user" => "👤".to_string(),
         "space_bot" | "bot" | "agent" | "maintainer" => "🧭".to_string(),
         _ => "💬".to_string(),
@@ -342,7 +342,7 @@ pub fn sender_display_name(item: &CommsFeedItem) -> String {
         return trimmed.to_string();
     }
     match item.sender_type.trim().to_ascii_lowercase().as_str() {
-        "ti" => "Ti".to_string(),
+        "ti" | "horsie" => "Horsie".to_string(),
         "user" => "You".to_string(),
         _ => "Agent".to_string(),
     }
@@ -1065,8 +1065,12 @@ mod tests {
         item.recipient_alias = "TiAgent".to_string();
         item.recipient_session_title = Some("Fix login".to_string());
         assert_eq!(sender_display_icon(&item), "🤖");
-        assert_eq!(sender_display_name(&item), "Ti");
+        assert_eq!(sender_display_name(&item), "Horsie");
         assert_eq!(recipient_pill_label(&item), "@TiAgent · Fix login");
+
+        item.sender_type = "horsie".to_string();
+        assert_eq!(sender_display_icon(&item), "🤖");
+        assert_eq!(sender_display_name(&item), "Horsie");
 
         item.sender_type = "user".to_string();
         assert_eq!(sender_display_icon(&item), "👤");
