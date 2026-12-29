@@ -11,7 +11,7 @@ use crate::comms::{
     safe_attachment_cache_filename, sender_display_icon, sender_display_name, short_thread_id,
     validate_comms_draft,
 };
-use crate::drafts::DraftStore;
+use crate::drafts::{COMMS_DRAFT_KEY, DraftStore};
 use crate::issue_autocomplete::{
     IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
     detect_issue_autocomplete_trigger, filter_and_rank_issue_candidates, truncate_issue_title,
@@ -3123,6 +3123,7 @@ impl TiApp {
             |this, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     this.comms.send_hint = None;
+                    this.sync_comms_composer_draft_to_store(cx);
                     this.refresh_comms_mention_autocomplete(cx);
                     this.refresh_issue_autocomplete(IssueAutocompleteTarget::CommsComposer, cx);
                 }
@@ -3867,6 +3868,7 @@ impl TiApp {
         app.refresh_active_bot_inbox();
         app.load_active_session_draft(window, cx);
         app.load_ti_composer_draft(window, cx);
+        app.load_comms_composer_draft(window, cx);
         app.prefetch_all_bot_avatars(cx);
         app
     }
@@ -5327,6 +5329,48 @@ impl TiApp {
             .to_string();
         self.ti_composer_input
             .update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+
+    fn sync_comms_composer_draft_to_store(&mut self, cx: &mut Context<Self>) {
+        let raw_text = self.comms_composer_input.read(cx).value().to_string();
+        if self.local_drafts.set(COMMS_DRAFT_KEY, raw_text) {
+            self.schedule_draft_flush(cx);
+        }
+    }
+
+    fn load_comms_composer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .local_drafts
+            .get(COMMS_DRAFT_KEY)
+            .unwrap_or("")
+            .to_string();
+        if self.comms_composer_input.read(cx).value().to_string() != text {
+            self.comms_composer_input
+                .update(cx, |s, cx| s.set_value(text, window, cx));
+        }
+    }
+
+    fn clear_comms_composer_draft_if_matches(
+        &mut self,
+        sent_text: &str,
+        succeeded: bool,
+        ambiguous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !succeeded || ambiguous || sent_text.is_empty() {
+            return;
+        }
+        if self.comms_composer_input.read(cx).value().to_string() == sent_text {
+            self.comms_composer_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if self
+            .local_drafts
+            .apply_comms_send_outcome(sent_text, succeeded, ambiguous)
+        {
+            self.schedule_draft_flush(cx);
+        }
     }
 
     fn clear_session_draft_if_matches(
@@ -9567,8 +9611,7 @@ impl TiApp {
                         self.comms.apply_live_item(delivery.item);
                     }
                     self.prefetch_comms_feed_images(&delivered_items, cx);
-                    self.comms_composer_input
-                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    self.clear_comms_composer_draft_if_matches(&draft, true, false, window, cx);
                     if self.comms.pending_scroll_to_bottom {
                         self.comms.pending_scroll_to_bottom = false;
                         self.comms_scroll_handle.scroll_to_bottom();
@@ -9596,6 +9639,7 @@ impl TiApp {
         let updated = prepend_comms_target(&draft, &alias);
         self.comms_composer_input
             .update(cx, |state, cx| state.set_value(updated, window, cx));
+        self.sync_comms_composer_draft_to_store(cx);
         self.comms.clear_ambiguity();
         self.send_comms_composer_message(window, cx);
     }
@@ -10333,6 +10377,7 @@ impl TiApp {
         self.sync_space_select(window, cx);
         self.usage_dropdown_open = false;
         self.active_view = ActiveView::Comms;
+        self.load_comms_composer_draft(window, cx);
         self.refresh_comms_messages(cx);
         self.comms_scroll_handle.scroll_to_bottom();
         cx.notify();
