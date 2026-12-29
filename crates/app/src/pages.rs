@@ -4,27 +4,34 @@
 use crate::timeline::ActivityEntry;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use ti_api::pages::{
+use horsie_api::pages::{
     ChoiceBlock, ChoiceKind, Page, PageBlock, PageBlockResponse, PageResponseEntry, PageSection,
     PageStatus, PageSummary,
 };
-use ti_core::Message;
+use horsie_core::Message;
 
-pub const TI_PAGE_URI_PREFIX: &str = "ti://page/";
+pub const TI_PAGE_URI_PREFIX: &str = "horsie://page/";
+pub const LEGACY_TI_PAGE_URI_PREFIX: &str = "ti://page/";
 
-/// Returns true when `name` refers to the `ti_page` MCP/built-in tool.
+/// Returns true when `name` refers to the `horsie_page` (or legacy `ti_page`) MCP/built-in tool.
 pub fn is_ti_page_tool_name(name: &str) -> bool {
     let trimmed = name.trim();
-    trimmed == "ti_page"
+    trimmed == "horsie_page"
+        || trimmed == "mcp__horsie__horsie_page"
+        || trimmed == "mcp_horsie_horsie_page"
+        || trimmed.ends_with("__horsie_page")
+        || trimmed == "ti_page"
         || trimmed == "mcp__ti__ti_page"
         || trimmed == "mcp_ti_ti_page"
         || trimmed.ends_with("__ti_page")
 }
 
-/// Parses a `ti://page/<id>` URI into its page ID.
+/// Parses a `horsie://page/<id>` (or legacy `ti://page/<id>`) URI into its page ID.
 pub fn parse_ti_page_uri(url: &str) -> Option<String> {
     let trimmed = url.trim();
-    let rest = trimmed.strip_prefix(TI_PAGE_URI_PREFIX)?;
+    let rest = trimmed
+        .strip_prefix(TI_PAGE_URI_PREFIX)
+        .or_else(|| trimmed.strip_prefix(LEGACY_TI_PAGE_URI_PREFIX))?;
     let id = rest
         .split(['?', '#'])
         .next()
@@ -36,14 +43,19 @@ pub fn parse_ti_page_uri(url: &str) -> Option<String> {
     Some(id.to_string())
 }
 
-/// Extracts unique `ti://page/<id>` page IDs mentioned in text, preserving first-seen order.
+/// Extracts unique `horsie://page/<id>` and legacy `ti://page/<id>` page IDs mentioned in text,
+/// preserving first-seen order.
 pub fn extract_ti_page_ids_from_text(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     let mut search = text;
 
-    while let Some(idx) = search.find(TI_PAGE_URI_PREFIX) {
-        let after = &search[idx + TI_PAGE_URI_PREFIX.len()..];
+    while let Some((idx, prefix_len)) = [TI_PAGE_URI_PREFIX, LEGACY_TI_PAGE_URI_PREFIX]
+        .into_iter()
+        .filter_map(|p| search.find(p).map(|i| (i, p.len())))
+        .min_by_key(|(i, _)| *i)
+    {
+        let after = &search[idx + prefix_len..];
         let end = after
             .find(|c: char| {
                 c.is_whitespace()
@@ -578,7 +590,7 @@ impl PageViewerState {
 mod tests {
     use super::*;
     use crate::timeline::GroupedToolCall;
-    use ti_api::pages::{CalloutBlock, CalloutTone, ChoiceOption, MarkdownBlock};
+    use horsie_api::pages::{CalloutBlock, CalloutTone, ChoiceOption, MarkdownBlock};
 
     fn sample_page(status: PageStatus, version: i64) -> Page {
         Page::new(

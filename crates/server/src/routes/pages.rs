@@ -5,12 +5,12 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use std::sync::Arc;
-use ti_api::common::OkResponse;
-use ti_api::pages::{
+use horsie_api::common::OkResponse;
+use horsie_api::pages::{
     Page, PageListResponse, SavePageResponsesRequest, SubmitPageRequest, SubmitPageResponse,
 };
-use ti_core::ContentBlock;
-use ti_extensions::{PageStatus, format_page_submission_summary};
+use horsie_core::ContentBlock;
+use horsie_extensions::{PageStatus, format_page_submission_summary};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListPagesQuery {
@@ -93,12 +93,17 @@ pub async fn submit_page(
     let page = state.store.submit_page_responses(&page_id, responses)?;
     state.emit_pages_updated(Some(page.space_id.clone()), Some(page.id.clone()));
 
-    if let Ok(resolved_items) = state.store.auto_resolve_user_inbox_items_by_link(
-        &format!("ti://page/{}", page.id),
-        Some("Page submitted"),
-    ) {
-        for item in resolved_items {
-            state.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+    for page_link in [
+        format!("horsie://page/{}", page.id),
+        format!("ti://page/{}", page.id),
+    ] {
+        if let Ok(resolved_items) = state
+            .store
+            .auto_resolve_user_inbox_items_by_link(&page_link, Some("Page submitted"))
+        {
+            for item in resolved_items {
+                state.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+            }
         }
     }
 
@@ -114,7 +119,7 @@ pub async fn submit_page(
             None,
             false,
             None,
-            Some(ti_core::MESSAGE_ORIGIN_HUMAN),
+            Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
         ) {
             Ok((mid, _queued, mode, _created_at)) => {
                 notified_session = true;

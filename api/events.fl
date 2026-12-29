@@ -1,19 +1,19 @@
-package ti.events;
+package horsie.events;
 
-use ti.bots.Bot;
-use ti.common.PolicyDecisionSource;
-use ti.common.PolicyVerdict;
-use ti.common.StopReason;
-use ti.comms.CommsFeedItem;
-use ti.comms.InterSpaceMessage;
-use ti.issues.Issue;
-use ti.sessions.ApprovalRequest;
-use ti.sessions.Message;
-use ti.sessions.QuestionAnswer;
-use ti.sessions.QuestionRequest;
-use ti.sessions.Session;
-use ti.sessions.ToolCall;
-use ti.sessions.ToolResult;
+use horsie.bots.Bot;
+use horsie.common.PolicyDecisionSource;
+use horsie.common.PolicyVerdict;
+use horsie.common.StopReason;
+use horsie.comms.CommsFeedItem;
+use horsie.comms.InterSpaceMessage;
+use horsie.issues.Issue;
+use horsie.sessions.ApprovalRequest;
+use horsie.sessions.Message;
+use horsie.sessions.QuestionAnswer;
+use horsie.sessions.QuestionRequest;
+use horsie.sessions.Session;
+use horsie.sessions.ToolCall;
+use horsie.sessions.ToolResult;
 
 #[type_tag = "type"]
 #[content_tag = "value"]

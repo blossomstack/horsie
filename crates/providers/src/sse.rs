@@ -1,5 +1,5 @@
 use futures::{Stream, StreamExt};
-use ti_core::{AgentError, Result};
+use horsie_core::{AgentError, Result};
 use std::pin::Pin;
 
 #[derive(Debug, Clone)]

@@ -2,7 +2,7 @@ use crate::error::ApiResult;
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::State;
-use ti_api::common::{HealthResponse, ServerCapabilities};
+use horsie_api::common::{HealthResponse, ServerCapabilities};
 use std::sync::Arc;
 
 pub async fn get_health(State(state): State<Arc<ServerState>>) -> ApiResult<Json<HealthResponse>> {

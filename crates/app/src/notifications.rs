@@ -2,8 +2,8 @@
 //! events (#TiAgent/28), with graceful no-op fallback for unbundled runs and non-macOS targets.
 
 use futures::channel::mpsc as futures_mpsc;
-use ti_core::InboxSeverity;
-use ti_server::notifications::NotificationPayload;
+use horsie_core::InboxSeverity;
+use horsie_server::notifications::NotificationPayload;
 
 const MAX_BODY_CHARS: usize = 240;
 

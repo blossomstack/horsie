@@ -1,4 +1,4 @@
-package ti.pages;
+package horsie.pages;
 
 enum PageStatus {
     Open,

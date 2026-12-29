@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use ti_core::{
+use horsie_core::{
     AgentError, BotMeta, ContentBlock, MESSAGE_ORIGIN_COMPACTION, MESSAGE_ORIGIN_HUMAN, Message,
     Result, Role, new_id,
 };
@@ -1598,7 +1598,7 @@ mod tests {
 
     #[test]
     fn list_comms_feed_merges_all_four_sources_and_filters_noise() {
-        use ti_core::{ThinkingLevel, ToolCall};
+        use horsie_core::{ThinkingLevel, ToolCall};
 
         let dir = TempDir::new("ti-comms-feed-merge");
         let store = SessionStore::open(&dir.0).expect("open store");
@@ -1713,7 +1713,7 @@ mod tests {
             .append_message_with_origin(
                 &coding_sess.id,
                 &coding_bot_delegated_msg,
-                Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED),
+                Some(horsie_core::MESSAGE_ORIGIN_BOT_DELEGATED),
             )
             .expect("append bot_delegated user_to_session");
         store
@@ -1736,7 +1736,7 @@ mod tests {
         assert!(kinds.contains(&"user_to_session"));
 
         let inter_item = feed.iter().find(|i| i.id == inter.id).unwrap();
-        assert_eq!(inter_item.recipient_alias, "@Ti");
+        assert_eq!(inter_item.recipient_alias, "@Horsie");
         assert_eq!(inter_item.sender_name, "Infra");
         assert_eq!(inter_item.sender_space_name.as_deref(), Some("Infra"));
 
@@ -1777,7 +1777,7 @@ mod tests {
 
     #[test]
     fn origin_allowlist_never_treats_non_human_as_you() {
-        use ti_core::{
+        use horsie_core::{
             MESSAGE_ORIGIN_BOT_DELEGATED, MESSAGE_ORIGIN_COMPACTION, MESSAGE_ORIGIN_SYSTEM_INBOX,
         };
 
@@ -1815,7 +1815,7 @@ mod tests {
 
     #[test]
     fn backfill_converts_legacy_compacted_history_to_system_indicator() {
-        use ti_core::ThinkingLevel;
+        use horsie_core::ThinkingLevel;
 
         let dir = TempDir::new("ti-comms-legacy-compact-backfill");
         let infra_id;
@@ -1886,7 +1886,7 @@ mod tests {
 
     #[test]
     fn compaction_preserves_existing_comms_feed_and_appends_system_indicator() {
-        use ti_core::ThinkingLevel;
+        use horsie_core::ThinkingLevel;
 
         let dir = TempDir::new("ti-comms-survives-compaction");
         let store = SessionStore::open(&dir.0).expect("open store");

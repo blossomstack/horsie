@@ -1,9 +1,9 @@
 use futures::StreamExt;
-use ti_api::{bots, common, events, issues, sessions, settings, spaces};
-use ti_core::{
+use horsie_api::{bots, common, events, issues, sessions, settings, spaces};
+use horsie_core::{
     ApprovalDecision, ApprovalRequest, PolicyDecisionSource, QuestionOption, QuestionRequest,
 };
-use ti_server::{ServerConfig, start_server};
+use horsie_server::{ServerConfig, start_server};
 use reqwest::{Client, StatusCode};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -826,7 +826,7 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
         &bot.id,
         "test",
         "test_event",
-        ti_core::InboxSeverity::Info,
+        horsie_core::InboxSeverity::Info,
         "Test title",
         "Test body",
         "{}",
@@ -890,7 +890,7 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
     assert_eq!(view.bots[0].unread_inbox_count, 2);
     assert_eq!(view.open_issue_count, 1);
     assert!(view.root_bot.is_some());
-    assert_eq!(view.spaces[0].id, ti_extensions::ROOT_SPACE_ID);
+    assert_eq!(view.spaces[0].id, horsie_extensions::ROOT_SPACE_ID);
     assert_eq!(view.spaces[0].is_root, Some(true));
 
     // 1b. The root space has its own view like any space: the Ti bot is its only bot, and
@@ -898,15 +898,15 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
     let root_session = handle
         .state
         .store
-        .create_session_in_space(ti_extensions::ROOT_SPACE_ID, None, "openai", "gpt-4o")
+        .create_session_in_space(horsie_extensions::ROOT_SPACE_ID, None, "openai", "gpt-4o")
         .unwrap();
     handle
         .state
         .store
-        .create_issue(ti_extensions::ROOT_SPACE_ID, "Root issue", "", ti_core::IssueStatus::Todo, None)
+        .create_issue(horsie_extensions::ROOT_SPACE_ID, "Root issue", "", horsie_core::IssueStatus::Todo, None)
         .unwrap();
     let root_view: spaces::SpaceViewResponse = client
-        .get(format!("{base}/api/v1/spaces/{}/view", ti_extensions::ROOT_SPACE_ID))
+        .get(format!("{base}/api/v1/spaces/{}/view", horsie_extensions::ROOT_SPACE_ID))
         .bearer_auth(&token)
         .send()
         .await
@@ -914,9 +914,9 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
         .json()
         .await
         .unwrap();
-    assert_eq!(root_view.active_space_id, ti_extensions::ROOT_SPACE_ID);
+    assert_eq!(root_view.active_space_id, horsie_extensions::ROOT_SPACE_ID);
     assert_eq!(root_view.bots.len(), 1);
-    assert_eq!(root_view.bots[0].bot.id, ti_extensions::BUILTIN_TI_BOT_ID);
+    assert_eq!(root_view.bots[0].bot.id, horsie_extensions::BUILTIN_TI_BOT_ID);
     assert!(root_view.sessions.iter().any(|s| s.id == root_session.id));
     assert!(root_view.sessions.iter().all(|s| s.id != session.id));
     assert_eq!(root_view.open_issue_count, 1);
@@ -931,7 +931,7 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
         .json()
         .await
         .unwrap();
-    assert_ne!(fallback.active_space_id, ti_extensions::ROOT_SPACE_ID);
+    assert_ne!(fallback.active_space_id, horsie_extensions::ROOT_SPACE_ID);
 
     // 2. Verify GET /api/v1/spaces/{id}/board composite single-round-trip
     let board: issues::SpaceBoardResponse = client
@@ -949,9 +949,9 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
     assert_eq!(board.issues[0].comment_count, 1);
 
     // 3. Verify GET /api/v1/sessions/{id}/view composite single-round-trip with pagination
-    let m1 = ti_core::Message::user_text("msg 1");
-    let m2 = ti_core::Message::user_text("msg 2");
-    let m3 = ti_core::Message::user_text("msg 3");
+    let m1 = horsie_core::Message::user_text("msg 1");
+    let m2 = horsie_core::Message::user_text("msg 2");
+    let m3 = horsie_core::Message::user_text("msg 3");
     handle.state.store.append_message(&session.id, &m1).unwrap();
     handle.state.store.append_message(&session.id, &m2).unwrap();
     handle.state.store.append_message(&session.id, &m3).unwrap();
@@ -1195,8 +1195,8 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
             "Active Maintainer",
             "bot",
             "system prompt",
-            Some(ti_core::AgentTarget::native("openai", "gpt-4o")),
-            ti_core::ThinkingLevel::Off,
+            Some(horsie_core::AgentTarget::native("openai", "gpt-4o")),
+            horsie_core::ThinkingLevel::Off,
         )
         .expect("create active bot");
 
@@ -1213,8 +1213,8 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
             "Paused Maintainer",
             "bot",
             "system prompt",
-            Some(ti_core::AgentTarget::native("openai", "gpt-4o")),
-            ti_core::ThinkingLevel::Off,
+            Some(horsie_core::AgentTarget::native("openai", "gpt-4o")),
+            horsie_core::ThinkingLevel::Off,
         )
         .expect("create paused bot");
     handle
@@ -1225,7 +1225,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
     let ti_bot = handle
         .state
         .store
-        .ensure_builtin_ti_bot(ti_core::ThinkingLevel::Off)
+        .ensure_builtin_ti_bot(horsie_core::ThinkingLevel::Off)
         .expect("ensure Ti bot");
 
     let delivered = handle.state.emit_app_started_events();
@@ -1244,7 +1244,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
         .expect("list active inbox");
     assert_eq!(active_inbox.len(), 1);
     assert_eq!(active_inbox[0].event_type, "app_started");
-    assert_eq!(active_inbox[0].severity, ti_core::InboxSeverity::Urgent);
+    assert_eq!(active_inbox[0].severity, horsie_core::InboxSeverity::Urgent);
     assert!(
         active_inbox[0].title.starts_with("Ti Agent started (v"),
         "unexpected title: {}",
@@ -1271,7 +1271,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
     assert!(
         delivered
             .iter()
-            .any(|(sid, bid)| sid == ti_extensions::ROOT_SPACE_ID && *bid == ti_bot.id),
+            .any(|(sid, bid)| sid == horsie_extensions::ROOT_SPACE_ID && *bid == ti_bot.id),
         "the Ti bot must receive app_started"
     );
 
@@ -1282,7 +1282,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
 async fn server_with_space(
     dir: &TempDir,
     settings: serde_json::Value,
-) -> (ti_server::ServerHandle, Client, String, String) {
+) -> (horsie_server::ServerHandle, Client, String, String) {
     std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
     let token = "space-default-target-token".to_string();
     let handle = start_server(ServerConfig::local_ephemeral(dir.path(), Some(token.clone())))
@@ -1303,7 +1303,7 @@ async fn server_with_space(
 }
 
 async fn create_untargeted_session(
-    handle: &ti_server::ServerHandle,
+    handle: &horsie_server::ServerHandle,
     client: &Client,
     token: &str,
     space_id: &str,
@@ -1459,7 +1459,7 @@ async fn issue_labels_crud_assignment_filtering_and_inbox() {
     let bot = handle
         .state
         .store
-        .ensure_space_bot(&space_id, ti_core::ThinkingLevel::Medium)
+        .ensure_space_bot(&space_id, horsie_core::ThinkingLevel::Medium)
         .unwrap();
 
     // Create a label explicitly.
@@ -1564,7 +1564,7 @@ async fn issue_labels_crud_assignment_filtering_and_inbox() {
         .unwrap();
     assert!(inbox.iter().any(|m| {
         m.event_type == "issue_updated"
-            && m.severity == ti_core::InboxSeverity::Low
+            && m.severity == horsie_core::InboxSeverity::Low
             && m.body.contains("changed: labels")
     }));
 
@@ -1813,7 +1813,7 @@ async fn space_tags_http_lifecycle_and_validation() {
 
 #[tokio::test]
 async fn space_and_bot_plugins_http_routes_read_write_sqlite() {
-    let dir = std::env::temp_dir().join(format!("ti-server-plugins-http-{}", ti_core::new_id()));
+    let dir = std::env::temp_dir().join(format!("ti-server-plugins-http-{}", horsie_core::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let token = "test-plugins-token".to_string();
     let cfg = ServerConfig::local_ephemeral(dir.clone(), Some(token.clone()));
@@ -1825,7 +1825,7 @@ async fn space_and_bot_plugins_http_routes_read_write_sqlite() {
     let bot = handle
         .state
         .store
-        .ensure_space_bot(&space.id, ti_core::ThinkingLevel::Medium)
+        .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Medium)
         .unwrap();
 
     // Seed a custom skill in SQLite for both space and bot.
@@ -1833,8 +1833,8 @@ async fn space_and_bot_plugins_http_routes_read_write_sqlite() {
         .state
         .store
         .write_plugin_file(
-            &ti_extensions::SessionStore::space_profile_id(&space.id),
-            ti_extensions::PLUGIN_KIND_CUSTOM,
+            &horsie_extensions::SessionStore::space_profile_id(&space.id),
+            horsie_extensions::PLUGIN_KIND_CUSTOM,
             "skills/deploy/SKILL.md",
             "---\nname: deploy\ndescription: Deploy app\n---\nRun deploy\n",
         )
@@ -1843,8 +1843,8 @@ async fn space_and_bot_plugins_http_routes_read_write_sqlite() {
         .state
         .store
         .write_plugin_file(
-            &ti_extensions::SessionStore::bot_profile_id(&bot.id),
-            ti_extensions::PLUGIN_KIND_CUSTOM,
+            &horsie_extensions::SessionStore::bot_profile_id(&bot.id),
+            horsie_extensions::PLUGIN_KIND_CUSTOM,
             "skills/triage/SKILL.md",
             "---\nname: triage\ndescription: Triage issues\n---\nRun triage\n",
         )

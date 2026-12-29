@@ -1,5 +1,5 @@
 use futures::StreamExt;
-use ti_api::events::ServerEvent;
+use horsie_api::events::ServerEvent;
 use reqwest::StatusCode;
 use std::time::Duration;
 use tokio::sync::mpsc;

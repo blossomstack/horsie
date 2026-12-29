@@ -375,7 +375,7 @@ mod tests {
                 "ti-cli-probe-{}-{}-{}",
                 label,
                 std::process::id(),
-                ti_core::new_id()
+                horsie_core::new_id()
             ));
             std::fs::create_dir_all(&dir).expect("create temp dir");
             Self(dir)

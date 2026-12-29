@@ -4,43 +4,43 @@ pub mod error;
 pub mod sse;
 
 pub use error::{ClientError, ClientResult};
-pub use ti_api;
+pub use horsie_api;
 pub use sse::{ConnectionState, EventSubscription, StreamItem};
 
-use ti_api::bots::{
+use horsie_api::bots::{
     AckInboxRequest, AckInboxResponse, AgentMdResponse, Bot, BotInboxSettings, BotListResponse,
     CreateBotRequest, CreateScheduleRequest, InboxMessage, InboxMessageListResponse,
     ScheduleListResponse, ScheduledTask, UpdateAgentMdRequest, UpdateBotInboxSettingsRequest,
     UpdateBotRequest,
 };
-use ti_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
-use ti_api::comms::{
+use horsie_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
+use horsie_api::comms::{
     CommsAttachment, CommsFeedItem, CommsFeedResponse, InterSpaceMessage,
     InterSpaceMessageListResponse, SendCommsMessageRequest, SendCommsMessageResponse,
     UploadCommsAttachmentResponse,
 };
-use ti_api::events::{
+use horsie_api::events::{
     BrokerSubmitResponse, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
-use ti_api::issues::{
+use horsie_api::issues::{
     CreateIssueCommentRequest, CreateIssueLabelRequest, CreateIssueLinkRequest, CreateIssueRequest,
     Issue, IssueComment, IssueCommentListResponse, IssueDetail, IssueLabel,
     IssueLabelListResponse, IssueLinkListResponse, IssueListResponse, IssueSessionLink,
     MoveIssueRequest, ReorderIssueRequest, SetIssueLabelsRequest, SpaceBoardResponse,
     UpdateIssueLabelRequest, UpdateIssueRequest,
 };
-use ti_api::pages::{
+use horsie_api::pages::{
     Page, PageListResponse, PageResponseEntry, PageSummary, SavePageResponsesRequest,
     SubmitPageRequest, SubmitPageResponse,
 };
-use ti_api::secrets::{SecretPolicy, SecretPolicyListResponse, UpsertSecretPolicyRequest};
-use ti_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
-use ti_api::sessions::{
+use horsie_api::secrets::{SecretPolicy, SecretPolicyListResponse, UpsertSecretPolicyRequest};
+use horsie_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
+use horsie_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
 };
-use ti_api::settings::{
+use horsie_api::settings::{
     AgyAuthStatus, ClaudeCodeAuthStatus, CreateCustomProviderRequest, DiscoverModelsRequest,
     DiscoverModelsResponse, InstallPluginRequest, InstallPluginResponse, McpServerListResponse,
     McpServerSnapshot, PluginInfo, PluginListResponse, ProbeExternalAgentsResponse,
@@ -49,7 +49,7 @@ use ti_api::settings::{
     Settings, StartAgySignInResponse, StartClaudeCodeSignInResponse, SubmitAgySignInCodeRequest,
     SubmitClaudeCodeSignInCodeRequest, UpdateProviderConfigRequest, UpdateSettingsRequest,
 };
-use ti_api::spaces::{
+use horsie_api::spaces::{
     CreateSpaceRequest, Space, SpaceListResponse, SpacePermissions, SpaceViewResponse,
     StatsSummary, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };

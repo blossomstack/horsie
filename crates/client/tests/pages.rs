@@ -1,8 +1,8 @@
 use std::path::PathBuf;
-use ti_api::pages::{PageBlockResponse, PageResponseEntry, PageStatus};
-use ti_client::TiClient;
-use ti_extensions::{ChoiceKind, ChoiceOption, PageBlock, PageSection};
-use ti_server::{ServerConfig, start_server};
+use horsie_api::pages::{PageBlockResponse, PageResponseEntry, PageStatus};
+use horsie_client::TiClient;
+use horsie_extensions::{ChoiceKind, ChoiceOption, PageBlock, PageSection};
+use horsie_server::{ServerConfig, start_server};
 use uuid::Uuid;
 
 struct TempDir(PathBuf);

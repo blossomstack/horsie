@@ -1,4 +1,4 @@
-use ti_api::common::ApiError;
+use horsie_api::common::ApiError;
 use thiserror::Error;
 
 /// Errors returned by [`crate::TiClient`].

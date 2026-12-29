@@ -2,7 +2,7 @@ use crate::system_tray::GlobalHotkeyPreset;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use ti_server::ServerConfig;
+use horsie_server::ServerConfig;
 
 fn default_theme() -> String {
     "dark".to_string()
@@ -199,12 +199,12 @@ mod tests {
     async fn start_embedded(
         config: &ServerConnectionConfig,
         data_dir: &Path,
-    ) -> anyhow::Result<ti_server::ServerHandle> {
+    ) -> anyhow::Result<horsie_server::ServerHandle> {
         let srv_cfg = config.embedded_server_config(data_dir)?;
-        let state = ti_server::runtime::ServerState::initialize(data_dir.to_path_buf(), |_| {
+        let state = horsie_server::runtime::ServerState::initialize(data_dir.to_path_buf(), |_| {
             Vec::new()
         })?;
-        ti_server::start_server_with_state(srv_cfg, state).await
+        horsie_server::start_server_with_state(srv_cfg, state).await
     }
 
     fn free_loopback_addr() -> String {
@@ -213,7 +213,7 @@ mod tests {
     }
 
     async fn health_ok(base_url: &str, token: Option<&str>) -> bool {
-        let client = ti_client::TiClient::new(base_url, token.map(str::to_string)).expect("client");
+        let client = horsie_client::TiClient::new(base_url, token.map(str::to_string)).expect("client");
         client.health().await.is_ok()
     }
 

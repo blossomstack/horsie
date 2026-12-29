@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use ti_api::common::ApiError;
+use horsie_api::common::ApiError;
 
 #[derive(Debug)]
 pub struct ServerError {
@@ -60,9 +60,9 @@ impl ServerError {
     }
 }
 
-impl From<ti_extensions::SignInError> for ServerError {
-    fn from(err: ti_extensions::SignInError) -> Self {
-        use ti_extensions::SignInError as E;
+impl From<horsie_extensions::SignInError> for ServerError {
+    fn from(err: horsie_extensions::SignInError) -> Self {
+        use horsie_extensions::SignInError as E;
         let (status, code) = match &err {
             E::NotFound => (StatusCode::NOT_FOUND, "sign_in_not_found"),
             E::Expired => (StatusCode::GONE, "sign_in_expired"),
@@ -75,9 +75,9 @@ impl From<ti_extensions::SignInError> for ServerError {
     }
 }
 
-impl From<ti_extensions::AgySignInError> for ServerError {
-    fn from(err: ti_extensions::AgySignInError) -> Self {
-        use ti_extensions::AgySignInError as E;
+impl From<horsie_extensions::AgySignInError> for ServerError {
+    fn from(err: horsie_extensions::AgySignInError) -> Self {
+        use horsie_extensions::AgySignInError as E;
         let (status, code) = match &err {
             E::NotFound => (StatusCode::NOT_FOUND, "sign_in_not_found"),
             E::Expired => (StatusCode::GONE, "sign_in_expired"),
@@ -95,15 +95,15 @@ impl From<crate::settings::NoDefaultTarget> for ServerError {
     }
 }
 
-impl From<ti_core::AgentError> for ServerError {
-    fn from(err: ti_core::AgentError) -> Self {
+impl From<horsie_core::AgentError> for ServerError {
+    fn from(err: horsie_core::AgentError) -> Self {
         Self::internal(err.to_string())
     }
 }
 
-impl From<ti_extensions::IssueLabelError> for ServerError {
-    fn from(err: ti_extensions::IssueLabelError) -> Self {
-        use ti_extensions::IssueLabelError as E;
+impl From<horsie_extensions::IssueLabelError> for ServerError {
+    fn from(err: horsie_extensions::IssueLabelError) -> Self {
+        use horsie_extensions::IssueLabelError as E;
         match err {
             E::Invalid(msg) => Self::bad_request(msg),
             E::NotFound(msg) => Self::not_found(msg),
@@ -113,9 +113,9 @@ impl From<ti_extensions::IssueLabelError> for ServerError {
     }
 }
 
-impl From<ti_extensions::PageError> for ServerError {
-    fn from(err: ti_extensions::PageError) -> Self {
-        use ti_extensions::PageError as E;
+impl From<horsie_extensions::PageError> for ServerError {
+    fn from(err: horsie_extensions::PageError) -> Self {
+        use horsie_extensions::PageError as E;
         match err {
             E::Invalid(msg) => Self::bad_request(msg),
             E::NotFound(msg) => Self::not_found(msg),
@@ -124,9 +124,9 @@ impl From<ti_extensions::PageError> for ServerError {
     }
 }
 
-impl From<ti_extensions::UserInboxError> for ServerError {
-    fn from(err: ti_extensions::UserInboxError) -> Self {
-        use ti_extensions::UserInboxError as E;
+impl From<horsie_extensions::UserInboxError> for ServerError {
+    fn from(err: horsie_extensions::UserInboxError) -> Self {
+        use horsie_extensions::UserInboxError as E;
         match err {
             E::Invalid(msg) => Self::bad_request(msg),
             E::NotFound(msg) => Self::not_found(msg),
@@ -135,9 +135,9 @@ impl From<ti_extensions::UserInboxError> for ServerError {
     }
 }
 
-impl From<ti_extensions::SecretError> for ServerError {
-    fn from(err: ti_extensions::SecretError) -> Self {
-        use ti_extensions::SecretError as E;
+impl From<horsie_extensions::SecretError> for ServerError {
+    fn from(err: horsie_extensions::SecretError) -> Self {
+        use horsie_extensions::SecretError as E;
         match err {
             E::InvalidAlias(_)
             | E::MalformedHandle(_)

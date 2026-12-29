@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path as StdPath;
 use std::sync::Arc;
-use ti_api::comms::{
+use horsie_api::comms::{
     CommsFeedResponse, CommsSendDelivery, InterSpaceMessageListResponse, SendCommsMessageRequest,
     SendCommsMessageResponse, UploadCommsAttachmentResponse,
 };
-use ti_core::{ContentBlock, FileAttachment, ImageAttachment, SpaceMeta, guess_media_type};
-use ti_extensions::{
+use horsie_core::{ContentBlock, FileAttachment, ImageAttachment, SpaceMeta, guess_media_type};
+use horsie_extensions::{
     CommsAttachmentRecord, CommsFeedItemRecord, DEFAULT_COMMS_LIST_LIMIT, ROOT_SPACE_ID,
 };
 
@@ -116,7 +116,7 @@ pub async fn upload_comms_attachment(
         ServerError::internal(format!("failed to canonicalize comms attachments dir: {e}"))
     })?;
 
-    let id = ti_core::new_id();
+    let id = horsie_core::new_id();
     let stored_name = format!("{id}-{filename}");
     let target_path = canonical_dir.join(&stored_name);
     let meta_path = canonical_dir.join(format!("{id}.meta.json"));
@@ -387,6 +387,14 @@ fn parse_mentions(message: &str, spaces: &[SpaceMeta]) -> ParsedCommsTargets {
         .iter()
         .map(|s| (s.name.as_str(), s.id.as_str()))
         .collect();
+    // Accept legacy `@Ti` alias for the root space when no user space already claims that name.
+    let has_root_space = spaces.iter().any(|s| s.id == ROOT_SPACE_ID);
+    let legacy_name_claimed = spaces
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(horsie_core::LEGACY_ROOT_SPACE_NAME));
+    if has_root_space && !legacy_name_claimed {
+        candidates.push((horsie_core::LEGACY_ROOT_SPACE_NAME, ROOT_SPACE_ID));
+    }
     // Match longest alias first so "@My Space" beats "@My".
     candidates.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
 
@@ -487,7 +495,7 @@ fn resolve_single_alias(alias_raw: &str, spaces: &[SpaceMeta]) -> Result<Option<
     if trimmed.eq_ignore_ascii_case("all") {
         return Ok(Some("__all__".to_string()));
     }
-    if trimmed.eq_ignore_ascii_case("ti") {
+    if trimmed.eq_ignore_ascii_case("horsie") || trimmed.eq_ignore_ascii_case("ti") {
         return Ok(Some(ROOT_SPACE_ID.to_string()));
     }
     if let Some(space) = spaces.iter().find(|s| s.name.eq_ignore_ascii_case(trimmed)) {
@@ -680,7 +688,7 @@ pub async fn send_comms_message(
                 None,
                 false,
                 None,
-                Some(ti_core::MESSAGE_ORIGIN_HUMAN),
+                Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
             )
             .map_err(|e| ServerError::internal(e.to_string()))?;
 
@@ -744,7 +752,7 @@ mod tests {
     #[test]
     fn parse_mentions_supports_leading_inline_trailing_dedup_multiword_all_and_skips_emails() {
         let spaces = vec![
-            make_space(ROOT_SPACE_ID, "Ti"),
+            make_space(ROOT_SPACE_ID, horsie_core::ROOT_SPACE_NAME),
             make_space("s-infra", "Infra"),
             make_space("s-mkt", "Marketing"),
             make_space("s-my", "My"),
@@ -790,7 +798,15 @@ mod tests {
             }
         );
 
-        // @Ti root space
+        // @Horsie canonical root space & legacy @Ti alias
+        assert_eq!(
+            parse_mentions("@horsie, what's up?", &spaces),
+            ParsedCommsTargets {
+                broadcast_all: false,
+                matched_space_ids: vec![ROOT_SPACE_ID.into()],
+                stripped_body: "what's up?".into(),
+            }
+        );
         assert_eq!(
             parse_mentions("@ti, what's up?", &spaces),
             ParsedCommsTargets {

@@ -1,12 +1,12 @@
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::Duration;
-use ti_api::common::ThinkingLevel;
-use ti_api::events::ServerEvent;
-use ti_api::settings::{ProviderListResponse, Settings, UpdateSettingsRequest};
-use ti_core::{QuestionBroker, ToolCall, ToolContext, ToolResult};
-use ti_server::runtime::ServerState;
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_api::common::ThinkingLevel;
+use horsie_api::events::ServerEvent;
+use horsie_api::settings::{ProviderListResponse, Settings, UpdateSettingsRequest};
+use horsie_core::{QuestionBroker, ToolCall, ToolContext, ToolResult};
+use horsie_server::runtime::ServerState;
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -14,7 +14,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -47,7 +47,7 @@ async fn call_tool(state: &ServerState, name: &str, arguments: serde_json::Value
     };
     let (events, _) = broadcast::channel(16);
     let ctx = ToolContext {
-        session_id: ti_extensions::BUILTIN_TI_SESSION_ID.to_string(),
+        session_id: horsie_extensions::BUILTIN_TI_SESSION_ID.to_string(),
         working_dir: std::env::temp_dir(),
         cancel: CancellationToken::new(),
         question_broker: QuestionBroker::new(),
@@ -94,7 +94,7 @@ async fn tool_change_is_visible_over_http_and_survives_a_later_patch() {
 
     call_tool(
         &state,
-        "ti_settings",
+        "horsie_settings",
         json!({ "action": "update", "thinking_level": "high", "archive_retention_days": 9 }),
     )
     .await;
@@ -137,7 +137,7 @@ async fn tool_change_is_visible_over_http_and_survives_a_later_patch() {
     assert!(!data.0.join("settings.json").exists());
     let stored_raw = state
         .store
-        .get_server_setting(ti_extensions::SERVER_SETTINGS_KEY)
+        .get_server_setting(horsie_extensions::SERVER_SETTINGS_KEY)
         .expect("read server_settings")
         .expect("app_settings row exists");
     let stored: serde_json::Value =
@@ -184,13 +184,13 @@ async fn provider_configured_by_tool_is_usable_without_restart() {
 
     call_tool(
         &state,
-        "ti_providers",
+        "horsie_providers",
         json!({ "action": "update", "provider_id": "anthropic", "api_key": "sk-test" }),
     )
     .await;
     call_tool(
         &state,
-        "ti_models",
+        "horsie_models",
         json!({ "action": "add", "provider_id": "anthropic", "model_id": "claude-test-2" }),
     )
     .await;
@@ -213,7 +213,7 @@ async fn provider_configured_by_tool_is_usable_without_restart() {
     // Clearing the key takes the provider out again.
     call_tool(
         &state,
-        "ti_providers",
+        "horsie_providers",
         json!({ "action": "update", "provider_id": "anthropic", "api_key": "" }),
     )
     .await;

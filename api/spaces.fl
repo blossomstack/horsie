@@ -1,11 +1,11 @@
-package ti.spaces;
+package horsie.spaces;
 
-use ti.bots.BotSummary;
-use ti.common.AgentTarget;
-use ti.common.ThinkingLevel;
-use ti.sessions.Session;
-use ti.settings.ProviderInfo;
-use ti.settings.Settings;
+use horsie.bots.BotSummary;
+use horsie.common.AgentTarget;
+use horsie.common.ThinkingLevel;
+use horsie.sessions.Session;
+use horsie.settings.ProviderInfo;
+use horsie.settings.Settings;
 
 /// Space metadata.
 struct Space {
@@ -21,7 +21,7 @@ struct Space {
     computer_control_allowed_apps: Vec<String>,
     /// Read-only: the folder every session and bot in this space runs in.
     workspace_dir: String,
-    /// True for the root space (`__ti_root__`), which the built-in Ti bot maintains. It is
+    /// True for the root space (`__horsie_root__`), which the built-in Horsie bot maintains. It is
     /// listed first, and cannot be renamed or deleted. Absent from older servers.
     #[skip_if_none]
     is_root: Option<bool>,
@@ -138,7 +138,7 @@ struct SpaceViewResponse {
     settings: Settings,
     providers: Vec<ProviderInfo>,
     space_issue_numbers: Vec<SpaceIssueNumbers>,
-    /// The built-in Ti bot, the maintainer of the root space. Also listed in `bots` when the
+    /// The built-in Horsie bot, the maintainer of the root space. Also listed in `bots` when the
     /// root space is the active space.
     #[skip_if_none]
     root_bot: Option<BotSummary>,

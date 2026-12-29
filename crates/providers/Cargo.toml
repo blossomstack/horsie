@@ -1,5 +1,5 @@
 [package]
-name = "ti-providers"
+name = "horsie-providers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 async-trait.workspace = true
 dirs.workspace = true
 futures.workspace = true
-ti-core = { path = "../core" }
+horsie-core = { path = "../core" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

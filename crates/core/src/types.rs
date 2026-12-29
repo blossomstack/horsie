@@ -985,10 +985,22 @@ impl Message {
 /// - its maintainer (the Ti bot) also gets the server-wide `ti_*` tools, which no other bot has;
 /// - it is listed first and flagged with [`SpaceMeta::is_root`], and does not count as a
 ///   "user space" (for example, deleting the last user space is still refused).
-pub const ROOT_SPACE_ID: &str = "__ti_root__";
+pub const ROOT_SPACE_ID: &str = "__horsie_root__";
 
-/// Display name of the root space, used in issue references (`#Ti/N`).
-pub const ROOT_SPACE_NAME: &str = "Ti";
+/// Legacy root space identifier from pre-rebrand Ti Agent databases.
+pub const LEGACY_ROOT_SPACE_ID: &str = "__ti_root__";
+
+/// Display name of the root space, used in issue references (`#Horsie/N`).
+pub const ROOT_SPACE_NAME: &str = "Horsie";
+
+/// Legacy root space display name from pre-rebrand Ti Agent databases.
+pub const LEGACY_ROOT_SPACE_NAME: &str = "Ti";
+
+/// Returns `true` if `space_id` is either the canonical root space ID (`__horsie_root__`)
+/// or the legacy pre-rebrand root space ID (`__ti_root__`).
+pub fn is_root_space_id(space_id: &str) -> bool {
+    space_id == ROOT_SPACE_ID || space_id == LEGACY_ROOT_SPACE_ID
+}
 
 /// Maximum length (in Unicode characters) of a single space tag.
 pub const MAX_SPACE_TAG_CHARS: usize = 32;

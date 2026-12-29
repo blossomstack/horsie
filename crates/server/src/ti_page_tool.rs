@@ -3,14 +3,14 @@ use crate::ti_tools::{TiAdminContext, TiStateChange};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use ti_core::policy::RuleOutcome;
-use ti_core::{
+use horsie_core::policy::RuleOutcome;
+use horsie_core::{
     Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{PageRecord, PageSection, PageStatus, SessionStore};
+use horsie_extensions::{PageRecord, PageSection, PageStatus, SessionStore};
 
-pub const TI_PAGE_TOOL_NAME: &str = "ti_page";
+pub const TI_PAGE_TOOL_NAME: &str = "horsie_page";
 
 const SECTIONS_SCHEMA_HINT: &str = "Expected array of PageSection: \
 { id: string, title: string, blocks: PageBlock[] }. \
@@ -178,7 +178,7 @@ fn compact_page_json(page: &PageRecord) -> Value {
         "section_count": page.section_count(),
         "choice_count": page.choice_count(),
         "answered_count": page.answered_count(),
-        "link": format!("ti://page/{}", page.id),
+        "link": format!("horsie://page/{}", page.id),
     })
 }
 
@@ -537,15 +537,15 @@ mod tests {
     use crate::ti_tools::TiAdminExtension;
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use ti_core::{
+    use horsie_core::{
         ExtensionHost, HookAction, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
-    use ti_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
+    use horsie_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ti-page-tool-{name}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-page-tool-{name}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -564,7 +564,7 @@ mod tests {
 
     fn call(args: Value) -> ToolCall {
         ToolCall {
-            id: ti_core::new_id(),
+            id: horsie_core::new_id(),
             name: TI_PAGE_TOOL_NAME.to_string(),
             arguments: args,
             provider_meta: Default::default(),
@@ -575,7 +575,7 @@ mod tests {
         res.content
             .iter()
             .filter_map(|b| match b {
-                ti_core::ContentBlock::Text { text } => Some(text.as_str()),
+                horsie_core::ContentBlock::Text { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -637,7 +637,7 @@ mod tests {
             let name = name.to_string();
             async move {
                 let mut c = ToolCall {
-                    id: ti_core::new_id(),
+                    id: horsie_core::new_id(),
                     name,
                     arguments: args,
                     provider_meta: Default::default(),
@@ -700,7 +700,7 @@ mod tests {
         assert!(!pub_res.is_error, "publish failed: {}", result_text(&pub_res));
         let pub_json: Value = serde_json::from_str(&result_text(&pub_res)).unwrap();
         let page_id = pub_json["page_id"].as_str().unwrap().to_string();
-        assert_eq!(pub_json["link"], format!("ti://page/{page_id}"));
+        assert_eq!(pub_json["link"], format!("horsie://page/{page_id}"));
         assert_eq!(pub_json["choice_count"], 1);
         assert_eq!(pub_json["answered_count"], 0);
 

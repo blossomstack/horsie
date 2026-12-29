@@ -1,17 +1,17 @@
 use crate::runtime::ServerState;
 use crate::settings::{ServerSettings, SettingsService};
 use async_trait::async_trait;
-use ti_core::{
+use horsie_core::{
     AgentTarget, BotMeta, Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result,
     SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
-use ti_extensions::{
+use horsie_extensions::{
     BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CustomMcpServerConfig, McpManager,
     McpServerSnapshot, McpServerStatus, McpTransportConfig, ROOT_SPACE_ID, SessionStore,
     mcp_bot_scope_id, mcp_space_scope_id, remove_custom_mcp_server,
     set_custom_mcp_server_enabled, upsert_custom_mcp_server, validate_mcp_http_url,
 };
-use ti_providers::detect_adc_status;
+use horsie_providers::detect_adc_status;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -38,7 +38,7 @@ pub enum TiStateChange {
     PagesUpdated { space_id: String, page_id: Option<String> },
     BotInboxUpdated { bot_id: String },
     UserInboxUpdated { item_id: Option<String>, space_id: Option<String> },
-    InterSpaceMessageCreated { message: ti_extensions::InterSpaceMessageRecord },
+    InterSpaceMessageCreated { message: horsie_extensions::InterSpaceMessageRecord },
 }
 
 /// Async hook registered by `ServerState` so admin/bot tools can cancel and await active
@@ -428,11 +428,11 @@ fn destructive_ti_action(call: &ToolCall) -> Option<String> {
         .unwrap_or("")
         .trim();
     let destructive = match call.name.as_str() {
-        "ti_spaces" | "ti_bots" | "ti_sessions" => action == "delete",
-        "ti_models" => action == "remove",
-        "ti_providers" => action == "update",
-        "ti_mcp_servers" => matches!(action, "upsert" | "remove" | "set_enabled"),
-        "ti_settings" => {
+        "horsie_spaces" | "horsie_bots" | "horsie_sessions" => action == "delete",
+        "horsie_models" => action == "remove",
+        "horsie_providers" => action == "update",
+        "horsie_mcp_servers" => matches!(action, "upsert" | "remove" | "set_enabled"),
+        "horsie_settings" => {
             action == "update"
                 && call.arguments.as_object().is_some_and(|args| {
                     args.iter().any(|(key, value)| {
@@ -459,7 +459,7 @@ fn destructive_ti_action(call: &ToolCall) -> Option<String> {
 /// Shared agent tools that carry a `ti_` prefix (such as `ti_memory` and `ti_plugins`) are
 /// governed by their own gate hooks and execute-time isolation checks instead of this admin gate.
 fn is_ti_admin_tool(name: &str) -> bool {
-    name.starts_with("ti_")
+    name.starts_with("horsie_")
         && name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
         && name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
         && name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
@@ -522,7 +522,7 @@ impl Tool for TiSettingsTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "ti_settings".to_string(),
+            name: "horsie_settings".to_string(),
             description: "Inspect or update general Ti Agent application settings (theme, thinking_level, archive_retention_days, max_subagents_per_session, active_space_id).".to_string(),
             input_schema: json!({
                 "type": "object",
@@ -719,7 +719,7 @@ impl Tool for TiSpacesTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "ti_spaces".to_string(),
+            name: "horsie_spaces".to_string(),
             description: "Manage Ti Agent spaces: list, create, rename, update_defaults, switch, or delete spaces.".to_string(),
             input_schema: json!({
                 "type": "object",
@@ -823,7 +823,7 @@ impl Tool for TiSpacesTool {
                 let requested_tags: Option<Vec<String>> = match call.arguments.get("tags") {
                     None | Some(Value::Null) => None,
                     Some(raw) => match serde_json::from_value::<Vec<String>>(raw.clone()) {
-                        Ok(list) => match ti_core::normalize_space_tags(&list) {
+                        Ok(list) => match horsie_core::normalize_space_tags(&list) {
                             Ok(normalized) => Some(normalized),
                             Err(e) => {
                                 return Ok(ToolResult::error(
@@ -994,7 +994,7 @@ impl Tool for TiSpacesTool {
                 let requested_tags: Option<Vec<String>> = match call.arguments.get("tags") {
                     None => None,
                     Some(raw) => match serde_json::from_value::<Vec<String>>(raw.clone()) {
-                        Ok(list) => match ti_core::normalize_space_tags(&list) {
+                        Ok(list) => match horsie_core::normalize_space_tags(&list) {
                             Ok(normalized) => Some(normalized),
                             Err(e) => {
                                 return Ok(ToolResult::error(
@@ -1134,7 +1134,7 @@ impl Tool for TiSpacesTool {
 }
 
 // ============================================================================
-// 3. ti_providers
+// 3. horsie_providers
 // ============================================================================
 
 struct TiProvidersTool {
@@ -1154,7 +1154,7 @@ impl Tool for TiProvidersTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "ti_providers".to_string(),
+            name: "horsie_providers".to_string(),
             description: "Inspect or configure Ti Agent model providers (vertex, openai, anthropic).".to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1372,7 +1372,7 @@ impl Tool for TiModelsTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "ti_models".to_string(),
+            name: "horsie_models".to_string(),
             description: "List, add, or remove candidate models for any provider (vertex, openai, anthropic).".to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1527,7 +1527,7 @@ impl Tool for TiBotsTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "ti_bots".to_string(),
+            name: "horsie_bots".to_string(),
             description: "Manage bots in any space: list, create, update, pause, resume, open in UI, or delete.".to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1987,7 +1987,7 @@ impl Tool for TiSessionsTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "ti_sessions".to_string(),
+            name: "horsie_sessions".to_string(),
             description: "Manage chat sessions in any space: list, create, archive, open in UI, or delete.".to_string(),
             input_schema: json!({
                 "type": "object",
@@ -2112,7 +2112,7 @@ impl Tool for TiSessionsTool {
                             &self.admin.store,
                             &sess,
                             "session_created",
-                            ti_core::InboxSeverity::Info,
+                            horsie_core::InboxSeverity::Info,
                             &format!("Session created: {}", sess.title),
                             &format!(
                                 "New coding session '{}' (id: {}) was created in this space.",
@@ -2278,7 +2278,7 @@ impl Tool for TiSessionsTool {
 // 7. ti_mcp_servers
 // ============================================================================
 
-pub const TI_MCP_SERVERS_TOOL_NAME: &str = "ti_mcp_servers";
+pub const TI_MCP_SERVERS_TOOL_NAME: &str = "horsie_mcp_servers";
 
 enum McpScopeTarget {
     Space {
@@ -2915,7 +2915,7 @@ impl Extension for TiAdminExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
+    use horsie_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
     use tokio_util::sync::CancellationToken;
 
     fn ti_call(name: &str, arguments: Value) -> ToolCall {
@@ -2931,34 +2931,34 @@ mod tests {
     fn destructive_server_wide_actions_always_ask_the_user() {
         let (dir, _admin, host) = make_test_ctx("always-ask");
         let destructive = [
-            ti_call("ti_spaces", json!({ "action": "delete", "space_id": "x" })),
-            ti_call("ti_bots", json!({ "action": "delete", "bot_id": "x" })),
+            ti_call("horsie_spaces", json!({ "action": "delete", "space_id": "x" })),
+            ti_call("horsie_bots", json!({ "action": "delete", "bot_id": "x" })),
             ti_call(
-                "ti_sessions",
+                "horsie_sessions",
                 json!({ "action": "delete", "session_id": "x" }),
             ),
             ti_call(
-                "ti_models",
+                "horsie_models",
                 json!({ "action": "remove", "provider_id": "openai" }),
             ),
             ti_call(
-                "ti_providers",
+                "horsie_providers",
                 json!({ "action": "update", "provider_id": "openai", "api_key": "k" }),
             ),
             ti_call(
-                "ti_settings",
+                "horsie_settings",
                 json!({ "action": "update", "theme": "dark" }),
             ),
             ti_call(
-                "ti_mcp_servers",
+                "horsie_mcp_servers",
                 json!({ "action": "upsert", "space_id": "x", "name": "s", "url": "https://example.com/mcp" }),
             ),
             ti_call(
-                "ti_mcp_servers",
+                "horsie_mcp_servers",
                 json!({ "action": "remove", "space_id": "x", "name": "s" }),
             ),
             ti_call(
-                "ti_mcp_servers",
+                "horsie_mcp_servers",
                 json!({ "action": "set_enabled", "space_id": "x", "name": "s", "enabled": false }),
             ),
         ];
@@ -2973,23 +2973,23 @@ mod tests {
             // No tool-level rule: the always-ask gate is the only special case.
             assert!(
                 tool_for(&call.name)
-                    .permission_rule(ti_core::PermissionMode::FullAuto, call)
+                    .permission_rule(horsie_core::PermissionMode::FullAuto, call)
                     .is_none()
             );
         }
 
         let harmless = [
-            ti_call("ti_spaces", json!({ "action": "list" })),
-            ti_call("ti_spaces", json!({ "action": "create", "name": "New" })),
-            ti_call("ti_spaces", json!({ "action": "switch", "space_id": "x" })),
-            ti_call("ti_settings", json!({ "action": "get" })),
-            ti_call("ti_settings", json!({ "action": "update", "active_space_id": "x" })),
-            ti_call("ti_providers", json!({ "action": "get", "provider_id": "openai" })),
-            ti_call("ti_models", json!({ "action": "add", "provider_id": "openai" })),
-            ti_call("ti_bots", json!({ "action": "pause", "bot_id": "x" })),
-            ti_call("ti_sessions", json!({ "action": "archive", "session_id": "x" })),
-            ti_call("ti_mcp_servers", json!({ "action": "list", "space_id": "x" })),
-            ti_call("ti_mcp_servers", json!({ "action": "reload", "space_id": "x" })),
+            ti_call("horsie_spaces", json!({ "action": "list" })),
+            ti_call("horsie_spaces", json!({ "action": "create", "name": "New" })),
+            ti_call("horsie_spaces", json!({ "action": "switch", "space_id": "x" })),
+            ti_call("horsie_settings", json!({ "action": "get" })),
+            ti_call("horsie_settings", json!({ "action": "update", "active_space_id": "x" })),
+            ti_call("horsie_providers", json!({ "action": "get", "provider_id": "openai" })),
+            ti_call("horsie_models", json!({ "action": "add", "provider_id": "openai" })),
+            ti_call("horsie_bots", json!({ "action": "pause", "bot_id": "x" })),
+            ti_call("horsie_sessions", json!({ "action": "archive", "session_id": "x" })),
+            ti_call("horsie_mcp_servers", json!({ "action": "list", "space_id": "x" })),
+            ti_call("horsie_mcp_servers", json!({ "action": "reload", "space_id": "x" })),
         ];
         for call in &harmless {
             assert_eq!(
@@ -3003,8 +3003,8 @@ mod tests {
 
         // Approving one `ti_*` action for the session does not approve the others.
         assert_ne!(
-            ti_core::ApprovalBroker::allowance_key(&harmless[0]),
-            ti_core::ApprovalBroker::allowance_key(&destructive[0])
+            horsie_core::ApprovalBroker::allowance_key(&harmless[0]),
+            horsie_core::ApprovalBroker::allowance_key(&destructive[0])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3013,7 +3013,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "ti-admin-tools-{}-{}",
             tag,
-            ti_core::new_id()
+            horsie_core::new_id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let store = SessionStore::open(&dir).expect("open store");
@@ -3064,7 +3064,7 @@ mod tests {
             req_regular
                 .tools
                 .iter()
-                .all(|t| !t.name.starts_with("ti_"))
+                .all(|t| !t.name.starts_with("horsie_"))
         );
 
         let mut req_ti = ModelRequest {
@@ -3084,7 +3084,7 @@ mod tests {
 
         let mut call = ToolCall {
             id: "c1".to_string(),
-            name: "ti_spaces".to_string(),
+            name: "horsie_spaces".to_string(),
             arguments: json!({"action": "list"}),
             provider_meta: Default::default(),
         };
@@ -3109,12 +3109,12 @@ mod tests {
         let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
 
         // Create a space
-        let spaces_tool = host.tools.get("ti_spaces").unwrap();
+        let spaces_tool = host.tools.get("horsie_spaces").unwrap();
         let res = spaces_tool
             .execute(
                 &ToolCall {
                     id: "1".into(),
-                    name: "ti_spaces".into(),
+                    name: "horsie_spaces".into(),
                     arguments: json!({"action": "create", "name": "Research"}),
                     provider_meta: Default::default(),
                 },
@@ -3128,12 +3128,12 @@ mod tests {
 
         // The list shows the root space first, flagged, then the user spaces.
         let res = spaces_tool
-            .execute(&ti_call("ti_spaces", json!({"action": "list"})), &tctx)
+            .execute(&ti_call("horsie_spaces", json!({"action": "list"})), &tctx)
             .await
             .unwrap();
         let listed: Value = serde_json::from_str(&res.text_summary()).unwrap();
         let listed = listed.get("spaces").unwrap_or(&listed).as_array().unwrap().clone();
-        assert_eq!(listed[0]["id"], ti_extensions::ROOT_SPACE_ID);
+        assert_eq!(listed[0]["id"], horsie_extensions::ROOT_SPACE_ID);
         assert_eq!(listed[0]["is_root"], true);
         assert!(listed.iter().any(|s| s["id"] == space_id && s["is_root"] == false));
 
@@ -3142,7 +3142,7 @@ mod tests {
             .execute(
                 &ToolCall {
                     id: "1b".into(),
-                    name: "ti_spaces".into(),
+                    name: "horsie_spaces".into(),
                     arguments: json!({"action": "rename", "space_id": space_id, "name": "R&D"}),
                     provider_meta: Default::default(),
                 },
@@ -3157,12 +3157,12 @@ mod tests {
         );
 
         // Add a model to OpenAI
-        let models_tool = host.tools.get("ti_models").unwrap();
+        let models_tool = host.tools.get("horsie_models").unwrap();
         let res = models_tool
             .execute(
                 &ToolCall {
                     id: "2".into(),
-                    name: "ti_models".into(),
+                    name: "horsie_models".into(),
                     arguments: json!({"action": "add", "provider_id": "openai", "model_id": "gpt-4.1"}),
                     provider_meta: Default::default(),
                 },
@@ -3181,12 +3181,12 @@ mod tests {
         // creating a second bot is rejected, while updating the existing space bot succeeds.
         assert_eq!(admin.store.list_bots_in_space(&space_id).unwrap().len(), 1);
         let space_bot = admin.store.get_space_bot(&space_id).unwrap().unwrap();
-        let bots_tool = host.tools.get("ti_bots").unwrap();
+        let bots_tool = host.tools.get("horsie_bots").unwrap();
         let res = bots_tool
             .execute(
                 &ToolCall {
                     id: "3".into(),
-                    name: "ti_bots".into(),
+                    name: "horsie_bots".into(),
                     arguments: json!({
                         "action": "create",
                         "space_id": space_id,
@@ -3205,7 +3205,7 @@ mod tests {
             .execute(
                 &ToolCall {
                     id: "3b".into(),
-                    name: "ti_bots".into(),
+                    name: "horsie_bots".into(),
                     arguments: json!({
                         "action": "update",
                         "bot_id": space_bot.id,
@@ -3225,12 +3225,12 @@ mod tests {
         );
 
         // Create a session in the new space
-        let sessions_tool = host.tools.get("ti_sessions").unwrap();
+        let sessions_tool = host.tools.get("horsie_sessions").unwrap();
         let res = sessions_tool
             .execute(
                 &ToolCall {
                     id: "4".into(),
-                    name: "ti_sessions".into(),
+                    name: "horsie_sessions".into(),
                     arguments: json!({
                         "action": "create",
                         "space_id": space_id,
@@ -3250,12 +3250,12 @@ mod tests {
         );
 
         // Update theme setting
-        let settings_tool = host.tools.get("ti_settings").unwrap();
+        let settings_tool = host.tools.get("horsie_settings").unwrap();
         let res = settings_tool
             .execute(
                 &ToolCall {
                     id: "5".into(),
-                    name: "ti_settings".into(),
+                    name: "horsie_settings".into(),
                     arguments: json!({"action": "update", "theme": "light", "thinking_level": "high"}),
                     provider_meta: Default::default(),
                 },
@@ -3276,7 +3276,7 @@ mod tests {
         let (dir, admin, host) = make_test_ctx("cancel_session");
         let mut rx = admin.changes_tx.subscribe();
         let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
-        let sessions_tool = host.tools.get("ti_sessions").unwrap();
+        let sessions_tool = host.tools.get("horsie_sessions").unwrap();
         let space_id = admin.store.list_user_spaces().unwrap()[0].id.clone();
 
         let s_archive = admin
@@ -3292,9 +3292,9 @@ mod tests {
             .store
             .enqueue_pending_message(
                 &s_archive.id,
-                &ti_core::Message::new(
-                    ti_core::Role::User,
-                    vec![ti_core::ContentBlock::Text {
+                &horsie_core::Message::new(
+                    horsie_core::Role::User,
+                    vec![horsie_core::ContentBlock::Text {
                         text: "queued before archive".into(),
                     }],
                 ),
@@ -3305,7 +3305,7 @@ mod tests {
             .execute(
                 &ToolCall {
                     id: "arch".into(),
-                    name: "ti_sessions".into(),
+                    name: "horsie_sessions".into(),
                     arguments: json!({"action": "archive", "session_id": s_archive.id}),
                     provider_meta: Default::default(),
                 },
@@ -3344,9 +3344,9 @@ mod tests {
             .store
             .enqueue_pending_message(
                 &s_delete.id,
-                &ti_core::Message::new(
-                    ti_core::Role::User,
-                    vec![ti_core::ContentBlock::Text {
+                &horsie_core::Message::new(
+                    horsie_core::Role::User,
+                    vec![horsie_core::ContentBlock::Text {
                         text: "queued before delete".into(),
                     }],
                 ),
@@ -3357,7 +3357,7 @@ mod tests {
             .execute(
                 &ToolCall {
                     id: "del".into(),
-                    name: "ti_sessions".into(),
+                    name: "horsie_sessions".into(),
                     arguments: json!({"action": "delete", "session_id": s_delete.id}),
                     provider_meta: Default::default(),
                 },
@@ -3399,7 +3399,7 @@ mod tests {
             .execute(
                 &ToolCall {
                     id: "s1".to_string(),
-                    name: "ti_sessions".to_string(),
+                    name: "horsie_sessions".to_string(),
                     arguments: json!({
                         "action": "create",
                         "space_id": space.id,
@@ -3424,7 +3424,7 @@ mod tests {
             .execute(
                 &ToolCall {
                     id: "b1".to_string(),
-                    name: "ti_bots".to_string(),
+                    name: "horsie_bots".to_string(),
                     arguments: json!({
                         "action": "create",
                         "space_id": space.id,
@@ -3447,7 +3447,7 @@ mod tests {
             .execute(
                 &ToolCall {
                     id: "b2".to_string(),
-                    name: "ti_bots".to_string(),
+                    name: "horsie_bots".to_string(),
                     arguments: json!({
                         "action": "update",
                         "bot_id": bot_id,
@@ -3768,8 +3768,8 @@ for raw in sys.stdin:
             .store
             .write_plugin_file(
                 &SessionStore::space_profile_id(&space.id),
-                ti_extensions::PLUGIN_KIND_DIRECT,
-                ti_extensions::MCP_CONFIG_FILENAME,
+                horsie_extensions::PLUGIN_KIND_DIRECT,
+                horsie_extensions::MCP_CONFIG_FILENAME,
                 r#"{"mcpServers":{"browserd":{"url":"https://direct.example.com/mcp","disabled":true}}}"#,
             )
             .unwrap();

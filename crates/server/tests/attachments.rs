@@ -1,9 +1,9 @@
 use reqwest::{Client, StatusCode};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ti_api::{common, sessions, spaces};
-use ti_server::routes::sessions::MAX_ATTACHMENT_UPLOAD_BYTES;
-use ti_server::{ServerConfig, start_server};
+use horsie_api::{common, sessions, spaces};
+use horsie_server::routes::sessions::MAX_ATTACHMENT_UPLOAD_BYTES;
+use horsie_server::{ServerConfig, start_server};
 use uuid::Uuid;
 
 struct TempDir(PathBuf);

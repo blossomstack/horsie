@@ -8,8 +8,8 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use ti_api::common::OkResponse;
-use ti_api::sessions::{
+use horsie_api::common::OkResponse;
+use horsie_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
@@ -336,7 +336,7 @@ pub async fn send_message(
             .iter()
             .flatten()
             .filter_map(|b| match b {
-                ti_api::sessions::ContentBlock::Text(t) => Some(t.text.trim()),
+                horsie_api::sessions::ContentBlock::Text(t) => Some(t.text.trim()),
                 _ => None,
             })
             .filter(|t| !t.is_empty())
@@ -359,18 +359,18 @@ pub async fn send_message(
                 thinking,
                 false,
                 client_message_id,
-                Some(ti_core::MESSAGE_ORIGIN_HUMAN),
+                Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
             )
             .map_err(|e| ServerError::internal(e.to_string()))?
     } else {
         state
             .send_or_queue_content_message_with_origin(
                 &session_id,
-                vec![ti_core::ContentBlock::Text { text: req.text }],
+                vec![horsie_core::ContentBlock::Text { text: req.text }],
                 thinking,
                 false,
                 client_message_id,
-                Some(ti_core::MESSAGE_ORIGIN_HUMAN),
+                Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
             )
             .map_err(|e| ServerError::internal(e.to_string()))?
     };
@@ -617,7 +617,7 @@ pub async fn upload_attachment(
         .await
         .map_err(|e| ServerError::internal(format!("failed to canonicalize attachments dir: {e}")))?;
 
-    let id = ti_core::new_id();
+    let id = horsie_core::new_id();
     let stored_name = format!("{id}-{filename}");
     let target_path = canonical_dir.join(&stored_name);
 

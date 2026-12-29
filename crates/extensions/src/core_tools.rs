@@ -2,7 +2,7 @@ use crate::background_jobs::{
     BackgroundJobManager, JobSnapshot, format_elapsed, truncate_output,
 };
 use async_trait::async_trait;
-use ti_core::{
+use horsie_core::{
     AgentError, Extension, ExtensionContext, QuestionOption, QuestionRequest, Result,
     SUBAGENT_TOOL_NAME, SubagentRequest, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
     ToolRisk, new_id,
@@ -1227,7 +1227,7 @@ impl Tool for SubagentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ti_core::QuestionBroker;
+    use horsie_core::QuestionBroker;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 

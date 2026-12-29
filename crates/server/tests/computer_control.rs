@@ -1,19 +1,19 @@
 use reqwest::Client;
 use std::path::PathBuf;
 use std::sync::Arc;
-use ti_api::common::HealthResponse;
-use ti_core::{
+use horsie_api::common::HealthResponse;
+use horsie_core::{
     Extension, ExtensionContext, ModelRequest, Result, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult,
 };
-use ti_server::runtime::{COMPUTER_CONTROL_TOOL_NAME, ServerState};
-use ti_server::{ServerConfig, ServerHandle, start_server, start_server_with_state};
+use horsie_server::runtime::{COMPUTER_CONTROL_TOOL_NAME, ServerState};
+use horsie_server::{ServerConfig, ServerHandle, start_server, start_server_with_state};
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }

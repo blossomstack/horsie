@@ -34,11 +34,11 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use ti_core::policy::{
+use horsie_core::policy::{
     is_plugin_hooks_target, is_read_only_bash_command, is_within_own_custom_plugins_safe_subdir,
     resolve_path,
 };
-use ti_core::{
+use horsie_core::{
     AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
     BotMeta, PermissionMode, PolicyDecisionSource, Result, new_id,
 };
@@ -306,8 +306,9 @@ impl PreToolUseGate for ClaudeCodePreToolUseGate {
             return Err("Invalid PreToolUse payload: missing tool_name.".to_string());
         };
 
-        // Bridged Ti MCP tools (`mcp__ti__*`) are governed by `LocalMcpBridge` + `BridgePolicy`.
-        if tool_name.starts_with("mcp__ti__") {
+        // Bridged Horsie MCP tools (`mcp__horsie__*`, plus legacy `mcp__ti__*`) are governed by
+        // `LocalMcpBridge` + `BridgePolicy`.
+        if tool_name.starts_with("mcp__horsie__") || tool_name.starts_with("mcp__ti__") {
             return Ok(());
         }
 
@@ -731,6 +732,8 @@ fn expand_known_env_vars(tok: &str, home: &str, data_dir: &str) -> String {
     }
     if !data_dir.is_empty() {
         s = s
+            .replace("${HORSIE_DATA_DIR}", data_dir)
+            .replace("$HORSIE_DATA_DIR", data_dir)
             .replace("${TI_DATA_DIR}", data_dir)
             .replace("$TI_DATA_DIR", data_dir);
     }
@@ -754,7 +757,7 @@ mod tests {
     use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge};
     use crate::session_store::{BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID};
     use std::process::Stdio;
-    use ti_core::{
+    use horsie_core::{
         Agent, ClassifierConfig, ExtensionHost, ProviderRegistry, QuestionBroker, ThinkingLevel,
         ToolContext, ToolRegistry,
     };

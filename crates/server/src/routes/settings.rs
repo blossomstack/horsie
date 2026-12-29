@@ -8,15 +8,15 @@ use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, State};
-use ti_api::common::OkResponse;
-use ti_api::settings::{
+use horsie_api::common::OkResponse;
+use horsie_api::settings::{
     AgyAuthStatus, ClaudeCodeAuthStatus, InstallPluginRequest, InstallPluginResponse,
     McpServerListResponse, PluginListResponse, ProbeExternalAgentsResponse, ProviderInfo,
     ProviderListResponse, SetPluginEnabledRequest, Settings, StartAgySignInResponse,
     StartClaudeCodeSignInResponse, SubmitAgySignInCodeRequest, SubmitClaudeCodeSignInCodeRequest,
     UpdateSettingsRequest,
 };
-use ti_extensions::{
+use horsie_extensions::{
     SessionStore, check_agy_auth_status, claude_code_token_status, delete_claude_code_token,
     discover_plugins_from_store, install_plugin_from_source_to_store, logout_agy,
     mcp_bot_scope_id, mcp_space_scope_id, resolve_cli_binary, set_plugin_enabled_in_store,
@@ -99,7 +99,7 @@ pub async fn probe_external_agents(
         .probe_all()
         .await
         .into_iter()
-        .filter(|p| p.runtime_id != ti_core::RUNTIME_NATIVE)
+        .filter(|p| p.runtime_id != horsie_core::RUNTIME_NATIVE)
         .map(|p| to_api_runtime_probe_info(&p))
         .collect();
     Ok(Json(ProbeExternalAgentsResponse::new(probes)))

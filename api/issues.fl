@@ -1,4 +1,4 @@
-package ti.issues;
+package horsie.issues;
 
 enum IssueStatus {
     Todo,

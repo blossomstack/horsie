@@ -5,7 +5,7 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use ti_core::{AgentError, new_id};
+use horsie_core::{AgentError, new_id};
 
 /// Maximum serialized JSON byte size for a page's `sections` or `responses` payload.
 pub const MAX_PAGE_JSON_BYTES: usize = 512 * 1024;
@@ -498,7 +498,7 @@ fn prune_responses_for_sections(
 /// Formats a concise structured summary message posted to the owning session when a user submits a page.
 pub fn format_page_submission_summary(page: &PageRecord) -> String {
     let mut out = format!(
-        "Submitted page **{}** (v{}, `ti://page/{}`):\n",
+        "Submitted page **{}** (v{}, `horsie://page/{}`):\n",
         page.title, page.version, page.id
     );
     let mut any_answer = false;

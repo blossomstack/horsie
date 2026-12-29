@@ -3,17 +3,17 @@ use crate::ti_tools::{TiAdminContext, TiStateChange};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use ti_core::policy::RuleOutcome;
-use ti_core::{
+use horsie_core::policy::RuleOutcome;
+use horsie_core::{
     Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{
+use horsie_extensions::{
     BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, SessionStore, UpdateUserInboxItem,
     UpsertUserInboxItem, UserInboxItemRecord, UserInboxKind, UserInboxStatus, UserInboxUrgency,
 };
 
-pub const TI_USER_INBOX_TOOL_NAME: &str = "ti_user_inbox";
+pub const TI_USER_INBOX_TOOL_NAME: &str = "horsie_user_inbox";
 
 /// Resolved caller identity for `ti_user_inbox`.
 #[derive(Debug, Clone)]
@@ -145,7 +145,7 @@ impl Tool for TiUserInboxTool {
                     },
                     "link": {
                         "type": "string",
-                        "description": "Optional deep link (e.g. 'ti://page/<id>', 'ti://issue/<Space>/<N>', 'ti://session/<id>'). Pass empty string on 'update' to clear."
+                        "description": "Optional deep link (e.g. 'horsie://page/<id>', 'horsie://issue/<Space>/<N>', 'horsie://session/<id>'; legacy 'ti://' links also accepted). Pass empty string on 'update' to clear."
                     },
                     "dedup_key": {
                         "type": "string",
@@ -581,16 +581,16 @@ mod tests {
     use crate::ti_tools::TiAdminExtension;
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use ti_core::{
+    use horsie_core::{
         ExtensionHost, HookAction, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
-    use ti_extensions::prepare_bridge_context;
+    use horsie_extensions::prepare_bridge_context;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("ti-user-inbox-tool-{name}-{}", ti_core::new_id()));
+            std::env::temp_dir().join(format!("ti-user-inbox-tool-{name}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -609,7 +609,7 @@ mod tests {
 
     fn call(args: Value) -> ToolCall {
         ToolCall {
-            id: ti_core::new_id(),
+            id: horsie_core::new_id(),
             name: TI_USER_INBOX_TOOL_NAME.to_string(),
             arguments: args,
             provider_meta: Default::default(),
@@ -620,7 +620,7 @@ mod tests {
         res.content
             .iter()
             .filter_map(|b| match b {
-                ti_core::ContentBlock::Text { text } => Some(text.as_str()),
+                horsie_core::ContentBlock::Text { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -682,7 +682,7 @@ mod tests {
             let name = name.to_string();
             async move {
                 let mut c = ToolCall {
-                    id: ti_core::new_id(),
+                    id: horsie_core::new_id(),
                     name,
                     arguments: args,
                     provider_meta: Default::default(),

@@ -4,10 +4,10 @@ use reqwest::{Client, StatusCode};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ti_api::events::ServerEvent;
-use ti_api::{common, sessions, settings, spaces};
-use ti_extensions::{ClaudeCodeSignIn, SignInError, SignInTimings};
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_api::events::ServerEvent;
+use horsie_api::{common, sessions, settings, spaces};
+use horsie_extensions::{ClaudeCodeSignIn, SignInError, SignInTimings};
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
 
 const TOKEN_HEADER: &str = "cc-sign-in-test-token";

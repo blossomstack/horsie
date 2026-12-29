@@ -2,14 +2,14 @@ use crate::space_bot_tools::resolve_space_bot;
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
-use ti_core::policy::RuleOutcome;
-use ti_core::{
+use horsie_core::policy::RuleOutcome;
+use horsie_core::{
     Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{SessionStore, normalize_memory_path};
+use horsie_extensions::{SessionStore, normalize_memory_path};
 
-pub const TI_MEMORY_TOOL_NAME: &str = "ti_memory";
+pub const TI_MEMORY_TOOL_NAME: &str = "horsie_memory";
 
 /// Resolves the authorized `agent_profiles.id` and canonical scope (`"space"` or `"bot"`)
 /// for a `ti_memory` call from `session_id`.
@@ -433,14 +433,14 @@ mod tests {
     use crate::space_bot_tools::SpaceBotExtension;
     use crate::ti_tools::TiAdminContext;
     use std::path::PathBuf;
-    use ti_core::{
+    use horsie_core::{
         ExtensionHost, HookAction, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ti-memory-tool-{name}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("ti-memory-tool-{name}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -459,7 +459,7 @@ mod tests {
 
     fn call(args: serde_json::Value) -> ToolCall {
         ToolCall {
-            id: ti_core::new_id(),
+            id: horsie_core::new_id(),
             name: TI_MEMORY_TOOL_NAME.to_string(),
             arguments: args,
             provider_meta: Default::default(),
@@ -470,7 +470,7 @@ mod tests {
         res.content
             .iter()
             .filter_map(|b| match b {
-                ti_core::ContentBlock::Text { text } => Some(text.as_str()),
+                horsie_core::ContentBlock::Text { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -715,7 +715,7 @@ mod tests {
     async fn ti_memory_bridge_and_admin_gate_matrix() {
         use crate::ti_tools::TiAdminExtension;
         use std::collections::BTreeSet;
-        use ti_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
+        use horsie_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
 
         let dir = temp_dir("bridge-admin-gate");
         let store = SessionStore::open(&dir).unwrap();
@@ -764,7 +764,7 @@ mod tests {
             let name = name.to_string();
             async move {
                 let mut c = ToolCall {
-                    id: ti_core::new_id(),
+                    id: horsie_core::new_id(),
                     name,
                     arguments: args,
                     provider_meta: Default::default(),
@@ -787,8 +787,8 @@ mod tests {
             maintainer_tools.contains(TI_MEMORY_TOOL_NAME),
             "maintainer must see ti_memory, got: {maintainer_tools:?}"
         );
-        assert!(!maintainer_tools.contains("ti_spaces"));
-        assert!(!maintainer_tools.contains("ti_settings"));
+        assert!(!maintainer_tools.contains("horsie_spaces"));
+        assert!(!maintainer_tools.contains("horsie_settings"));
 
         assert!(
             check_call(
@@ -818,12 +818,12 @@ mod tests {
             .is_err()
         );
         assert!(
-            check_call(&bot.session_id, "ti_spaces", json!({ "action": "list" }))
+            check_call(&bot.session_id, "horsie_spaces", json!({ "action": "list" }))
                 .await
                 .is_err()
         );
         assert!(
-            check_call(&bot.session_id, "ti_settings", json!({ "action": "get" }))
+            check_call(&bot.session_id, "horsie_settings", json!({ "action": "get" }))
                 .await
                 .is_err()
         );
@@ -836,8 +836,8 @@ mod tests {
             "coding session must see ti_memory, got: {coding_tools:?}"
         );
         assert!(!coding_tools.contains("space_sessions"));
-        assert!(!coding_tools.contains("ti_spaces"));
-        assert!(!coding_tools.contains("ti_settings"));
+        assert!(!coding_tools.contains("horsie_spaces"));
+        assert!(!coding_tools.contains("horsie_settings"));
 
         assert!(
             check_call(
@@ -863,7 +863,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            check_call(&coding.id, "ti_spaces", json!({ "action": "list" }))
+            check_call(&coding.id, "horsie_spaces", json!({ "action": "list" }))
                 .await
                 .is_err()
         );
@@ -871,8 +871,8 @@ mod tests {
         // 3. Root Ti bot (BUILTIN_TI_SESSION_ID): sees both ti_memory and ti_* admin tools.
         let root_tools = bridge_tool_names(BUILTIN_TI_SESSION_ID).await;
         assert!(root_tools.contains(TI_MEMORY_TOOL_NAME));
-        assert!(root_tools.contains("ti_spaces"));
-        assert!(root_tools.contains("ti_settings"));
+        assert!(root_tools.contains("horsie_spaces"));
+        assert!(root_tools.contains("horsie_settings"));
         assert!(
             check_call(
                 BUILTIN_TI_SESSION_ID,
@@ -883,7 +883,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            check_call(BUILTIN_TI_SESSION_ID, "ti_spaces", json!({ "action": "list" }))
+            check_call(BUILTIN_TI_SESSION_ID, "horsie_spaces", json!({ "action": "list" }))
                 .await
                 .is_ok()
         );
@@ -891,8 +891,8 @@ mod tests {
         // 4. Session outside any space/bot: does NOT see ti_memory or ti_* admin tools.
         let orphan_tools = bridge_tool_names("nonexistent-orphan-session").await;
         assert!(!orphan_tools.contains(TI_MEMORY_TOOL_NAME));
-        assert!(!orphan_tools.contains("ti_spaces"));
-        assert!(!orphan_tools.contains("ti_settings"));
+        assert!(!orphan_tools.contains("horsie_spaces"));
+        assert!(!orphan_tools.contains("horsie_settings"));
         assert!(
             check_call(
                 "nonexistent-orphan-session",

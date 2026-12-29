@@ -6,17 +6,17 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use ti_core::{
+use horsie_core::{
     AgentTarget, ContentBlock, InboxSeverity, ModelCapabilities, ModelEventStream, ModelInfo,
     ModelProvider, ModelRequest, ModelStreamEvent, QuestionBroker, ROOT_SPACE_ID, Result,
     StopReason, ThinkingLevel, ToolCall, ToolContext,
 };
-use ti_extensions::BUILTIN_TI_SESSION_ID;
-use ti_server::oversight::{
+use horsie_extensions::BUILTIN_TI_SESSION_ID;
+use horsie_server::oversight::{
     DELEGATION_FAILED_EVENT_TYPE, DELEGATION_FINISHED_EVENT_TYPE, MAINTAINER_SOURCE,
     TI_DELEGATE_TOOL_NAME, TI_SPACES_OVERVIEW_TOOL_NAME,
 };
-use ti_server::runtime::ServerState;
+use horsie_server::runtime::ServerState;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -24,7 +24,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -83,7 +83,7 @@ async fn call_tool(
 ) -> Value {
     let tool = state.extensions.tools.get(tool_name).expect("tool registered");
     let call = ToolCall {
-        id: format!("call-{}", ti_core::new_id()),
+        id: format!("call-{}", horsie_core::new_id()),
         name: tool_name.to_string(),
         arguments,
         provider_meta: Default::default(),
@@ -357,7 +357,7 @@ async fn forwarded_urgent_event_waits_for_digest_instead_of_immediate_wakeup() {
         .create_session_in_space(&space.id, Some("Build".into()), "demo", "demo-1")
         .unwrap();
 
-    let msg = ti_server::bot_inbox_tool::enqueue_space_session_event(
+    let msg = horsie_server::bot_inbox_tool::enqueue_space_session_event(
         &state.store,
         &sess,
         "session_failed",
@@ -375,7 +375,7 @@ async fn forwarded_urgent_event_waits_for_digest_instead_of_immediate_wakeup() {
         .list_unnotified_bot_inbox_messages(&ti.id)
         .unwrap();
     assert_eq!(unnotified.len(), 1);
-    assert_eq!(unnotified[0].source, ti_server::oversight::FORWARDED_SOURCE);
+    assert_eq!(unnotified[0].source, horsie_server::oversight::FORWARDED_SOURCE);
     assert!(!state.is_session_running(&ti.session_id));
 
     // Once the digest interval elapses, the Ti bot wakes and consumes it.
@@ -417,7 +417,7 @@ async fn paused_maintainer_still_emits_ti_bot_inbox_updated_on_forward() {
         .unwrap();
 
     let mut rx = state.event_tx.subscribe();
-    let enqueued = ti_server::bot_inbox_tool::enqueue_space_session_event_with_forwarded(
+    let enqueued = horsie_server::bot_inbox_tool::enqueue_space_session_event_with_forwarded(
         &state.store,
         &sess,
         "session_failed",
@@ -434,7 +434,7 @@ async fn paused_maintainer_still_emits_ti_bot_inbox_updated_on_forward() {
     let mut saw_ti_update = false;
     let mut saw_maintainer_update = false;
     while let Ok(ev) = rx.try_recv() {
-        if let ti_api::events::ServerEvent::BotInboxUpdated(ev) = ev {
+        if let horsie_api::events::ServerEvent::BotInboxUpdated(ev) = ev {
             if ev.bot_id == ti.id && ev.space_id == ROOT_SPACE_ID {
                 saw_ti_update = true;
             }

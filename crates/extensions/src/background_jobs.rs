@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use ti_core::{AgentError, Result, new_id};
+use horsie_core::{AgentError, Result, new_id};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;

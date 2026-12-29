@@ -4,18 +4,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use ti_core::{
+use horsie_core::{
     ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent,
     StopReason,
 };
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use tokio_util::sync::CancellationToken;
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -56,7 +56,7 @@ impl ModelProvider for TitleProvider {
         &self,
         _request: ModelRequest,
         _cancel: CancellationToken,
-    ) -> ti_core::Result<ModelEventStream> {
+    ) -> horsie_core::Result<ModelEventStream> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Box::pin(futures::stream::iter(vec![
             Ok(ModelStreamEvent::TextDelta("Fixed Title".to_string())),
@@ -147,7 +147,7 @@ async fn server_titles_new_sessions_and_issues_with_the_title_model() {
     // Clients learn about it through the session-updated event.
     let announced = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(ti_api::events::ServerEvent::SessionUpdated(e)) = events.recv().await {
+            if let Ok(horsie_api::events::ServerEvent::SessionUpdated(e)) = events.recv().await {
                 if e.session.id == session_id && e.session.title == "Fixed Title" {
                     return;
                 }

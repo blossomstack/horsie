@@ -4,7 +4,7 @@ use crate::session_store::{SessionStore, write_tx};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use ti_core::{AgentError, new_id};
+use horsie_core::{AgentError, new_id};
 
 /// Default maximum rows returned by [`SessionStore::list_user_inbox_items`].
 pub const DEFAULT_USER_INBOX_LIST_LIMIT: usize = 200;
@@ -677,7 +677,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use ti_core::ThinkingLevel;
+    use horsie_core::ThinkingLevel;
 
     struct TempDir(PathBuf);
     impl Drop for TempDir {

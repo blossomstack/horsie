@@ -5,9 +5,9 @@ use chrono::Utc;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use ti_core::{AgentTarget, BotMeta, ContentBlock, InboxSeverity, Role, ThinkingLevel};
-use ti_extensions::scheduler::{ScheduleKind, ScheduledTask};
-use ti_server::{ServerConfig, ServerHandle, start_server};
+use horsie_core::{AgentTarget, BotMeta, ContentBlock, InboxSeverity, Role, ThinkingLevel};
+use horsie_extensions::scheduler::{ScheduleKind, ScheduledTask};
+use horsie_server::{ServerConfig, ServerHandle, start_server};
 use uuid::Uuid;
 
 /// A Claude Code CLI: each stdin message gets one turn. A message containing `long task` takes
@@ -316,7 +316,7 @@ fn prompts_mentioning(handle: &ServerHandle, bot: &BotMeta, needle: &str) -> (us
     (total, answered)
 }
 
-fn enqueue_urgent(store: &ti_extensions::SessionStore, bot: &BotMeta, title: &str) -> String {
+fn enqueue_urgent(store: &horsie_extensions::SessionStore, bot: &BotMeta, title: &str) -> String {
     store
         .enqueue_bot_inbox_message(
             &bot.id,
@@ -409,7 +409,7 @@ async fn kill_9_mid_delivery_redelivers_each_event_once_after_restart() {
     // A real `ti-server` process: its `app_started` wake-up hangs mid-turn, and an event that
     // arrives meanwhile is queued behind it.
     std::fs::write(bin.0.join("HANG"), "").unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ti-server"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_horsie-server"))
         .args(["--bind", "127.0.0.1:0", "--token", "kill-test"])
         .arg("--data-dir")
         .arg(&data.0)
@@ -417,7 +417,7 @@ async fn kill_9_mid_delivery_redelivers_each_event_once_after_restart() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn ti-server");
-    let store = ti_extensions::SessionStore::open(&data.0).unwrap();
+    let store = horsie_extensions::SessionStore::open(&data.0).unwrap();
     let started_id = {
         let mut id = None;
         for _ in 0..100 {

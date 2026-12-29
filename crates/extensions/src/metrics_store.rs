@@ -1,7 +1,7 @@
 use crate::scheduler::format_utc_sortable;
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
-use ti_core::{
+use horsie_core::{
     ActivityEvent, ActivityKind, AgentError, Extension, ExtensionContext, Hook, IssueStatus,
     Message, MetricsQuery, MetricsStore, MetricsSummary, ModelUsageBreakdown, Result, Role,
     SourceUsageBreakdown, SpaceUsageBreakdown, UsageEvent,
@@ -24,11 +24,11 @@ pub struct SqliteMetricsStore {
 }
 
 impl SqliteMetricsStore {
-    /// Open (or initialize) the SQLite metrics tables in `data_dir/ti.db`.
+    /// Open (or initialize) the SQLite metrics tables in `data_dir/horsie.db` (or legacy `ti.db`).
     pub fn open_in_data_dir(data_dir: impl AsRef<Path>) -> Result<Arc<Self>> {
         let data_dir = data_dir.as_ref();
         std::fs::create_dir_all(data_dir)?;
-        Self::open(data_dir.join("ti.db"))
+        Self::open(horsie_core::resolve_db_path(data_dir))
     }
 
     /// Open (or initialize) the SQLite metrics tables in the given database file path.
@@ -703,7 +703,7 @@ impl Extension for MetricsExtension {
 mod tests {
     use super::*;
     use chrono::{Duration, Utc};
-    use ti_core::{ContentBlock, MetricsTimeRange, Usage};
+    use horsie_core::{ContentBlock, MetricsTimeRange, Usage};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 

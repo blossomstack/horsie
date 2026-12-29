@@ -6,12 +6,12 @@ use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, State};
 use std::sync::Arc;
-use ti_api::common::OkResponse;
-use ti_api::notifications::{
+use horsie_api::common::OkResponse;
+use horsie_api::notifications::{
     ChannelDeliveryResult, DevicePlatform, NotificationDevice, NotificationDeviceListResponse,
     RegisterDeviceRequest, TestNotificationRequest, TestNotificationResponse,
 };
-use ti_extensions::NotificationDeviceRecord;
+use horsie_extensions::NotificationDeviceRecord;
 
 fn platform_to_str(platform: &DevicePlatform) -> &'static str {
     match platform {

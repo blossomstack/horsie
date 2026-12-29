@@ -4,12 +4,12 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use std::sync::Arc;
-use ti_api::common::OkResponse;
-use ti_api::secrets::{
+use horsie_api::common::OkResponse;
+use horsie_api::secrets::{
     SecretBackend as ApiSecretBackend, SecretPolicy as ApiSecretPolicy, SecretPolicyListResponse,
     UpsertSecretPolicyRequest,
 };
-use ti_extensions::{SecretBackend, SecretPolicy, SecretPolicyUpsert};
+use horsie_extensions::{SecretBackend, SecretPolicy, SecretPolicyUpsert};
 
 #[derive(Debug, Deserialize)]
 pub struct ListSecretPoliciesQuery {

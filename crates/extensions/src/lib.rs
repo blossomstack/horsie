@@ -11,6 +11,7 @@ pub mod core_tools;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod metrics_store;
+pub mod migration;
 pub mod pages;
 pub mod pi_agent;
 pub mod plugins;
@@ -79,6 +80,7 @@ pub use metrics_store::{
     BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
     backfill_metrics_from_session_store,
 };
+pub use migration::{HORSIE_REBRAND_ROOT_MIGRATION, TiMigrationReport, migrate_from_ti};
 pub use pages::{
     CalloutTone, ChoiceKind, ChoiceOption, MAX_PAGE_JSON_BYTES, MetricItem, PageBlock,
     PageBlockResponse, PageError, PageRecord, PageSection, PageStatus, PageSummary,
@@ -115,13 +117,14 @@ pub use secrets::{
     normalize_destination_host, normalize_http_url_host, validate_host_pattern,
 };
 pub use session_store::{
-    AgentProfile, BOT_MEMORY_INDEX_FILENAME, BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID,
-    FIRST_SPACE_NAME, IssueLabelError, MemoryFileMeta, NotificationDeviceRecord,
-    PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, PluginFileMeta,
-    PluginFileRecord, ROOT_SPACE_ID, ROOT_SPACE_NAME, RunningSessionsProbe, SERVER_SETTINGS_KEY,
-    SPACE_MEMORY_INDEX_FILENAME, SessionStore, SessionStoreExtension, collect_plugin_text_files,
-    ensure_custom_plugins_dir, extract_issue_numbers, new_space_id, normalize_memory_path,
-    normalize_plugin_kind, normalize_plugin_path, space_bot_id, space_bot_session_id,
+    AgentProfile, BOT_MEMORY_INDEX_FILENAME, BUILTIN_HORSIE_BOT_ID, BUILTIN_HORSIE_SESSION_ID,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, FIRST_SPACE_NAME, IssueLabelError, LEGACY_TI_BOT_ID,
+    LEGACY_TI_SESSION_ID, MemoryFileMeta, NotificationDeviceRecord, PLUGIN_KIND_CUSTOM,
+    PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, PluginFileMeta, PluginFileRecord, ROOT_SPACE_ID,
+    ROOT_SPACE_NAME, RunningSessionsProbe, SERVER_SETTINGS_KEY, SPACE_MEMORY_INDEX_FILENAME,
+    SessionStore, SessionStoreExtension, collect_plugin_text_files, ensure_custom_plugins_dir,
+    extract_issue_numbers, new_space_id, normalize_memory_path, normalize_plugin_kind,
+    normalize_plugin_path, space_bot_id, space_bot_session_id,
 };
 pub use skills::{
     DiscoveredSkill, SKILL_FILENAME, SkillFrontmatter, SkillSource, build_available_skills_prompt,

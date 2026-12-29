@@ -1,4 +1,4 @@
-package ti.common;
+package horsie.common;
 
 /// Standard API error payload returned on 4xx/5xx responses.
 struct ApiError {
@@ -87,7 +87,7 @@ struct Usage {
     cache_write_tokens: Option<u64>,
 }
 
-/// Native Ti Agent agent target (provider + model).
+/// Native Horsie agent target (provider + model).
 struct NativeAgentTarget {
     provider_id: String,
     model_id: String,
