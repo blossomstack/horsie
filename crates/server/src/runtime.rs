@@ -23,6 +23,7 @@ use chrono::{DateTime, Local, Utc};
 use ti_api::bots::BotSummary;
 use ti_api::events::{
     BotDeletedEvent, BotInboxUpdatedEvent, BotUpdatedEvent, IssueDeletedEvent, IssueUpdatedEvent,
+    PageDeletedEvent,
     ServerEvent, SessionDeletedEvent, SessionUpdatedEvent, StateChangePayload,
 };
 use ti_api::sessions::{ActiveSubagentInfo, SessionUsageSummary, SessionViewResponse};
@@ -212,6 +213,9 @@ pub fn register_engine_extensions(
     )))?;
     extensions.register_extension(Arc::new(crate::ti_plugins_tool::TiPluginsExtension::new(
         store.clone(),
+    )))?;
+    extensions.register_extension(Arc::new(crate::ti_page_tool::TiPageExtension::new(
+        admin_ctx.clone(),
     )))?;
     extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx.clone())))?;
     extensions.register_extension(Arc::new(ServerControlExtension::new(admin_ctx)))?;
@@ -409,6 +413,9 @@ impl ServerState {
                             }
                             Ok(TiStateChange::IssuesUpdated) => {
                                 bridge_state.emit_issues_updated(None, None);
+                            }
+                            Ok(TiStateChange::PagesUpdated { space_id, page_id }) => {
+                                bridge_state.emit_pages_updated(Some(space_id), page_id);
                             }
                             Ok(TiStateChange::BotInboxUpdated { bot_id }) => {
                                 let space_id = bridge_state
@@ -642,6 +649,18 @@ impl ServerState {
     pub fn emit_issue_deleted(&self, space_id: String, issue_id: String) {
         self.emit_state_change(ServerEvent::IssueDeleted(IssueDeletedEvent::new(
             space_id, issue_id,
+        )));
+    }
+
+    pub fn emit_pages_updated(&self, space_id: Option<String>, page_id: Option<String>) {
+        self.emit_state_change(ServerEvent::PagesUpdated(StateChangePayload::new(
+            space_id, page_id,
+        )));
+    }
+
+    pub fn emit_page_deleted(&self, space_id: String, page_id: String) {
+        self.emit_state_change(ServerEvent::PageDeleted(PageDeletedEvent::new(
+            space_id, page_id,
         )));
     }
 

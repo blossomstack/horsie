@@ -10,6 +10,7 @@ pub mod core_tools;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod metrics_store;
+pub mod pages;
 pub mod pi_agent;
 pub mod plugins;
 pub mod session_context;
@@ -64,6 +65,11 @@ pub use mcp_bridge::{
 pub use metrics_store::{
     BackfillReport, CostEstimator, MetricsExtension, SqliteMetricsStore,
     backfill_metrics_from_session_store,
+};
+pub use pages::{
+    CalloutTone, ChoiceKind, ChoiceOption, MAX_PAGE_JSON_BYTES, MetricItem, PageBlock,
+    PageBlockResponse, PageError, PageRecord, PageSection, PageStatus, PageSummary,
+    format_page_submission_summary, validate_and_serialize_responses, validate_page_content,
 };
 pub use pi_agent::PiAgentRuntime;
 pub use plugins::{

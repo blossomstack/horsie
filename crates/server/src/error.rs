@@ -113,6 +113,17 @@ impl From<ti_extensions::IssueLabelError> for ServerError {
     }
 }
 
+impl From<ti_extensions::PageError> for ServerError {
+    fn from(err: ti_extensions::PageError) -> Self {
+        use ti_extensions::PageError as E;
+        match err {
+            E::Invalid(msg) => Self::bad_request(msg),
+            E::NotFound(msg) => Self::not_found(msg),
+            E::Storage(e) => Self::from(e),
+        }
+    }
+}
+
 impl From<anyhow::Error> for ServerError {
     fn from(err: anyhow::Error) -> Self {
         Self::internal(err.to_string())

@@ -3,6 +3,7 @@ pub mod events;
 pub mod health;
 pub mod issues;
 pub mod notifications;
+pub mod pages;
 pub mod providers;
 pub mod sessions;
 pub mod settings;
@@ -144,6 +145,18 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             "/issues/{issue_id}/links",
             get(issues::list_issue_links).post(issues::add_issue_link),
         )
+        // 6b. Structured Pages
+        .route("/spaces/{space_id}/pages", get(pages::list_space_pages))
+        .route(
+            "/pages/{page_id}",
+            get(pages::get_page).delete(pages::delete_page),
+        )
+        .route(
+            "/pages/{page_id}/responses",
+            put(pages::save_page_responses),
+        )
+        .route("/pages/{page_id}/submit", post(pages::submit_page))
+        .route("/pages/{page_id}/reopen", post(pages::reopen_page))
         // 7. Space Maintainer Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))
         .route(
