@@ -140,6 +140,13 @@ impl UserInboxState {
         out
     }
 
+    pub fn has_open_urgent(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(item.status, UserInboxStatus::Open)
+                && matches!(item.urgency, UserInboxUrgency::Urgent)
+        })
+    }
+
     pub fn count_for_filter(&self, filter: UserInboxStatusFilter) -> usize {
         self.items
             .iter()
@@ -393,5 +400,44 @@ mod tests {
         state.space_filter = Some("sp-1".to_string());
         assert!(!state.clear_space_filter_if_missing(&["sp-1".to_string()]));
         assert_eq!(state.space_filter.as_deref(), Some("sp-1"));
+    }
+
+    #[test]
+    fn has_open_urgent_checks_only_open_urgent_items() {
+        let mut state = UserInboxState::default();
+        assert!(!state.has_open_urgent());
+
+        state.replace_items(
+            vec![
+                sample_item(
+                    "high",
+                    "sp-a",
+                    UserInboxUrgency::High,
+                    UserInboxKind::Decision,
+                    UserInboxStatus::Open,
+                    "2026-12-29T10:00:00Z",
+                ),
+                sample_item(
+                    "resolved-urgent",
+                    "sp-a",
+                    UserInboxUrgency::Urgent,
+                    UserInboxKind::Approval,
+                    UserInboxStatus::Done,
+                    "2026-12-29T10:01:00Z",
+                ),
+            ],
+            1,
+        );
+        assert!(!state.has_open_urgent());
+
+        state.upsert_item(sample_item(
+            "open-urgent",
+            "sp-a",
+            UserInboxUrgency::Urgent,
+            UserInboxKind::Action,
+            UserInboxStatus::Open,
+            "2026-12-29T10:02:00Z",
+        ));
+        assert!(state.has_open_urgent());
     }
 }
