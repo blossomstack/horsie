@@ -86,6 +86,14 @@ impl PendingCommsAttachment {
     }
 }
 
+/// Non-destructive ambiguity prompt shown above the Comms composer when auto-routing
+/// could not pick a target with high confidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsAmbiguityState {
+    pub reason: String,
+    pub suggested_targets: Vec<String>,
+}
+
 /// In-memory state for the Group Chat Comms View.
 #[derive(Debug, Clone, Default)]
 pub struct CommsFeedState {
@@ -106,6 +114,7 @@ pub struct CommsFeedState {
     pub sending: bool,
     pub send_error: Option<String>,
     pub send_hint: Option<String>,
+    pub ambiguity: Option<CommsAmbiguityState>,
     pub pending_scroll_to_bottom: bool,
     pub mention_menu: CommsMentionMenuState,
 }
@@ -226,6 +235,25 @@ impl CommsFeedState {
     pub fn has_pending_attachments(&self) -> bool {
         !self.pending_attachments.is_empty()
     }
+
+    /// Record an ambiguous auto-routing response with deduplicated target chips.
+    pub fn set_ambiguity(&mut self, reason: Option<String>, suggested_targets: Vec<String>) {
+        let trimmed_reason = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Not sure who should handle this — pick a target.".to_string());
+        self.ambiguity = Some(CommsAmbiguityState {
+            reason: trimmed_reason,
+            suggested_targets: build_ambiguity_target_chips(&suggested_targets),
+        });
+    }
+
+    /// Dismiss the inline auto-routing ambiguity banner.
+    pub fn clear_ambiguity(&mut self) {
+        self.ambiguity = None;
+    }
 }
 
 /// Returns `true` when a MIME type is a safe raster image format suitable for inline display.
@@ -315,6 +343,50 @@ pub fn feed_item_matches_filters(
 pub fn is_system_notice_item(item: &CommsFeedItem) -> bool {
     item.sender_type.trim().eq_ignore_ascii_case("system")
         || item.source_kind.trim().eq_ignore_ascii_case("compaction")
+}
+
+/// Returns `true` when a feed item was automatically routed by the light-model router.
+pub fn is_auto_routed_item(item: &CommsFeedItem) -> bool {
+    item.routed_by
+        .as_deref()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+}
+
+/// Deduplicate suggested auto-routing target aliases and always append `Horsie` and `all`
+/// if not already present.
+pub fn build_ambiguity_target_chips(suggested_targets: &[String]) -> Vec<String> {
+    let mut chips: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw in suggested_targets
+        .iter()
+        .map(String::as_str)
+        .chain(["Horsie", "all"])
+    {
+        let cleaned = raw.trim().trim_start_matches('@').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(cleaned.to_ascii_lowercase()) {
+            chips.push(cleaned.to_string());
+        }
+    }
+
+    chips
+}
+
+/// Prepend `@<alias> ` to a Comms composer draft so the next send routes explicitly.
+pub fn prepend_comms_target(draft: &str, alias: &str) -> String {
+    let cleaned = alias.trim().trim_start_matches('@').trim();
+    if cleaned.is_empty() {
+        return draft.to_string();
+    }
+    let trimmed_start = draft.trim_start();
+    if trimmed_start.is_empty() {
+        format!("@{cleaned} ")
+    } else {
+        format!("@{cleaned} {trimmed_start}")
+    }
 }
 
 /// Resolve the avatar emoji for a feed item sender.
@@ -558,9 +630,11 @@ fn skip_mention_separator(mut rest: &str) -> &str {
     rest.trim_start()
 }
 
-/// Validate that a comms composer draft contains at least one valid `@target` (or `@all`)
-/// at the start or preceded by whitespace, and has either a non-empty message body or at least
-/// one pending attachment.
+/// Validate a comms composer draft before sending to `POST /api/v1/comms/send`.
+///
+/// Explicit `@target` / `@all` mentions are parsed and validated deterministically (and allow
+/// attachment-only sends). Untagged drafts with non-empty text are also allowed so the server's
+/// light-model auto-router can pick a target or return `ambiguous: true`.
 pub fn validate_comms_draft(
     draft: &str,
     pool: &[CommsMentionCandidate],
@@ -642,7 +716,11 @@ pub fn validate_comms_draft(
     }
 
     if matched.is_empty() {
-        return Err("Include @agent or @all to send a message");
+        let body = draft.trim().to_string();
+        if body.is_empty() {
+            return Err("Enter a message, or mention @agent / @all");
+        }
+        return Ok((Vec::new(), body));
     }
     let body = draft[leading_body_start..].trim().to_string();
     if body.is_empty() && !has_attachments {
@@ -913,14 +991,28 @@ mod tests {
             ),
         ]);
 
-        assert!(validate_comms_draft("hello world", &pool, false).is_err());
-        assert!(validate_comms_draft("@unknown hi", &pool, false).is_err());
+        // Empty / whitespace-only drafts are rejected.
+        assert!(validate_comms_draft("", &pool, false).is_err());
+        assert!(validate_comms_draft("   ", &pool, false).is_err());
         assert!(validate_comms_draft("@Infra   ", &pool, false).is_err());
 
-        // Attachment-only messages require a valid @target.
+        // Untagged non-empty drafts are allowed for server-side auto-routing.
+        let (targets, body) = validate_comms_draft("hello world", &pool, false).unwrap();
+        assert!(targets.is_empty());
+        assert_eq!(body, "hello world");
+
+        let (targets, body) = validate_comms_draft("@unknown hi", &pool, false).unwrap();
+        assert!(targets.is_empty());
+        assert_eq!(body, "@unknown hi");
+
+        let (targets, body) = validate_comms_draft("see this screenshot", &pool, true).unwrap();
+        assert!(targets.is_empty());
+        assert_eq!(body, "see this screenshot");
+
+        // Attachment-only messages still require a valid @target or text.
         assert!(validate_comms_draft("", &pool, true).is_err());
         assert!(validate_comms_draft("   ", &pool, true).is_err());
-        assert!(validate_comms_draft("@unknown", &pool, true).is_err());
+        assert!(validate_comms_draft("@unknown", &pool, true).is_ok());
 
         let (targets, body) = validate_comms_draft("@Infra", &pool, true).unwrap();
         assert_eq!(targets, vec!["Infra"]);
@@ -958,8 +1050,11 @@ mod tests {
         assert_eq!(targets, vec!["Infra", "Marketing"]);
         assert_eq!(body, "hey @Infra and @Marketing please sync");
 
-        // Email-like token must not count as a mention.
-        assert!(validate_comms_draft("contact user@Infra.com", &pool, false).is_err());
+        // Email-like token must not be parsed as a mention (passes as untagged auto-route text).
+        let (targets, body) =
+            validate_comms_draft("contact user@Infra.com", &pool, false).unwrap();
+        assert!(targets.is_empty());
+        assert_eq!(body, "contact user@Infra.com");
     }
 
     #[test]
@@ -1105,5 +1200,64 @@ mod tests {
 
         item.source_kind = "Compaction".to_string();
         assert!(is_system_notice_item(&item));
+    }
+
+    #[test]
+    fn ambiguity_state_builds_chips_prepends_and_clears() {
+        let mut state = CommsFeedState::default();
+        assert!(state.ambiguity.is_none());
+
+        state.set_ambiguity(
+            Some("Could apply to Infra or TiAgent".to_string()),
+            vec![
+                "@Infra".to_string(),
+                "infra".to_string(),
+                "TiAgent".to_string(),
+                "Horsie".to_string(),
+            ],
+        );
+        let amb = state.ambiguity.as_ref().expect("ambiguity set");
+        assert_eq!(amb.reason, "Could apply to Infra or TiAgent");
+        assert_eq!(
+            amb.suggested_targets,
+            vec!["Infra", "TiAgent", "Horsie", "all"]
+        );
+
+        state.clear_ambiguity();
+        assert!(state.ambiguity.is_none());
+
+        // Fallback reason and default chips when router returns none.
+        state.set_ambiguity(Some("   ".to_string()), Vec::new());
+        let amb = state.ambiguity.as_ref().expect("ambiguity set");
+        assert_eq!(
+            amb.reason,
+            "Not sure who should handle this — pick a target."
+        );
+        assert_eq!(amb.suggested_targets, vec!["Horsie", "all"]);
+
+        assert_eq!(
+            prepend_comms_target("check deploy status", "Infra"),
+            "@Infra check deploy status"
+        );
+        assert_eq!(
+            prepend_comms_target("   check deploy status", "@TiAgent"),
+            "@TiAgent check deploy status"
+        );
+        assert_eq!(prepend_comms_target("   ", "all"), "@all ");
+    }
+
+    #[test]
+    fn is_auto_routed_item_matches_auto_only() {
+        let mut item = sample_item("a1", None, None, Some("sp-infra"), "deploy check");
+        assert!(!is_auto_routed_item(&item));
+
+        item.routed_by = Some("manual".to_string());
+        assert!(!is_auto_routed_item(&item));
+
+        item.routed_by = Some("auto".to_string());
+        assert!(is_auto_routed_item(&item));
+
+        item.routed_by = Some(" AUTO ".to_string());
+        assert!(is_auto_routed_item(&item));
     }
 }
