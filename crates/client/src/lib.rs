@@ -29,6 +29,7 @@ use ti_api::pages::{
     Page, PageListResponse, PageResponseEntry, PageSummary, SavePageResponsesRequest,
     SubmitPageRequest, SubmitPageResponse,
 };
+use ti_api::secrets::{SecretPolicy, SecretPolicyListResponse, UpsertSecretPolicyRequest};
 use ti_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
@@ -1114,5 +1115,34 @@ impl TiClient {
         let resp: InterSpaceMessageListResponse =
             self.get_json(&["comms", "messages"], &borrowed).await?;
         Ok(resp.messages)
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Secret Policies (metadata only; values never traverse the API)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_secret_policies(
+        &self,
+        space_id: Option<&str>,
+    ) -> ClientResult<Vec<SecretPolicy>> {
+        let mut query = Vec::new();
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        let resp: SecretPolicyListResponse =
+            self.get_json(&["secrets", "policies"], &query).await?;
+        Ok(resp.policies)
+    }
+
+    pub async fn upsert_secret_policy(
+        &self,
+        alias: &str,
+        req: &UpsertSecretPolicyRequest,
+    ) -> ClientResult<SecretPolicy> {
+        self.put_json(&["secrets", "policies", alias], req).await
+    }
+
+    pub async fn delete_secret_policy(&self, alias: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["secrets", "policies", alias]).await
     }
 }

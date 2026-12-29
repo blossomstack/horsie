@@ -388,7 +388,8 @@ impl Hook for SpaceBotGateHook {
                     && t.name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
                     && (is_any_bot
                         || (t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
-                            && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME))
+                            && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
+                            && t.name != crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME))
             });
         }
         // Single source of truth for `space_message` visibility: only Space Maintainers and
@@ -448,6 +449,20 @@ impl Hook for SpaceBotGateHook {
         if call.name == crate::inter_space_tool::SPACE_MESSAGE_TOOL_NAME {
             if let Err(reason) =
                 crate::inter_space_tool::resolve_space_message_caller(&self.store, session_id)
+            {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME {
+            let action = call
+                .arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Err(reason) =
+                crate::ti_secrets_tool::resolve_ti_secrets_access(&self.store, session_id, action)
             {
                 return Ok(HookAction::Block(reason));
             }

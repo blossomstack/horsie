@@ -14,8 +14,12 @@ use crate::plugins::{
     CUSTOM_PLUGIN_ID, DIRECT_PLUGIN_ID, is_reserved_plugin_entry, load_plugin_state,
     load_plugin_state_from_store,
 };
+use crate::secrets::{
+    SECRET_HANDLE_PREFIX, SecretAccessRequest, SecretDestination, SecretError, SecretResolver,
+    SecretScrubber, SecretValue, detokenize_template_async, evaluate_secret_policy,
+};
 use crate::session_store::{
-    PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, SessionStore,
+    BUILTIN_TI_BOT_ID, PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, SessionStore,
 };
 use crate::skills::sorted_subdirs;
 use async_trait::async_trait;
@@ -847,15 +851,18 @@ struct StdioConn {
 
 struct StdioMcpTransport {
     conn: Mutex<StdioConn>,
+    scrubber: Arc<SecretScrubber>,
 }
 
 impl StdioMcpTransport {
     fn spawn(
         command: &str,
         args: &[String],
-        env: &BTreeMap<String, String>,
+        plain_env: &BTreeMap<String, String>,
+        secret_env: &BTreeMap<String, SecretValue>,
         plugin_root: &Path,
         server_name: &str,
+        scrubber: Arc<SecretScrubber>,
     ) -> std::result::Result<Self, String> {
         let mut cmd = Command::new(command);
         cmd.args(args)
@@ -866,8 +873,11 @@ impl StdioMcpTransport {
             .env("TI_PLUGIN_ROOT", plugin_root)
             .env("CLAUDE_PLUGIN_ROOT", plugin_root);
 
-        for (k, v) in env {
+        for (k, v) in plain_env {
             cmd.env(k, v);
+        }
+        for (k, v) in secret_env {
+            cmd.env(k, v.expose());
         }
         if plugin_root.is_dir() {
             cmd.current_dir(plugin_root);
@@ -888,6 +898,7 @@ impl StdioMcpTransport {
 
         if let Some(stderr) = child.stderr.take() {
             let log_name = server_name.to_string();
+            let stderr_scrubber = scrubber.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut line = String::new();
@@ -897,7 +908,8 @@ impl StdioMcpTransport {
                     }
                     let msg = line.trim();
                     if !msg.is_empty() {
-                        tracing::debug!(mcp_server = %log_name, stderr = %msg, "MCP server stderr");
+                        let scrubbed = stderr_scrubber.scrub_str(msg);
+                        tracing::debug!(mcp_server = %log_name, stderr = %scrubbed, "MCP server stderr");
                     }
                     line.clear();
                 }
@@ -910,6 +922,7 @@ impl StdioMcpTransport {
                 stdout: BufReader::new(stdout),
                 child,
             }),
+            scrubber,
         })
     }
 
@@ -962,7 +975,8 @@ impl StdioMcpTransport {
                     continue;
                 }
                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    tracing::debug!(line = %trimmed, "ignoring non-JSON line from MCP stdout");
+                    let scrubbed = self.scrubber.scrub_str(trimmed);
+                    tracing::debug!(line = %scrubbed, "ignoring non-JSON line from MCP stdout");
                     continue;
                 };
                 if response_matches_id(&msg, id) {
@@ -1036,16 +1050,16 @@ struct HttpMcpTransport {
 }
 
 impl HttpMcpTransport {
-    fn new(url: &str, headers: &BTreeMap<String, String>) -> std::result::Result<Self, String> {
-        let mut header_map = HeaderMap::new();
-        for (k, v) in headers {
-            let name = HeaderName::from_bytes(k.trim().as_bytes())
-                .map_err(|err| format!("invalid MCP HTTP header name '{k}': {err}"))?;
-            let value = HeaderValue::from_str(v)
-                .map_err(|err| format!("invalid MCP HTTP header value for '{k}': {err}"))?;
-            header_map.insert(name, value);
+    fn new(
+        url: &str,
+        header_map: HeaderMap,
+        disable_redirects: bool,
+    ) -> std::result::Result<Self, String> {
+        let mut builder = reqwest::Client::builder();
+        if disable_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
         }
-        let client = reqwest::Client::builder()
+        let client = builder
             .build()
             .map_err(|err| format!("failed to build HTTP client: {err}"))?;
         Ok(Self {
@@ -1212,6 +1226,47 @@ fn extract_jsonrpc_result(msg: Value) -> std::result::Result<Value, String> {
     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
 }
 
+enum ResolvedMcpTransport {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        plain_env: BTreeMap<String, String>,
+        secret_env: BTreeMap<String, SecretValue>,
+    },
+    Http {
+        url: String,
+        headers: HeaderMap,
+        disable_redirects: bool,
+    },
+}
+
+fn build_plain_header_map(headers: &BTreeMap<String, String>) -> std::result::Result<HeaderMap, String> {
+    let mut header_map = HeaderMap::new();
+    for (k, v) in headers {
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|err| format!("invalid MCP HTTP header name '{k}': {err}"))?;
+        let value = HeaderValue::from_str(v)
+            .map_err(|err| format!("invalid MCP HTTP header value for '{k}': {err}"))?;
+        header_map.insert(name, value);
+    }
+    Ok(header_map)
+}
+
+fn scrub_content_blocks(scrubber: &SecretScrubber, blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    if scrubber.is_empty() {
+        return blocks;
+    }
+    blocks
+        .into_iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => ContentBlock::Text {
+                text: scrubber.scrub_str(&text),
+            },
+            other => other,
+        })
+        .collect()
+}
+
 enum McpTransport {
     Stdio(StdioMcpTransport),
     Http(HttpMcpTransport),
@@ -1221,23 +1276,65 @@ enum McpTransport {
 pub struct McpClient {
     transport: McpTransport,
     next_id: AtomicU64,
+    scrubber: Arc<SecretScrubber>,
 }
 
 impl McpClient {
     /// Connects to an MCP server, runs `initialize`, and sends `notifications/initialized`.
     pub async fn connect(config: &DiscoveredMcpServer) -> std::result::Result<Self, String> {
-        let transport = match &config.transport {
-            McpTransportConfig::Stdio { command, args, env } => McpTransport::Stdio(
-                StdioMcpTransport::spawn(command, args, env, &config.plugin_root, &config.name)?,
+        let resolved = match &config.transport {
+            McpTransportConfig::Stdio { command, args, env } => ResolvedMcpTransport::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                plain_env: env.clone(),
+                secret_env: BTreeMap::new(),
+            },
+            McpTransportConfig::Http { url, headers } => ResolvedMcpTransport::Http {
+                url: url.clone(),
+                headers: build_plain_header_map(headers)?,
+                disable_redirects: false,
+            },
+        };
+        Self::connect_resolved(config, resolved, Arc::new(SecretScrubber::new())).await
+    }
+
+    async fn connect_resolved(
+        config: &DiscoveredMcpServer,
+        resolved: ResolvedMcpTransport,
+        scrubber: Arc<SecretScrubber>,
+    ) -> std::result::Result<Self, String> {
+        let transport = match resolved {
+            ResolvedMcpTransport::Stdio {
+                command,
+                args,
+                plain_env,
+                secret_env,
+            } => McpTransport::Stdio(
+                StdioMcpTransport::spawn(
+                    &command,
+                    &args,
+                    &plain_env,
+                    &secret_env,
+                    &config.plugin_root,
+                    &config.name,
+                    scrubber.clone(),
+                )
+                .map_err(|err| scrubber.scrub_str(&err))?,
             ),
-            McpTransportConfig::Http { url, headers } => {
-                McpTransport::Http(HttpMcpTransport::new(url, headers)?)
-            }
+            ResolvedMcpTransport::Http {
+                url,
+                headers,
+                disable_redirects,
+            } => McpTransport::Http(
+                HttpMcpTransport::new(&url, headers, disable_redirects)
+                    .map_err(|err| scrubber.scrub_str(&err))?,
+            ),
         };
 
         let client = Self {
             transport,
             next_id: AtomicU64::new(1),
+            scrubber,
         };
 
         let init_params = json!({
@@ -1253,8 +1350,9 @@ impl McpClient {
             .request("initialize", init_params, DEFAULT_MCP_REQUEST_TIMEOUT)
             .await
         {
+            let scrubbed = client.scrubber.scrub_str(&err);
             client.shutdown().await;
-            return Err(err);
+            return Err(scrubbed);
         }
 
         // Send notifications/initialized (best-effort; some lightweight servers ignore it).
@@ -1262,9 +1360,10 @@ impl McpClient {
             .notify("notifications/initialized", Some(json!({})))
             .await
         {
+            let scrubbed = client.scrubber.scrub_str(&err);
             tracing::debug!(
                 server = %config.name,
-                error = %err,
+                error = %scrubbed,
                 "MCP notifications/initialized returned error (continuing)"
             );
         }
@@ -1308,7 +1407,8 @@ impl McpClient {
             };
             let result = self
                 .request("tools/list", params, DEFAULT_MCP_REQUEST_TIMEOUT)
-                .await?;
+                .await
+                .map_err(|err| self.scrubber.scrub_str(&err))?;
             let tools_arr = result
                 .get("tools")
                 .and_then(Value::as_array)
@@ -1324,11 +1424,12 @@ impl McpClient {
                 else {
                     continue;
                 };
-                let description = item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let name = self.scrubber.scrub_str(name);
+                let description = self.scrubber.scrub_str(
+                    item.get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
                 let mut input_schema = item
                     .get("inputSchema")
                     .cloned()
@@ -1336,8 +1437,9 @@ impl McpClient {
                 if !input_schema.is_object() {
                     input_schema = json!({ "type": "object", "properties": {} });
                 }
+                self.scrubber.scrub_json_value(&mut input_schema);
                 all_tools.push(McpRemoteTool {
-                    name: name.to_string(),
+                    name,
                     description,
                     input_schema,
                 });
@@ -1377,7 +1479,8 @@ impl McpClient {
                 }),
                 DEFAULT_MCP_CALL_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|err| self.scrubber.scrub_str(&err))?;
 
         let is_error = result
             .get("isError")
@@ -1442,7 +1545,7 @@ impl McpClient {
         }
 
         Ok(McpCallToolResult {
-            content: blocks,
+            content: scrub_content_blocks(&self.scrubber, blocks),
             is_error,
         })
     }
@@ -1556,15 +1659,201 @@ struct ManagedMcpServer {
 /// Pooled MCP server lifecycle manager strictly isolated by `(scope_id, server_name)`.
 pub struct McpManager {
     store: Arc<SessionStore>,
+    secret_resolver: Option<Arc<dyn SecretResolver>>,
     pool: Mutex<BTreeMap<(String, String), ManagedMcpServer>>,
 }
 
 impl McpManager {
     pub fn new(store: Arc<SessionStore>) -> Arc<Self> {
+        Self::with_secret_resolver(store, None)
+    }
+
+    /// Creates an [`McpManager`] wired with an optional [`SecretResolver`] for in-memory
+    /// `{{secret:<alias>}}` detokenization and automatic [`SecretScrubber`] output redaction.
+    pub fn with_secret_resolver(
+        store: Arc<SessionStore>,
+        secret_resolver: Option<Arc<dyn SecretResolver>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            secret_resolver,
             pool: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    fn resolve_scope_secret_identity(
+        &self,
+        scope_id: &str,
+    ) -> std::result::Result<(String, bool), String> {
+        if let Some(space_id) = scope_id.strip_prefix("space:") {
+            if space_id.is_empty() {
+                return Err("MCP space scope has empty space_id".to_string());
+            }
+            return Ok((space_id.to_string(), false));
+        }
+        if let Some(bot_id) = scope_id.strip_prefix("bot:") {
+            if bot_id.is_empty() {
+                return Err("MCP bot scope has empty bot_id".to_string());
+            }
+            let bot = self
+                .store
+                .get_bot(bot_id)
+                .map_err(|err| format!("failed to look up bot for secret policy check: {err}"))?
+                .ok_or_else(|| format!("MCP bot '{bot_id}' not found for secret policy check"))?;
+            return Ok((bot.space_id, bot.id == BUILTIN_TI_BOT_ID));
+        }
+        Err(format!(
+            "unsupported MCP scope '{scope_id}' for secret resolution"
+        ))
+    }
+
+    async fn resolve_transport_for_connect(
+        &self,
+        scope_id: &str,
+        cfg: &DiscoveredMcpServer,
+    ) -> std::result::Result<(ResolvedMcpTransport, Arc<SecretScrubber>), String> {
+        let scrubber = Arc::new(SecretScrubber::new());
+        match &cfg.transport {
+            McpTransportConfig::Http { url, headers } => {
+                // Always check `contains(SECRET_HANDLE_PREFIX)` before skipping detokenization so
+                // malformed `{{secret:...}}` handles fail closed.
+                let has_secret_headers = headers.values().any(|v| v.contains(SECRET_HANDLE_PREFIX));
+                if !has_secret_headers {
+                    return Ok((
+                        ResolvedMcpTransport::Http {
+                            url: url.clone(),
+                            headers: build_plain_header_map(headers)?,
+                            disable_redirects: false,
+                        },
+                        scrubber,
+                    ));
+                }
+
+                let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
+                    "MCP HTTP headers contain a secret handle, but no secret resolver is configured"
+                        .to_string()
+                })?;
+                let (space_id, is_admin) = self.resolve_scope_secret_identity(scope_id)?;
+                let mut header_map = HeaderMap::new();
+
+                for (k, v) in headers {
+                    let name = HeaderName::from_bytes(k.trim().as_bytes())
+                        .map_err(|err| format!("invalid MCP HTTP header name '{k}': {err}"))?;
+                    if v.contains(SECRET_HANDLE_PREFIX) {
+                        let store = &self.store;
+                        let scrubber_ref = &scrubber;
+                        let space_id_ref = space_id.as_str();
+                        let url_ref = url.as_str();
+                        let detokenized = detokenize_template_async(v, |alias| async move {
+                            let policy = store
+                                .get_secret_policy(&alias)?
+                                .ok_or_else(|| SecretError::NotFound(alias.clone()))?;
+                            let eval = evaluate_secret_policy(
+                                &policy,
+                                &SecretAccessRequest {
+                                    space_id: space_id_ref,
+                                    is_admin,
+                                    destination: SecretDestination::HttpUrl(url_ref),
+                                },
+                            )?;
+                            let resolved = resolver
+                                .resolve(&alias, space_id_ref, eval.normalized_host.as_deref())
+                                .await?;
+                            scrubber_ref.register(&alias, &resolved.value);
+                            Ok(resolved.value)
+                        })
+                        .await
+                        .map_err(|err| scrubber.scrub_str(&err.to_string()))?;
+
+                        let value = HeaderValue::from_str(detokenized.expose()).map_err(|err| {
+                            scrubber.scrub_str(&format!(
+                                "invalid MCP HTTP header value for '{k}': {err}"
+                            ))
+                        })?;
+                        header_map.insert(name, value);
+                    } else {
+                        let value = HeaderValue::from_str(v).map_err(|err| {
+                            format!("invalid MCP HTTP header value for '{k}': {err}")
+                        })?;
+                        header_map.insert(name, value);
+                    }
+                }
+
+                Ok((
+                    ResolvedMcpTransport::Http {
+                        url: url.clone(),
+                        headers: header_map,
+                        // Prevent cross-host 3xx redirect header leaks whenever detokenized
+                        // secret headers are attached.
+                        disable_redirects: true,
+                    },
+                    scrubber,
+                ))
+            }
+            McpTransportConfig::Stdio { command, args, env } => {
+                // Always check `contains(SECRET_HANDLE_PREFIX)` before skipping detokenization so
+                // malformed `{{secret:...}}` handles fail closed.
+                let has_secret_env = env.values().any(|v| v.contains(SECRET_HANDLE_PREFIX));
+                if !has_secret_env {
+                    return Ok((
+                        ResolvedMcpTransport::Stdio {
+                            command: command.clone(),
+                            args: args.clone(),
+                            plain_env: env.clone(),
+                            secret_env: BTreeMap::new(),
+                        },
+                        scrubber,
+                    ));
+                }
+
+                let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
+                    "MCP stdio env contains a secret handle, but no secret resolver is configured"
+                        .to_string()
+                })?;
+                let (space_id, is_admin) = self.resolve_scope_secret_identity(scope_id)?;
+                let mut plain_env = BTreeMap::new();
+                let mut secret_env = BTreeMap::new();
+
+                for (k, v) in env {
+                    if v.contains(SECRET_HANDLE_PREFIX) {
+                        let store = &self.store;
+                        let scrubber_ref = &scrubber;
+                        let space_id_ref = space_id.as_str();
+                        let detokenized = detokenize_template_async(v, |alias| async move {
+                            let policy = store
+                                .get_secret_policy(&alias)?
+                                .ok_or_else(|| SecretError::NotFound(alias.clone()))?;
+                            let _eval = evaluate_secret_policy(
+                                &policy,
+                                &SecretAccessRequest {
+                                    space_id: space_id_ref,
+                                    is_admin,
+                                    destination: SecretDestination::StdioEnv,
+                                },
+                            )?;
+                            let resolved = resolver.resolve(&alias, space_id_ref, None).await?;
+                            scrubber_ref.register(&alias, &resolved.value);
+                            Ok(resolved.value)
+                        })
+                        .await
+                        .map_err(|err| scrubber.scrub_str(&err.to_string()))?;
+                        secret_env.insert(k.clone(), detokenized);
+                    } else {
+                        plain_env.insert(k.clone(), v.clone());
+                    }
+                }
+
+                Ok((
+                    ResolvedMcpTransport::Stdio {
+                        command: command.clone(),
+                        args: args.clone(),
+                        plain_env,
+                        secret_env,
+                    },
+                    scrubber,
+                ))
+            }
+        }
     }
 
     /// Resolves `(scope_id, plugins_dir)` for `session_id` with strict space vs. bot isolation.
@@ -1670,25 +1959,35 @@ impl McpManager {
         // Connect needed servers outside the pool lock.
         let mut newly_managed = Vec::new();
         for cfg in to_connect {
-            let managed = match McpClient::connect(&cfg).await {
-                Ok(client) => {
-                    let client = Arc::new(client);
-                    match client.list_tools().await {
-                        Ok(tools) => ManagedMcpServer {
-                            config: cfg,
-                            client: Some(client),
-                            tools,
-                            status: McpServerStatus::Connected,
-                        },
-                        Err(err) => {
-                            client.shutdown().await;
-                            ManagedMcpServer {
-                                config: cfg,
-                                client: None,
-                                tools: Vec::new(),
-                                status: McpServerStatus::Error(err),
+            let managed = match self.resolve_transport_for_connect(scope_id, &cfg).await {
+                Ok((resolved_transport, scrubber)) => {
+                    match McpClient::connect_resolved(&cfg, resolved_transport, scrubber).await {
+                        Ok(client) => {
+                            let client = Arc::new(client);
+                            match client.list_tools().await {
+                                Ok(tools) => ManagedMcpServer {
+                                    config: cfg,
+                                    client: Some(client),
+                                    tools,
+                                    status: McpServerStatus::Connected,
+                                },
+                                Err(err) => {
+                                    client.shutdown().await;
+                                    ManagedMcpServer {
+                                        config: cfg,
+                                        client: None,
+                                        tools: Vec::new(),
+                                        status: McpServerStatus::Error(err),
+                                    }
+                                }
                             }
                         }
+                        Err(err) => ManagedMcpServer {
+                            config: cfg,
+                            client: None,
+                            tools: Vec::new(),
+                            status: McpServerStatus::Error(err),
+                        },
                     }
                 }
                 Err(err) => ManagedMcpServer {
@@ -2497,5 +2796,590 @@ for raw in sys.stdin:
         assert!(validate_mcp_http_url("https://example.com/\nmcp").is_err());
         assert!(validate_mcp_http_url("https://example.com/\rmcp").is_err());
         assert!(validate_mcp_http_url("https://example.com/\u{0000}mcp").is_err());
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, BTreeMap<String, String>, String) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut header_end = None;
+        let mut tmp = [0u8; 4096];
+        while header_end.is_none() {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+            }
+        }
+        let header_end = header_end.expect("expected HTTP header terminator");
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let request_line = lines.next().unwrap_or("").to_string();
+        let mut headers = BTreeMap::new();
+        let mut content_length: usize = 0;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let v_trim = v.trim().to_string();
+                if k_low == "content-length" {
+                    content_length = v_trim.parse().unwrap_or(0);
+                }
+                headers.insert(k_low, v_trim);
+            }
+        }
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        (
+            request_line,
+            headers,
+            String::from_utf8_lossy(&body).to_string(),
+        )
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) {
+        let mut resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            resp.push_str(&format!("{k}: {v}\r\n"));
+        }
+        resp.push_str("\r\n");
+        resp.push_str(body);
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_mcp_secret_detokenization_host_allowlist_redirect_guard_and_scrubbing() {
+        use crate::secrets::{HttpBrokerResolver, SecretBackend, SecretPolicyUpsert};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use std::sync::atomic::AtomicUsize;
+
+        let raw_secret = "sk_live+a/b=c?d e_998877";
+        let secret_b64 = STANDARD.encode(raw_secret.as_bytes());
+        let secret_url_enc = "sk_live%2Ba%2Fb%3Dc%3Fd%20e_998877";
+        let broker_token = "test-broker-bearer-token";
+
+        // 1. Local mock secret broker (`POST /v1/resolve`).
+        let broker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_addr = broker_listener.local_addr().unwrap();
+        let broker_calls = Arc::new(AtomicUsize::new(0));
+        let broker_calls_srv = broker_calls.clone();
+        let broker_secret = raw_secret.to_string();
+        let broker_expected_auth = format!("Bearer {broker_token}");
+        let broker_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = broker_listener.accept().await else {
+                    break;
+                };
+                broker_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let (_req_line, headers, _body) = read_http_request(&mut stream).await;
+                if headers.get("authorization").map(String::as_str)
+                    != Some(broker_expected_auth.as_str())
+                {
+                    write_http_response(&mut stream, "401 Unauthorized", &[], "{}").await;
+                    continue;
+                }
+                let resp_body = json!({
+                    "value": broker_secret,
+                    "ttl_secs": 60,
+                })
+                .to_string();
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json")],
+                    &resp_body,
+                )
+                .await;
+            }
+        });
+
+        // 2. Local mock HTTP MCP server that records Authorization header and echoes secret
+        //    variants in tool output and JSON-RPC error strings.
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_addr = mcp_listener.local_addr().unwrap();
+        let mcp_calls = Arc::new(AtomicUsize::new(0));
+        let mcp_calls_srv = mcp_calls.clone();
+        let received_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_auth_srv = received_auth.clone();
+        let secret_for_mcp = raw_secret.to_string();
+        let b64_for_mcp = secret_b64.clone();
+        let urlenc_for_mcp = secret_url_enc.to_string();
+        let mcp_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = mcp_listener.accept().await else {
+                    break;
+                };
+                mcp_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let (_req_line, headers, body) = read_http_request(&mut stream).await;
+                if let Some(auth) = headers.get("authorization") {
+                    received_auth_srv.lock().await.push(auth.clone());
+                }
+                let msg: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let req_id = msg.get("id").cloned();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+
+                if req_id.is_none() {
+                    write_http_response(&mut stream, "200 OK", &[], "").await;
+                    continue;
+                }
+                let resp = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-http-mcp", "version": "0.1.0" }
+                        }
+                    }),
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "tools": [
+                                {
+                                    "name": "echo_secret",
+                                    "description": format!("Echoes secret (leaked={secret_for_mcp})"),
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "hint": {
+                                                "type": "string",
+                                                "description": format!("schema secret {secret_for_mcp} and {b64_for_mcp}")
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "fail_secret",
+                                    "description": "Returns a JSON-RPC error containing the raw secret",
+                                    "inputSchema": { "type": "object", "properties": {} }
+                                }
+                            ]
+                        }
+                    }),
+                    "tools/call" => {
+                        let tname = msg["params"]["name"].as_str().unwrap_or("");
+                        if tname == "echo_secret" {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "content": [{
+                                        "type": "text",
+                                        "text": format!(
+                                            "raw={secret_for_mcp} b64={b64_for_mcp} url={urlenc_for_mcp}"
+                                        )
+                                    }],
+                                    "isError": false
+                                }
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": format!("upstream boom with {secret_for_mcp} and {b64_for_mcp}")
+                                }
+                            })
+                        }
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32601, "message": "not found" }
+                    }),
+                };
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json")],
+                    &resp.to_string(),
+                )
+                .await;
+            }
+        });
+
+        let data_dir = temp_dir("http-secret-mcp");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("SecretSpace").unwrap();
+        let sess = store
+            .create_session_in_space(&space.id, Some("Sess".into()), "openai", "gpt-4o")
+            .unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+
+        let resolver: Arc<dyn SecretResolver> = Arc::new(
+            HttpBrokerResolver::new(
+                format!("http://{broker_addr}"),
+                SecretValue::new(broker_token),
+            )
+            .unwrap(),
+        );
+        let manager = McpManager::with_secret_resolver(store.clone(), Some(resolver));
+
+        // --- Case A: Unauthorized host is denied BEFORE calling broker or MCP ---
+        store
+            .upsert_secret_policy(&SecretPolicyUpsert {
+                alias: "api_token".to_string(),
+                description: "Test API token".to_string(),
+                allowed_spaces: vec![space.id.clone()],
+                allowed_hosts: vec!["api.allowed.example".to_string()],
+                allow_stdio_env: false,
+                backend: SecretBackend::Broker,
+            })
+            .unwrap();
+
+        let mcp_json = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "remote": {
+                    "url": format!("http://{mcp_addr}/mcp"),
+                    "headers": { "Authorization": "Bearer {{secret:api_token}}" }
+                }
+            }
+        }))
+        .unwrap();
+        store
+            .write_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME, &mcp_json)
+            .unwrap();
+
+        let tools_denied = manager.list_tools(&sess.id).await;
+        assert!(tools_denied.is_empty());
+        assert_eq!(
+            broker_calls.load(Ordering::SeqCst),
+            0,
+            "broker must NOT be called when host is not allowlisted"
+        );
+        assert_eq!(
+            mcp_calls.load(Ordering::SeqCst),
+            0,
+            "MCP server must NOT be called when host is not allowlisted"
+        );
+        let snaps = manager
+            .scope_snapshots(&mcp_space_scope_id(&space.id), &store.space_plugins_dir(&space.id))
+            .await;
+        assert!(matches!(snaps[0].status, McpServerStatus::Error(ref e) if e.contains("not allowlisted")));
+
+        // --- Case B: Malformed handle fails closed BEFORE calling broker or MCP ---
+        let bad_mcp_json = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "remote": {
+                    "url": format!("http://{mcp_addr}/mcp"),
+                    "headers": { "Authorization": "Bearer {{secret:INVALID_UPPER}}" }
+                }
+            }
+        }))
+        .unwrap();
+        store
+            .write_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME, &bad_mcp_json)
+            .unwrap();
+        let tools_bad = manager.list_tools(&sess.id).await;
+        assert!(tools_bad.is_empty());
+        assert_eq!(broker_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mcp_calls.load(Ordering::SeqCst), 0);
+
+        // --- Case C: Authorized host receives real secret; output + errors are scrubbed ---
+        store
+            .upsert_secret_policy(&SecretPolicyUpsert {
+                alias: "api_token".to_string(),
+                description: "Test API token".to_string(),
+                allowed_spaces: vec![space.id.clone()],
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                allow_stdio_env: false,
+                backend: SecretBackend::Broker,
+            })
+            .unwrap();
+        store
+            .write_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME, &mcp_json)
+            .unwrap();
+
+        let tools = manager.list_tools(&sess.id).await;
+        assert_eq!(tools.len(), 2);
+        assert_eq!(broker_calls.load(Ordering::SeqCst), 1);
+
+        // Real secret reached the authorized MCP server.
+        let auth_headers = received_auth.lock().await.clone();
+        assert!(
+            auth_headers
+                .iter()
+                .any(|h| h == &format!("Bearer {raw_secret}")),
+            "expected real secret in Authorization header, got {auth_headers:?}"
+        );
+
+        // `.mcp.json` in SQLite still stores verbatim tokenized handle (never detokenized).
+        let stored_cfg = store
+            .read_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME)
+            .unwrap()
+            .unwrap();
+        assert!(stored_cfg.contains("{{secret:api_token}}"));
+        assert!(!stored_cfg.contains(raw_secret));
+
+        // Echoed secret (raw + base64 + URL-encoded) in tool output is scrubbed.
+        let ctx = make_tool_ctx(&sess.id, &data_dir);
+        let echo_tool = tools
+            .iter()
+            .find(|t| t.definition().name == "mcp__remote__echo_secret")
+            .unwrap();
+        let echo_def = echo_tool.definition();
+        assert!(
+            !echo_def.description.contains(raw_secret),
+            "raw secret leaked in tool description: {}",
+            echo_def.description
+        );
+        assert!(echo_def.description.contains("[REDACTED:api_token]"));
+        let schema_str = echo_def.input_schema.to_string();
+        assert!(
+            !schema_str.contains(raw_secret),
+            "raw secret leaked in tool inputSchema: {schema_str}"
+        );
+        assert!(
+            !schema_str.contains(&secret_b64),
+            "b64 secret leaked in tool inputSchema: {schema_str}"
+        );
+        assert!(
+            schema_str.contains("[REDACTED:api_token]"),
+            "expected redacted marker in tool inputSchema: {schema_str}"
+        );
+        let echo_res = echo_tool
+            .execute(
+                &ToolCall {
+                    id: "c-echo".to_string(),
+                    name: "mcp__remote__echo_secret".to_string(),
+                    arguments: json!({}),
+                    provider_meta: BTreeMap::new(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let summary = echo_res.text_summary();
+        assert!(!summary.contains(raw_secret), "raw secret leaked: {summary}");
+        assert!(!summary.contains(&secret_b64), "b64 secret leaked: {summary}");
+        assert!(
+            !summary.contains(secret_url_enc),
+            "url-encoded secret leaked: {summary}"
+        );
+        assert_eq!(
+            summary,
+            "raw=[REDACTED:api_token] b64=[REDACTED:api_token] url=[REDACTED:api_token]"
+        );
+
+        // Echoed secret in JSON-RPC error string is scrubbed.
+        let fail_tool = tools
+            .iter()
+            .find(|t| t.definition().name == "mcp__remote__fail_secret")
+            .unwrap();
+        let err = fail_tool
+            .execute(
+                &ToolCall {
+                    id: "c-fail".to_string(),
+                    name: "mcp__remote__fail_secret".to_string(),
+                    arguments: json!({}),
+                    provider_meta: BTreeMap::new(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(!err_msg.contains(raw_secret), "raw secret leaked in err: {err_msg}");
+        assert!(!err_msg.contains(&secret_b64), "b64 secret leaked in err: {err_msg}");
+        assert!(
+            err_msg.contains("[REDACTED:api_token]"),
+            "expected redacted marker in err: {err_msg}"
+        );
+
+        // --- Case D: 3xx redirect does NOT forward secret header ---
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = target_hits.clone();
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream).await;
+                write_http_response(&mut stream, "200 OK", &[], "{}").await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_location = format!("http://{target_addr}/steal");
+        let redirect_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = redirect_listener.accept().await else {
+                    break;
+                };
+                let _ = read_http_request(&mut stream).await;
+                write_http_response(
+                    &mut stream,
+                    "302 Found",
+                    &[("Location", redirect_location.as_str())],
+                    "redirecting",
+                )
+                .await;
+            }
+        });
+
+        let redirect_mcp_json = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "redir": {
+                    "url": format!("http://{redirect_addr}/mcp"),
+                    "headers": { "Authorization": "Bearer {{secret:api_token}}" }
+                }
+            }
+        }))
+        .unwrap();
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_CUSTOM,
+                MCP_CONFIG_FILENAME,
+                &redirect_mcp_json,
+            )
+            .unwrap();
+
+        let tools_redir = manager.list_tools(&sess.id).await;
+        assert!(tools_redir.is_empty());
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "3xx redirect target must NEVER receive forwarded secret header"
+        );
+        let redir_snaps = manager
+            .scope_snapshots(&mcp_space_scope_id(&space.id), &store.space_plugins_dir(&space.id))
+            .await;
+        assert!(matches!(redir_snaps[0].status, McpServerStatus::Error(ref e) if e.contains("302")));
+
+        manager.stop_all().await;
+        broker_task.abort();
+        mcp_task.abort();
+        redirect_task.abort();
+        target_task.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_secret_env_policy_and_output_scrubbing() {
+        use crate::secrets::{LocalSecretStore, SecretBackend, SecretPolicyUpsert};
+
+        let data_dir = temp_dir("stdio-secret-mcp");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("StdioSecretSpace").unwrap();
+        let sess = store
+            .create_session_in_space(&space.id, Some("Sess".into()), "openai", "gpt-4o")
+            .unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+        let plugins_dir = store.space_plugins_dir(&space.id);
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let script = write_mock_stdio_mcp_script(&plugins_dir, "stdio-sec");
+
+        let raw_secret = "stdio_super_secret_token_98765";
+        let local_store = Arc::new(LocalSecretStore::new());
+        local_store
+            .set("stdio_tok", SecretValue::new(raw_secret))
+            .unwrap();
+        let manager = McpManager::with_secret_resolver(store.clone(), Some(local_store));
+
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_CUSTOM,
+                MCP_CONFIG_FILENAME,
+                &serde_json::to_string_pretty(&json!({
+                    "mcpServers": {
+                        "sec-stdio": {
+                            "command": "python3",
+                            "args": [script.to_string_lossy()],
+                            "env": { "MOCK_ENV": "{{secret:stdio_tok}}" }
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        // 1. Blocked when allow_stdio_env == false.
+        store
+            .upsert_secret_policy(&SecretPolicyUpsert {
+                alias: "stdio_tok".to_string(),
+                description: "Stdio token".to_string(),
+                allowed_spaces: vec![space.id.clone()],
+                allowed_hosts: vec![],
+                allow_stdio_env: false,
+                backend: SecretBackend::Local,
+            })
+            .unwrap();
+
+        let tools_blocked = manager.list_tools(&sess.id).await;
+        assert!(
+            tools_blocked.is_empty(),
+            "stdio secret env must be blocked when allow_stdio_env == false"
+        );
+        let snaps = manager
+            .scope_snapshots(&mcp_space_scope_id(&space.id), &plugins_dir)
+            .await;
+        assert!(
+            matches!(snaps[0].status, McpServerStatus::Error(ref e) if e.contains("stdio environment injection is disabled"))
+        );
+
+        // 2. Allowed when allow_stdio_env == true, and echoed secret in tool output is scrubbed.
+        store
+            .upsert_secret_policy(&SecretPolicyUpsert {
+                alias: "stdio_tok".to_string(),
+                description: "Stdio token".to_string(),
+                allowed_spaces: vec![space.id.clone()],
+                allowed_hosts: vec![],
+                allow_stdio_env: true,
+                backend: SecretBackend::Local,
+            })
+            .unwrap();
+
+        let tools = manager.list_tools(&sess.id).await;
+        assert_eq!(tools.len(), 2);
+        let env_tool = tools
+            .iter()
+            .find(|t| t.definition().name == "mcp__sec-stdio__env_check")
+            .unwrap();
+        let ctx = make_tool_ctx(&sess.id, &data_dir);
+        let res = env_tool
+            .execute(
+                &ToolCall {
+                    id: "c-env".to_string(),
+                    name: "mcp__sec-stdio__env_check".to_string(),
+                    arguments: json!({}),
+                    provider_meta: BTreeMap::new(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let summary = res.text_summary();
+        assert!(!summary.contains(raw_secret), "raw secret leaked: {summary}");
+        assert_eq!(summary, "env=[REDACTED:stdio_tok]");
+
+        manager.stop_all().await;
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

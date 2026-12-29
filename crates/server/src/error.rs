@@ -124,6 +124,31 @@ impl From<ti_extensions::PageError> for ServerError {
     }
 }
 
+impl From<ti_extensions::SecretError> for ServerError {
+    fn from(err: ti_extensions::SecretError) -> Self {
+        use ti_extensions::SecretError as E;
+        match err {
+            E::InvalidAlias(_)
+            | E::MalformedHandle(_)
+            | E::InvalidHost(_)
+            | E::InvalidPolicy(_)
+            | E::InvalidConfig(_) => Self::bad_request(err.to_string()),
+            E::NotFound(_) => Self::not_found(err.to_string()),
+            E::AccessDenied { .. } => Self {
+                status: StatusCode::FORBIDDEN,
+                code: "forbidden",
+                message: err.to_string(),
+            },
+            E::BrokerRejected { .. } | E::BrokerError(_) => Self {
+                status: StatusCode::BAD_GATEWAY,
+                code: "broker_error",
+                message: err.to_string(),
+            },
+            E::Storage(e) => Self::from(e),
+        }
+    }
+}
+
 impl From<anyhow::Error> for ServerError {
     fn from(err: anyhow::Error) -> Self {
         Self::internal(err.to_string())

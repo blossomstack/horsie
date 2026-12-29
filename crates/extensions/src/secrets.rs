@@ -461,18 +461,36 @@ pub fn normalize_http_url_host(raw_url: &str) -> Result<String, SecretError> {
         ));
     }
 
+    // Require explicit `http://` or `https://` prefix (case-insensitive) before parsing so
+    // WHATWG schemeless-slash forms like `https:@example.com` cannot bypass the raw `@` check.
+    // Compare on raw bytes so multi-byte UTF-8 characters before byte 7/8 never panic on slicing.
+    let after_scheme = if raw_url
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
+        &raw_url[8..]
+    } else if raw_url
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
+        &raw_url[7..]
+    } else {
+        return Err(SecretError::InvalidHost(
+            "URL must start with 'http://' or 'https://'".to_string(),
+        ));
+    };
+
     // Explicitly check raw authority for '@' so even empty userinfo like `https://@example.com` is rejected.
-    if let Some(scheme_idx) = raw_url.find("://") {
-        let after_scheme = &raw_url[scheme_idx + 3..];
-        let authority_end = after_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..authority_end];
-        if authority.contains('@') {
-            return Err(SecretError::InvalidHost(
-                "URL must not contain userinfo".to_string(),
-            ));
-        }
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.contains('@') {
+        return Err(SecretError::InvalidHost(
+            "URL must not contain userinfo".to_string(),
+        ));
     }
 
     let parsed = reqwest::Url::parse(raw_url)
@@ -530,6 +548,9 @@ pub fn normalize_destination_host(raw_host: &str) -> Result<String, SecretError>
             .find(']')
             .ok_or_else(|| SecretError::InvalidHost("unclosed IPv6 bracket".to_string()))?;
         let ipv6 = &rest[..close];
+        ipv6.parse::<std::net::Ipv6Addr>().map_err(|_| {
+            SecretError::InvalidHost("bracketed host must be a valid IPv6 address".to_string())
+        })?;
         let after = &rest[close + 1..];
         if !after.is_empty() {
             let port_str = after.strip_prefix(':').ok_or_else(|| {
@@ -2122,5 +2143,51 @@ mod tests {
         assert_eq!(payload["nested"]["items"][1], "safe-text");
         assert_eq!(payload["nested"]["[REDACTED:gh_token]"], "key-was-secret");
         assert!(payload["nested"].get(secret).is_none());
+    }
+
+    #[test]
+    fn hardening_rejects_non_ipv6_brackets_and_schemeless_slash_urls() {
+        // Bracketed non-IPv6 inputs must be rejected by normalize_destination_host.
+        for bad in [
+            "[example.com]",
+            "[example.com]:443",
+            "[127.0.0.1]",
+            "[]",
+            "[not-ipv6]",
+            "[::1.]",
+        ] {
+            assert!(
+                normalize_destination_host(bad).is_err(),
+                "expected bracketed non-IPv6 '{bad}' to be rejected"
+            );
+        }
+        // Valid bracketed IPv6 still succeeds.
+        assert_eq!(normalize_destination_host("[::1]").unwrap(), "::1");
+        assert_eq!(normalize_destination_host("[::1]:8443").unwrap(), "::1");
+
+        // WHATWG schemeless-slash URL forms must be rejected before parsing.
+        for bad_url in [
+            "https:@example.com",
+            "HTTPS:@example.com/v1",
+            "http:@example.com",
+            "https:example.com/v1",
+            "http:example.com",
+            "ftp://example.com",
+            "a🚀://example.com",
+        ] {
+            assert!(
+                normalize_http_url_host(bad_url).is_err(),
+                "expected URL '{bad_url}' to be rejected"
+            );
+        }
+        // Case-insensitive valid schemes still succeed.
+        assert_eq!(
+            normalize_http_url_host("HTTPS://API.Example.COM:443/v1").unwrap(),
+            "api.example.com"
+        );
+        assert_eq!(
+            normalize_http_url_host("HTTP://localhost:8080/mcp").unwrap(),
+            "localhost"
+        );
     }
 }

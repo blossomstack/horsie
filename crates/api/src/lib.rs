@@ -33,6 +33,9 @@ pub mod ti {
     pub mod pages {
         include!(concat!(env!("OUT_DIR"), "/ti/pages/mod.rs"));
     }
+    pub mod secrets {
+        include!(concat!(env!("OUT_DIR"), "/ti/secrets/mod.rs"));
+    }
 }
 
 pub use ti::bots;
@@ -42,6 +45,7 @@ pub use ti::events;
 pub use ti::issues;
 pub use ti::notifications;
 pub use ti::pages;
+pub use ti::secrets;
 pub use ti::sessions;
 pub use ti::settings;
 pub use ti::spaces;
@@ -337,7 +341,62 @@ mod tests {
         assert!(out_dir.join("ti/comms/InterSpaceMessage.swift").exists());
         assert!(out_dir.join("ti/comms/InterSpaceMessageKind.swift").exists());
         assert!(out_dir.join("ti/comms/InterSpaceMessageListResponse.swift").exists());
+        assert!(out_dir.join("ti/secrets/SecretBackend.swift").exists());
+        assert!(out_dir.join("ti/secrets/SecretPolicy.swift").exists());
+        assert!(
+            out_dir
+                .join("ti/secrets/SecretPolicyListResponse.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("ti/secrets/UpsertSecretPolicyRequest.swift")
+                .exists()
+        );
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn camel_case_json_roundtrip_for_secret_policy_types() {
+        let policy = secrets::SecretPolicy::new(
+            "github_pat".to_string(),
+            "GitHub API token".to_string(),
+            vec!["space-1".to_string()],
+            vec!["api.github.com".to_string(), "*.github.com".to_string()],
+            false,
+            secrets::SecretBackend::Broker,
+            "2026-12-29T00:00:00Z".to_string(),
+            "2026-12-29T00:00:00Z".to_string(),
+        );
+        let list = secrets::SecretPolicyListResponse::new(vec![policy.clone()]);
+        let json = serde_json::to_value(&list).expect("serialize SecretPolicyListResponse");
+        assert_eq!(json["policies"][0]["alias"], "github_pat");
+        assert_eq!(json["policies"][0]["allowedSpaces"][0], "space-1");
+        assert_eq!(json["policies"][0]["allowedHosts"][0], "api.github.com");
+        assert_eq!(json["policies"][0]["allowStdioEnv"], false);
+        assert_eq!(json["policies"][0]["backend"], "Broker");
+        assert_eq!(json["policies"][0]["createdAt"], "2026-12-29T00:00:00Z");
+        assert_eq!(json["policies"][0]["updatedAt"], "2026-12-29T00:00:00Z");
+
+        let decoded: secrets::SecretPolicyListResponse =
+            serde_json::from_value(json).expect("deserialize SecretPolicyListResponse");
+        assert_eq!(decoded, list);
+
+        let req = secrets::UpsertSecretPolicyRequest::new(
+            Some("desc".to_string()),
+            Some(vec!["space-1".to_string()]),
+            Some(vec!["api.example.com".to_string()]),
+            Some(true),
+            Some(secrets::SecretBackend::Local),
+        );
+        let req_json = serde_json::to_value(&req).expect("serialize UpsertSecretPolicyRequest");
+        assert_eq!(req_json["allowedSpaces"][0], "space-1");
+        assert_eq!(req_json["allowedHosts"][0], "api.example.com");
+        assert_eq!(req_json["allowStdioEnv"], true);
+        assert_eq!(req_json["backend"], "Local");
+        let decoded_req: secrets::UpsertSecretPolicyRequest =
+            serde_json::from_value(req_json).expect("deserialize UpsertSecretPolicyRequest");
+        assert_eq!(decoded_req, req);
     }
 }
