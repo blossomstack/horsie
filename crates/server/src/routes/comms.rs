@@ -299,12 +299,13 @@ pub async fn send_comms_message(
             })?;
 
         let (message_id, _queued, delivery_mode, created_at) = state
-            .send_or_queue_content_message_with_delivery_and_timestamp(
+            .send_or_queue_content_message_with_origin(
                 &bot.session_id,
                 vec![ContentBlock::Text { text: body.clone() }],
                 None,
                 false,
                 None,
+                Some(ti_core::MESSAGE_ORIGIN_HUMAN),
             )
             .map_err(|e| ServerError::internal(e.to_string()))?;
 

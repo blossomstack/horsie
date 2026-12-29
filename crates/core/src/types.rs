@@ -909,6 +909,12 @@ pub enum ContentBlock {
     QuestionAnswer(QuestionAnswer),
 }
 
+/// Message originated directly from an attended human user request (HTTP/UI).
+pub const MESSAGE_ORIGIN_HUMAN: &str = "human";
+
+/// Message was delegated to a coding session by a Space Maintainer bot.
+pub const MESSAGE_ORIGIN_BOT_DELEGATED: &str = "bot_delegated";
+
 /// Generic message model shared across all providers and stored in JSONL.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -922,6 +928,8 @@ pub struct Message {
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 impl Message {
@@ -934,6 +942,7 @@ impl Message {
             provider_meta: BTreeMap::new(),
             usage: None,
             stop_reason: None,
+            origin: None,
         }
     }
 

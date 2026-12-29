@@ -360,6 +360,7 @@ impl TurnAccumulator {
             usage,
             stop_reason: None,
             provider_meta: BTreeMap::new(),
+            origin: None,
         })
     }
 }

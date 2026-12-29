@@ -531,6 +531,7 @@ impl PendingAssistantMessage {
             usage: self.usage,
             stop_reason: None,
             provider_meta: BTreeMap::new(),
+            origin: None,
         }
     }
 }
@@ -1228,6 +1229,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
                             usage: result_usage,
                             stop_reason: None,
                             provider_meta: BTreeMap::new(),
+                            origin: None,
                         };
                         self.append_and_persist_message(&session_id, history, msg)
                             .await;
