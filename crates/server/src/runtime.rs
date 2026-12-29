@@ -22,7 +22,8 @@ use crate::ti_tools::{
 use chrono::{DateTime, Local, Utc};
 use ti_api::bots::BotSummary;
 use ti_api::events::{
-    BotDeletedEvent, BotInboxUpdatedEvent, BotUpdatedEvent, InterSpaceMessageCreatedEvent,
+    BotDeletedEvent, BotInboxUpdatedEvent, BotUpdatedEvent, CommsFeedItemCreatedEvent,
+    InterSpaceMessageCreatedEvent,
     IssueDeletedEvent, IssueUpdatedEvent, PageDeletedEvent,
     ServerEvent, SessionDeletedEvent, SessionUpdatedEvent, StateChangePayload,
 };
@@ -698,30 +699,167 @@ impl ServerState {
         )));
     }
 
+    pub fn emit_comms_feed_item_created(&self, record: &ti_extensions::CommsFeedItemRecord) {
+        let item = crate::convert::to_api_comms_feed_item(record);
+        self.emit_state_change(ServerEvent::CommsFeedItemCreated(
+            CommsFeedItemCreatedEvent::new(item),
+        ));
+    }
+
+    fn emit_user_comms_feed_item(&self, sess: &SessionMeta, msg: &Message) {
+        let body = ti_extensions::extract_visible_text(msg);
+        if body.is_empty() || ti_extensions::is_synthetic_bot_user_message(&body) {
+            return;
+        }
+        let is_maintainer = ti_extensions::is_maintainer_bot_session_id(&sess.id)
+            || self
+                .store
+                .get_bot_by_session_id(&sess.id)
+                .ok()
+                .flatten()
+                .is_some();
+        if !is_maintainer && sess.parent_session_id.is_some() {
+            return;
+        }
+        let space_name = self
+            .store
+            .get_space(&sess.space_id)
+            .ok()
+            .flatten()
+            .map(|s| s.name)
+            .unwrap_or_else(|| sess.space_id.clone());
+        let record = if is_maintainer {
+            ti_extensions::CommsFeedItemRecord {
+                id: msg.id.clone(),
+                source_kind: "user_to_maintainer".to_string(),
+                created_at: msg.created_at.to_rfc3339(),
+                sender_type: "user".to_string(),
+                sender_name: "You".to_string(),
+                sender_icon: None,
+                sender_space_id: None,
+                sender_space_name: None,
+                recipient_alias: format!("@{space_name}"),
+                recipient_space_id: Some(sess.space_id.clone()),
+                recipient_space_name: Some(space_name),
+                recipient_session_id: Some(sess.id.clone()),
+                recipient_session_title: None,
+                subject: None,
+                body,
+                kind: None,
+                thread_id: None,
+                hop_count: None,
+            }
+        } else {
+            ti_extensions::CommsFeedItemRecord {
+                id: msg.id.clone(),
+                source_kind: "user_to_session".to_string(),
+                created_at: msg.created_at.to_rfc3339(),
+                sender_type: "user".to_string(),
+                sender_name: "You".to_string(),
+                sender_icon: None,
+                sender_space_id: None,
+                sender_space_name: None,
+                recipient_alias: format!("@{space_name} · {}", sess.title),
+                recipient_space_id: Some(sess.space_id.clone()),
+                recipient_space_name: Some(space_name),
+                recipient_session_id: Some(sess.id.clone()),
+                recipient_session_title: Some(sess.title.clone()),
+                subject: None,
+                body,
+                kind: None,
+                thread_id: None,
+                hop_count: None,
+            }
+        };
+        self.emit_comms_feed_item_created(&record);
+    }
+
+    fn emit_maintainer_reply_comms_feed_item(
+        &self,
+        session_id: &str,
+        space_id: &str,
+        turn_messages: &[Message],
+    ) {
+        if !ti_extensions::is_maintainer_bot_session_id(session_id) {
+            return;
+        }
+        let Some((msg, body)) = turn_messages.iter().rev().find_map(|m| {
+            if m.role != Role::Assistant {
+                return None;
+            }
+            let text = ti_extensions::extract_visible_text(m);
+            if ti_extensions::is_silent_assistant_reply(&text) {
+                return None;
+            }
+            Some((m, text))
+        }) else {
+            return;
+        };
+        let space_map = self.store.comms_space_bot_map();
+        let (space_name, bot_name, bot_icon) = space_map
+            .get(space_id)
+            .map(|info| {
+                (
+                    info.space_name.clone(),
+                    info.bot_name.clone(),
+                    info.bot_icon.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                let fallback = if space_id == ti_core::ROOT_SPACE_ID {
+                    ti_extensions::ROOT_SPACE_NAME.to_string()
+                } else {
+                    space_id.to_string()
+                };
+                let icon = (space_id == ti_core::ROOT_SPACE_ID).then(|| "🤖".to_string());
+                (fallback.clone(), fallback, icon)
+            });
+        let record = ti_extensions::CommsFeedItemRecord {
+            id: msg.id.clone(),
+            source_kind: "maintainer_to_user".to_string(),
+            created_at: msg.created_at.to_rfc3339(),
+            sender_type: "bot".to_string(),
+            sender_name: bot_name,
+            sender_icon: bot_icon,
+            sender_space_id: Some(space_id.to_string()),
+            sender_space_name: Some(space_name),
+            recipient_alias: "@You".to_string(),
+            recipient_space_id: None,
+            recipient_space_name: None,
+            recipient_session_id: Some(session_id.to_string()),
+            recipient_session_title: None,
+            subject: None,
+            body,
+            kind: None,
+            thread_id: None,
+            hop_count: None,
+        };
+        self.emit_comms_feed_item_created(&record);
+    }
+
     pub fn emit_inter_space_message_created(
         &self,
         record: &ti_extensions::InterSpaceMessageRecord,
     ) {
-        let spaces: HashMap<String, (String, String)> = self
-            .store
-            .list_spaces()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| {
-                let icon = self
-                    .store
-                    .get_space_bot(&s.id)
-                    .ok()
-                    .flatten()
-                    .map(|b| b.icon)
-                    .unwrap_or_default();
-                (s.id, (s.name, icon))
+        let space_bot_map = self.store.comms_space_bot_map();
+        let spaces: HashMap<String, (String, String)> = space_bot_map
+            .iter()
+            .map(|(id, info)| {
+                (
+                    id.clone(),
+                    (
+                        info.space_name.clone(),
+                        info.bot_icon.clone().unwrap_or_default(),
+                    ),
+                )
             })
             .collect();
         let message = crate::convert::to_api_inter_space_message(record, &spaces);
         self.emit_state_change(ServerEvent::InterSpaceMessageCreated(
             InterSpaceMessageCreatedEvent::new(message),
         ));
+        let feed_item = ti_extensions::inter_space_record_to_feed_item(record, &space_bot_map);
+        self.emit_comms_feed_item_created(&feed_item);
     }
 
     pub fn emit_bots_updated(&self, space_id: Option<String>, bot_id: Option<String>) {
@@ -1429,6 +1567,9 @@ impl ServerState {
                     }
                     delivery
                 };
+                if !unattended {
+                    self.emit_user_comms_feed_item(&sess, &user_msg);
+                }
                 return Ok((message_id, true, delivery));
             }
             let tok = self.shutdown.child_token();
@@ -1448,6 +1589,9 @@ impl ServerState {
             tok
         };
 
+        if !unattended {
+            self.emit_user_comms_feed_item(&sess, &user_msg);
+        }
         self.emit_session_updated(&sess);
 
         let state = self.clone();
@@ -1835,6 +1979,13 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
+            if matches!(outcome, SessionTurnOutcome::Finished) {
+                self.emit_maintainer_reply_comms_feed_item(
+                    &session_id,
+                    &space_id,
+                    history.get(history_len_before..).unwrap_or(&[]),
+                );
+            }
             if had_real_user_message && matches!(outcome, SessionTurnOutcome::Finished) {
                 if let Some((reason, notice)) =
                     silent_user_turn_notice(history.get(history_len_before..).unwrap_or(&[]))

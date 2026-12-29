@@ -14,7 +14,10 @@ use ti_api::bots::{
     UpdateBotRequest,
 };
 use ti_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
-use ti_api::comms::{InterSpaceMessage, InterSpaceMessageListResponse};
+use ti_api::comms::{
+    CommsFeedItem, CommsFeedResponse, InterSpaceMessage, InterSpaceMessageListResponse,
+    SendCommsMessageRequest, SendCommsMessageResponse,
+};
 use ti_api::events::{
     BrokerSubmitResponse, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
@@ -1115,6 +1118,34 @@ impl TiClient {
         let resp: InterSpaceMessageListResponse =
             self.get_json(&["comms", "messages"], &borrowed).await?;
         Ok(resp.messages)
+    }
+
+    pub async fn get_comms_feed(
+        &self,
+        space_id: Option<&str>,
+        thread_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> ClientResult<Vec<CommsFeedItem>> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("space_id", s.to_string()));
+        }
+        if let Some(t) = thread_id.map(str::trim).filter(|t| !t.is_empty()) {
+            query.push(("thread_id", t.to_string()));
+        }
+        if let Some(l) = limit {
+            query.push(("limit", l.to_string()));
+        }
+        let borrowed: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp: CommsFeedResponse = self.get_json(&["comms", "feed"], &borrowed).await?;
+        Ok(resp.items)
+    }
+
+    pub async fn send_comms_message(
+        &self,
+        req: &SendCommsMessageRequest,
+    ) -> ClientResult<SendCommsMessageResponse> {
+        self.post_json(&["comms", "send"], req).await
     }
 
     // -------------------------------------------------------------------------

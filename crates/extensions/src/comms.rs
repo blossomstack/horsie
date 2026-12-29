@@ -1,11 +1,11 @@
 //! SQLite-backed inter-space messaging log & thread helpers.
 
-use crate::session_store::{SessionStore, write_tx};
+use crate::session_store::{BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, ROOT_SPACE_NAME, SessionStore, write_tx};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use ti_core::{AgentError, Result, new_id};
+use std::collections::{BTreeSet, HashMap};
+use ti_core::{AgentError, BotMeta, ContentBlock, Message, Result, Role, new_id};
 
 /// Maximum number of inter-space messages allowed in a single thread within
 /// [`INTER_SPACE_HOP_WINDOW_SECS`] before the loop guard blocks further delivery.
@@ -465,6 +465,389 @@ impl SessionStore {
         }
         Ok(count)
     }
+}
+
+/// Unified feed item returned by `GET /api/v1/comms/feed` and emitted over SSE.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommsFeedItemRecord {
+    pub id: String,
+    /// `"inter_space"` | `"user_to_maintainer"` | `"maintainer_to_user"` | `"user_to_session"`.
+    pub source_kind: String,
+    pub created_at: String,
+    /// `"user"` | `"bot"`.
+    pub sender_type: String,
+    pub sender_name: String,
+    pub sender_icon: Option<String>,
+    pub sender_space_id: Option<String>,
+    pub sender_space_name: Option<String>,
+    pub recipient_alias: String,
+    pub recipient_space_id: Option<String>,
+    pub recipient_space_name: Option<String>,
+    pub recipient_session_id: Option<String>,
+    pub recipient_session_title: Option<String>,
+    pub subject: Option<String>,
+    pub body: String,
+    pub kind: Option<String>,
+    pub thread_id: Option<String>,
+    pub hop_count: Option<i64>,
+}
+
+/// Enrichment metadata for a space and its optional Space Maintainer bot.
+#[derive(Debug, Clone)]
+pub struct SpaceBotInfo {
+    pub space_name: String,
+    pub bot_name: String,
+    pub bot_icon: Option<String>,
+    pub bot_session_id: Option<String>,
+}
+
+/// Returns `true` if `session_id` identifies a built-in maintainer bot session (`bot-ti-root-bot`
+/// or `bot-space-bot-*`).
+pub fn is_maintainer_bot_session_id(session_id: &str) -> bool {
+    session_id == BUILTIN_TI_SESSION_ID || session_id.starts_with("bot-space-bot-")
+}
+
+/// Returns `true` if a `Role::User` message body is a synthetic Bot Inbox digest/alert,
+/// scheduled wake-up, or system envelope that must be excluded from the human comms feed.
+pub fn is_synthetic_bot_user_message(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first_line = trimmed
+        .split_once('\n')
+        .map(|(first, _)| first)
+        .unwrap_or(trimmed)
+        .trim();
+
+    // Exact `[System]` / `[System: ...]` prefix check (case-insensitive).
+    if first_line.len() >= 8 {
+        let head = &first_line[..8];
+        if head.eq_ignore_ascii_case("[system]") || head.eq_ignore_ascii_case("[system:") {
+            return true;
+        }
+    }
+
+    if !first_line.starts_with('[') || !first_line.ends_with(']') {
+        return false;
+    }
+    let inner = &first_line[1..first_line.len() - 1];
+    if inner.starts_with("Scheduled wake-up:")
+        || inner.starts_with("Bot Inbox Digest:")
+        || inner.starts_with("Bot Inbox Urgent Wake-Up:")
+    {
+        return true;
+    }
+    if let Some(after_prefix) = inner.strip_prefix("Bot Inbox") {
+        // Match structured headers like `[Bot Inbox: ...]` or `[Bot Inbox Alert: ...]`,
+        // while avoiding false positives on bare `[Bot Inbox]`.
+        if (after_prefix.starts_with(':') || after_prefix.starts_with(' '))
+            && after_prefix.contains(':')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if an assistant reply is empty/whitespace-only or a literal
+/// `"No response requested."` sentinel that should be omitted from the comms feed.
+pub fn is_silent_assistant_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = trimmed.trim_end_matches('.');
+    normalized.eq_ignore_ascii_case("no response requested")
+}
+
+/// Extracts concatenated visible text from a message's [`ContentBlock::Text`] blocks.
+pub fn extract_visible_text(msg: &Message) -> String {
+    let mut parts = Vec::new();
+    for block in &msg.content {
+        if let ContentBlock::Text { text } = block {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// Builds a [`CommsFeedItemRecord`] from an [`InterSpaceMessageRecord`] using space/bot metadata.
+pub fn inter_space_record_to_feed_item(
+    record: &InterSpaceMessageRecord,
+    spaces: &HashMap<String, SpaceBotInfo>,
+) -> CommsFeedItemRecord {
+    let from = spaces.get(&record.from_space_id);
+    let to = spaces.get(&record.to_space_id);
+
+    let from_space_name = from
+        .map(|s| s.space_name.clone())
+        .unwrap_or_else(|| {
+            if record.from_space_id == ROOT_SPACE_ID {
+                ROOT_SPACE_NAME.to_string()
+            } else {
+                record.from_space_id.clone()
+            }
+        });
+    let from_bot_name = from
+        .map(|s| s.bot_name.clone())
+        .unwrap_or_else(|| from_space_name.clone());
+    let from_icon = from.and_then(|s| s.bot_icon.clone()).or_else(|| {
+        (record.from_space_id == ROOT_SPACE_ID).then(|| "🤖".to_string())
+    });
+
+    let to_space_name = to
+        .map(|s| s.space_name.clone())
+        .unwrap_or_else(|| {
+            if record.to_space_id == ROOT_SPACE_ID {
+                ROOT_SPACE_NAME.to_string()
+            } else {
+                record.to_space_id.clone()
+            }
+        });
+    let to_session_id = to.and_then(|s| s.bot_session_id.clone());
+
+    let subject = (!record.subject.trim().is_empty()).then(|| record.subject.clone());
+
+    CommsFeedItemRecord {
+        id: record.id.clone(),
+        source_kind: "inter_space".to_string(),
+        created_at: record.created_at.clone(),
+        sender_type: "bot".to_string(),
+        sender_name: from_bot_name,
+        sender_icon: from_icon,
+        sender_space_id: Some(record.from_space_id.clone()),
+        sender_space_name: Some(from_space_name),
+        recipient_alias: format!("@{to_space_name}"),
+        recipient_space_id: Some(record.to_space_id.clone()),
+        recipient_space_name: Some(to_space_name),
+        recipient_session_id: to_session_id,
+        recipient_session_title: None,
+        subject,
+        body: record.body.clone(),
+        kind: Some(record.kind.as_str().to_string()),
+        thread_id: Some(record.thread_id.clone()),
+        hop_count: Some(record.hop_count),
+    }
+}
+
+fn normalized_bot_info(space_id: &str, space_name: &str, bot: Option<&BotMeta>) -> SpaceBotInfo {
+    let bot_name = bot
+        .map(|b| b.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if space_id == ROOT_SPACE_ID {
+                ROOT_SPACE_NAME.to_string()
+            } else {
+                space_name.to_string()
+            }
+        });
+    let bot_icon = bot
+        .map(|b| b.icon.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (space_id == ROOT_SPACE_ID).then(|| "🤖".to_string()));
+    SpaceBotInfo {
+        space_name: space_name.to_string(),
+        bot_name,
+        bot_icon,
+        bot_session_id: bot.map(|b| b.session_id.clone()),
+    }
+}
+
+fn parse_rfc3339_sort_key(ts: &str) -> (i64, u32) {
+    DateTime::parse_from_rfc3339(ts)
+        .map(|dt| {
+            let utc = dt.with_timezone(&Utc);
+            (utc.timestamp(), utc.timestamp_subsec_nanos())
+        })
+        .unwrap_or((i64::MIN, 0))
+}
+
+impl SessionStore {
+    /// Builds a `space_id -> SpaceBotInfo` lookup map for all spaces.
+    pub fn comms_space_bot_map(&self) -> HashMap<String, SpaceBotInfo> {
+        self.list_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                let bot = self.get_space_bot(&s.id).ok().flatten();
+                let info = normalized_bot_info(&s.id, &s.name, bot.as_ref());
+                (s.id, info)
+            })
+            .collect()
+    }
+
+    /// Returns the unified comms group-chat feed merging:
+    /// 1. `inter_space_messages`
+    /// 2. Real human `role = 'user'` messages in maintainer bot sessions (excluding synthetic inbox/system wake-ups)
+    /// 3. Non-empty, non-`"No response requested."` `role = 'assistant'` replies in maintainer bot sessions
+    /// 4. Real human `role = 'user'` messages in normal space coding sessions
+    ///
+    /// Always returned newest-first (`created_at DESC`, tie-broken deterministically by `id DESC`).
+    pub fn list_comms_feed(
+        &self,
+        space_id: Option<&str>,
+        thread_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CommsFeedItemRecord>> {
+        let space_filter = space_id.map(str::trim).filter(|s| !s.is_empty());
+        let thread_filter = thread_id.map(str::trim).filter(|s| !s.is_empty());
+        let capped_limit = if limit == 0 {
+            DEFAULT_COMMS_LIST_LIMIT
+        } else {
+            limit.min(MAX_COMMS_LIST_LIMIT)
+        };
+
+        let space_map = self.comms_space_bot_map();
+        let mut items: Vec<CommsFeedItemRecord> = Vec::new();
+
+        // 1. Inter-space messages
+        let inter_space = self.list_inter_space_messages(space_filter, thread_filter, capped_limit)?;
+        for rec in &inter_space {
+            items.push(inter_space_record_to_feed_item(rec, &space_map));
+        }
+
+        // Sources 2, 3, and 4 do not carry a `thread_id`, so skip them when filtering by thread.
+        if thread_filter.is_none() {
+            // 2 & 3. Maintainer bot sessions
+            let mut seen_bot_sessions = BTreeSet::new();
+            for (sid, info) in &space_map {
+                if let Some(filter_sid) = space_filter {
+                    if sid != filter_sid {
+                        continue;
+                    }
+                }
+                let Some(bot_session_id) = info.bot_session_id.as_deref() else {
+                    continue;
+                };
+                if !is_maintainer_bot_session_id(bot_session_id) {
+                    continue;
+                }
+                if !seen_bot_sessions.insert(bot_session_id.to_string()) {
+                    continue;
+                }
+                let messages = self.load_messages(bot_session_id).unwrap_or_default();
+                for msg in &messages {
+                    match msg.role {
+                        Role::User => {
+                            let body = extract_visible_text(msg);
+                            if body.is_empty() || is_synthetic_bot_user_message(&body) {
+                                continue;
+                            }
+                            items.push(CommsFeedItemRecord {
+                                id: msg.id.clone(),
+                                source_kind: "user_to_maintainer".to_string(),
+                                created_at: msg.created_at.to_rfc3339(),
+                                sender_type: "user".to_string(),
+                                sender_name: "You".to_string(),
+                                sender_icon: None,
+                                sender_space_id: None,
+                                sender_space_name: None,
+                                recipient_alias: format!("@{}", info.space_name),
+                                recipient_space_id: Some(sid.clone()),
+                                recipient_space_name: Some(info.space_name.clone()),
+                                recipient_session_id: Some(bot_session_id.to_string()),
+                                recipient_session_title: None,
+                                subject: None,
+                                body,
+                                kind: None,
+                                thread_id: None,
+                                hop_count: None,
+                            });
+                        }
+                        Role::Assistant => {
+                            let body = extract_visible_text(msg);
+                            if is_silent_assistant_reply(&body) {
+                                continue;
+                            }
+                            items.push(CommsFeedItemRecord {
+                                id: msg.id.clone(),
+                                source_kind: "maintainer_to_user".to_string(),
+                                created_at: msg.created_at.to_rfc3339(),
+                                sender_type: "bot".to_string(),
+                                sender_name: info.bot_name.clone(),
+                                sender_icon: info.bot_icon.clone(),
+                                sender_space_id: Some(sid.clone()),
+                                sender_space_name: Some(info.space_name.clone()),
+                                recipient_alias: "@You".to_string(),
+                                recipient_space_id: None,
+                                recipient_space_name: None,
+                                recipient_session_id: Some(bot_session_id.to_string()),
+                                recipient_session_title: None,
+                                subject: None,
+                                body,
+                                kind: None,
+                                thread_id: None,
+                                hop_count: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // 4. Normal space coding sessions (non-bot, non-archived, non-subagent)
+            let sessions = self.list_sessions().unwrap_or_default();
+            for sess in &sessions {
+                if let Some(filter_sid) = space_filter {
+                    if sess.space_id != filter_sid {
+                        continue;
+                    }
+                }
+                if seen_bot_sessions.contains(&sess.id) || is_maintainer_bot_session_id(&sess.id) {
+                    continue;
+                }
+                let space_name = space_map
+                    .get(&sess.space_id)
+                    .map(|s| s.space_name.clone())
+                    .unwrap_or_else(|| sess.space_id.clone());
+                let messages = self.load_messages(&sess.id).unwrap_or_default();
+                for msg in &messages {
+                    if msg.role != Role::User {
+                        continue;
+                    }
+                    let body = extract_visible_text(msg);
+                    if body.is_empty() || is_synthetic_bot_user_message(&body) {
+                        continue;
+                    }
+                    items.push(CommsFeedItemRecord {
+                        id: msg.id.clone(),
+                        source_kind: "user_to_session".to_string(),
+                        created_at: msg.created_at.to_rfc3339(),
+                        sender_type: "user".to_string(),
+                        sender_name: "You".to_string(),
+                        sender_icon: None,
+                        sender_space_id: None,
+                        sender_space_name: None,
+                        recipient_alias: format!("@{space_name} · {}", sess.title),
+                        recipient_space_id: Some(sess.space_id.clone()),
+                        recipient_space_name: Some(space_name.clone()),
+                        recipient_session_id: Some(sess.id.clone()),
+                        recipient_session_title: Some(sess.title.clone()),
+                        subject: None,
+                        body,
+                        kind: None,
+                        thread_id: None,
+                        hop_count: None,
+                    });
+                }
+            }
+        }
+
+        // Deterministic newest-first ordering: (timestamp DESC, id DESC).
+        items.sort_by(|a, b| {
+            let ka = parse_rfc3339_sort_key(&a.created_at);
+            let kb = parse_rfc3339_sort_key(&b.created_at);
+            kb.cmp(&ka).then_with(|| b.id.cmp(&a.id))
+        });
+        items.truncate(capped_limit);
+        Ok(items)
+    }
 
     /// Returns the distinct, sorted space IDs that have sent or received a message in `thread_id`.
     pub fn get_inter_space_thread_participants(&self, thread_id: &str) -> Result<Vec<String>> {
@@ -718,5 +1101,166 @@ mod tests {
             pair_err,
             InsertInterSpaceMessageError::PairHopLimitExceeded { .. }
         ));
+    }
+
+    #[test]
+    fn synthetic_filter_and_silent_reply_predicates() {
+        assert!(is_synthetic_bot_user_message(
+            "[Bot Inbox Digest: 2 new notifications]\n1. Build passed"
+        ));
+        assert!(is_synthetic_bot_user_message(
+            "[Bot Inbox Urgent Wake-Up: 1 notification]\n1. Failure"
+        ));
+        assert!(is_synthetic_bot_user_message(
+            "[Bot Inbox Alert: Disk low]\nOnly 1 GB left"
+        ));
+        assert!(is_synthetic_bot_user_message(
+            "[Scheduled wake-up: Daily check (abc-123)]\nRun diagnostics"
+        ));
+        assert!(is_synthetic_bot_user_message("[System] server restarted"));
+        assert!(is_synthetic_bot_user_message("[system:notice] hello"));
+
+        // Real user messages must NOT be filtered
+        assert!(!is_synthetic_bot_user_message("Hello Ti, what's the status?"));
+        assert!(!is_synthetic_bot_user_message("[Bot Inbox] what does this do?"));
+        assert!(!is_synthetic_bot_user_message("[RFC] Let's redesign comms"));
+
+        assert!(is_silent_assistant_reply(""));
+        assert!(is_silent_assistant_reply("   \n\t "));
+        assert!(is_silent_assistant_reply("No response requested."));
+        assert!(is_silent_assistant_reply("no response requested"));
+        assert!(!is_silent_assistant_reply("All checks are green."));
+    }
+
+    #[test]
+    fn list_comms_feed_merges_all_four_sources_and_filters_noise() {
+        use ti_core::{ThinkingLevel, ToolCall};
+
+        let dir = TempDir::new("ti-comms-feed-merge");
+        let store = SessionStore::open(&dir.0).expect("open store");
+
+        let _ti_bot = store
+            .ensure_builtin_ti_bot(ThinkingLevel::Medium)
+            .expect("ensure ti bot");
+        let infra = store.create_space("Infra").expect("create infra space");
+        let infra_bot = store
+            .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+            .expect("ensure infra bot");
+        let mkt = store.create_space("Marketing").expect("create mkt space");
+        let _mkt_bot = store
+            .ensure_space_bot(&mkt.id, ThinkingLevel::Medium)
+            .expect("ensure mkt bot");
+
+        // 1. Inter-space message (Infra -> Ti)
+        let inter = store
+            .insert_inter_space_message(NewInterSpaceMessage {
+                id: None,
+                thread_id: Some("thread-1".into()),
+                from_space_id: infra.id.clone(),
+                from_bot_id: Some(infra_bot.id.clone()),
+                to_space_id: ROOT_SPACE_ID.to_string(),
+                to_bot_id: Some(_ti_bot.id.clone()),
+                kind: InterSpaceMessageKind::Escalation,
+                subject: "Deploy blocked".into(),
+                body: "Staging cert expired".into(),
+                hop_count: 1,
+            })
+            .expect("insert inter-space");
+
+        // 2. Maintainer bot session: 1 real user message, 2 synthetic inbox/system messages
+        let real_user_to_infra = Message::user_text("Please check staging cert");
+        let synthetic_inbox =
+            Message::user_text("[Bot Inbox Urgent Wake-Up: 1 notification]\n1. Alert");
+        let synthetic_sys = Message::user_text("[System] automated ping");
+        // 3. Maintainer bot assistant replies: 1 silent, 1 tool-only, 1 real text reply
+        let silent_reply = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "No response requested.".into(),
+            }],
+        );
+        let tool_only_reply = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: "tc-1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"cmd": "ls"}),
+                provider_meta: Default::default(),
+            })],
+        );
+        let real_bot_reply = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "Cert renewed and staging is healthy.".into(),
+            }],
+        );
+        store
+            .append_message(&infra_bot.session_id, &real_user_to_infra)
+            .expect("append user_to_maintainer");
+        store
+            .append_message(&infra_bot.session_id, &synthetic_inbox)
+            .expect("append synthetic_inbox");
+        store
+            .append_message(&infra_bot.session_id, &synthetic_sys)
+            .expect("append synthetic_sys");
+        store
+            .append_message(&infra_bot.session_id, &silent_reply)
+            .expect("append silent_reply");
+        store
+            .append_message(&infra_bot.session_id, &tool_only_reply)
+            .expect("append tool_only_reply");
+        store
+            .append_message(&infra_bot.session_id, &real_bot_reply)
+            .expect("append real_bot_reply");
+
+        // 4. Normal coding session in Marketing
+        let coding_sess = store
+            .create_session_in_space(&mkt.id, Some("Landing page".into()), "demo", "demo-1")
+            .expect("create coding session");
+        let coding_user_msg = Message::user_text("Update hero copy");
+        store
+            .append_message(&coding_sess.id, &coding_user_msg)
+            .expect("append user_to_session");
+
+        // Full merged feed: exactly 4 items (no synthetic inbox, no silent/tool-only replies)
+        let feed = store.list_comms_feed(None, None, 100).expect("list feed");
+        assert_eq!(feed.len(), 4, "got feed: {feed:#?}");
+
+        let kinds: Vec<&str> = feed.iter().map(|i| i.source_kind.as_str()).collect();
+        assert!(kinds.contains(&"inter_space"));
+        assert!(kinds.contains(&"user_to_maintainer"));
+        assert!(kinds.contains(&"maintainer_to_user"));
+        assert!(kinds.contains(&"user_to_session"));
+
+        let inter_item = feed.iter().find(|i| i.id == inter.id).unwrap();
+        assert_eq!(inter_item.recipient_alias, "@Ti");
+        assert_eq!(inter_item.sender_space_name.as_deref(), Some("Infra"));
+
+        let u2m = feed.iter().find(|i| i.id == real_user_to_infra.id).unwrap();
+        assert_eq!(u2m.sender_type, "user");
+        assert_eq!(u2m.sender_name, "You");
+        assert_eq!(u2m.recipient_alias, "@Infra");
+
+        let m2u = feed.iter().find(|i| i.id == real_bot_reply.id).unwrap();
+        assert_eq!(m2u.sender_type, "bot");
+        assert_eq!(m2u.recipient_alias, "@You");
+
+        let u2s = feed.iter().find(|i| i.id == coding_user_msg.id).unwrap();
+        assert_eq!(u2s.recipient_alias, "@Marketing · Landing page");
+        assert_eq!(u2s.recipient_session_id.as_deref(), Some(coding_sess.id.as_str()));
+
+        // Verify space_id filter
+        let mkt_feed = store
+            .list_comms_feed(Some(&mkt.id), None, 100)
+            .expect("list mkt feed");
+        assert_eq!(mkt_feed.len(), 1);
+        assert_eq!(mkt_feed[0].id, coding_user_msg.id);
+
+        // Verify thread_id filter
+        let thread_feed = store
+            .list_comms_feed(None, Some("thread-1"), 100)
+            .expect("list thread feed");
+        assert_eq!(thread_feed.len(), 1);
+        assert_eq!(thread_feed[0].id, inter.id);
     }
 }

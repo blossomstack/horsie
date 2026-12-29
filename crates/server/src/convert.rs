@@ -1370,3 +1370,28 @@ pub fn to_api_inter_space_message(
         record.created_at.clone(),
     )
 }
+
+pub fn to_api_comms_feed_item(
+    record: &ti_extensions::CommsFeedItemRecord,
+) -> ti_api::comms::CommsFeedItem {
+    ti_api::comms::CommsFeedItem::new(
+        record.id.clone(),
+        record.source_kind.clone(),
+        record.created_at.clone(),
+        record.sender_type.clone(),
+        record.sender_name.clone(),
+        record.sender_icon.clone(),
+        record.sender_space_id.clone(),
+        record.sender_space_name.clone(),
+        record.recipient_alias.clone(),
+        record.recipient_space_id.clone(),
+        record.recipient_space_name.clone(),
+        record.recipient_session_id.clone(),
+        record.recipient_session_title.clone(),
+        record.subject.clone(),
+        record.body.clone(),
+        record.kind.clone(),
+        record.thread_id.clone(),
+        record.hop_count,
+    )
+}

@@ -79,6 +79,16 @@ fn event_matches_filter(
             }
             return true;
         }
+        ServerEvent::CommsFeedItemCreated(e) => {
+            if let Some(target_session) = session_filter {
+                return e.item.recipient_session_id.as_deref() == Some(target_session);
+            }
+            if let Some(target_space) = space_filter {
+                return e.item.sender_space_id.as_deref() == Some(target_space)
+                    || e.item.recipient_space_id.as_deref() == Some(target_space);
+            }
+            return true;
+        }
     };
 
     if let Some(target_session) = session_filter {

@@ -12428,6 +12428,9 @@ impl TiApp {
                     ServerEvent::InterSpaceMessageCreated(e) => {
                         self.handle_inter_space_message_created(e.message, cx);
                     }
+                    ServerEvent::CommsFeedItemCreated(_) => {
+                        // Consumed by the Group Chat Comms View in Phase 2 (#TiAgent/100).
+                    }
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
                         if issue.space_id == self.active_space_id {
