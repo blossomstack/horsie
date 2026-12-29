@@ -1,4 +1,4 @@
-package ti.user_inbox;
+package horsie.user_inbox;
 
 enum UserInboxKind {
     Decision,

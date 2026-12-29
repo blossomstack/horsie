@@ -364,23 +364,23 @@ mod tests {
                 .join("horsie/secrets/UpsertSecretPolicyRequest.swift")
                 .exists()
         );
-        assert!(out_dir.join("ti/user_inbox/UserInboxKind.swift").exists());
-        assert!(out_dir.join("ti/user_inbox/UserInboxUrgency.swift").exists());
-        assert!(out_dir.join("ti/user_inbox/UserInboxStatus.swift").exists());
-        assert!(out_dir.join("ti/user_inbox/UserInboxItem.swift").exists());
+        assert!(out_dir.join("horsie/user_inbox/UserInboxKind.swift").exists());
+        assert!(out_dir.join("horsie/user_inbox/UserInboxUrgency.swift").exists());
+        assert!(out_dir.join("horsie/user_inbox/UserInboxStatus.swift").exists());
+        assert!(out_dir.join("horsie/user_inbox/UserInboxItem.swift").exists());
         assert!(
             out_dir
-                .join("ti/user_inbox/UserInboxListResponse.swift")
+                .join("horsie/user_inbox/UserInboxListResponse.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/user_inbox/ResolveUserInboxItemRequest.swift")
+                .join("horsie/user_inbox/ResolveUserInboxItemRequest.swift")
                 .exists()
         );
         assert!(
             out_dir
-                .join("ti/events/UserInboxUpdatedEvent.swift")
+                .join("horsie/events/UserInboxUpdatedEvent.swift")
                 .exists()
         );
 

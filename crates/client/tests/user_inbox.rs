@@ -1,9 +1,9 @@
 use std::path::PathBuf;
-use ti_api::user_inbox::{UserInboxKind as ApiKind, UserInboxStatus as ApiStatus, UserInboxUrgency as ApiUrgency};
-use ti_client::TiClient;
-use ti_core::ThinkingLevel;
-use ti_extensions::{UpsertUserInboxItem, UserInboxKind, UserInboxUrgency};
-use ti_server::{ServerConfig, start_server};
+use horsie_api::user_inbox::{UserInboxKind as ApiKind, UserInboxStatus as ApiStatus, UserInboxUrgency as ApiUrgency};
+use horsie_client::TiClient;
+use horsie_core::ThinkingLevel;
+use horsie_extensions::{UpsertUserInboxItem, UserInboxKind, UserInboxUrgency};
+use horsie_server::{ServerConfig, start_server};
 use uuid::Uuid;
 
 struct TempDir(PathBuf);

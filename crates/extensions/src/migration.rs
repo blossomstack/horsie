@@ -355,6 +355,7 @@ pub(crate) fn migrate_db_ti_to_horsie(
     let tbl_plugin_state = table_exists(conn, "agent_plugin_state");
     let tbl_usage_events = table_exists(conn, "usage_events");
     let tbl_activity_events = table_exists(conn, "activity_events");
+    let tbl_user_inbox = table_exists(conn, "user_inbox_items");
 
     let old_space_profile = format!("space:{LEGACY_ROOT_SPACE_ID}");
     let new_space_profile = format!("space:{ROOT_SPACE_ID}");
@@ -726,6 +727,34 @@ pub(crate) fn migrate_db_ti_to_horsie(
                 )
                 .map_err(|e| AgentError::Storage(format!("migrate activity_events space: {e}")))?;
             }
+
+            if tbl_user_inbox {
+                tx.execute(
+                    "UPDATE user_inbox_items SET space_id = ?1 WHERE space_id = ?2",
+                    params![ROOT_SPACE_ID, LEGACY_ROOT_SPACE_ID],
+                )
+                .map_err(|e| AgentError::Storage(format!("migrate user_inbox space_id: {e}")))?;
+                tx.execute(
+                    "UPDATE user_inbox_items SET bot_id = ?1 WHERE bot_id = ?2",
+                    params![BUILTIN_HORSIE_BOT_ID, LEGACY_TI_BOT_ID],
+                )
+                .map_err(|e| AgentError::Storage(format!("migrate user_inbox bot_id: {e}")))?;
+                tx.execute(
+                    "UPDATE user_inbox_items SET session_id = ?1 WHERE session_id = ?2",
+                    params![BUILTIN_HORSIE_SESSION_ID, LEGACY_TI_SESSION_ID],
+                )
+                .map_err(|e| AgentError::Storage(format!("migrate user_inbox session_id: {e}")))?;
+            }
+        }
+
+        if tbl_user_inbox && (has_legacy_root || has_path_rewrite) {
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET link = 'horsie://' || substr(link, 6)
+                 WHERE link IS NOT NULL AND lower(substr(link, 1, 5)) = 'ti://'",
+                [],
+            )
+            .map_err(|e| AgentError::Storage(format!("migrate user_inbox link: {e}")))?;
         }
 
         // Rewrite internal data_dir paths (for `migrate_from_ti`) and legacy bot/root dir names.
@@ -831,6 +860,7 @@ mod tests {
     use crate::comms::{InterSpaceMessageKind, NewInterSpaceMessage};
     use crate::pages::{PageBlock, PageSection};
     use crate::session_store::SessionStore;
+    use crate::user_inbox::{UpsertUserInboxItem, UserInboxKind, UserInboxUrgency};
     use horsie_core::{IssueStatus, ThinkingLevel, new_id};
     use std::collections::BTreeMap;
 
@@ -861,7 +891,7 @@ mod tests {
 
         // Populate a realistic legacy `~/.ti`-style directory:
         // 1. Open SessionStore to create schema & user data (spaces, issues, sessions, comms, pages, memory).
-        let (work_space_id, issue_id, sess_id, page_id) = {
+        let (work_space_id, issue_id, sess_id, page_id, user_inbox_id) = {
             let store = SessionStore::open(&from_dir).unwrap();
             let _root_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Off).unwrap();
             let work = store.create_space("ProjectAlpha").unwrap();
@@ -916,7 +946,20 @@ mod tests {
                     sections,
                 )
                 .unwrap();
-            (work.id, issue.id, sess.id, page.id)
+            let user_inbox_item = store
+                .upsert_user_inbox_item(UpsertUserInboxItem {
+                    space_id: ROOT_SPACE_ID.to_string(),
+                    bot_id: Some(BUILTIN_HORSIE_BOT_ID.to_string()),
+                    session_id: Some(BUILTIN_HORSIE_SESSION_ID.to_string()),
+                    title: "Approve Horsie cutover".to_string(),
+                    summary: "Verify parallel cutover".to_string(),
+                    kind: UserInboxKind::Approval,
+                    urgency: UserInboxUrgency::High,
+                    link: Some("ti://page/p-legacy".to_string()),
+                    dedup_key: Some("cutover-approval".to_string()),
+                })
+                .unwrap();
+            (work.id, issue.id, sess.id, page.id, user_inbox_item.id)
         };
 
         // 2. Downgrade `from_dir` into an authentic pre-rebrand `~/.ti` layout:
@@ -945,6 +988,11 @@ mod tests {
             conn.execute(
                 "UPDATE issues SET assigned_bot_id = 'ti-root-bot', image_paths = ?1 WHERE id = ?2",
                 params![legacy_imgs_json, issue_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE user_inbox_items SET space_id = '__ti_root__', bot_id = 'ti-root-bot', session_id = 'bot-ti-root-bot', link = 'ti://page/p-legacy' WHERE id = ?1",
+                params![user_inbox_id],
             )
             .unwrap();
             conn.execute("UPDATE agent_memory_files SET profile_id = 'space:__ti_root__' WHERE profile_id = 'space:__horsie_root__'", []).unwrap();
@@ -1042,6 +1090,18 @@ mod tests {
         assert_eq!(comms.len(), 1);
         assert_eq!(comms[0].to_space_id, ROOT_SPACE_ID);
         assert_eq!(comms[0].to_bot_id.as_deref(), Some(BUILTIN_HORSIE_BOT_ID));
+
+        let inbox_item = migrated
+            .get_user_inbox_item(&user_inbox_id)
+            .unwrap()
+            .expect("user inbox item preserved");
+        assert_eq!(inbox_item.space_id, ROOT_SPACE_ID);
+        assert_eq!(inbox_item.bot_id.as_deref(), Some(BUILTIN_HORSIE_BOT_ID));
+        assert_eq!(
+            inbox_item.session_id.as_deref(),
+            Some(BUILTIN_HORSIE_SESSION_ID)
+        );
+        assert_eq!(inbox_item.link.as_deref(), Some("horsie://page/p-legacy"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

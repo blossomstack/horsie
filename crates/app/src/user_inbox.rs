@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use ti_api::user_inbox::{UserInboxItem, UserInboxKind, UserInboxStatus, UserInboxUrgency};
+use horsie_api::user_inbox::{UserInboxItem, UserInboxKind, UserInboxStatus, UserInboxUrgency};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UserInboxStatusFilter {
@@ -199,13 +199,13 @@ pub fn status_label(status: &UserInboxStatus) -> &'static str {
 
 pub fn link_button_label(link: &str) -> &'static str {
     let trimmed = link.trim();
-    if trimmed.starts_with("ti://page/") {
+    if trimmed.starts_with("horsie://page/") || trimmed.starts_with("ti://page/") {
         "Open Page"
-    } else if trimmed.starts_with("ti://issue/") {
+    } else if trimmed.starts_with("horsie://issue/") || trimmed.starts_with("ti://issue/") {
         "Open Issue"
-    } else if trimmed.starts_with("ti://session/") {
+    } else if trimmed.starts_with("horsie://session/") || trimmed.starts_with("ti://session/") {
         "Open Chat"
-    } else if trimmed.starts_with("ti://space/") {
+    } else if trimmed.starts_with("horsie://space/") || trimmed.starts_with("ti://space/") {
         "Open Space"
     } else {
         "Open Link"
@@ -330,6 +330,11 @@ mod tests {
         assert_eq!(status_label(&UserInboxStatus::Done), "Done");
         assert_eq!(status_label(&UserInboxStatus::Dismissed), "Dismissed");
 
+        assert_eq!(link_button_label("horsie://page/abc-123"), "Open Page");
+        assert_eq!(link_button_label("horsie://issue/TiAgent/120"), "Open Issue");
+        assert_eq!(link_button_label("horsie://session/sess-1"), "Open Chat");
+        assert_eq!(link_button_label("horsie://space/sp-1"), "Open Space");
+        // Legacy ti:// links also map cleanly
         assert_eq!(link_button_label("ti://page/abc-123"), "Open Page");
         assert_eq!(link_button_label("ti://issue/TiAgent/120"), "Open Issue");
         assert_eq!(link_button_label("ti://session/sess-1"), "Open Chat");

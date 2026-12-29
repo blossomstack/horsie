@@ -2,24 +2,24 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-use ti_api::events::ServerEvent;
-use ti_api::user_inbox::{
+use horsie_api::events::ServerEvent;
+use horsie_api::user_inbox::{
     ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse, UserInboxStatus as ApiStatus,
     UserInboxUrgency as ApiUrgency,
 };
-use ti_core::{InboxSeverity, ThinkingLevel};
-use ti_extensions::{
+use horsie_core::{InboxSeverity, ThinkingLevel};
+use horsie_extensions::{
     ChoiceKind, ChoiceOption, PageBlock, PageSection, UpsertUserInboxItem, UserInboxKind,
     UserInboxStatus, UserInboxUrgency,
 };
-use ti_server::{ServerConfig, start_server};
+use horsie_server::{ServerConfig, start_server};
 use tokio::sync::broadcast;
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", ti_core::new_id()));
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", horsie_core::new_id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -323,7 +323,7 @@ async fn submitting_linked_page_auto_resolves_user_inbox_item_and_emits_sse() {
             summary: "Please answer the deployment page".to_string(),
             kind: UserInboxKind::Decision,
             urgency: UserInboxUrgency::High,
-            link: Some(format!("ti://page/{}", page.id)),
+            link: Some(format!("horsie://page/{}", page.id)),
             dedup_key: Some("deploy-page".to_string()),
         })
         .unwrap();

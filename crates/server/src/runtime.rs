@@ -949,7 +949,7 @@ impl ServerState {
             .count_open_user_inbox_items(None)
             .unwrap_or(0);
         self.emit_state_change(ServerEvent::UserInboxUpdated(
-            ti_api::events::UserInboxUpdatedEvent::new(item_id, space_id, open_count),
+            horsie_api::events::UserInboxUpdatedEvent::new(item_id, space_id, open_count),
         ));
     }
 

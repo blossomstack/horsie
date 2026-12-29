@@ -7,9 +7,9 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use ti_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
-use ti_core::InboxSeverity;
-use ti_extensions::{UserInboxStatus, UserInboxUrgency};
+use horsie_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
+use horsie_core::InboxSeverity;
+use horsie_extensions::{UserInboxStatus, UserInboxUrgency};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListUserInboxQuery {
