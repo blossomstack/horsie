@@ -15508,6 +15508,7 @@ impl TiApp {
         let in_comms = self.active_view == ActiveView::Comms;
         let in_user_inbox = self.active_view == ActiveView::UserInbox;
         let user_inbox_open_count = self.user_inbox.open_count;
+        let user_inbox_has_urgent = self.user_inbox.has_open_urgent();
         let in_bot = self.active_view == ActiveView::Bot;
         let open_issues_count = self
             .issues
@@ -15572,7 +15573,8 @@ impl TiApp {
             .border_color(theme.border)
             .child(
                 div()
-                    .p_3()
+                    .px_3()
+                    .py_2()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -15586,40 +15588,57 @@ impl TiApp {
                             .child("HORSIE"),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("open-workspace-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::FolderOpen)
-                                    .tooltip("Open the space's workspace folder")
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.open_active_space_workspace(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("new-session-btn")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_session_view(window, cx);
-                                    })),
-                            ),
+                        Button::new("open-workspace-btn")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .tooltip("Open the space's workspace folder")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.open_active_space_workspace(cx);
+                            })),
                     ),
             )
-            // Pinned HQ entries: Ti (root space) & Comms
+            // Space switcher at top of sidebar + 1-click Space Settings shortcut
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Select::new(&self.space_select)
+                                .small()
+                                .menu_width(px(210.0)),
+                        ),
+                    )
+                    .child(
+                        Button::new("open-space-settings-btn")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings2)
+                            .tooltip("Space settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.sync_space_select(window, cx);
+                                this.select_settings_tab(SettingsTab::Spaces, window, cx);
+                                this.active_view = ActiveView::Settings;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Pinned HQ entries: Horsie (root space), Inbox & Comms
             .child(
                 div()
                     .px_2()
                     .pt_2()
-                    .pb_2()
+                    .pb_1p5()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         div()
                             .id("sidebar-ti-entry")
@@ -15701,7 +15720,24 @@ impl TiApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("📥")
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Icon::new(gpui_kit::assets::IconName::Inbox)
+                                                    .small()
+                                                    .text_color(if in_user_inbox {
+                                                        theme.foreground
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    }),
+                                            ),
+                                    )
                                     .child("Inbox"),
                             )
                             .when(user_inbox_open_count > 0, |el| {
@@ -15710,7 +15746,11 @@ impl TiApp {
                                         .px_1p5()
                                         .py(px(1.0))
                                         .rounded_full()
-                                        .bg(rgb(0xf85149))
+                                        .bg(if user_inbox_has_urgent {
+                                            rgb(0xf85149)
+                                        } else {
+                                            rgb(0xd97706)
+                                        })
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(gpui::white())
@@ -15751,7 +15791,26 @@ impl TiApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("💬")
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Icon::new(
+                                                    gpui_kit::assets::IconName::MessageSquare,
+                                                )
+                                                .small()
+                                                .text_color(if in_comms {
+                                                    theme.foreground
+                                                } else {
+                                                    theme.muted_foreground
+                                                }),
+                                            ),
+                                    )
                                     .child("Comms"),
                             ),
                     ),
@@ -15760,13 +15819,13 @@ impl TiApp {
             .child(
                 div()
                     .px_2()
-                    .pt_2()
-                    .pb_2()
+                    .pt_1p5()
+                    .pb_1p5()
                     .border_t_1()
                     .border_color(theme.border)
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_0p5()
                     .children(
                         self.bots
                             .iter()
@@ -15880,7 +15939,24 @@ impl TiApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("📋")
+                                    .child(
+                                        div()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Icon::new(gpui_kit::assets::IconName::ListTodo)
+                                                    .small()
+                                                    .text_color(if in_issues {
+                                                        theme.foreground
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    }),
+                                            ),
+                                    )
                                     .child("Issues"),
                             )
                             .child(
@@ -15928,11 +16004,14 @@ impl TiApp {
                                             !this.sessions_section_collapsed;
                                         cx.notify();
                                     }))
-                                    .child(if self.sessions_section_collapsed {
-                                        "▸"
-                                    } else {
-                                        "▾"
-                                    })
+                                    .child(
+                                        Icon::new(if self.sessions_section_collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall(),
+                                    )
                                     .child(format!("SESSIONS ({})", self.sessions.len())),
                             )
                             .child(
@@ -15940,6 +16019,7 @@ impl TiApp {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Plus)
+                                    .tooltip("New session")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_new_session_view(window, cx);
                                     })),
@@ -15956,11 +16036,13 @@ impl TiApp {
                                 .pb_2()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
+                                .gap_0p5()
                                 .children(self.sessions.iter().map(|sess| {
                                     let is_active = !in_settings
                                         && !in_issues
                                         && !in_bot
+                                        && !in_comms
+                                        && !in_user_inbox
                                         && active_id.as_deref() == Some(sess.id.as_str());
                                     let sid = sess.id.clone();
                                     let sid_del = sess.id.clone();
@@ -15972,13 +16054,17 @@ impl TiApp {
                                     let has_pending_question = run_state
                                         .map(|r| r.pending_question.is_some())
                                         .unwrap_or(false);
-                                    let status_label: Option<&'static str> = if has_pending_question {
-                                        Some("Waiting for input")
-                                    } else if is_sess_running {
-                                        Some("Running…")
-                                    } else {
-                                        None
-                                    };
+                                    let status_info: Option<(gpui::Hsla, &'static str)> =
+                                        if has_pending_question {
+                                            Some((
+                                                gpui::Hsla::from(rgb(0xd29922)),
+                                                "Waiting for input",
+                                            ))
+                                        } else if is_sess_running {
+                                            Some((gpui::Hsla::from(rgb(0x3fb950)), "Running…"))
+                                        } else {
+                                            None
+                                        };
                                     let group_name =
                                         SharedString::from(format!("sess-item-{}", sess.id));
 
@@ -15986,7 +16072,7 @@ impl TiApp {
                                         .id(SharedString::from(format!("sess-{}", sess.id)))
                                         .group(group_name.clone())
                                         .px_2()
-                                        .py_2()
+                                        .py_1p5()
                                         .rounded_md()
                                         .bg(if is_active {
                                             theme.secondary
@@ -16022,13 +16108,11 @@ impl TiApp {
                                                         .text_color(theme.foreground)
                                                         .child(title),
                                                 )
-                                                .when_some(status_label, |el, label| {
+                                                .when_some(status_info, |el, (color, label)| {
                                                     el.child(
                                                         div()
                                                             .text_xs()
-                                                            .text_color(gpui::Hsla::from(rgb(
-                                                                0xd29922,
-                                                            )))
+                                                            .text_color(color)
                                                             .child(label),
                                                     )
                                                 }),
@@ -16063,30 +16147,40 @@ impl TiApp {
                     }),
             )
             .child(
-                // Sidebar bottom: Space dropdown + Settings icon button
+                // Sidebar bottom: clean Settings row (or back to chat)
                 div()
-                    .p_2()
+                    .px_2()
+                    .py_1p5()
                     .border_t_1()
                     .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Select::new(&self.space_select)
-                                .small()
-                                .menu_width(px(210.0)),
-                        ),
-                    )
-                    .child(
-                        Button::new("toggle-settings-page-btn")
-                            .ghost()
-                            .small()
-                            .icon(if in_settings {
-                                IconName::ArrowLeft
+                        div()
+                            .id("toggle-settings-page-btn")
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if in_settings {
+                                theme.secondary
                             } else {
-                                IconName::Settings
+                                theme.sidebar
+                            })
+                            .border_1()
+                            .border_color(if in_settings {
+                                theme.border
+                            } else {
+                                theme.sidebar
+                            })
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if in_settings {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.active_view = if this.active_view == ActiveView::Settings {
@@ -16107,7 +16201,29 @@ impl TiApp {
                                 };
                                 this.settings_feedback = None;
                                 cx.notify();
-                            })),
+                            }))
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Icon::new(if in_settings {
+                                            IconName::ArrowLeft
+                                        } else {
+                                            IconName::Settings
+                                        })
+                                        .small(),
+                                    ),
+                            )
+                            .child(if in_settings {
+                                "Back to Chat"
+                            } else {
+                                "Settings"
+                            }),
                     ),
             )
     }
