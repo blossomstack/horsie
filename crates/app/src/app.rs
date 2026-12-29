@@ -1,8 +1,10 @@
 use crate::comms::{
-    CommsFeedState, CommsMentionCandidate, body_needs_clamp, build_mention_candidates,
-    clamp_body_preview, comms_kind_color_str, detect_mention_trigger, filter_mention_candidates,
-    format_comms_timestamp, insert_mention, recipient_pill_label, sender_display_icon,
-    sender_display_name, short_thread_id, validate_comms_draft,
+    CommsFeedState, CommsMentionCandidate, PendingCommsAttachment, body_needs_clamp,
+    build_mention_candidates, clamp_body_preview, comms_kind_color_str, detect_mention_trigger,
+    filter_mention_candidates, format_attachment_size, format_comms_timestamp, insert_mention,
+    is_safe_image_attachment, is_safe_raster_image_mime, recipient_pill_label,
+    safe_attachment_cache_filename, sender_display_icon, sender_display_name, short_thread_id,
+    validate_comms_draft,
 };
 use crate::drafts::DraftStore;
 use crate::issue_autocomplete::{
@@ -18,7 +20,7 @@ use crate::pages::{
     filter_unseen_page_ids_for_turn, format_qa_context_prefix, is_choice_answered,
     page_has_choices, parse_ti_page_uri, section_choice_progress,
 };
-use ti_api::comms::{CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
+use ti_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
 use ti_api::pages::{
     CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
 };
@@ -8957,14 +8959,279 @@ impl TiApp {
         false
     }
 
+    fn comms_attachment_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("comms-attachments-cache")
+    }
+
+    fn comms_attachment_cache_path(&self, att: &CommsAttachment) -> PathBuf {
+        self.comms_attachment_cache_dir()
+            .join(safe_attachment_cache_filename(&att.id, &att.filename))
+    }
+
+    fn pick_comms_attachments(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach images or files".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |app, cx| {
+                    for path in paths {
+                        let Ok(meta) = std::fs::metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        let filename = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("attachment")
+                            .to_string();
+                        let guessed = ti_core::guess_media_type(&path);
+                        let media_type = if guessed.is_empty() {
+                            "application/octet-stream".to_string()
+                        } else {
+                            guessed.to_ascii_lowercase()
+                        };
+                        let is_image = is_safe_raster_image_mime(&media_type);
+                        app.comms.add_pending_attachment(PendingCommsAttachment {
+                            id: ti_core::new_id(),
+                            filename,
+                            media_type,
+                            size_bytes: meta.len() as i64,
+                            is_image,
+                            source_path: Some(path),
+                            fallback_bytes: None,
+                        });
+                    }
+                    app.comms.send_hint = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_comms_attachment(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.comms.remove_pending_attachment(id);
+        cx.notify();
+    }
+
+    fn try_paste_comms_image_from_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut attached = false;
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(clip_img) = entry {
+                let bytes = clip_img.bytes();
+                if bytes.is_empty() {
+                    continue;
+                }
+                let (ext, media_type) = match clip_img.format() {
+                    ImageFormat::Png => ("png", "image/png"),
+                    ImageFormat::Jpeg => ("jpg", "image/jpeg"),
+                    ImageFormat::Webp => ("webp", "image/webp"),
+                    ImageFormat::Gif => ("gif", "image/gif"),
+                    ImageFormat::Bmp => ("bmp", "image/bmp"),
+                    ImageFormat::Tiff => ("tiff", "image/tiff"),
+                    ImageFormat::Svg => ("svg", "image/svg+xml"),
+                    ImageFormat::Ico => ("ico", "image/x-icon"),
+                    ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
+                };
+                let id = ti_core::new_id();
+                let filename = format!("pasted-{}.{ext}", &id[..8]);
+                let attachments_dir = self.data_dir.join("attachments");
+                let source_path = if std::fs::create_dir_all(&attachments_dir).is_ok() {
+                    let p = attachments_dir.join(&filename);
+                    if std::fs::write(&p, bytes).is_ok() {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let fallback_bytes = if source_path.is_none() {
+                    Some(bytes.to_vec())
+                } else {
+                    None
+                };
+                let is_image = is_safe_raster_image_mime(media_type);
+                self.comms.add_pending_attachment(PendingCommsAttachment {
+                    id,
+                    filename,
+                    media_type: media_type.to_string(),
+                    size_bytes: bytes.len() as i64,
+                    is_image,
+                    source_path,
+                    fallback_bytes,
+                });
+                attached = true;
+            }
+        }
+        if attached {
+            self.comms.send_hint = None;
+            cx.notify();
+        }
+        attached
+    }
+
+    fn prefetch_comms_feed_images(&mut self, items: &[CommsFeedItem], cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let cache_dir = self.comms_attachment_cache_dir();
+        for item in items {
+            let Some(ref attachments) = item.attachments else {
+                continue;
+            };
+            for att in attachments {
+                if !is_safe_image_attachment(att) {
+                    continue;
+                }
+                if let Some(existing) = self.comms.attachment_cache.get(&att.id)
+                    && existing.exists()
+                {
+                    continue;
+                }
+                let cache_path = self.comms_attachment_cache_path(att);
+                if cache_path.exists() {
+                    self.comms
+                        .attachment_cache
+                        .insert(att.id.clone(), cache_path);
+                    continue;
+                }
+                if !self.comms.attachment_fetching.insert(att.id.clone()) {
+                    continue;
+                }
+                let att_id = att.id.clone();
+                let att_id_fallback = att.id.clone();
+                let client = client.clone();
+                let cache_dir = cache_dir.clone();
+                let runtime_handle = self.runtime.handle().clone();
+                cx.spawn(async move |this, cx| {
+                    let result = runtime_handle
+                        .spawn(async move {
+                            let bytes = client.download_comms_attachment(&att_id).await?;
+                            std::fs::create_dir_all(&cache_dir).map_err(|e| {
+                                ti_client::ClientError::Decode(format!(
+                                    "failed to create comms cache dir: {e}"
+                                ))
+                            })?;
+                            std::fs::write(&cache_path, &bytes).map_err(|e| {
+                                ti_client::ClientError::Decode(format!(
+                                    "failed to cache comms attachment: {e}"
+                                ))
+                            })?;
+                            Ok::<(String, PathBuf), ti_client::ClientError>((att_id, cache_path))
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match result {
+                            Ok(Ok((id, path))) => {
+                                app.comms.attachment_fetching.remove(&id);
+                                app.comms.attachment_cache.insert(id, path);
+                                cx.notify();
+                            }
+                            _ => {
+                                app.comms.attachment_fetching.remove(&att_id_fallback);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn open_comms_attachment(
+        &mut self,
+        att: CommsAttachment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cached = self
+            .comms
+            .attachment_cache
+            .get(&att.id)
+            .cloned()
+            .filter(|p| p.exists())
+            .or_else(|| {
+                let p = self.comms_attachment_cache_path(&att);
+                if p.exists() { Some(p) } else { None }
+            });
+        let path = match cached {
+            Some(p) => {
+                self.comms.attachment_cache.insert(att.id.clone(), p.clone());
+                p
+            }
+            None => {
+                let Some(client) = self.server_client.clone() else {
+                    self.push_toast(
+                        NotificationType::Warning,
+                        "Not connected to server.".to_string(),
+                        window,
+                        cx,
+                    );
+                    return;
+                };
+                match self
+                    .runtime
+                    .block_on(client.download_comms_attachment(&att.id))
+                {
+                    Ok(bytes) => {
+                        let cache_dir = self.comms_attachment_cache_dir();
+                        let cache_path = self.comms_attachment_cache_path(&att);
+                        if let Err(err) = std::fs::create_dir_all(&cache_dir)
+                            .and_then(|_| std::fs::write(&cache_path, &bytes))
+                        {
+                            self.push_toast(
+                                NotificationType::Error,
+                                format!("Failed to save attachment: {err}"),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        self.comms
+                            .attachment_cache
+                            .insert(att.id.clone(), cache_path.clone());
+                        cache_path
+                    }
+                    Err(err) => {
+                        self.push_toast(
+                            NotificationType::Error,
+                            format!("Failed to download attachment: {err}"),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+
+        if is_safe_image_attachment(&att) {
+            self.open_image_preview(path, att.filename, window, cx);
+        } else {
+            open_folder_in_os(&path);
+        }
+    }
+
     fn send_comms_composer_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.comms.sending {
             return;
         }
         let draft = self.comms_composer_input.read(cx).value().to_string();
         let trimmed = draft.trim().to_string();
+        let has_attachments = self.comms.has_pending_attachments();
         let pool = self.comms_mention_pool();
-        if let Err(hint) = validate_comms_draft(&trimmed, &pool) {
+        if let Err(hint) = validate_comms_draft(&trimmed, &pool, has_attachments) {
             self.comms.send_hint = Some(hint.to_string());
             self.comms.send_error = None;
             cx.notify();
@@ -8976,19 +9243,69 @@ impl TiApp {
             return;
         };
 
+        let pending = self.comms.take_pending_attachments();
         self.comms.sending = true;
         self.comms.send_error = None;
         self.comms.send_hint = None;
         self.comms.mention_menu.close(false);
         cx.notify();
 
-        let req = SendCommsMessageRequest::new(None, None, None, None, trimmed, None);
+        let mut uploaded_ids = Vec::with_capacity(pending.len());
+        for att in &pending {
+            let bytes = if let Some(ref path) = att.source_path {
+                match std::fs::read(path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let msg = format!("Failed to read '{}': {err}", att.filename);
+                        self.comms.sending = false;
+                        self.comms.restore_pending_attachments(pending);
+                        self.comms.send_error = Some(msg);
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else if let Some(ref b) = att.fallback_bytes {
+                b.clone()
+            } else {
+                let msg = format!("Attachment '{}' is unavailable.", att.filename);
+                self.comms.sending = false;
+                self.comms.restore_pending_attachments(pending);
+                self.comms.send_error = Some(msg);
+                cx.notify();
+                return;
+            };
+            match self.runtime.block_on(client.upload_comms_attachment(
+                &att.filename,
+                &att.media_type,
+                bytes,
+            )) {
+                Ok(uploaded) => uploaded_ids.push(uploaded.id),
+                Err(err) => {
+                    let msg = format!("Failed to upload '{}': {err}", att.filename);
+                    self.comms.sending = false;
+                    self.comms.restore_pending_attachments(pending);
+                    self.comms.send_error = Some(msg);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        let attachment_ids = if uploaded_ids.is_empty() {
+            None
+        } else {
+            Some(uploaded_ids)
+        };
+        let req = SendCommsMessageRequest::new(None, None, None, None, trimmed, attachment_ids);
         match self.runtime.block_on(client.send_comms_message(&req)) {
             Ok(resp) => {
                 self.comms.sending = false;
+                let mut delivered_items = Vec::with_capacity(resp.deliveries.len());
                 for delivery in resp.deliveries {
+                    delivered_items.push(delivery.item.clone());
                     self.comms.apply_live_item(delivery.item);
                 }
+                self.prefetch_comms_feed_images(&delivered_items, cx);
                 self.comms_composer_input
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 if self.comms.pending_scroll_to_bottom {
@@ -8998,6 +9315,7 @@ impl TiApp {
             }
             Err(err) => {
                 self.comms.sending = false;
+                self.comms.restore_pending_attachments(pending);
                 self.comms.send_error = Some(format!("Failed to send message: {err}"));
                 self.comms_composer_input
                     .update(cx, |state, cx| state.set_value(draft, window, cx));
@@ -9050,6 +9368,8 @@ impl TiApp {
         )) {
             Ok(items) => {
                 self.comms.replace_items(items);
+                let items_snapshot = self.comms.items.clone();
+                self.prefetch_comms_feed_images(&items_snapshot, cx);
                 if self.comms.pending_scroll_to_bottom {
                     self.comms.pending_scroll_to_bottom = false;
                     self.comms_scroll_handle.scroll_to_bottom();
@@ -9149,12 +9469,16 @@ impl TiApp {
         item: CommsFeedItem,
         cx: &mut Context<Self>,
     ) {
-        if self.comms.apply_live_item(item) && self.active_view == ActiveView::Comms {
-            if self.comms.pending_scroll_to_bottom {
-                self.comms.pending_scroll_to_bottom = false;
-                self.comms_scroll_handle.scroll_to_bottom();
+        let item_for_prefetch = item.clone();
+        if self.comms.apply_live_item(item) {
+            self.prefetch_comms_feed_images(&[item_for_prefetch], cx);
+            if self.active_view == ActiveView::Comms {
+                if self.comms.pending_scroll_to_bottom {
+                    self.comms.pending_scroll_to_bottom = false;
+                    self.comms_scroll_handle.scroll_to_bottom();
+                }
+                cx.notify();
             }
-            cx.notify();
         }
     }
 
@@ -9461,11 +9785,16 @@ impl TiApp {
                     } else {
                         item.body.clone()
                     };
-                    let rendered_body = self.markdown_view(
-                        SharedString::from(format!("comms-md-{item_id}-{is_expanded}")),
-                        display_body,
-                        cx,
-                    );
+                    let has_body = !display_body.trim().is_empty();
+                    let rendered_body = has_body.then(|| {
+                        self.markdown_view(
+                            SharedString::from(format!("comms-md-{item_id}-{is_expanded}")),
+                            display_body,
+                            cx,
+                        )
+                    });
+                    let attachments = item.attachments.clone().unwrap_or_default();
+                    let attachment_cache = self.comms.attachment_cache.clone();
                     let is_user = item.sender_type.trim().eq_ignore_ascii_case("user");
                     let theme = cx.theme();
 
@@ -9638,12 +9967,135 @@ impl TiApp {
                                     .child(subj),
                             )
                         })
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.foreground)
-                                .child(rendered_body),
-                        )
+                        .when_some(rendered_body, |el, body_el| {
+                            el.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child(body_el),
+                            )
+                        })
+                        .when(!attachments.is_empty(), |el| {
+                            let theme = cx.theme();
+                            let att_elements: Vec<AnyElement> = attachments
+                                .iter()
+                                .map(|att| {
+                                    let att_id = att.id.clone();
+                                    let att_click = att.clone();
+                                    let size_label = format_attachment_size(att.size_bytes);
+                                    if is_safe_image_attachment(att) {
+                                        if let Some(path) = attachment_cache
+                                            .get(&att.id)
+                                            .cloned()
+                                            .filter(|p| p.exists())
+                                        {
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "comms-att-img-{item_id}-{att_id}"
+                                                )))
+                                                .rounded_md()
+                                                .overflow_hidden()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.secondary)
+                                                .cursor_pointer()
+                                                .hover(|s| s.border_color(theme.accent))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_comms_attachment(
+                                                            att_click.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    img(path)
+                                                        .max_w(px(260.0))
+                                                        .max_h(px(180.0))
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "comms-att-img-loading-{item_id}-{att_id}"
+                                                )))
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .rounded_md()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .cursor_pointer()
+                                                .hover(|s| s.border_color(theme.accent))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_comms_attachment(
+                                                            att_click.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(format!("🖼 {}", att.filename))
+                                                .child(
+                                                    div()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(size_label),
+                                                )
+                                                .into_any_element()
+                                        }
+                                    } else {
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "comms-att-file-{item_id}-{att_id}"
+                                            )))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(theme.accent))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_comms_attachment(
+                                                    att_click.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(format!("📄 {}", att.filename))
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(size_label),
+                                            )
+                                            .into_any_element()
+                                    }
+                                })
+                                .collect();
+                            el.child(
+                                div()
+                                    .pt_1()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_start()
+                                    .gap_2()
+                                    .children(att_elements),
+                            )
+                        })
                         .when(needs_clamp, |el| {
                             el.child(
                                 div()
@@ -9726,6 +10178,7 @@ impl TiApp {
         };
 
         let mention_popup = self.render_comms_mention_popup(cx);
+        let pending_comms_attachments = self.comms.pending_attachments.clone();
 
         let composer_bar = div()
             .px_6()
@@ -9741,6 +10194,122 @@ impl TiApp {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .when(!pending_comms_attachments.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .children(pending_comms_attachments.iter().map(|att| {
+                                    let att_id = att.id.clone();
+                                    let att_id_rm = att.id.clone();
+                                    if att.is_image
+                                        && let Some(ref path) = att.source_path
+                                    {
+                                        let p_show = path.clone();
+                                        let p_click = path.clone();
+                                        let l_click = att.filename.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "comms-comp-img-{att_id}"
+                                            )))
+                                            .relative()
+                                            .w(px(64.0))
+                                            .h(px(64.0))
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .hover(|s| s.border_color(theme.primary))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_image_preview(
+                                                    p_click.clone(),
+                                                    l_click.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                img(p_show)
+                                                    .w(px(64.0))
+                                                    .h(px(64.0))
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comms-rm-att-{att_id_rm}"
+                                                    )))
+                                                    .absolute()
+                                                    .top_1()
+                                                    .right_1()
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(0x000000aa))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_color(rgb(0xffffff))
+                                                    .hover(|s| s.bg(rgb(0xf85149)))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.remove_comms_attachment(
+                                                                &att_id_rm, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(Icon::new(IconName::Close).xsmall()),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "comms-comp-file-{att_id}"
+                                            )))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(att.label())
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format_attachment_size(att.size_bytes)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comms-rm-att-{att_id_rm}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .text_color(theme.muted_foreground)
+                                                    .hover(|s| s.text_color(rgb(0xf85149)))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.remove_comms_attachment(
+                                                                &att_id_rm, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(Icon::new(IconName::Close).xsmall()),
+                                            )
+                                            .into_any_element()
+                                    }
+                                })),
+                        )
+                    })
                     .when_some(send_error, |el, err| {
                         el.child(
                             div()
@@ -9823,7 +10392,23 @@ impl TiApp {
                                     }
                                 },
                             ))
+                            .capture_action(cx.listener(|this, _: &Paste, _, cx| {
+                                if this.try_paste_comms_image_from_clipboard(cx) {
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .children(mention_popup)
+                            .child(
+                                Button::new("comms-attach-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .tooltip("Attach images or files")
+                                    .disabled(is_sending)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_comms_attachments(cx);
+                                    })),
+                            )
                             .child(
                                 div()
                                     .flex_1()
