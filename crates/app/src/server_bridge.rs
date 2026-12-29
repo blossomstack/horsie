@@ -567,6 +567,7 @@ pub fn from_api_bot(v: bots::Bot) -> BotMeta {
         },
         created_at: parse_dt(&v.created_at),
         updated_at: parse_dt(&v.updated_at),
+        avatar_version: v.avatar_version,
     }
 }
 

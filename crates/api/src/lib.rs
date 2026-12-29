@@ -450,6 +450,7 @@ mod tests {
             "2026-12-29T00:00:00Z".to_string(),
             "2026-12-29T00:00:00Z".to_string(),
             None,
+            None,
         );
         let list = user_inbox::UserInboxListResponse::new(vec![item], 1);
         let json = serde_json::to_value(&list).expect("serialize UserInboxListResponse");

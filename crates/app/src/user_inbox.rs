@@ -242,6 +242,7 @@ mod tests {
             created_at.to_string(),
             created_at.to_string(),
             None,
+            None,
         )
     }
 

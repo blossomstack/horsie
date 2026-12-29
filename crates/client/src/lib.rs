@@ -1210,6 +1210,54 @@ impl TiClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
+    /// Downloads a bot's custom avatar image (`GET /api/v1/bots/{bot_id}/avatar`), returning `(bytes, mime)`.
+    pub async fn download_bot_avatar(
+        &self,
+        bot_id: &str,
+        version: Option<&str>,
+    ) -> ClientResult<(Vec<u8>, String)> {
+        let mut query = Vec::new();
+        if let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("v", v));
+        }
+        let url = self.build_url(&["bots", bot_id, "avatar"], &query)?;
+        let resp = self.request(Method::GET, url).send().await?;
+        if !resp.status().is_success() {
+            return Err(ClientError::from_response(resp).await);
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((bytes, mime))
+    }
+
+    /// Uploads or replaces a bot's custom avatar image (`PUT /api/v1/bots/{bot_id}/avatar`).
+    pub async fn upload_bot_avatar(
+        &self,
+        bot_id: &str,
+        media_type: &str,
+        bytes: Vec<u8>,
+    ) -> ClientResult<Bot> {
+        let url = self.build_url(&["bots", bot_id, "avatar"], &[])?;
+        let builder = self
+            .request(Method::PUT, url)
+            .header(reqwest::header::CONTENT_TYPE, media_type)
+            .body(bytes);
+        self.send_json(builder).await
+    }
+
+    /// Clears a bot's custom avatar image (`DELETE /api/v1/bots/{bot_id}/avatar`).
+    pub async fn delete_bot_avatar(&self, bot_id: &str) -> ClientResult<Bot> {
+        self.delete_json(&["bots", bot_id, "avatar"]).await
+    }
+
     // -------------------------------------------------------------------------
     // 10. Secret Policies (metadata only; values never traverse the API)
     // -------------------------------------------------------------------------

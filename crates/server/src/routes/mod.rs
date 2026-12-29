@@ -193,6 +193,15 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
                 .patch(bots::update_bot)
                 .delete(bots::delete_bot),
         )
+        .route(
+            "/bots/{bot_id}/avatar",
+            get(bots::get_bot_avatar)
+                .put(
+                    bots::put_bot_avatar
+                        .layer(DefaultBodyLimit::max(crate::avatar::MAX_BOT_AVATAR_HTTP_BODY_BYTES)),
+                )
+                .delete(bots::delete_bot_avatar),
+        )
         .route("/bots/{bot_id}/pause", post(bots::pause_bot))
         .route("/bots/{bot_id}/resume", post(bots::resume_bot))
         .route(

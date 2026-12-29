@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod avatar;
 pub mod bot_inbox_tool;
 pub mod convert;
 pub mod error;

@@ -89,6 +89,7 @@ pub fn to_api_user_inbox_item(v: &UserInboxItemRecord) -> user_inbox::UserInboxI
         v.created_at.clone(),
         v.updated_at.clone(),
         v.resolved_at.clone(),
+        v.avatar_url.clone(),
     )
 }
 
@@ -909,6 +910,8 @@ pub fn from_api_working_hours(v: &bots::BotWorkingHours) -> BotWorkingHours {
 }
 
 pub fn to_api_bot(v: &BotMeta) -> bots::Bot {
+    let avatar_url = v.avatar_url();
+    let has_avatar = avatar_url.is_some();
     bots::Bot::new(
         v.id.clone(),
         v.space_id.clone(),
@@ -925,10 +928,15 @@ pub fn to_api_bot(v: &BotMeta) -> bots::Bot {
         v.updated_at.to_rfc3339(),
         None,
         None,
+        avatar_url,
+        Some(has_avatar),
+        v.avatar_version.clone(),
     )
 }
 
 pub fn to_api_bot_with_status(v: &BotMeta, status: &SessionStatusSnapshot) -> bots::Bot {
+    let avatar_url = v.avatar_url();
+    let has_avatar = avatar_url.is_some();
     bots::Bot::new(
         v.id.clone(),
         v.space_id.clone(),
@@ -945,6 +953,9 @@ pub fn to_api_bot_with_status(v: &BotMeta, status: &SessionStatusSnapshot) -> bo
         v.updated_at.to_rfc3339(),
         Some(status.is_running),
         Some(status.state.as_str().to_string()),
+        avatar_url,
+        Some(has_avatar),
+        v.avatar_version.clone(),
     )
 }
 
@@ -1437,6 +1448,13 @@ pub fn to_api_comms_attachment(
 pub fn to_api_comms_feed_item(
     record: &horsie_extensions::CommsFeedItemRecord,
 ) -> horsie_api::comms::CommsFeedItem {
+    to_api_comms_feed_item_with_avatar(record, None)
+}
+
+pub fn to_api_comms_feed_item_with_avatar(
+    record: &horsie_extensions::CommsFeedItemRecord,
+    sender_avatar_url: Option<String>,
+) -> horsie_api::comms::CommsFeedItem {
     let attachments = (!record.attachments.is_empty())
         .then(|| record.attachments.iter().map(to_api_comms_attachment).collect());
     horsie_api::comms::CommsFeedItem::new(
@@ -1459,5 +1477,6 @@ pub fn to_api_comms_feed_item(
         record.thread_id.clone(),
         record.hop_count,
         attachments,
+        sender_avatar_url,
     )
 }

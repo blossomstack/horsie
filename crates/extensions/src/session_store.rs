@@ -249,6 +249,7 @@ const SERVER_SETTINGS_SCHEMA: &str = "
 const SERVER_SETTINGS_IMPORT_MIGRATION: &str = "server_settings_v1";
 
 const AGENT_PROFILES_MIGRATION: &str = "agent_profiles_v1";
+const AGENT_PROFILES_AVATAR_MIGRATION: &str = "agent_profiles_avatar_v1";
 
 const AGENT_MEMORY_FILES_SCHEMA_MIGRATION: &str = "agent_memory_files_schema";
 const AGENT_MEMORY_FILES_SCHEMA: &str = "
@@ -500,6 +501,75 @@ fn run_schema_migration(conn: &mut Connection, name: &str, sql: &str) -> Result<
     .map_err(|e| AgentError::Storage(format!("migration {name}: {e}")))?;
     tx.commit()
         .map_err(|e| AgentError::Storage(format!("migration {name}: {e}")))
+}
+
+/// Idempotently adds `avatar_mime`, `avatar_bytes`, and `avatar_version` columns to
+/// `agent_profiles` inside an immediate write transaction.
+fn migrate_agent_profiles_avatar_v1(conn: &mut Connection) -> Result<()> {
+    let applied = conn
+        .query_row(
+            "SELECT 1 FROM migrations WHERE name = ?1",
+            params![AGENT_PROFILES_AVATAR_MIGRATION],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if applied {
+        return Ok(());
+    }
+    let tx = write_tx(conn)
+        .map_err(|e| AgentError::Storage(format!("migration {AGENT_PROFILES_AVATAR_MIGRATION}: {e}")))?;
+
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(agent_profiles)")
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PROFILES_AVATAR_MIGRATION}: table_info: {e}"
+                ))
+            })?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PROFILES_AVATAR_MIGRATION}: read table_info: {e}"
+                ))
+            })?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            out.insert(row.map_err(|e| AgentError::Storage(e.to_string()))?);
+        }
+        out
+    };
+
+    for (col, ty) in [
+        ("avatar_mime", "TEXT"),
+        ("avatar_bytes", "BLOB"),
+        ("avatar_version", "TEXT"),
+    ] {
+        if !existing_cols.contains(col) {
+            tx.execute(
+                &format!("ALTER TABLE agent_profiles ADD COLUMN {col} {ty}"),
+                [],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_PROFILES_AVATAR_MIGRATION}: add {col}: {e}"
+                ))
+            })?;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+        params![AGENT_PROFILES_AVATAR_MIGRATION, Utc::now().to_rfc3339()],
+    )
+    .map_err(|e| {
+        AgentError::Storage(format!(
+            "migration {AGENT_PROFILES_AVATAR_MIGRATION}: record: {e}"
+        ))
+    })?;
+    tx.commit()
+        .map_err(|e| AgentError::Storage(format!("migration {AGENT_PROFILES_AVATAR_MIGRATION}: {e}")))
 }
 
 /// Error from label operations, so callers can tell bad input and conflicts from storage
@@ -865,7 +935,10 @@ impl SessionStore {
                 default_target_json TEXT,
                 default_thinking_level TEXT,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                avatar_mime TEXT,
+                avatar_bytes BLOB,
+                avatar_version TEXT
             );
             CREATE TABLE IF NOT EXISTS spaces (
                 id TEXT PRIMARY KEY,
@@ -1063,6 +1136,7 @@ impl SessionStore {
             COMMS_FEED_ITEMS_SCHEMA_MIGRATION,
             COMMS_FEED_ITEMS_SCHEMA,
         )?;
+        migrate_agent_profiles_avatar_v1(&mut conn)?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_target_json TEXT", []);
@@ -5254,6 +5328,10 @@ impl SessionStore {
         let updated_str: String = row.get(10)?;
         let working_hours_raw: String = row.get(11).unwrap_or_default();
         let target_json: Option<String> = row.get(12)?;
+        let avatar_version: Option<String> = row
+            .get::<_, Option<String>>(13)?
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let target = target_json
             .as_deref()
             .map(str::trim)
@@ -5277,6 +5355,7 @@ impl SessionStore {
             updated_at: DateTime::parse_from_rfc3339(&updated_str)
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now()),
+            avatar_version,
         })
     }
 
@@ -5367,6 +5446,7 @@ impl SessionStore {
             working_hours: BotWorkingHours::default(),
             created_at: now,
             updated_at: now,
+            avatar_version: None,
         };
 
         let profile_id = Self::bot_profile_id(&meta.id);
@@ -5436,7 +5516,8 @@ impl SessionStore {
                 "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
                         CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
                         b.bot_dir, b.auto_compact_threshold, b.paused, b.created_at, b.updated_at, b.working_hours_json,
-                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END,
+                        ap.avatar_version
                  FROM bots b
                  LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
                  ORDER BY b.created_at ASC",
@@ -5459,7 +5540,8 @@ impl SessionStore {
                 "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
                         CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
                         b.bot_dir, b.auto_compact_threshold, b.paused, b.created_at, b.updated_at, b.working_hours_json,
-                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END,
+                        ap.avatar_version
                  FROM bots b
                  LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
                  WHERE b.space_id = ?1
@@ -5483,7 +5565,8 @@ impl SessionStore {
                 "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
                         CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
                         b.bot_dir, b.auto_compact_threshold, b.paused, b.created_at, b.updated_at, b.working_hours_json,
-                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END,
+                        ap.avatar_version
                  FROM bots b
                  LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
                  WHERE b.id = ?1",
@@ -5506,7 +5589,8 @@ impl SessionStore {
                 "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
                         CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
                         b.bot_dir, b.auto_compact_threshold, b.paused, b.created_at, b.updated_at, b.working_hours_json,
-                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END,
+                        ap.avatar_version
                  FROM bots b
                  LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
                  WHERE b.session_id = ?1",
@@ -5520,6 +5604,121 @@ impl SessionStore {
         } else {
             Ok(None)
         }
+    }
+
+    /// Persists a validated custom avatar image on the bot's `agent_profiles` row.
+    /// Returns `Ok(true)` if the bot exists and was updated, or `Ok(false)` if no such bot exists.
+    pub fn set_bot_avatar(
+        &self,
+        bot_id: &str,
+        mime: &str,
+        bytes: &[u8],
+        version: &str,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start set_bot_avatar tx: {e}")))?;
+
+        let bot_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT COALESCE(agent_profile_id, 'bot:' || id), created_at FROM bots WHERE id = ?1",
+                params![bot_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("lookup bot for avatar: {e}")))?;
+
+        let Some((profile_id, created_at)) = bot_row else {
+            return Ok(false);
+        };
+
+        tx.execute(
+            "INSERT INTO agent_profiles (id, instructions_md, created_at, updated_at, avatar_mime, avatar_bytes, avatar_version)
+             VALUES (?1, '', ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                avatar_mime = excluded.avatar_mime,
+                avatar_bytes = excluded.avatar_bytes,
+                avatar_version = excluded.avatar_version,
+                updated_at = excluded.updated_at",
+            params![profile_id, created_at, now, mime, bytes, version],
+        )
+        .map_err(|e| AgentError::Storage(format!("persist bot avatar: {e}")))?;
+
+        tx.execute(
+            "UPDATE bots SET updated_at = ?1, agent_profile_id = ?2 WHERE id = ?3",
+            params![now, profile_id, bot_id],
+        )
+        .map_err(|e| AgentError::Storage(format!("bump bot updated_at for avatar: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit set_bot_avatar: {e}")))?;
+        Ok(true)
+    }
+
+    /// Loads a bot's custom avatar `(mime, bytes, version)` from `agent_profiles`, if set.
+    pub fn get_bot_avatar(&self, bot_id: &str) -> Result<Option<(String, Vec<u8>, String)>> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let row: Option<(Option<String>, Option<Vec<u8>>, Option<String>)> = conn
+            .query_row(
+                "SELECT ap.avatar_mime, ap.avatar_bytes, ap.avatar_version
+                 FROM bots b
+                 JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
+                 WHERE b.id = ?1",
+                params![bot_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("get bot avatar: {e}")))?;
+
+        match row {
+            Some((Some(mime), Some(bytes), Some(version)))
+                if !mime.is_empty() && !bytes.is_empty() && !version.is_empty() =>
+            {
+                Ok(Some((mime, bytes, version)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Clears a bot's custom avatar (reverting to its emoji `icon`).
+    /// Returns `Ok(true)` if the bot exists, or `Ok(false)` if no such bot exists.
+    pub fn clear_bot_avatar(&self, bot_id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start clear_bot_avatar tx: {e}")))?;
+
+        let profile_id: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(agent_profile_id, 'bot:' || id) FROM bots WHERE id = ?1",
+                params![bot_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("lookup bot for clear_bot_avatar: {e}")))?;
+
+        let Some(profile_id) = profile_id else {
+            return Ok(false);
+        };
+
+        tx.execute(
+            "UPDATE agent_profiles
+             SET avatar_mime = NULL, avatar_bytes = NULL, avatar_version = NULL, updated_at = ?1
+             WHERE id = ?2",
+            params![now, profile_id],
+        )
+        .map_err(|e| AgentError::Storage(format!("clear bot avatar: {e}")))?;
+
+        tx.execute(
+            "UPDATE bots SET updated_at = ?1 WHERE id = ?2",
+            params![now, bot_id],
+        )
+        .map_err(|e| AgentError::Storage(format!("bump bot updated_at on clear avatar: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit clear_bot_avatar: {e}")))?;
+        Ok(true)
     }
 
     pub fn update_bot(&self, bot: &BotMeta) -> Result<()> {
@@ -5862,6 +6061,7 @@ impl SessionStore {
             working_hours: BotWorkingHours::default(),
             created_at: now,
             updated_at: now,
+            avatar_version: None,
         })
     }
 
@@ -6045,6 +6245,7 @@ impl SessionStore {
             working_hours: BotWorkingHours::default(),
             created_at: now,
             updated_at: now,
+            avatar_version: None,
         })
     }
 
@@ -6876,7 +7077,8 @@ impl SessionStore {
                         CASE WHEN ap.id IS NOT NULL AND ap.default_thinking_level IS NOT NULL THEN ap.default_thinking_level ELSE b.thinking_level END,
                         b.bot_dir, b.auto_compact_threshold, b.paused,
                         b.created_at, b.updated_at, b.working_hours_json,
-                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END
+                        CASE WHEN ap.id IS NOT NULL THEN ap.default_target_json ELSE b.target_json END,
+                        ap.avatar_version
                  FROM bots b
                  LEFT JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
                  WHERE b.paused = 0
