@@ -47,6 +47,8 @@ struct MdRenderer {
     current_cell: String,
 }
 
+const BASE_INDENT: &str = "  ";
+
 impl MdRenderer {
     fn new() -> Self {
         Self {
@@ -98,15 +100,15 @@ impl MdRenderer {
     }
 
     fn prefix_spans(&self) -> Vec<Span<'static>> {
-        let mut spans = Vec::new();
+        let mut spans = vec![Span::raw(BASE_INDENT)];
         for _ in 0..self.blockquote_depth {
-            spans.push(Span::styled("  │ ", Style::default().fg(FG_SUBTLE)));
+            spans.push(Span::styled("│ ", Style::default().fg(FG_SUBTLE)));
         }
         spans
     }
 
     fn ensure_line_prefix(&mut self) {
-        if self.current_spans.is_empty() && self.blockquote_depth > 0 {
+        if self.current_spans.is_empty() {
             self.current_spans.extend(self.prefix_spans());
         }
     }
@@ -125,6 +127,7 @@ impl MdRenderer {
                 Tag::Heading { level, .. } => {
                     self.flush_current_line();
                     self.push_blank_line_if_needed();
+                    self.ensure_line_prefix();
                     let style = match level {
                         HeadingLevel::H1 => Style::default()
                             .fg(Color::White)
@@ -158,6 +161,9 @@ impl MdRenderer {
                 }
                 Tag::List(start) => {
                     self.flush_current_line();
+                    if self.list_stack.is_empty() {
+                        self.push_blank_line_if_needed();
+                    }
                     self.list_stack.push(start);
                 }
                 Tag::Item => {
@@ -304,7 +310,7 @@ impl MdRenderer {
             Event::Rule => {
                 self.flush_current_line();
                 self.push_line(Line::from(Span::styled(
-                    "────────────────────────────────────────",
+                    format!("{BASE_INDENT}────────────────────────────────────────"),
                     Style::default().fg(FG_SUBTLE),
                 )));
                 self.push_blank_line_if_needed();
@@ -374,7 +380,7 @@ impl MdRenderer {
         if !self.code_lang.is_empty() {
             let mut h_spans = self.prefix_spans();
             h_spans.push(Span::styled(
-                format!("  {}", self.code_lang),
+                self.code_lang.clone(),
                 Style::default().fg(FG_MUTED),
             ));
             self.push_line(Line::from(h_spans));
@@ -384,9 +390,9 @@ impl MdRenderer {
         let raw = code_buf.trim_end_matches('\n');
         for code_line in raw.split('\n') {
             let mut spans = self.prefix_spans();
-            spans.push(Span::styled("  │ ", Style::default().fg(FG_SUBTLE)));
+            spans.push(Span::styled("│ ", Style::default().fg(FG_SUBTLE)));
             spans.push(Span::styled(
-                format!("{code_line} "),
+                code_line.to_string(),
                 Style::default().fg(FG_PRIMARY).bg(CODE_BLOCK_BG),
             ));
             self.push_line(Line::from(spans));
@@ -482,22 +488,24 @@ mod tests {
         let lines = render_markdown(md);
         let rendered: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
 
-        assert!(rendered.iter().any(|l| l == "Title"));
-        assert!(rendered.iter().any(|l| l == "Hello bold and code."));
-        assert!(rendered.iter().any(|l| l.contains("rust")));
-        assert!(rendered.iter().any(|l| l.contains("│ fn main() {}")));
+        assert!(rendered.iter().any(|l| l == "  Title"));
+        assert!(rendered.iter().any(|l| l == "  Hello bold and code."));
+        assert!(rendered.iter().any(|l| l == "  rust"));
+        assert!(rendered.iter().any(|l| l == "  │ fn main() {}"));
     }
 
     #[test]
     fn renders_lists_quotes_and_tables() {
-        let md = "> quoted\n\n- first\n- second\n\n| Col A | Col B |\n| --- | --- |\n| 1 | two |\n";
+        let md = "> quoted\n\n- first\n  - nested\n- second\n\n| Col A | Col B |\n| --- | --- |\n| 1 | two |\n";
         let lines = render_markdown(md);
         let rendered: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
 
-        assert!(rendered.iter().any(|l| l.contains("│ quoted")));
-        assert!(rendered.iter().any(|l| l.contains("• first")));
-        assert!(rendered.iter().any(|l| l.contains("• second")));
-        assert!(rendered.iter().any(|l| l.contains("Col A")));
+        assert!(rendered.iter().any(|l| l == "  │ quoted"));
+        assert!(rendered.iter().any(|l| l == "  • first"));
+        assert!(rendered.iter().any(|l| l == "    • nested"));
+        assert!(rendered.iter().any(|l| l == "  • second"));
+        assert!(rendered.iter().any(|l| l.starts_with("  Col A")));
+        assert!(rendered.iter().any(|l| l.starts_with("  ───")));
         assert!(rendered.iter().any(|l| l.contains("two")));
     }
 

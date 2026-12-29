@@ -24,7 +24,6 @@ const ACCENT_GREEN: Color = Color::Rgb(158, 206, 106);
 const ACCENT_YELLOW: Color = Color::Rgb(224, 175, 104);
 const ACCENT_MAGENTA: Color = Color::Rgb(187, 154, 247);
 const ACCENT_RED: Color = Color::Rgb(247, 118, 142);
-const USER_BG: Color = Color::Rgb(34, 38, 56);
 const SELECT_BG: Color = Color::Rgb(38, 43, 64);
 
 pub fn render(frame: &mut Frame<'_>, state: &AppState) {
@@ -72,6 +71,15 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
 fn hairline(width: u16) -> Line<'static> {
     Line::from(Span::styled(
         "─".repeat(width as usize),
+        Style::default().fg(FG_SUBTLE),
+    ))
+}
+
+fn turn_divider(width: u16) -> Line<'static> {
+    let w = width as usize;
+    let rule_w = (w * 3 / 5).max(12).min(w);
+    Line::from(Span::styled(
+        "─".repeat(rule_w),
         Style::default().fg(FG_SUBTLE),
     ))
 }
@@ -325,87 +333,51 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         width: chat_area.width.saturating_sub(2).max(1),
         height: chat_area.height,
     };
+    let content_width = padded_chat.width.saturating_sub(2).max(1) as usize;
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut pending_tool_group: Vec<(String, bool)> = Vec::new();
-    let mut pending_thinking_chars: usize = 0;
-
-    let flush_collapsed_group =
-        |lines: &mut Vec<Line<'static>>,
-         tools: &mut Vec<(String, bool)>,
-         thinking_chars: &mut usize| {
-            if tools.is_empty() && *thinking_chars == 0 {
-                return;
-            }
-            let mut parts = Vec::new();
-            if *thinking_chars > 0 {
-                parts.push(format!("Thought ({} chars)", *thinking_chars));
-            }
-            if !tools.is_empty() {
-                let err_count = tools.iter().filter(|(_, err)| *err).count();
-                let mut counts: Vec<(String, usize)> = Vec::new();
-                for (name, _) in tools.iter() {
-                    if let Some((_, c)) = counts.iter_mut().find(|(n, _)| n == name) {
-                        *c += 1;
-                    } else {
-                        counts.push((name.clone(), 1));
-                    }
-                }
-                let summary: Vec<String> = counts
-                    .into_iter()
-                    .take(3)
-                    .map(|(n, c)| if c > 1 { format!("{n} ×{c}") } else { n })
-                    .collect();
-                let mut tool_part = format!(
-                    "{} tool {} ({})",
-                    tools.len(),
-                    if tools.len() == 1 { "call" } else { "calls" },
-                    summary.join(", ")
-                );
-                if err_count > 0 {
-                    tool_part.push_str(&format!(", {err_count} err"));
-                }
-                parts.push(tool_part);
-            }
-            lines.push(Line::from(vec![
-                Span::styled("◇ ", Style::default().fg(FG_SUBTLE)),
-                Span::styled(parts.join(" · "), Style::default().fg(FG_MUTED)),
-                Span::styled("  [t]", Style::default().fg(FG_SUBTLE)),
-            ]));
-            lines.push(Line::from(""));
-            tools.clear();
-            *thinking_chars = 0;
-        };
+    // Pre-index tool results by tool_call_id (and fallback by tool_name) so tool call rows
+    // know their completion status immediately without leaving orphan blank lines.
+    let mut tool_results_by_id: std::collections::HashMap<&str, &ti_api::sessions::ToolResult> =
+        std::collections::HashMap::new();
+    let mut tool_results_by_name: std::collections::HashMap<&str, &ti_api::sessions::ToolResult> =
+        std::collections::HashMap::new();
+    let mut rendered_tool_result_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     for msg in &state.messages {
-        if !state.show_thinking && is_collapsible_activity_message(msg) {
-            for block in &msg.content {
-                match block {
-                    ContentBlock::Thinking(t) => pending_thinking_chars += t.text.len(),
-                    ContentBlock::ToolCall(tc) => pending_tool_group.push((tc.name.clone(), false)),
-                    ContentBlock::ToolResult(tr) if tr.is_error => {
-                        if let Some(last) = pending_tool_group
-                            .iter_mut()
-                            .rev()
-                            .find(|(n, _)| n == &tr.tool_name)
-                        {
-                            last.1 = true;
-                        }
-                    }
-                    _ => {}
+        for block in &msg.content {
+            if let ContentBlock::ToolResult(tr) = block {
+                if !tr.tool_call_id.is_empty() {
+                    tool_results_by_id.insert(tr.tool_call_id.as_str(), tr);
                 }
+                tool_results_by_name.insert(tr.tool_name.as_str(), tr);
             }
-            continue;
         }
+    }
 
-        flush_collapsed_group(
-            &mut lines,
-            &mut pending_tool_group,
-            &mut pending_thinking_chars,
-        );
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockKind {
+        None,
+        User,
+        Activity,
+        Prose,
+    }
 
-        // User messages: either a compact system/event notification pill (matching Desktop/iOS)
-        // or an agy-style clean prompt highlight (`❯ <text>` on soft slate bg).
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut last_kind = BlockKind::None;
+
+    let ensure_gap = |lines: &mut Vec<Line<'static>>, prev: BlockKind, next: BlockKind| {
+        if prev == BlockKind::None {
+            return;
+        }
+        if prev == BlockKind::Activity && next == BlockKind::Activity {
+            // 0 blank lines between consecutive activity/thinking/tool/notification rows.
+            return;
+        }
+        lines.push(Line::from(""));
+    };
+
+    for msg in &state.messages {
         if matches!(msg.role, Role::User) {
             let combined_text: String = msg
                 .content
@@ -418,170 +390,253 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 .join("\n");
 
             if let Some(notif) = parse_event_notification(&combined_text) {
-                let (icon, accent) = match notif.kind {
-                    EventNotificationKind::ScheduledWakeup => ("⏱ ", FG_MUTED),
-                    EventNotificationKind::BotInboxUrgent => ("! ", ACCENT_YELLOW),
-                    EventNotificationKind::BotInboxDigest | EventNotificationKind::BotInboxOther => {
-                        ("◇ ", ACCENT_BLUE)
+                ensure_gap(&mut lines, last_kind, BlockKind::Activity);
+                let (glyph, label, summary, tint) = format_notification_compact(&notif);
+                let mut header_spans = vec![
+                    Span::styled(glyph, Style::default().fg(tint)),
+                    Span::styled(
+                        label,
+                        Style::default().fg(tint).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if !summary.is_empty() {
+                    let avail = content_width
+                        .saturating_sub(header_spans[1].content.chars().count() + 1);
+                    if avail > 0 {
+                        header_spans.push(Span::styled(
+                            format!(" {}", truncate_chars(&summary, avail)),
+                            Style::default().fg(FG_MUTED),
+                        ));
                     }
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(icon, Style::default().fg(accent)),
-                    Span::styled(notif.title, Style::default().fg(accent)),
-                    Span::styled("  [t]", Style::default().fg(FG_SUBTLE)),
-                ]));
+                }
+                lines.push(Line::from(header_spans));
 
                 if state.show_thinking {
+                    if !notif.bot_inbox_items.is_empty() {
+                        for item in &notif.bot_inbox_items {
+                            let sev_color = match item.severity.as_str() {
+                                "URGENT" => ACCENT_RED,
+                                "WARNING" => ACCENT_YELLOW,
+                                _ => FG_SUBTLE,
+                            };
+                            let mut item_spans = vec![
+                                Span::styled("  · ", Style::default().fg(sev_color)),
+                                Span::styled(
+                                    item.event_type.clone(),
+                                    Style::default().fg(FG_MUTED),
+                                ),
+                            ];
+                            if let Some(ref param) = item.key_param {
+                                item_spans.push(Span::styled(
+                                    format!("  {param}"),
+                                    Style::default().fg(FG_PRIMARY),
+                                ));
+                            }
+                            lines.push(Line::from(item_spans));
+                        }
+                    }
                     if !notif.body.is_empty() {
                         for raw in notif.body.lines() {
-                            lines.push(Line::from(Span::styled(
-                                format!("  {raw}"),
-                                Style::default().fg(FG_MUTED),
-                            )));
+                            for wrapped in wrap_to_width(raw, content_width) {
+                                lines.push(Line::from(Span::styled(
+                                    format!("  {wrapped}"),
+                                    Style::default().fg(FG_MUTED),
+                                )));
+                            }
                         }
-                    }
-                } else if !notif.bot_inbox_items.is_empty() {
-                    let max_items = 3;
-                    for item in notif.bot_inbox_items.iter().take(max_items) {
-                        let sev_color = match item.severity.as_str() {
-                            "URGENT" => ACCENT_RED,
-                            "WARNING" => ACCENT_YELLOW,
-                            _ => FG_SUBTLE,
-                        };
-                        let mut item_spans = vec![
-                            Span::styled("  · ", Style::default().fg(sev_color)),
-                            Span::styled(item.event_type.clone(), Style::default().fg(FG_MUTED)),
-                        ];
-                        if let Some(ref param) = item.key_param {
-                            item_spans.push(Span::styled(
-                                format!("  {}", truncate_chars(param, 72)),
-                                Style::default().fg(FG_PRIMARY),
-                            ));
-                        }
-                        lines.push(Line::from(item_spans));
-                    }
-                    if notif.bot_inbox_items.len() > max_items {
-                        let hidden = notif.bot_inbox_items.len() - max_items;
-                        lines.push(Line::from(Span::styled(
-                            format!("  … +{hidden} more  [t]"),
-                            Style::default().fg(FG_SUBTLE),
-                        )));
-                    }
-                } else if !notif.body.is_empty() {
-                    let first_non_empty = notif
-                        .body
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("");
-                    if !first_non_empty.is_empty() {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {}", truncate_chars(first_non_empty, 80)),
-                            Style::default().fg(FG_MUTED),
-                        )));
                     }
                 }
 
-                lines.push(Line::from(""));
+                last_kind = BlockKind::Activity;
                 continue;
             }
 
             let mut user_lines: Vec<Line<'static>> = Vec::new();
+            let mut first_line = true;
             for block in &msg.content {
                 match block {
                     ContentBlock::Text(t) if !t.text.trim().is_empty() => {
-                        for (idx, raw) in t.text.lines().enumerate() {
-                            let prefix = if idx == 0 { "❯ " } else { "  " };
-                            user_lines.push(Line::from(vec![
-                                Span::styled(
-                                    prefix.to_string(),
-                                    Style::default()
-                                        .fg(ACCENT_CYAN)
-                                        .bg(USER_BG)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    format!("{raw} "),
-                                    Style::default().fg(Color::White).bg(USER_BG),
-                                ),
-                            ]));
+                        for raw in t.text.lines() {
+                            for wrapped in wrap_to_width(raw, content_width) {
+                                let prefix = if first_line { "> " } else { "  " };
+                                first_line = false;
+                                user_lines.push(Line::from(vec![
+                                    Span::styled(
+                                        prefix,
+                                        Style::default()
+                                            .fg(ACCENT_CYAN)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::styled(wrapped, Style::default().fg(ACCENT_CYAN)),
+                                ]));
+                            }
                         }
                     }
                     ContentBlock::File(f) => {
-                        user_lines.push(Line::from(Span::styled(
-                            format!("  [file: {}]", f.filename),
-                            Style::default().fg(FG_MUTED),
-                        )));
+                        let prefix = if first_line { "> " } else { "  " };
+                        first_line = false;
+                        user_lines.push(Line::from(vec![
+                            Span::styled(
+                                prefix,
+                                Style::default()
+                                    .fg(ACCENT_CYAN)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("[file: {}]", f.filename),
+                                Style::default().fg(FG_MUTED),
+                            ),
+                        ]));
                     }
                     ContentBlock::Image(i) => {
-                        user_lines.push(Line::from(Span::styled(
-                            format!("  [image: {}]", i.filename.as_deref().unwrap_or("image")),
-                            Style::default().fg(FG_MUTED),
-                        )));
+                        let prefix = if first_line { "> " } else { "  " };
+                        first_line = false;
+                        user_lines.push(Line::from(vec![
+                            Span::styled(
+                                prefix,
+                                Style::default()
+                                    .fg(ACCENT_CYAN)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("[image: {}]", i.filename.as_deref().unwrap_or("image")),
+                                Style::default().fg(FG_MUTED),
+                            ),
+                        ]));
                     }
                     _ => {}
                 }
             }
             if !user_lines.is_empty() {
+                if last_kind != BlockKind::None {
+                    lines.push(Line::from(""));
+                    lines.push(turn_divider(padded_chat.width));
+                    lines.push(Line::from(""));
+                }
                 lines.extend(user_lines);
-                lines.push(Line::from(""));
+                last_kind = BlockKind::User;
             }
             continue;
         }
 
-        // Assistant / Maintainer / Tool messages: clean, borderless markdown
-        let mut msg_lines: Vec<Line<'static>> = Vec::new();
-        let mut inline_tools = 0usize;
-        let mut inline_think_chars = 0usize;
-
+        // Assistant / Maintainer / Tool messages: compact activity rows + col-2 markdown prose.
         for block in &msg.content {
             match block {
-                ContentBlock::Text(t) if !t.text.trim().is_empty() => {
-                    msg_lines.extend(render_markdown(&t.text));
-                }
                 ContentBlock::Thinking(t) if !t.text.trim().is_empty() => {
+                    ensure_gap(&mut lines, last_kind, BlockKind::Activity);
                     if state.show_thinking {
-                        msg_lines.push(Line::from(Span::styled(
-                            "◇ Thinking",
-                            Style::default().fg(FG_MUTED),
-                        )));
+                        lines.push(Line::from(vec![
+                            Span::styled("○ ", Style::default().fg(FG_SUBTLE)),
+                            Span::styled(
+                                format!("Thought ({} chars)", t.text.len()),
+                                Style::default().fg(FG_MUTED),
+                            ),
+                        ]));
                         for raw_line in t.text.lines() {
-                            msg_lines.push(Line::from(Span::styled(
-                                format!("  {raw_line}"),
-                                Style::default()
-                                    .fg(FG_MUTED)
-                                    .add_modifier(Modifier::ITALIC),
-                            )));
+                            for wrapped in wrap_to_width(raw_line, content_width) {
+                                lines.push(Line::from(Span::styled(
+                                    format!("  {wrapped}"),
+                                    Style::default()
+                                        .fg(FG_MUTED)
+                                        .add_modifier(Modifier::ITALIC),
+                                )));
+                            }
                         }
                     } else {
-                        inline_think_chars += t.text.len();
+                        let preview = t
+                            .text
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("");
+                        let mut spans = vec![
+                            Span::styled("○ ", Style::default().fg(FG_SUBTLE)),
+                            Span::styled("Thought", Style::default().fg(FG_MUTED)),
+                        ];
+                        if !preview.is_empty() {
+                            let avail = content_width.saturating_sub("Thought ()".len());
+                            if avail > 0 {
+                                spans.push(Span::styled(
+                                    format!(" ({})", truncate_chars(preview, avail)),
+                                    Style::default().fg(FG_MUTED),
+                                ));
+                            }
+                        }
+                        lines.push(Line::from(spans));
                     }
+                    last_kind = BlockKind::Activity;
                 }
                 ContentBlock::ToolCall(tc) => {
-                    if state.show_thinking {
-                        let preview = summarize_tool_args(&tc.arguments);
-                        if preview.is_empty() {
-                            msg_lines.push(Line::from(Span::styled(
-                                format!("· {}", tc.name),
-                                Style::default().fg(ACCENT_BLUE),
-                            )));
-                        } else {
-                            msg_lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("· {} ", tc.name),
-                                    Style::default().fg(ACCENT_BLUE),
-                                ),
-                                Span::styled(preview, Style::default().fg(FG_MUTED)),
-                            ]));
-                        }
+                    ensure_gap(&mut lines, last_kind, BlockKind::Activity);
+                    let matched_result = if !tc.id.is_empty() {
+                        tool_results_by_id
+                            .get(tc.id.as_str())
+                            .copied()
+                            .or_else(|| tool_results_by_name.get(tc.name.as_str()).copied())
                     } else {
-                        inline_tools += 1;
+                        tool_results_by_name.get(tc.name.as_str()).copied()
+                    };
+                    let dot_color = match matched_result {
+                        Some(tr) if tr.is_error => ACCENT_RED,
+                        Some(_) => ACCENT_GREEN,
+                        None => ACCENT_YELLOW,
+                    };
+                    let (verb, summary) = tool_verb_and_summary(&tc.name, &tc.arguments);
+                    let mut spans = vec![
+                        Span::styled("● ", Style::default().fg(dot_color)),
+                        Span::styled(
+                            verb.clone(),
+                            Style::default()
+                                .fg(ACCENT_YELLOW)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if !summary.is_empty() {
+                        let avail = content_width.saturating_sub(verb.chars().count() + 1);
+                        if avail > 0 {
+                            spans.push(Span::styled(
+                                format!(" {}", truncate_chars(&summary, avail)),
+                                Style::default().fg(FG_MUTED),
+                            ));
+                        }
                     }
+                    lines.push(Line::from(spans));
+
+                    if state.show_thinking
+                        && let Some(tr) = matched_result
+                    {
+                        if !tr.tool_call_id.is_empty() {
+                            rendered_tool_result_ids.insert(tr.tool_call_id.clone());
+                        }
+                        let status_text = if tr.is_error { "error" } else { "ok" };
+                        let status_color = if tr.is_error { ACCENT_RED } else { FG_MUTED };
+                        lines.push(Line::from(Span::styled(
+                            format!("  └ {} {status_text}", tr.tool_name),
+                            Style::default().fg(status_color),
+                        )));
+                        for rb in &tr.content {
+                            if let ContentBlock::Text(rt) = rb {
+                                for raw_line in rt.text.lines().take(6) {
+                                    lines.push(Line::from(Span::styled(
+                                        format!("    {}", truncate_chars(raw_line, content_width.saturating_sub(2))),
+                                        Style::default().fg(FG_MUTED),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    last_kind = BlockKind::Activity;
                 }
                 ContentBlock::ToolResult(tr) => {
-                    if state.show_thinking || tr.is_error {
+                    // Only show standalone ToolResult rows when expanded (and not already shown
+                    // beneath their ToolCall) or when an error occurred without a visible ToolCall.
+                    if state.show_thinking
+                        && (tr.tool_call_id.is_empty()
+                            || !rendered_tool_result_ids.contains(&tr.tool_call_id))
+                    {
+                        ensure_gap(&mut lines, last_kind, BlockKind::Activity);
                         let color = if tr.is_error { ACCENT_RED } else { FG_MUTED };
-                        msg_lines.push(Line::from(Span::styled(
+                        lines.push(Line::from(Span::styled(
                             format!(
                                 "  └ {} {}",
                                 tr.tool_name,
@@ -589,15 +644,24 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                             ),
                             Style::default().fg(color),
                         )));
+                        last_kind = BlockKind::Activity;
                     }
                 }
+                ContentBlock::Text(t) if !t.text.trim().is_empty() => {
+                    ensure_gap(&mut lines, last_kind, BlockKind::Prose);
+                    lines.extend(render_markdown(&t.text));
+                    last_kind = BlockKind::Prose;
+                }
                 ContentBlock::Question(q) => {
-                    msg_lines.push(Line::from(Span::styled(
-                        format!("? {}", q.prompt),
-                        Style::default().fg(ACCENT_YELLOW),
-                    )));
+                    ensure_gap(&mut lines, last_kind, BlockKind::Prose);
+                    lines.push(Line::from(vec![
+                        Span::styled("? ", Style::default().fg(ACCENT_YELLOW)),
+                        Span::styled(q.prompt.clone(), Style::default().fg(ACCENT_YELLOW)),
+                    ]));
+                    last_kind = BlockKind::Prose;
                 }
                 ContentBlock::QuestionAnswer(a) => {
+                    ensure_gap(&mut lines, last_kind, BlockKind::Prose);
                     let text = if a.declined {
                         "declined".to_string()
                     } else if let Some(ref f) = a.freeform_text {
@@ -605,62 +669,35 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     } else {
                         a.selected_options.join(", ")
                     };
-                    msg_lines.push(Line::from(Span::styled(
-                        format!("→ {text}"),
-                        Style::default().fg(ACCENT_CYAN),
-                    )));
+                    lines.push(Line::from(vec![
+                        Span::styled("→ ", Style::default().fg(ACCENT_CYAN)),
+                        Span::styled(text, Style::default().fg(ACCENT_CYAN)),
+                    ]));
+                    last_kind = BlockKind::Prose;
                 }
                 ContentBlock::File(f) => {
-                    msg_lines.push(Line::from(Span::styled(
-                        format!("[file: {}]", f.filename),
+                    ensure_gap(&mut lines, last_kind, BlockKind::Prose);
+                    lines.push(Line::from(Span::styled(
+                        format!("  [file: {}]", f.filename),
                         Style::default().fg(FG_MUTED),
                     )));
+                    last_kind = BlockKind::Prose;
                 }
                 ContentBlock::Image(i) => {
-                    msg_lines.push(Line::from(Span::styled(
+                    ensure_gap(&mut lines, last_kind, BlockKind::Prose);
+                    lines.push(Line::from(Span::styled(
                         format!(
-                            "[image: {}]",
+                            "  [image: {}]",
                             i.filename.as_deref().unwrap_or("attachment")
                         ),
                         Style::default().fg(FG_MUTED),
                     )));
+                    last_kind = BlockKind::Prose;
                 }
                 _ => {}
             }
         }
-
-        if inline_think_chars > 0 || inline_tools > 0 {
-            let mut note = Vec::new();
-            if inline_think_chars > 0 {
-                note.push(format!("Thought ({inline_think_chars} chars)"));
-            }
-            if inline_tools > 0 {
-                note.push(format!(
-                    "{inline_tools} tool {}",
-                    if inline_tools == 1 { "call" } else { "calls" }
-                ));
-            }
-            msg_lines.insert(
-                0,
-                Line::from(vec![
-                    Span::styled("◇ ", Style::default().fg(FG_SUBTLE)),
-                    Span::styled(note.join(" · "), Style::default().fg(FG_MUTED)),
-                    Span::styled("  [t]", Style::default().fg(FG_SUBTLE)),
-                ]),
-            );
-        }
-
-        if !msg_lines.is_empty() {
-            lines.extend(msg_lines);
-            lines.push(Line::from(""));
-        }
     }
-
-    flush_collapsed_group(
-        &mut lines,
-        &mut pending_tool_group,
-        &mut pending_thinking_chars,
-    );
 
     if state.active_session_running
         || !state.streaming_text.is_empty()
@@ -669,45 +706,72 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     {
         let spin = SPINNER[state.spinner_frame % SPINNER.len()];
         if !state.streaming_thinking.is_empty() {
+            ensure_gap(&mut lines, last_kind, BlockKind::Activity);
             if state.show_thinking {
-                lines.push(Line::from(Span::styled(
-                    format!("{spin} Thinking"),
-                    Style::default().fg(FG_MUTED),
-                )));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{spin} "), Style::default().fg(FG_SUBTLE)),
+                    Span::styled("Thought", Style::default().fg(FG_MUTED)),
+                ]));
                 for l in state.streaming_thinking.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {l}"),
-                        Style::default()
-                            .fg(FG_MUTED)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
+                    for wrapped in wrap_to_width(l, content_width) {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {wrapped}"),
+                            Style::default()
+                                .fg(FG_MUTED)
+                                .add_modifier(Modifier::ITALIC),
+                        )));
+                    }
                 }
             } else {
-                lines.push(Line::from(Span::styled(
-                    format!("{spin} Thinking ({} chars)…", state.streaming_thinking.len()),
-                    Style::default().fg(FG_MUTED),
-                )));
+                let preview = state
+                    .streaming_thinking
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let avail = content_width.saturating_sub("Thought ()".len());
+                let label = if preview.is_empty() || avail == 0 {
+                    format!("Thought ({} chars)…", state.streaming_thinking.len())
+                } else {
+                    format!("Thought ({})", truncate_chars(preview, avail))
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{spin} "), Style::default().fg(FG_SUBTLE)),
+                    Span::styled(label, Style::default().fg(FG_MUTED)),
+                ]));
             }
+            last_kind = BlockKind::Activity;
         }
         for tool in &state.active_tool_calls {
-            lines.push(Line::from(Span::styled(
-                format!("{spin} Running {tool}…"),
-                Style::default().fg(ACCENT_BLUE),
-            )));
+            ensure_gap(&mut lines, last_kind, BlockKind::Activity);
+            let (verb, _) = tool_verb_and_summary(tool, &serde_json::Value::Null);
+            lines.push(Line::from(vec![
+                Span::styled(format!("{spin} "), Style::default().fg(ACCENT_YELLOW)),
+                Span::styled(
+                    verb,
+                    Style::default()
+                        .fg(ACCENT_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" …", Style::default().fg(FG_MUTED)),
+            ]));
+            last_kind = BlockKind::Activity;
         }
         if !state.streaming_text.is_empty() {
+            ensure_gap(&mut lines, last_kind, BlockKind::Prose);
             lines.extend(render_markdown(&state.streaming_text));
         } else if state.streaming_thinking.is_empty() && state.active_tool_calls.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("{spin} Working…"),
-                Style::default().fg(FG_MUTED),
-            )));
+            ensure_gap(&mut lines, last_kind, BlockKind::Activity);
+            lines.push(Line::from(vec![
+                Span::styled(format!("{spin} "), Style::default().fg(FG_SUBTLE)),
+                Span::styled("Working…", Style::default().fg(FG_MUTED)),
+            ]));
         }
     }
 
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No messages yet. Press Enter, c, or Tab to start typing.",
+            "  No messages yet. Press Enter, c, or Tab to start typing.",
             Style::default().fg(FG_MUTED),
         )));
     }
@@ -923,19 +987,174 @@ fn place_cursor(
     ));
 }
 
-fn is_collapsible_activity_message(msg: &ti_api::sessions::Message) -> bool {
-    if matches!(msg.role, Role::User) {
-        return false;
+fn format_notification_compact(
+    notif: &crate::notifications::ParsedEventNotification,
+) -> (&'static str, String, String, Color) {
+    match notif.kind {
+        EventNotificationKind::ScheduledWakeup => {
+            let label = "Schedule".to_string();
+            let detail = notif
+                .title
+                .strip_prefix("Scheduled wake-up:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    notif
+                        .body
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            ("○ ", label, detail, FG_MUTED)
+        }
+        EventNotificationKind::BotInboxUrgent
+        | EventNotificationKind::BotInboxDigest
+        | EventNotificationKind::BotInboxOther => {
+            let tint = if notif.kind == EventNotificationKind::BotInboxUrgent {
+                ACCENT_RED
+            } else {
+                ACCENT_BLUE
+            };
+            if notif.bot_inbox_items.len() == 1 {
+                let item = &notif.bot_inbox_items[0];
+                let label = human_event_label(&item.event_type);
+                let summary = item.key_param.clone().unwrap_or_default();
+                ("◇ ", label.to_string(), summary, tint)
+            } else if !notif.bot_inbox_items.is_empty() {
+                let first = &notif.bot_inbox_items[0];
+                let extra = notif.bot_inbox_items.len() - 1;
+                let first_summary = first
+                    .key_param
+                    .as_deref()
+                    .unwrap_or(first.event_type.as_str());
+                (
+                    "◇ ",
+                    "Inbox".to_string(),
+                    format!("{} items: {first_summary} (+{extra} more)", notif.bot_inbox_items.len()),
+                    tint,
+                )
+            } else {
+                let summary = notif
+                    .body
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| notif.title.clone());
+                ("◇ ", "Inbox".to_string(), summary, tint)
+            }
+        }
     }
-    let has_text_or_prompt = msg.content.iter().any(|b| match b {
-        ContentBlock::Text(t) => !t.text.trim().is_empty(),
-        ContentBlock::Question(_)
-        | ContentBlock::QuestionAnswer(_)
-        | ContentBlock::File(_)
-        | ContentBlock::Image(_) => true,
-        _ => false,
-    });
-    !has_text_or_prompt
+}
+
+fn human_event_label(event_type: &str) -> &'static str {
+    match event_type.to_ascii_lowercase().as_str() {
+        "session_finished" => "Session finished",
+        "session_created" => "Session created",
+        "session_failed" => "Session failed",
+        "session_interrupted" => "Session interrupted",
+        "issue_created" => "Issue created",
+        "issue_moved" => "Issue moved",
+        "issue_updated" => "Issue updated",
+        "issue_deleted" => "Issue deleted",
+        "issue_reordered" => "Issue reordered",
+        "schedule_fired" => "Schedule",
+        "app_started" => "App started",
+        "bot_resumed" => "Bot resumed",
+        _ => "Inbox",
+    }
+}
+
+fn tool_verb_and_summary(name: &str, args: &serde_json::Value) -> (String, String) {
+    let lower = name.to_ascii_lowercase();
+    let verb = match lower.as_str() {
+        "edit" | "edit_file" | "write" | "write_file" | "patch" | "apply_patch" | "replace" => {
+            "Edited".to_string()
+        }
+        "bash" | "shell" | "run" | "run_command" | "exec" | "terminal" => "Ran".to_string(),
+        "read" | "read_file" | "view" | "cat" => "Read".to_string(),
+        "grep" | "search" | "find" | "glob" | "ripgrep" | "web_search" | "search_web" => {
+            "Searched".to_string()
+        }
+        "ls" | "list" | "list_dir" | "list_files" => "Listed".to_string(),
+        _ => {
+            let mut chars = name.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Tool".to_string(),
+            }
+        }
+    };
+    let summary = summarize_tool_args(args);
+    (verb, summary)
+}
+
+fn wrap_to_width(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return vec![text.to_string()];
+    }
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        if current_len == 0 {
+            if wlen <= max_width {
+                current.push_str(word);
+                current_len = wlen;
+            } else {
+                // Hard-break single word longer than max_width
+                let mut chunk = String::new();
+                let mut clen = 0usize;
+                for ch in word.chars() {
+                    if clen >= max_width {
+                        out.push(chunk);
+                        chunk = String::new();
+                        clen = 0;
+                    }
+                    chunk.push(ch);
+                    clen += 1;
+                }
+                current = chunk;
+                current_len = clen;
+            }
+        } else if current_len + 1 + wlen <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            current_len += 1 + wlen;
+        } else {
+            out.push(current);
+            if wlen <= max_width {
+                current = word.to_string();
+                current_len = wlen;
+            } else {
+                let mut chunk = String::new();
+                let mut clen = 0usize;
+                for ch in word.chars() {
+                    if clen >= max_width {
+                        out.push(chunk);
+                        chunk = String::new();
+                        clen = 0;
+                    }
+                    chunk.push(ch);
+                    clen += 1;
+                }
+                current = chunk;
+                current_len = clen;
+            }
+        }
+    }
+    if !current.is_empty() || out.is_empty() {
+        out.push(current);
+    }
+    out
 }
 
 fn summarize_tool_args(args: &serde_json::Value) -> String {
@@ -983,6 +1202,136 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
+    use ti_api::sessions::{Message, TextBlock, ThinkingBlock, ToolCall, ToolResult};
+
+    fn buffer_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        let width = buf.area.width as usize;
+        let height = buf.area.height as usize;
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x as u16, y as u16)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn make_sample_state(show_thinking: bool) -> AppState {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.active_session_is_maintainer = true;
+        state.show_thinking = show_thinking;
+        state.messages = vec![
+            Message {
+                id: "u1".into(),
+                role: Role::User,
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "Restyle the session view to match agy CLI rhythm.".into(),
+                })],
+                created_at: "2026-12-29T07:00:00Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+            Message {
+                id: "a1".into(),
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking(ThinkingBlock {
+                        text: "Evaluating the 2-column gutter alignment\nSecond detail line for expanded view".into(),
+                        signature: None,
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "tc1".into(),
+                        name: "edit_file".into(),
+                        arguments: serde_json::json!({"path": "crates/tui/src/ui.rs"}),
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "tc2".into(),
+                        name: "run_command".into(),
+                        arguments: serde_json::json!({"command": "cargo test -p ti-tui"}),
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "tc3".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "crates/tui/src/markdown.rs"}),
+                    }),
+                ],
+                created_at: "2026-12-29T07:00:01Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+            Message {
+                id: "t1".into(),
+                role: Role::Tool,
+                content: vec![
+                    ContentBlock::ToolResult(ToolResult {
+                        tool_call_id: "tc1".into(),
+                        tool_name: "edit_file".into(),
+                        content: vec![ContentBlock::Text(TextBlock {
+                            text: "Updated ui.rs".into(),
+                        })],
+                        is_error: false,
+                    }),
+                    ContentBlock::ToolResult(ToolResult {
+                        tool_call_id: "tc2".into(),
+                        tool_name: "run_command".into(),
+                        content: vec![ContentBlock::Text(TextBlock {
+                            text: "test result: ok".into(),
+                        })],
+                        is_error: true,
+                    }),
+                ],
+                created_at: "2026-12-29T07:00:02Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+            Message {
+                id: "a2".into(),
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "Updated `ui.rs` and `markdown.rs`:\n\n- Alignment: col 2 gutter\n  - Nested bullet stays aligned\n- Spacing: tight activity rows".into(),
+                })],
+                created_at: "2026-12-29T07:00:03Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+            Message {
+                id: "u2".into(),
+                role: Role::User,
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "Check the inbox notifications too.".into(),
+                })],
+                created_at: "2026-12-29T07:01:00Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+            Message {
+                id: "n1".into(),
+                role: Role::User,
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "[Scheduled wake-up: Morning check-in (sched-1)]\nCheck active issues and PRs.".into(),
+                })],
+                created_at: "2026-12-29T07:01:05Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+            Message {
+                id: "n2".into(),
+                role: Role::User,
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "[Bot Inbox Digest: 2 items]\n1. [INFO][session_finished] Session finished: ti-agent#84 (id: a, at: 2026-12-29)\n2. [INFO][app_started] Ti Agent started (v0.2.0) (id: b, at: 2026-12-29)".into(),
+                })],
+                created_at: "2026-12-29T07:01:06Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+        ];
+        state
+    }
+
     #[test]
     fn renders_markdown_session_and_composer_without_panic() {
         let backend = TestBackend::new(80, 24);
@@ -1004,7 +1353,90 @@ mod tests {
         let buf = terminal.backend().buffer();
         let all_text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(all_text.contains("Maintainer"));
-        assert!(all_text.contains("❯ Please check"));
+        assert!(all_text.contains("> Please check"));
         assert!(all_text.contains("Follow up"));
+    }
+
+    #[test]
+    fn renders_agy_alignment_dividers_activity_and_notifications() {
+        let backend = TestBackend::new(80, 32);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let state = make_sample_state(false);
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+
+        // Print the frame so `cargo test -- --nocapture` displays the exact character grid.
+        println!("\n=== SAMPLE RENDERED FRAME (80x32, collapsed) ===");
+        for (idx, row) in rows.iter().enumerate() {
+            println!("{idx:02}| {row}");
+        }
+        println!("=== END FRAME ===\n");
+
+        // Header sits on row 0, header hairline on row 1, chat starts at row 2 (1-col left pad).
+        let chat_rows = &rows[2..rows.len() - 4];
+
+        // First message has NO preceding hairline divider.
+        assert!(chat_rows[0].starts_with(" > Restyle the session view"));
+        // 1 blank line after user message before activity block.
+        assert_eq!(chat_rows[1], "");
+
+        // Tight activity block: 0 blank lines between thinking and tool calls.
+        assert!(chat_rows[2].starts_with(" ○ Thought (Evaluating"));
+        assert!(chat_rows[3].starts_with(" ● Edited crates/tui/src/ui.rs"));
+        assert!(chat_rows[4].starts_with(" ● Ran cargo test -p ti-tui"));
+        assert!(chat_rows[5].starts_with(" ● Read crates/tui/src/markdown.rs"));
+
+        // Verify dot status colors (green = success, red = error, yellow = running).
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(1, 5)].fg, ACCENT_GREEN); // tc1 succeeded
+        assert_eq!(buf[(1, 6)].fg, ACCENT_RED); // tc2 errored
+        assert_eq!(buf[(1, 7)].fg, ACCENT_YELLOW); // tc3 running / no result
+
+        // 1 blank line between activity block and assistant prose.
+        assert_eq!(chat_rows[6], "");
+
+        // Assistant markdown paragraph and nested bullets aligned at col 2 inside padded_chat
+        // (screen col 3 = 1 pad + 2 gutter).
+        assert!(chat_rows[7].starts_with("   Updated ui.rs and markdown.rs:"));
+        assert_eq!(chat_rows[8], "");
+        assert!(chat_rows[9].starts_with("   • Alignment: col 2 gutter"));
+        assert!(chat_rows[10].starts_with("     • Nested bullet stays aligned"));
+        assert!(chat_rows[11].starts_with("   • Spacing: tight activity rows"));
+
+        // Hairline divider before second user message with 1 blank line above & below.
+        assert_eq!(chat_rows[12], "");
+        assert!(chat_rows[13].starts_with(" ────────────"));
+        assert_eq!(chat_rows[14], "");
+        assert!(chat_rows[15].starts_with(" > Check the inbox notifications too."));
+
+        // 1 blank line before notification rows, 0 blank lines between them.
+        assert_eq!(chat_rows[16], "");
+        assert!(chat_rows[17].starts_with(" ○ Schedule Morning check-in"));
+        assert!(chat_rows[18].starts_with(" ◇ Inbox 2 items: ti-agent#84 (+1 more)"));
+    }
+
+    #[test]
+    fn expand_toggle_reveals_full_thinking_tool_and_notification_details() {
+        let backend = TestBackend::new(80, 40);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let state = make_sample_state(true);
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        let joined = rows.join("\n");
+
+        // Expanded thinking reveals full second line.
+        assert!(joined.contains("Second detail line for expanded view"));
+        // Expanded tool call reveals result status and output.
+        assert!(joined.contains("└ edit_file ok"));
+        assert!(joined.contains("Updated ui.rs"));
+        assert!(joined.contains("└ run_command error"));
+        assert!(joined.contains("test result: ok"));
+        // Expanded notification reveals full body & parsed items.
+        assert!(joined.contains("Check active issues and PRs."));
+        assert!(joined.contains("session_finished"));
+        assert!(joined.contains("app_started"));
+        assert!(joined.contains("Ti Agent v0.2.0"));
     }
 }
