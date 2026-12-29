@@ -1,3 +1,7 @@
+use crate::bot_avatar::{
+    BotAvatarCache, avatar_extension_for_mime, bot_avatar_cache_key, parse_bot_avatar_url,
+    render_bot_avatar, safe_bot_avatar_cache_filename,
+};
 use crate::comms::{
     CommsFeedState, CommsMentionCandidate, PendingCommsAttachment, body_needs_clamp,
     build_mention_candidates, clamp_body_preview, comms_kind_color_str, detect_mention_trigger,
@@ -1632,6 +1636,7 @@ pub struct TiApp {
 
     // Built-in floating Ti Agent bot (the root space's maintainer)
     ti_bot: BotMeta,
+    bot_avatar_cache: BotAvatarCache,
     ti_panel_open: bool,
     ti_messages: Vec<Message>,
     ti_scroll_handle: ScrollHandle,
@@ -3661,6 +3666,7 @@ impl TiApp {
             space_memory_dir,
             space_plugins_dir,
             ti_bot,
+            bot_avatar_cache: BotAvatarCache::default(),
             ti_panel_open: false,
             ti_messages,
             ti_scroll_handle: ScrollHandle::new(),
@@ -3860,6 +3866,7 @@ impl TiApp {
         app.refresh_active_bot_inbox();
         app.load_active_session_draft(window, cx);
         app.load_ti_composer_draft(window, cx);
+        app.prefetch_all_bot_avatars(cx);
         app
     }
 
@@ -5508,6 +5515,7 @@ impl TiApp {
         }
         self.issue_filter_labels.clear();
         self.issue_filter_match_all = false;
+        self.prefetch_all_bot_avatars(cx);
         self.refresh_pages();
         if self.bots.is_empty() {
             if let Some(bot) = self.ensure_space_bot_for(&self.active_space_id) {
@@ -9061,6 +9069,153 @@ impl TiApp {
             .join(safe_attachment_cache_filename(&att.id, &att.filename))
     }
 
+    fn bot_avatar_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("bot-avatars-cache")
+    }
+
+    fn bot_avatar_path(&self, bot: &BotMeta) -> Option<PathBuf> {
+        self.bot_avatar_cache
+            .resolve_path(&bot.id, bot.avatar_version.as_deref())
+    }
+
+    fn prefetch_bot_avatar(
+        &mut self,
+        bot_id: &str,
+        version: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(version) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.bot_avatar_cache.invalidate_bot(bot_id, None);
+            return;
+        };
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let key = bot_avatar_cache_key(bot_id, Some(version));
+        if self.bot_avatar_cache.paths.contains_key(&key) {
+            return;
+        }
+        if self.bot_avatar_cache.failed.contains(&key) {
+            return;
+        }
+        let cache_dir = self.bot_avatar_cache_dir();
+        if let Some(existing) =
+            BotAvatarCache::find_existing_on_disk(&cache_dir, bot_id, Some(version))
+        {
+            self.bot_avatar_cache.invalidate_bot(bot_id, Some(version));
+            self.bot_avatar_cache.paths.insert(key, existing);
+            return;
+        }
+        if !self.bot_avatar_cache.fetching.insert(key.clone()) {
+            return;
+        }
+        let bot_id_owned = bot_id.to_string();
+        let version_owned = version.to_string();
+        let key_cb = key.clone();
+        let bot_id_cb = bot_id_owned.clone();
+        let version_cb = version_owned.clone();
+        let runtime_handle = self.runtime.handle().clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime_handle
+                .spawn(async move {
+                    let (bytes, mime) = client
+                        .download_bot_avatar(&bot_id_owned, Some(&version_owned))
+                        .await?;
+                    let ext = avatar_extension_for_mime(&mime).ok_or_else(|| {
+                        horsie_client::ClientError::Decode(format!(
+                            "unsupported bot avatar MIME type: {mime}"
+                        ))
+                    })?;
+                    std::fs::create_dir_all(&cache_dir).map_err(|e| {
+                        horsie_client::ClientError::Decode(format!(
+                            "failed to create bot avatar cache dir: {e}"
+                        ))
+                    })?;
+                    let cache_path = cache_dir.join(safe_bot_avatar_cache_filename(
+                        &bot_id_owned,
+                        Some(&version_owned),
+                        ext,
+                    ));
+                    let tmp_path = cache_dir.join(format!(
+                        ".{}.tmp",
+                        safe_bot_avatar_cache_filename(&bot_id_owned, Some(&version_owned), ext)
+                    ));
+                    std::fs::write(&tmp_path, &bytes).map_err(|e| {
+                        horsie_client::ClientError::Decode(format!(
+                            "failed to write bot avatar cache file: {e}"
+                        ))
+                    })?;
+                    std::fs::rename(&tmp_path, &cache_path).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        horsie_client::ClientError::Decode(format!(
+                            "failed to finalize bot avatar cache file: {e}"
+                        ))
+                    })?;
+                    Ok::<PathBuf, horsie_client::ClientError>(cache_path)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.bot_avatar_cache.fetching.remove(&key_cb);
+                match result {
+                    Ok(Ok(path)) => {
+                        app.bot_avatar_cache
+                            .invalidate_bot(&bot_id_cb, Some(&version_cb));
+                        app.bot_avatar_cache.paths.insert(key_cb, path);
+                        cx.notify();
+                    }
+                    _ => {
+                        app.bot_avatar_cache.failed.insert(key_cb);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn prefetch_bot_avatar_url(&mut self, avatar_url: &str, cx: &mut Context<Self>) {
+        if let Some(parsed) = parse_bot_avatar_url(avatar_url) {
+            self.prefetch_bot_avatar(&parsed.bot_id, parsed.version.as_deref(), cx);
+        }
+    }
+
+    fn prefetch_all_bot_avatars(&mut self, cx: &mut Context<Self>) {
+        let all_bots = self.all_bots_ordered();
+        let mut pairs: Vec<(String, String, Option<String>)> = Vec::with_capacity(all_bots.len() + 1);
+        pairs.push((
+            self.ti_bot.id.clone(),
+            self.ti_bot.space_id.clone(),
+            self.ti_bot.avatar_version.clone(),
+        ));
+        for bot in all_bots {
+            pairs.push((bot.id, bot.space_id, bot.avatar_version));
+        }
+        for (bot_id, space_id, version) in pairs {
+            self.bot_avatar_cache
+                .record_bot_space(&bot_id, &space_id, version.as_deref());
+            self.prefetch_bot_avatar(&bot_id, version.as_deref(), cx);
+        }
+    }
+
+    fn prefetch_comms_feed_avatars(&mut self, items: &[CommsFeedItem], cx: &mut Context<Self>) {
+        let urls: Vec<String> = items
+            .iter()
+            .filter_map(|item| item.sender_avatar_url.clone())
+            .collect();
+        for url in urls {
+            self.prefetch_bot_avatar_url(&url, cx);
+        }
+    }
+
+    fn prefetch_user_inbox_avatars(&mut self, items: &[UserInboxItem], cx: &mut Context<Self>) {
+        let urls: Vec<String> = items
+            .iter()
+            .filter_map(|item| item.avatar_url.clone())
+            .collect();
+        for url in urls {
+            self.prefetch_bot_avatar_url(&url, cx);
+        }
+    }
+
     fn pick_comms_attachments(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -9457,6 +9612,8 @@ impl TiApp {
         match self.runtime.block_on(client.list_user_inbox(None, None)) {
             Ok(resp) => {
                 self.user_inbox.replace_items(resp.items, resp.open_count);
+                let items_snapshot = self.user_inbox.items.clone();
+                self.prefetch_user_inbox_avatars(&items_snapshot, cx);
             }
             Err(err) => {
                 self.user_inbox.loading = false;
@@ -9790,6 +9947,20 @@ impl TiApp {
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("📁")
                         .to_string();
+                    let avatar_path = item
+                        .avatar_url
+                        .as_deref()
+                        .and_then(|u| self.bot_avatar_cache.resolve_path_from_url(u))
+                        .or_else(|| self.bot_avatar_cache.resolve_path_for_space(&item.space_id));
+                    let avatar_el = render_bot_avatar(
+                        SharedString::from(format!("user-inbox-avatar-{item_id}")),
+                        avatar_path,
+                        &space_icon,
+                        24.0,
+                        theme.border.into(),
+                        theme.secondary.into(),
+                        theme.foreground.into(),
+                    );
                     let space_label = item
                         .space_name
                         .as_deref()
@@ -9838,6 +10009,7 @@ impl TiApp {
                                         .items_center()
                                         .gap_1p5()
                                         .flex_wrap()
+                                        .child(avatar_el)
                                         .child(
                                             div()
                                                 .px_2()
@@ -10161,6 +10333,7 @@ impl TiApp {
                 self.comms.replace_items(items);
                 let items_snapshot = self.comms.items.clone();
                 self.prefetch_comms_feed_images(&items_snapshot, cx);
+                self.prefetch_comms_feed_avatars(&items_snapshot, cx);
                 if self.comms.pending_scroll_to_bottom {
                     self.comms.pending_scroll_to_bottom = false;
                     self.comms_scroll_handle.scroll_to_bottom();
@@ -10261,8 +10434,10 @@ impl TiApp {
         cx: &mut Context<Self>,
     ) {
         let item_for_prefetch = item.clone();
+        let item_for_avatar_prefetch = item.clone();
         if self.comms.apply_live_item(item) {
             self.prefetch_comms_feed_images(&[item_for_prefetch], cx);
+            self.prefetch_comms_feed_avatars(&[item_for_avatar_prefetch], cx);
             if self.active_view == ActiveView::Comms {
                 if self.comms.pending_scroll_to_bottom {
                     self.comms.pending_scroll_to_bottom = false;
@@ -10291,6 +10466,19 @@ impl TiApp {
                 let alias_label = format!("@{}", candidate.alias);
                 let icon = candidate.icon.clone();
                 let subtitle = candidate.subtitle.clone();
+                let avatar_path = candidate
+                    .space_id
+                    .as_deref()
+                    .and_then(|sid| self.bot_avatar_cache.resolve_path_for_space(sid));
+                let avatar_el = render_bot_avatar(
+                    SharedString::from(format!("comms-mention-avatar-{idx}")),
+                    avatar_path,
+                    &icon,
+                    22.0,
+                    theme.border.into(),
+                    theme.secondary.into(),
+                    theme.foreground.into(),
+                );
                 div()
                     .id(SharedString::from(format!("comms-mention-item-{idx}")))
                     .px_3()
@@ -10320,7 +10508,7 @@ impl TiApp {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(div().text_sm().child(icon))
+                            .child(avatar_el)
                             .child(
                                 div()
                                     .text_sm()
@@ -10676,19 +10864,28 @@ impl TiApp {
                     let is_user = item.sender_type.trim().eq_ignore_ascii_case("user");
                     let theme = cx.theme();
 
+                    let sender_avatar_path = (!is_user).then(|| {
+                        item.sender_avatar_url
+                            .as_deref()
+                            .and_then(|u| self.bot_avatar_cache.resolve_path_from_url(u))
+                            .or_else(|| {
+                                sender_space_id
+                                    .as_deref()
+                                    .and_then(|sid| self.bot_avatar_cache.resolve_path_for_space(sid))
+                            })
+                    }).flatten();
+                    let avatar_el = render_bot_avatar(
+                        SharedString::from(format!("comms-avatar-img-{item_id}")),
+                        sender_avatar_path,
+                        &sender_icon,
+                        34.0,
+                        theme.border.into(),
+                        theme.secondary.into(),
+                        theme.foreground.into(),
+                    );
                     let avatar_badge = div()
                         .id(SharedString::from(format!("comms-avatar-{item_id}")))
-                        .w(px(34.0))
-                        .h(px(34.0))
                         .flex_shrink_0()
-                        .rounded_lg()
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_base()
                         .when(sender_space_id.is_some(), |el| {
                             let sid = sender_space_id.clone().unwrap_or_default();
                             el.cursor_pointer().on_click(cx.listener(
@@ -10697,7 +10894,7 @@ impl TiApp {
                                 },
                             ))
                         })
-                        .child(sender_icon);
+                        .child(avatar_el);
 
                     let bubble_card = div()
                         .min_w_0()
@@ -14492,6 +14689,7 @@ impl TiApp {
                 match state_event {
                     ServerEvent::SpacesUpdated(_) => {
                         self.refresh_spaces();
+                        self.prefetch_all_bot_avatars(cx);
                     }
                     ServerEvent::SessionsUpdated(_) => {
                         self.refresh_sessions();
@@ -14582,11 +14780,24 @@ impl TiApp {
                     }
                     ServerEvent::BotsUpdated(_) => {
                         self.refresh_bots();
+                        self.prefetch_all_bot_avatars(cx);
                     }
                     ServerEvent::BotUpdated(e) => {
                         let unread = e.unread_inbox_count;
                         let bot = from_api_bot(e.bot);
                         self.bot_unread_inbox_counts.insert(bot.id.clone(), unread);
+                        self.bot_avatar_cache
+                            .invalidate_bot(&bot.id, bot.avatar_version.as_deref());
+                        self.bot_avatar_cache.record_bot_space(
+                            &bot.id,
+                            &bot.space_id,
+                            bot.avatar_version.as_deref(),
+                        );
+                        self.prefetch_bot_avatar(
+                            &bot.id,
+                            bot.avatar_version.as_deref(),
+                            cx,
+                        );
                         if bot.id == self.ti_bot.id {
                             self.ti_bot = bot.clone();
                         } else if bot.space_id == self.active_space_id {
@@ -15170,6 +15381,15 @@ impl TiApp {
         let ti_space_id_click = ti_space_id.clone();
         let ti_icon = self.ti_bot.icon.clone();
         let ti_name = self.ti_bot.name.clone();
+        let ti_avatar = render_bot_avatar(
+            "sidebar-ti-avatar",
+            self.bot_avatar_path(&self.ti_bot),
+            &ti_icon,
+            20.0,
+            theme.border.into(),
+            theme.secondary.into(),
+            theme.foreground.into(),
+        );
 
         div()
             .w(px(260.0))
@@ -15266,7 +15486,7 @@ impl TiApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(ti_icon)
+                                    .child(ti_avatar)
                                     .child(div().truncate().child(ti_name)),
                             )
                             .when_some(ti_status, |el, (color, label)| {
@@ -15436,7 +15656,15 @@ impl TiApp {
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child(bot.icon.clone())
+                                            .child(render_bot_avatar(
+                                                SharedString::from(format!("sidebar-bot-avatar-{}", bot.id)),
+                                                self.bot_avatar_path(bot),
+                                                &bot.icon,
+                                                20.0,
+                                                theme.border.into(),
+                                                theme.secondary.into(),
+                                                theme.foreground.into(),
+                                            ))
                                             .child(div().truncate().child(bot.name.clone())),
                                     )
                                     .when_some(active_status, |el, (dot_color, label)| {
@@ -20377,7 +20605,15 @@ impl TiApp {
                             .items_center()
                             .gap_2()
                             .overflow_hidden()
-                            .child(div().flex_shrink_0().text_base().child(bot.icon.clone()))
+                            .child(render_bot_avatar(
+                                SharedString::from(format!("bot-header-avatar-{}", bot.id)),
+                                self.bot_avatar_path(&bot),
+                                &bot.icon,
+                                32.0,
+                                theme.border.into(),
+                                theme.secondary.into(),
+                                theme.foreground.into(),
+                            ))
                             .child(
                                 div()
                                     .min_w_0()
