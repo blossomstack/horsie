@@ -1505,6 +1505,8 @@ enum IssueAutocompleteTarget {
     TiComposer,
     /// Issue detail modal comment input.
     IssueComment,
+    /// Comms view composer.
+    CommsComposer,
 }
 
 #[derive(Default)]
@@ -3115,11 +3117,17 @@ impl TiApp {
                 InputEvent::Change => {
                     this.comms.send_hint = None;
                     this.refresh_comms_mention_autocomplete(cx);
+                    this.refresh_issue_autocomplete(IssueAutocompleteTarget::CommsComposer, cx);
                 }
                 InputEvent::Blur => {
                     if this.comms.mention_menu.is_open() {
                         this.comms.mention_menu.close(false);
                         cx.notify();
+                    }
+                    if this.issue_autocomplete.target
+                        == Some(IssueAutocompleteTarget::CommsComposer)
+                    {
+                        this.close_issue_autocomplete(false, cx);
                     }
                 }
                 _ => {}
@@ -7577,6 +7585,7 @@ impl TiApp {
             IssueAutocompleteTarget::MainComposer => &self.composer_input,
             IssueAutocompleteTarget::TiComposer => &self.ti_composer_input,
             IssueAutocompleteTarget::IssueComment => &self.issue_comment_input,
+            IssueAutocompleteTarget::CommsComposer => &self.comms_composer_input,
         }
     }
 
@@ -7829,6 +7838,7 @@ impl TiApp {
             IssueAutocompleteTarget::MainComposer => "issue-autocomplete-main",
             IssueAutocompleteTarget::TiComposer => "issue-autocomplete-ti",
             IssueAutocompleteTarget::IssueComment => "issue-autocomplete-comment",
+            IssueAutocompleteTarget::CommsComposer => "issue-autocomplete-comms",
         };
 
         let rows: Vec<AnyElement> = self
@@ -9330,6 +9340,9 @@ impl TiApp {
         self.comms.send_error = None;
         self.comms.send_hint = None;
         self.comms.mention_menu.close(false);
+        if self.issue_autocomplete.target == Some(IssueAutocompleteTarget::CommsComposer) {
+            self.close_issue_autocomplete(false, cx);
+        }
         cx.notify();
 
         let mut uploaded_ids = Vec::with_capacity(pending.len());
@@ -11042,6 +11055,8 @@ impl TiApp {
         };
 
         let mention_popup = self.render_comms_mention_popup(cx);
+        let issue_popup =
+            self.render_issue_autocomplete_popup(IssueAutocompleteTarget::CommsComposer, cx);
         let pending_comms_attachments = self.comms.pending_attachments.clone();
 
         let composer_bar = div()
@@ -11211,12 +11226,22 @@ impl TiApp {
                                     this.comms.mention_menu.move_selection(-1);
                                     cx.notify();
                                     cx.stop_propagation();
+                                } else if this.is_issue_autocomplete_open_for(
+                                    IssueAutocompleteTarget::CommsComposer,
+                                ) {
+                                    this.move_issue_autocomplete_selection(-1, cx);
+                                    cx.stop_propagation();
                                 }
                             }))
                             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
                                 if this.comms.mention_menu.is_open() {
                                     this.comms.mention_menu.move_selection(1);
                                     cx.notify();
+                                    cx.stop_propagation();
+                                } else if this.is_issue_autocomplete_open_for(
+                                    IssueAutocompleteTarget::CommsComposer,
+                                ) {
+                                    this.move_issue_autocomplete_selection(1, cx);
                                     cx.stop_propagation();
                                 }
                             }))
@@ -11225,12 +11250,28 @@ impl TiApp {
                                     let idx = this.comms.mention_menu.selected_idx;
                                     this.accept_comms_mention_at(idx, window, cx);
                                     cx.stop_propagation();
+                                } else if this.is_issue_autocomplete_open_for(
+                                    IssueAutocompleteTarget::CommsComposer,
+                                ) {
+                                    let idx = this.issue_autocomplete.selected_idx;
+                                    this.accept_issue_autocomplete_at(
+                                        IssueAutocompleteTarget::CommsComposer,
+                                        idx,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
                                 }
                             }))
                             .capture_action(cx.listener(|this, _: &Escape, _, cx| {
                                 if this.comms.mention_menu.is_open() {
                                     this.comms.mention_menu.close(true);
                                     cx.notify();
+                                    cx.stop_propagation();
+                                } else if this.is_issue_autocomplete_open_for(
+                                    IssueAutocompleteTarget::CommsComposer,
+                                ) {
+                                    this.close_issue_autocomplete(true, cx);
                                     cx.stop_propagation();
                                 }
                             }))
@@ -11245,13 +11286,33 @@ impl TiApp {
                                         cx.stop_propagation();
                                         return;
                                     }
+                                    if this.is_issue_autocomplete_open_for(
+                                        IssueAutocompleteTarget::CommsComposer,
+                                    ) {
+                                        let idx = this.issue_autocomplete.selected_idx;
+                                        this.accept_issue_autocomplete_at(
+                                            IssueAutocompleteTarget::CommsComposer,
+                                            idx,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                        return;
+                                    }
                                     this.send_comms_composer_message(window, cx);
                                     cx.stop_propagation();
                                 },
                             ))
                             .capture_key_down(cx.listener(
                                 |this, event: &gpui::KeyDownEvent, window, cx| {
-                                    if this.handle_comms_mention_key_down(event, window, cx) {
+                                    if this.handle_comms_mention_key_down(event, window, cx)
+                                        || this.handle_issue_autocomplete_key_down(
+                                            IssueAutocompleteTarget::CommsComposer,
+                                            event,
+                                            window,
+                                            cx,
+                                        )
+                                    {
                                         cx.stop_propagation();
                                     }
                                 },
@@ -11262,6 +11323,7 @@ impl TiApp {
                                 }
                             }))
                             .children(mention_popup)
+                            .children(issue_popup)
                             .child(
                                 Button::new("comms-attach-btn")
                                     .ghost()
@@ -11729,20 +11791,27 @@ impl TiApp {
         cx: &Context<Self>,
     ) -> TextView {
         let raw: SharedString = markdown.into();
-        let processed: SharedString =
-            if raw.contains('#') && !self.all_space_issue_numbers.is_empty() {
-                let rewritten = autolink_issue_refs_markdown_multi(
-                    raw.as_ref(),
-                    &self.all_space_issue_numbers,
-                );
-                if rewritten == raw.as_ref() {
-                    raw
-                } else {
-                    SharedString::from(rewritten)
+        let processed: SharedString = if raw.contains('#')
+            && (!self.all_space_issue_numbers.is_empty() || !self.spaces.is_empty())
+        {
+            let mut space_issues = self.all_space_issue_numbers.clone();
+            for space in &self.spaces {
+                if !space_issues
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(&space.name))
+                {
+                    space_issues.push((space.name.clone(), HashSet::new()));
                 }
-            } else {
+            }
+            let rewritten = autolink_issue_refs_markdown_multi(raw.as_ref(), &space_issues);
+            if rewritten == raw.as_ref() {
                 raw
-            };
+            } else {
+                SharedString::from(rewritten)
+            }
+        } else {
+            raw
+        };
         let weak = cx.entity().downgrade();
         TextView::markdown(id, processed).on_link_click(move |url, event, window, cx| {
             let is_primary_click = match event {
@@ -30328,13 +30397,15 @@ where
     }
 }
 
-/// Rewrites unambiguous `<SpaceName>#N` issue references across all spaces
-/// (where `N` exists in that space's issue numbers) into clickable
-/// `[<SpaceName>#N](horsie://issue/<space>/N)` Markdown links.
+/// Rewrites unambiguous `#<SpaceName>/N` issue references across all known spaces
+/// (including standalone inline-code spans like `` `#TiAgent/113` ``) into clickable
+/// `[#<SpaceName>/N](horsie://issue/<space>/N)` / `` [`#<SpaceName>/N`](horsie://issue/<space>/N) ``
+/// Markdown links, resolving issues on click (fetching from the server if needed for other spaces).
 ///
-/// Bare `#N` references (e.g. `PR #42`, `Closes #18`) are intentionally left untouched
-/// so GitHub PR/issue references never collide. Fenced code blocks, inline code spans,
-/// existing Markdown links, and URLs are skipped cleanly.
+/// Legacy `<SpaceName>#N` references are also rewritten when `N` exists in that space's
+/// cached issue numbers. Bare `#N` references (e.g. `PR #42`, `Closes #18`) are intentionally
+/// left untouched so GitHub PR/issue references never collide. Fenced code blocks,
+/// multi-token/non-issue inline code spans, existing Markdown links, and URLs are skipped cleanly.
 fn autolink_issue_refs_markdown_multi(
     md: &str,
     space_issues: &[(String, HashSet<i64>)],
@@ -30346,7 +30417,7 @@ fn autolink_issue_refs_markdown_multi(
         .iter()
         .filter_map(|(name, nums)| {
             let trimmed = name.trim();
-            (!trimmed.is_empty() && !nums.is_empty()).then_some((trimmed, nums))
+            (!trimmed.is_empty()).then_some((trimmed, nums))
         })
         .collect();
     if active_spaces.is_empty() {
@@ -30427,6 +30498,47 @@ fn autolink_issue_refs_markdown(
     autolink_issue_refs_markdown_multi(md, &list)
 }
 
+fn match_canonical_issue_ref_at<'a>(
+    line: &str,
+    hash_pos: usize,
+    active_spaces: &[(&'a str, &HashSet<i64>)],
+) -> Option<(&'a str, i64, usize)> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if hash_pos >= len || bytes[hash_pos] != b'#' {
+        return None;
+    }
+    let rem = &line[hash_pos + 1..];
+    for &(space_name, _existing_issue_numbers) in active_spaces {
+        let space_byte_len = space_name.len();
+        if rem.len() > space_byte_len
+            && rem.is_char_boundary(space_byte_len)
+            && rem[..space_byte_len].eq_ignore_ascii_case(space_name)
+            && bytes[hash_pos + 1 + space_byte_len] == b'/'
+        {
+            let digit_start = hash_pos + 1 + space_byte_len + 1;
+            if digit_start < len && matches!(bytes[digit_start], b'1'..=b'9') {
+                let mut digit_end = digit_start;
+                while digit_end < len && bytes[digit_end].is_ascii_digit() {
+                    digit_end += 1;
+                }
+                let next_ok = digit_end == len
+                    || line[digit_end..]
+                        .chars()
+                        .next()
+                        .map(|c| !c.is_alphanumeric() && c != '_')
+                        .unwrap_or(true);
+                if next_ok && (digit_end - digit_start) <= 9 {
+                    if let Ok(num) = line[digit_start..digit_end].parse::<i64>() {
+                        return Some((space_name, num, digit_end));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn autolink_issue_refs_line_multi(
     line: &str,
     active_spaces: &[(&str, &HashSet<i64>)],
@@ -30437,7 +30549,7 @@ fn autolink_issue_refs_line_multi(
     let mut i = 0usize;
 
     while i < len {
-        // 1. Inline code span (`...`).
+        // 1. Inline code span (`...`). Standalone exact `#<SpaceName>/<N>` spans are linked.
         if bytes[i] == b'`' {
             let start = i;
             let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
@@ -30456,7 +30568,22 @@ fn autolink_issue_refs_line_multi(
                 }
             }
             if closed {
-                out.push_str(&line[start..i]);
+                let span = &line[start..i];
+                let inner_trimmed = line[start + ticks..i - ticks].trim();
+                if let Some((space_name, num, end)) =
+                    match_canonical_issue_ref_at(inner_trimmed, 0, active_spaces)
+                {
+                    if end == inner_trimmed.len() {
+                        let uri = TiLink::issue_number(space_name, num).to_uri();
+                        out.push('[');
+                        out.push_str(span);
+                        out.push_str("](");
+                        out.push_str(&uri);
+                        out.push(')');
+                        continue;
+                    }
+                }
+                out.push_str(span);
             } else {
                 out.push_str(&line[start..start + ticks]);
                 i = start + ticks;
@@ -30489,7 +30616,7 @@ fn autolink_issue_refs_line_multi(
             continue;
         }
 
-        // 4. Canonical `#<SpaceName>/N` across all spaces (longest space name first, case-insensitive).
+        // 4. Canonical `#<SpaceName>/N` across all known spaces (longest space name first, case-insensitive).
         if bytes[i] == b'#' {
             let prev_ok = i == 0
                 || line[..i]
@@ -30498,48 +30625,17 @@ fn autolink_issue_refs_line_multi(
                     .map(|c| !c.is_alphanumeric() && c != '_' && c != '/' && c != '#' && c != '\\')
                     .unwrap_or(true);
             if prev_ok {
-                let rem = &line[i + 1..];
-                let mut matched_end: Option<usize> = None;
-                for &(space_name, existing_issue_numbers) in active_spaces {
-                    let space_byte_len = space_name.len();
-                    if rem.len() > space_byte_len
-                        && rem.is_char_boundary(space_byte_len)
-                        && rem[..space_byte_len].eq_ignore_ascii_case(space_name)
-                        && bytes[i + 1 + space_byte_len] == b'/'
-                    {
-                        let digit_start = i + 1 + space_byte_len + 1;
-                        if digit_start < len && matches!(bytes[digit_start], b'1'..=b'9') {
-                            let mut digit_end = digit_start;
-                            while digit_end < len && bytes[digit_end].is_ascii_digit() {
-                                digit_end += 1;
-                            }
-                            let next_ok = digit_end == len
-                                || line[digit_end..]
-                                    .chars()
-                                    .next()
-                                    .map(|c| !c.is_alphanumeric() && c != '_')
-                                    .unwrap_or(true);
-                            if next_ok && (digit_end - digit_start) <= 9 {
-                                if let Ok(num) = line[digit_start..digit_end].parse::<i64>() {
-                                    if existing_issue_numbers.contains(&num) {
-                                        let matched = &line[i..digit_end];
-                                        let uri =
-                                            TiLink::issue_number(space_name, num).to_uri();
-                                        out.push('[');
-                                        out.push_str(matched);
-                                        out.push_str("](");
-                                        out.push_str(&uri);
-                                        out.push(')');
-                                        matched_end = Some(digit_end);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(end) = matched_end {
-                    i = end;
+                if let Some((space_name, num, digit_end)) =
+                    match_canonical_issue_ref_at(line, i, active_spaces)
+                {
+                    let matched = &line[i..digit_end];
+                    let uri = TiLink::issue_number(space_name, num).to_uri();
+                    out.push('[');
+                    out.push_str(matched);
+                    out.push_str("](");
+                    out.push_str(&uri);
+                    out.push(')');
+                    i = digit_end;
                     continue;
                 }
             }
@@ -31515,8 +31611,15 @@ fn main() {
             bare
         );
 
-        // Non-existent issue numbers, attached identifiers, escaped `\#`, URLs, and other spaces are untouched.
-        let missing = "See #Ti/999, foo#Ti/50, ##Ti/50, \\#Ti/50, #OtherSpace/1, #Ti/50abc, Ti#999, OtherSpace#1, MyTi#1, and Ti#1abc.";
+        // Canonical `#<SpaceName>/N` for a known space always linkifies (resolves on click),
+        // while legacy `<SpaceName>#N` still requires the number in `existing`.
+        assert_eq!(
+            autolink_issue_refs_markdown("See #Ti/999 and Ti#999.", "Ti", &existing),
+            "See [#Ti/999](horsie://issue/Ti/999) and Ti#999."
+        );
+
+        // Attached identifiers, escaped `\#`, URLs, and unknown spaces remain untouched.
+        let missing = "See foo#Ti/50, ##Ti/50, \\#Ti/50, #OtherSpace/1, #Ti/50abc, Ti#999, OtherSpace#1, MyTi#1, and Ti#1abc.";
         assert_eq!(
             autolink_issue_refs_markdown(missing, "Ti", &existing),
             missing
@@ -31528,9 +31631,10 @@ fn main() {
             "Track [#My Space/1](horsie://issue/My%20Space/1) and [My Space#2](horsie://issue/My%20Space/2) here."
         );
 
-        // Fenced code blocks, inline code, existing Markdown links, and URLs are skipped.
+        // Standalone inline-code `#Space/N` spans linkify; multi-token inline code,
+        // fenced code blocks, existing Markdown links, and URLs are skipped.
         let complex = concat!(
-            "Inline `#Ti/50` and [#Ti/2](horsie://issue/Ti/2) and ",
+            "Inline `#Ti/50` and `foo #Ti/50 bar` and [#Ti/2](horsie://issue/Ti/2) and ",
             "https://example.com/#Ti/50 and https://example.com/Ti#1 stay untouched.\n",
             "```rust\n",
             "// #Ti/50 and Ti#49 inside fenced code block\n",
@@ -31538,7 +31642,7 @@ fn main() {
             "Outside #Ti/50 and Ti#49 are linked, but PR #49 is not."
         );
         let expected = concat!(
-            "Inline `#Ti/50` and [#Ti/2](horsie://issue/Ti/2) and ",
+            "Inline [`#Ti/50`](horsie://issue/Ti/50) and `foo #Ti/50 bar` and [#Ti/2](horsie://issue/Ti/2) and ",
             "https://example.com/#Ti/50 and https://example.com/Ti#1 stay untouched.\n",
             "```rust\n",
             "// #Ti/50 and Ti#49 inside fenced code block\n",
@@ -31548,6 +31652,45 @@ fn main() {
         assert_eq!(
             autolink_issue_refs_markdown(complex, "Ti", &existing),
             expected
+        );
+    }
+
+    #[test]
+    fn autolink_issue_refs_markdown_multi_links_inline_code_and_cross_space_without_cached_numbers() {
+        use super::autolink_issue_refs_markdown_multi;
+        use std::collections::HashSet;
+
+        let space_issues = vec![
+            (
+                "TiAgent".to_string(),
+                [113].into_iter().collect::<HashSet<_>>(),
+            ),
+            // Empty cached issue numbers: canonical `#Space/N` should still linkify!
+            ("Infra".to_string(), HashSet::new()),
+            ("OtherSpace".to_string(), HashSet::new()),
+        ];
+
+        let out = autolink_issue_refs_markdown_multi(
+            concat!(
+                "Check `#TiAgent/113`, `#Infra/18`, and ` #OtherSpace/42 `.\n",
+                "Also plain #OtherSpace/42 and #Infra/99, but not `foo #TiAgent/113 bar`, ",
+                "`#Unknown/1`, `PR #113`, or Infra#18.\n",
+                "```\n",
+                "`#TiAgent/113` and #Infra/18\n",
+                "```"
+            ),
+            &space_issues,
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "Check [`#TiAgent/113`](horsie://issue/TiAgent/113), [`#Infra/18`](horsie://issue/Infra/18), and [` #OtherSpace/42 `](horsie://issue/OtherSpace/42).\n",
+                "Also plain [#OtherSpace/42](horsie://issue/OtherSpace/42) and [#Infra/99](horsie://issue/Infra/99), but not `foo #TiAgent/113 bar`, ",
+                "`#Unknown/1`, `PR #113`, or Infra#18.\n",
+                "```\n",
+                "`#TiAgent/113` and #Infra/18\n",
+                "```"
+            )
         );
     }
 
