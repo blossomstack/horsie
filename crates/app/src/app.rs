@@ -928,6 +928,13 @@ impl SettingsTab {
         }
     }
 
+    fn is_advanced(self) -> bool {
+        matches!(
+            self,
+            Self::NativeAgent | Self::ExternalAgents | Self::ClassifierAndUtility
+        )
+    }
+
     #[cfg(test)]
     fn from_index(ix: usize) -> Self {
         match ix {
@@ -1549,6 +1556,7 @@ pub struct TiApp {
     stats_space_id: Option<String>,
     stats_summary: horsie_core::MetricsSummary,
     settings_tab: SettingsTab,
+    settings_advanced_expanded: bool,
     revealed_providers: HashSet<&'static str>,
     theme_mode: String, // "dark" | "light"
     thinking_level: ThinkingLevel,
@@ -1651,6 +1659,7 @@ pub struct TiApp {
     space_labels: Vec<IssueLabel>,
     issue_filter_labels: HashSet<String>,
     issue_filter_match_all: bool,
+    issue_labels_expanded: bool,
     /// Cached `(space_name, issue_numbers)` across all spaces (longest name first)
     /// for cross-space `<SpaceName>#N` Markdown auto-linking without per-frame DB queries.
     all_space_issue_numbers: Vec<(String, HashSet<i64>)>,
@@ -3592,6 +3601,7 @@ impl TiApp {
             stats_space_id: None,
             stats_summary: horsie_core::MetricsSummary::default(),
             settings_tab: SettingsTab::default(),
+            settings_advanced_expanded: false,
             revealed_providers: HashSet::new(),
             theme_mode: initial_theme,
             thinking_level: initial_thinking,
@@ -3680,6 +3690,7 @@ impl TiApp {
             space_labels,
             issue_filter_labels: HashSet::new(),
             issue_filter_match_all: false,
+            issue_labels_expanded: false,
             all_space_issue_numbers,
             selected_issue_id: None,
             selected_issue_comments: Vec::new(),
@@ -6531,6 +6542,14 @@ impl TiApp {
                                         })
                                         .child(label),
                                 )
+                            })
+                            .when_some(section_label, |el, label| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(label),
+                                )
                             }),
                     )
                     .when(!vm.summary.trim().is_empty(), |el| {
@@ -6541,28 +6560,23 @@ impl TiApp {
                                 .truncate()
                                 .child(vm.summary.clone()),
                         )
-                    })
-                    .when_some(section_label, |el, label| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(label),
-                        )
                     }),
             )
-            .child(
-                Button::new(SharedString::from(format!(
+            .child({
+                let btn = Button::new(SharedString::from(format!(
                     "open-page-{id_prefix}-{}",
                     vm.page_id
                 )))
                 .small()
-                .primary()
-                .label("Open Page")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_page_viewer(open_id.clone(), window, cx);
-                })),
-            )
+                }));
+                if is_submitted {
+                    btn.outline().label("View")
+                } else {
+                    btn.primary().label("Open Page")
+                }
+            })
             .into_any_element()
     }
 
@@ -16227,6 +16241,9 @@ impl TiApp {
     ) {
         self.settings_tab = tab;
         self.settings_feedback = None;
+        if tab.is_advanced() {
+            self.settings_advanced_expanded = true;
+        }
         match tab {
             SettingsTab::Spaces => {
                 self.computer_control_permissions = check_computer_control_permissions();
@@ -16318,6 +16335,67 @@ impl TiApp {
             )
             .into_any_element();
 
+        let advanced_expanded = self.settings_advanced_expanded || active_tab.is_advanced();
+        let advanced_group = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .id("settings-nav-advanced-toggle")
+                    .px_2p5()
+                    .pb_1()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .hover(|s| s.text_color(theme.foreground))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_advanced_expanded = !this.settings_advanced_expanded;
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if advanced_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall(),
+                    )
+                    .child("ADVANCED"),
+            )
+            .when(advanced_expanded, |el| {
+                el.child(make_item(
+                    SettingsTab::NativeAgent,
+                    nav_icon(IconName::Bot, active_tab == SettingsTab::NativeAgent),
+                    None,
+                ))
+                .child(make_item(
+                    SettingsTab::ExternalAgents,
+                    nav_icon(
+                        IconName::SquareTerminal,
+                        active_tab == SettingsTab::ExternalAgents,
+                    ),
+                    None,
+                ))
+                .child(make_item(
+                    SettingsTab::ClassifierAndUtility,
+                    brain_icon()
+                        .xsmall()
+                        .text_color(if active_tab == SettingsTab::ClassifierAndUtility {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .into_any_element(),
+                    None,
+                ))
+            })
+            .into_any_element();
+
         let sidebar = settings_sidebar(
             "app-settings-sidebar",
             Some(sidebar_header),
@@ -16336,37 +16414,6 @@ impl TiApp {
                                 IconName::Settings2,
                                 active_tab == SettingsTab::ServerConnection,
                             ),
-                            None,
-                        ),
-                    ],
-                    &theme,
-                ),
-                settings_sidebar_group(
-                    "AGENTS & MODELS",
-                    vec![
-                        make_item(
-                            SettingsTab::NativeAgent,
-                            nav_icon(IconName::Bot, active_tab == SettingsTab::NativeAgent),
-                            None,
-                        ),
-                        make_item(
-                            SettingsTab::ExternalAgents,
-                            nav_icon(
-                                IconName::SquareTerminal,
-                                active_tab == SettingsTab::ExternalAgents,
-                            ),
-                            None,
-                        ),
-                        make_item(
-                            SettingsTab::ClassifierAndUtility,
-                            brain_icon()
-                                .xsmall()
-                                .text_color(if active_tab == SettingsTab::ClassifierAndUtility {
-                                    theme.primary
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .into_any_element(),
                             None,
                         ),
                     ],
@@ -16397,6 +16444,7 @@ impl TiApp {
                     )],
                     &theme,
                 ),
+                advanced_group,
             ],
             &theme,
         );
@@ -23834,7 +23882,32 @@ impl TiApp {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(count_text),
-                            ),
+                            )
+                            .when(!self.space_labels.is_empty(), |el| {
+                                let active_count = self.issue_filter_labels.len();
+                                let label_btn_text = if active_count > 0 {
+                                    format!("Labels ({active_count})")
+                                } else {
+                                    "Labels".to_string()
+                                };
+                                let btn = Button::new("toggle-issue-labels-btn")
+                                    .small()
+                                    .icon(if self.issue_labels_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .label(label_btn_text)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.issue_labels_expanded = !this.issue_labels_expanded;
+                                        cx.notify();
+                                    }));
+                                el.child(if self.issue_labels_expanded || has_label_filter {
+                                    btn.outline()
+                                } else {
+                                    btn.ghost()
+                                })
+                            }),
                     )
                     .child(
                         div()
@@ -23859,117 +23932,135 @@ impl TiApp {
                             ),
                     ),
             )
-            // Label Filter Strip (shown when the space has any labels)
-            .when(!self.space_labels.is_empty(), |el| {
-                el.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .bg(theme.sidebar)
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .mr_1()
-                                .child("Labels"),
-                        )
-                        .children(self.space_labels.iter().map(|lbl| {
-                            let active = self
-                                .issue_filter_labels
-                                .contains(&lbl.name.to_lowercase());
-                            let color = Self::parse_label_hsla(&lbl.color);
-                            let name_for_click = lbl.name.clone();
-                            div()
-                                .id(SharedString::from(format!("filter-lbl-{}", lbl.id)))
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .border_1()
-                                .border_color(if active {
-                                    color
-                                } else {
-                                    color.opacity(0.35)
-                                })
-                                .bg(if active {
-                                    color.opacity(0.24)
-                                } else {
-                                    color.opacity(0.08)
-                                })
-                                .text_xs()
-                                .font_weight(if active {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(theme.foreground)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_issue_filter_label(name_for_click.clone(), cx);
-                                }))
-                                .child(
-                                    div()
-                                        .w(px(7.0))
-                                        .h(px(7.0))
-                                        .rounded_full()
-                                        .bg(color),
-                                )
-                                .child(lbl.name.clone())
-                        }))
-                        .when(self.issue_filter_labels.len() >= 2, |row| {
-                            row.child(
+            // Label Filter Strip (expanded on toggle, or compact active-only row when filtering)
+            .when(
+                !self.space_labels.is_empty() && (self.issue_labels_expanded || has_label_filter),
+                |el| {
+                    let visible_labels: Vec<&IssueLabel> = if self.issue_labels_expanded {
+                        self.space_labels.iter().collect()
+                    } else {
+                        self.space_labels
+                            .iter()
+                            .filter(|lbl| {
+                                self.issue_filter_labels
+                                    .contains(&lbl.name.to_lowercase())
+                            })
+                            .collect()
+                    };
+                    el.child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .bg(theme.sidebar)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
                                 div()
-                                    .id("filter-lbl-match-mode")
-                                    .ml_1()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(theme.secondary)
-                                    .border_1()
-                                    .border_color(theme.border)
                                     .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
-                                    .hover(|s| s.text_color(theme.foreground))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_issue_filter_match_all(cx);
-                                    }))
-                                    .child(if self.issue_filter_match_all {
-                                        "Match: All"
+                                    .mr_1()
+                                    .child(if self.issue_labels_expanded {
+                                        "Labels"
                                     } else {
-                                        "Match: Any"
+                                        "Active"
                                     }),
                             )
-                        })
-                        .when(has_label_filter, |row| {
-                            row.child(
+                            .children(visible_labels.into_iter().map(|lbl| {
+                                let active = self
+                                    .issue_filter_labels
+                                    .contains(&lbl.name.to_lowercase());
+                                let color = Self::parse_label_hsla(&lbl.color);
+                                let name_for_click = lbl.name.clone();
                                 div()
-                                    .id("filter-lbl-clear")
-                                    .ml_1()
+                                    .id(SharedString::from(format!("filter-lbl-{}", lbl.id)))
                                     .px_2()
                                     .py(px(2.0))
-                                    .rounded_md()
+                                    .rounded_full()
                                     .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .border_1()
+                                    .border_color(if active {
+                                        color
+                                    } else {
+                                        color.opacity(0.35)
+                                    })
+                                    .bg(if active {
+                                        color.opacity(0.24)
+                                    } else {
+                                        color.opacity(0.08)
+                                    })
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .hover(|s| s.text_color(theme.foreground))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_issue_label_filters(cx);
+                                    .font_weight(if active {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(theme.foreground)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_issue_filter_label(name_for_click.clone(), cx);
                                     }))
-                                    .child("Clear"),
-                            )
-                        }),
-                )
-            })
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(color),
+                                    )
+                                    .child(lbl.name.clone())
+                            }))
+                            .when(self.issue_filter_labels.len() >= 2, |row| {
+                                row.child(
+                                    div()
+                                        .id("filter-lbl-match-mode")
+                                        .ml_1()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .hover(|s| s.text_color(theme.foreground))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_issue_filter_match_all(cx);
+                                        }))
+                                        .child(if self.issue_filter_match_all {
+                                            "Match: All"
+                                        } else {
+                                            "Match: Any"
+                                        }),
+                                )
+                            })
+                            .when(has_label_filter, |row| {
+                                row.child(
+                                    div()
+                                        .id("filter-lbl-clear")
+                                        .ml_1()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .hover(|s| s.text_color(theme.foreground))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_issue_label_filters(cx);
+                                        }))
+                                        .child("Clear"),
+                                )
+                            }),
+                    )
+                },
+            )
             // Full-width Kanban Board (4 columns; issue details render as a floating overlay above)
             .child(
                 div()
@@ -31936,6 +32027,14 @@ fn main() {
         assert!(SettingsTab::ALL.contains(&SettingsTab::Stats));
         assert_eq!(SettingsTab::from_index(99), SettingsTab::Stats);
         assert_ne!(SettingsTab::NativeAgent, SettingsTab::ExternalAgents);
+        assert!(!SettingsTab::General.is_advanced());
+        assert!(!SettingsTab::ServerConnection.is_advanced());
+        assert!(!SettingsTab::Spaces.is_advanced());
+        assert!(!SettingsTab::Bots.is_advanced());
+        assert!(!SettingsTab::Stats.is_advanced());
+        assert!(SettingsTab::NativeAgent.is_advanced());
+        assert!(SettingsTab::ExternalAgents.is_advanced());
+        assert!(SettingsTab::ClassifierAndUtility.is_advanced());
     }
 
     #[test]
