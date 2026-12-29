@@ -9439,220 +9439,240 @@ impl TiApp {
                         display_body,
                         cx,
                     );
+                    let is_user = item.sender_type.trim().eq_ignore_ascii_case("user");
                     let theme = cx.theme();
 
-                    div()
-                        .id(SharedString::from(format!("comms-row-{item_id}")))
+                    let avatar_badge = div()
+                        .id(SharedString::from(format!("comms-avatar-{item_id}")))
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .flex_shrink_0()
+                        .rounded_lg()
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_base()
+                        .when(sender_space_id.is_some(), |el| {
+                            let sid = sender_space_id.clone().unwrap_or_default();
+                            el.cursor_pointer().on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.jump_to_comms_space(&sid, window, cx);
+                                },
+                            ))
+                        })
+                        .child(sender_icon);
+
+                    let bubble_card = div()
+                        .min_w_0()
+                        .when(!is_user, |el| el.flex_1())
                         .p_3()
                         .rounded_lg()
                         .bg(theme.sidebar)
                         .border_1()
                         .border_color(theme.border)
                         .flex()
-                        .items_start()
-                        .gap_3()
+                        .flex_col()
+                        .gap_1p5()
                         .child(
-                            // Sender avatar badge
+                            // Top row: bold sender name, recipient @alias pill, pills, timestamp
                             div()
-                                .id(SharedString::from(format!("comms-avatar-{item_id}")))
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .flex_shrink_0()
-                                .rounded_lg()
-                                .bg(theme.secondary)
-                                .border_1()
-                                .border_color(theme.border)
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .text_base()
-                                .when(sender_space_id.is_some(), |el| {
-                                    let sid = sender_space_id.clone().unwrap_or_default();
-                                    el.cursor_pointer().on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.jump_to_comms_space(&sid, window, cx);
-                                        },
-                                    ))
-                                })
-                                .child(sender_icon),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
+                                .justify_between()
+                                .gap_2()
+                                .flex_wrap()
                                 .child(
-                                    // Top row: bold sender name, recipient @alias pill, pills, timestamp
                                     div()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .flex_wrap()
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(theme.foreground)
-                                                        .child(sender_name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child("→"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "comms-to-{item_id}"
-                                                        )))
-                                                        .px_2()
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(theme.secondary)
-                                                        .border_1()
-                                                        .border_color(theme.border)
-                                                        .cursor_pointer()
-                                                        .text_xs()
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(theme.accent)
-                                                        .hover(|s| s.border_color(theme.accent))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.jump_to_comms_target(
-                                                                    recipient_session_id.as_deref(),
-                                                                    recipient_space_id.as_deref(),
-                                                                    &recipient_alias,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(recipient_label),
-                                                )
-                                                .when_some(kind_label, |el, kind| {
-                                                    let kind_color = gpui::Hsla::from(rgb(
-                                                        comms_kind_color_str(&kind),
-                                                    ));
-                                                    el.child(
-                                                        div()
-                                                            .px_1p5()
-                                                            .py(px(1.0))
-                                                            .rounded_full()
-                                                            .border_1()
-                                                            .border_color(kind_color)
-                                                            .text_xs()
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(kind_color)
-                                                            .child(kind),
-                                                    )
-                                                })
-                                                .when(hop_count > 1, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .px_1p5()
-                                                            .py(px(1.0))
-                                                            .rounded_sm()
-                                                            .bg(theme.secondary)
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(format!("hop {hop_count}")),
-                                                    )
-                                                })
-                                                .when_some(thread_id, |el, tid| {
-                                                    let label =
-                                                        format!("#{}", short_thread_id(&tid));
-                                                    el.child(
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "comms-thread-{item_id}"
-                                                            )))
-                                                            .px_1p5()
-                                                            .py(px(1.0))
-                                                            .rounded_sm()
-                                                            .bg(theme.secondary)
-                                                            .border_1()
-                                                            .border_color(theme.border)
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .hover(|s| {
-                                                                s.text_color(theme.foreground)
-                                                                    .border_color(theme.accent)
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.set_comms_thread_filter(
-                                                                        Some(tid.clone()),
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child(label),
-                                                    )
-                                                }),
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(theme.foreground)
+                                                .child(sender_name),
                                         )
                                         .child(
                                             div()
-                                                .flex_shrink_0()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child(timestamp),
-                                        ),
-                                )
-                                .when_some(subject, |el, subj| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.muted_foreground)
-                                            .child(subj),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.foreground)
-                                        .child(rendered_body),
-                                )
-                                .when(needs_clamp, |el| {
-                                    el.child(
-                                        div()
-                                            .pt_1()
-                                            .child(
+                                                .child("→"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "comms-to-{item_id}"
+                                                )))
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.accent)
+                                                .hover(|s| s.border_color(theme.accent))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.jump_to_comms_target(
+                                                            recipient_session_id.as_deref(),
+                                                            recipient_space_id.as_deref(),
+                                                            &recipient_alias,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(recipient_label),
+                                        )
+                                        .when_some(kind_label, |el, kind| {
+                                            let kind_color = gpui::Hsla::from(rgb(
+                                                comms_kind_color_str(&kind),
+                                            ));
+                                            el.child(
                                                 div()
-                                                    .id(SharedString::from(format!(
-                                                        "comms-toggle-{item_id}"
-                                                    )))
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_pointer()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(kind_color)
                                                     .text_xs()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.accent)
-                                                    .hover(|s| s.opacity(0.85))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.comms.toggle_expanded(&toggle_id);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if is_expanded {
-                                                        "Show less"
-                                                    } else {
-                                                        "Show more"
-                                                    }),
-                                            ),
-                                    )
-                                }),
+                                                    .text_color(kind_color)
+                                                    .child(kind),
+                                            )
+                                        })
+                                        .when(hop_count > 1, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(theme.secondary)
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("hop {hop_count}")),
+                                            )
+                                        })
+                                        .when_some(thread_id, |el, tid| {
+                                            let label =
+                                                format!("#{}", short_thread_id(&tid));
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comms-thread-{item_id}"
+                                                    )))
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(theme.secondary)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .hover(|s| {
+                                                        s.text_color(theme.foreground)
+                                                            .border_color(theme.accent)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.set_comms_thread_filter(
+                                                                Some(tid.clone()),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(label),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(timestamp),
+                                ),
                         )
+                        .when_some(subject, |el, subj| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child(subj),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(rendered_body),
+                        )
+                        .when(needs_clamp, |el| {
+                            el.child(
+                                div()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "comms-toggle-{item_id}"
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.accent)
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.comms.toggle_expanded(&toggle_id);
+                                                cx.notify();
+                                            }))
+                                            .child(if is_expanded {
+                                                "Show less"
+                                            } else {
+                                                "Show more"
+                                            }),
+                                    ),
+                            )
+                        });
+
+                    let inner_row = if is_user {
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_3()
+                            .min_w_0()
+                            .max_w(gpui::relative(0.80))
+                            .child(bubble_card)
+                            .child(avatar_badge)
+                    } else {
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_3()
+                            .w_full()
+                            .min_w_0()
+                            .child(avatar_badge)
+                            .child(bubble_card)
+                    };
+
+                    div()
+                        .id(SharedString::from(format!("comms-row-{item_id}")))
+                        .w_full()
+                        .flex()
+                        .when(is_user, |el| el.justify_end())
+                        .when(!is_user, |el| el.justify_start())
+                        .child(inner_row)
                         .into_any_element()
                 })
                 .collect();

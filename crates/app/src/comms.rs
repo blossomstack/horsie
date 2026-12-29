@@ -421,8 +421,8 @@ fn skip_mention_separator(mut rest: &str) -> &str {
     rest.trim_start()
 }
 
-/// Validate that a comms composer draft begins with at least one valid `@target` (or `@all`)
-/// and has a non-empty message body after stripping leading `@mention` tokens.
+/// Validate that a comms composer draft contains at least one valid `@target` (or `@all`)
+/// at the start or preceded by whitespace, and has a non-empty message body.
 pub fn validate_comms_draft(
     draft: &str,
     pool: &[CommsMentionCandidate],
@@ -431,43 +431,78 @@ pub fn validate_comms_draft(
     // Match longest alias first so "@My Space" beats "@My".
     aliases.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
 
-    let mut rest = draft.trim_start();
     let mut matched: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    while let Some(after_at) = rest.strip_prefix('@') {
-        let mut found: Option<(&str, &str)> = None;
-        for &alias in &aliases {
-            let alias_chars = alias.chars().count();
-            if alias_chars == 0 {
-                continue;
+    let mut idx = 0usize;
+    let mut leading_body_start = 0usize;
+    let mut still_leading = true;
+    let bytes_len = draft.len();
+
+    while idx < bytes_len {
+        let Some(ch) = draft[idx..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            idx += ch.len_utf8();
+            if still_leading {
+                leading_body_start = idx;
             }
-            let prefix: String = after_at.chars().take(alias_chars).collect();
-            if prefix.chars().count() == alias_chars && prefix.eq_ignore_ascii_case(alias) {
-                let byte_len: usize = after_at.chars().take(alias_chars).map(char::len_utf8).sum();
-                let tail = &after_at[byte_len..];
-                if tail.is_empty() || tail.chars().next().is_some_and(is_alias_boundary) {
-                    found = Some((alias, tail));
-                    break;
+            continue;
+        }
+        if ch == '@' {
+            let preceded_by_boundary = idx == 0
+                || draft[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            if preceded_by_boundary {
+                let after_at = &draft[idx + 1..];
+                let mut found: Option<(&str, usize)> = None;
+                for &alias in &aliases {
+                    let alias_chars = alias.chars().count();
+                    if alias_chars == 0 {
+                        continue;
+                    }
+                    let prefix: String = after_at.chars().take(alias_chars).collect();
+                    if prefix.chars().count() == alias_chars && prefix.eq_ignore_ascii_case(alias) {
+                        let byte_len: usize = after_at
+                            .chars()
+                            .take(alias_chars)
+                            .map(char::len_utf8)
+                            .sum();
+                        let tail = &after_at[byte_len..];
+                        if tail.is_empty() || tail.chars().next().is_some_and(is_alias_boundary) {
+                            found = Some((alias, byte_len));
+                            break;
+                        }
+                    }
+                }
+                if let Some((alias, alias_byte_len)) = found {
+                    if seen.insert(alias.to_ascii_lowercase()) {
+                        matched.push(alias.to_string());
+                    }
+                    idx += 1 + alias_byte_len;
+                    if still_leading {
+                        let tail_trimmed_len =
+                            draft[idx..].len() - skip_mention_separator(&draft[idx..]).len();
+                        idx += tail_trimmed_len;
+                        leading_body_start = idx;
+                    }
+                    continue;
                 }
             }
         }
-        if let Some((alias, tail)) = found {
-            if seen.insert(alias.to_ascii_lowercase()) {
-                matched.push(alias.to_string());
-            }
-            rest = skip_mention_separator(tail);
-        } else {
-            break;
-        }
+        still_leading = false;
+        idx += ch.len_utf8();
     }
 
     if matched.is_empty() {
-        return Err("Start with @agent or @all to send a message");
+        return Err("Include @agent or @all to send a message");
     }
-    let body = rest.trim().to_string();
+    let body = draft[leading_body_start..].trim().to_string();
     if body.is_empty() {
-        return Err("Enter a message after @agent or @all");
+        return Err("Enter a message with @agent or @all");
     }
     Ok((matched, body))
 }
@@ -670,6 +705,11 @@ mod tests {
         let t3 = detect_mention_trigger(chained, chained.len()).unwrap();
         assert_eq!((t3.start, t3.end, t3.query.as_str()), (7, 10, "ma"));
 
+        // Mention after regular input text.
+        let mid_text = "check status @Inf";
+        let t_mid = detect_mention_trigger(mid_text, mid_text.len()).unwrap();
+        assert_eq!((t_mid.start, t_mid.end, t_mid.query.as_str()), (13, 17, "Inf"));
+
         // Email address should NOT trigger autocomplete.
         assert!(detect_mention_trigger("user@example.com", 16).is_none());
 
@@ -742,6 +782,19 @@ mod tests {
         let (targets, body) = validate_comms_draft("@My Space @Ti deploy?", &pool).unwrap();
         assert_eq!(targets, vec!["My Space", "Ti"]);
         assert_eq!(body, "deploy?");
+
+        // Mentions after leading text should also be accepted.
+        let (targets, body) = validate_comms_draft("check status @Infra", &pool).unwrap();
+        assert_eq!(targets, vec!["Infra"]);
+        assert_eq!(body, "check status @Infra");
+
+        let (targets, body) =
+            validate_comms_draft("hey @Infra and @Marketing please sync", &pool).unwrap();
+        assert_eq!(targets, vec!["Infra", "Marketing"]);
+        assert_eq!(body, "hey @Infra and @Marketing please sync");
+
+        // Email-like token must not count as a mention.
+        assert!(validate_comms_draft("contact user@Infra.com", &pool).is_err());
     }
 
     #[test]
