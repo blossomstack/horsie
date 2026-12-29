@@ -7,6 +7,9 @@ use std::path::Path;
 /// Maximum permitted avatar image payload size (2 MiB).
 pub const MAX_BOT_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum permitted hosted page image asset payload size (5 MiB).
+pub const MAX_PAGE_ASSET_BYTES: usize = 5 * 1024 * 1024;
+
 /// Axum body limit for avatar uploads — slightly larger than [`MAX_BOT_AVATAR_BYTES`] so the
 /// handler can return a structured JSON `413 Payload Too Large` error instead of a plain text
 /// body-limit error, while still capping runaway uploads.
@@ -51,40 +54,113 @@ pub fn sniff_avatar_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Computes the 16-character lowercase hex SHA-256 prefix used as `avatar_version` and ETag.
-pub fn compute_avatar_version(bytes: &[u8]) -> String {
+/// Computes the full 64-character lowercase hex SHA-256 digest of `bytes`.
+pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     let hash = digest(&SHA256, bytes);
-    let mut out = String::with_capacity(16);
-    for byte in &hash.as_ref()[..8] {
+    let mut out = String::with_capacity(64);
+    for byte in hash.as_ref() {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
 }
 
-/// Validates raw avatar image bytes (non-empty, `<= 2 MiB`, PNG/JPEG/WebP magic bytes) and
-/// returns `(canonical_mime, avatar_version)`.
-pub fn validate_avatar_bytes(bytes: &[u8]) -> Result<(&'static str, String), AvatarValidationError> {
+/// Computes the 16-character lowercase hex SHA-256 prefix used as `avatar_version` and ETag.
+pub fn compute_avatar_version(bytes: &[u8]) -> String {
+    let full = compute_sha256_hex(bytes);
+    full[..16].to_string()
+}
+
+/// Validates raw raster image bytes (non-empty, `<= max_bytes`, PNG/JPEG/WebP magic bytes)
+/// and returns `(canonical_mime, sha256_hex)`.
+pub fn validate_raster_image_bytes(
+    bytes: &[u8],
+    max_bytes: usize,
+    label: &str,
+) -> Result<(&'static str, String), AvatarValidationError> {
     if bytes.is_empty() {
-        return Err(AvatarValidationError::BadRequest(
-            "avatar payload cannot be empty".to_string(),
-        ));
+        return Err(AvatarValidationError::BadRequest(format!(
+            "{label} payload cannot be empty"
+        )));
     }
-    if bytes.len() > MAX_BOT_AVATAR_BYTES {
+    if bytes.len() > max_bytes {
         return Err(AvatarValidationError::PayloadTooLarge(format!(
-            "avatar image exceeds maximum size of {} bytes (got {} bytes)",
-            MAX_BOT_AVATAR_BYTES,
+            "{label} image exceeds maximum size of {max_bytes} bytes (got {} bytes)",
             bytes.len()
         )));
     }
     let mime = sniff_avatar_mime(bytes).ok_or_else(|| {
-        AvatarValidationError::BadRequest(
-            "unsupported avatar image format: only PNG, JPEG, and WebP raster images are allowed"
-                .to_string(),
-        )
+        AvatarValidationError::BadRequest(format!(
+            "unsupported {label} image format: only PNG, JPEG, and WebP raster images are allowed"
+        ))
     })?;
-    let version = compute_avatar_version(bytes);
-    Ok((mime, version))
+    let sha256 = compute_sha256_hex(bytes);
+    Ok((mime, sha256))
+}
+
+/// Reads and validates a local raster image file from disk (resolves relative paths against
+/// `base_dir` if provided, canonicalizes path, verifies regular file, checks size before reading,
+/// sniffs magic bytes) and returns `(canonical_mime, bytes, sha256_hex)`.
+pub fn load_and_validate_raster_image_file(
+    raw_path: &str,
+    base_dir: Option<&Path>,
+    max_bytes: usize,
+    field_name: &str,
+    label: &str,
+) -> Result<(&'static str, Vec<u8>, String), AvatarValidationError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(AvatarValidationError::BadRequest(format!(
+            "{field_name} cannot be empty"
+        )));
+    }
+    let candidate = Path::new(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(candidate)
+    } else {
+        candidate.to_path_buf()
+    };
+    let canonical = std::fs::canonicalize(&resolved).map_err(|e| {
+        AvatarValidationError::BadRequest(format!(
+            "{field_name} '{trimmed}' not found or unreadable: {e}"
+        ))
+    })?;
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
+        AvatarValidationError::BadRequest(format!(
+            "failed to stat {field_name} '{}': {e}",
+            canonical.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(AvatarValidationError::BadRequest(format!(
+            "{field_name} '{}' must be a regular file",
+            canonical.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(AvatarValidationError::PayloadTooLarge(format!(
+            "{label} file '{}' exceeds maximum size of {max_bytes} bytes (got {} bytes)",
+            canonical.display(),
+            meta.len()
+        )));
+    }
+    let bytes = std::fs::read(&canonical).map_err(|e| {
+        AvatarValidationError::BadRequest(format!(
+            "failed to read {label} file '{}': {e}",
+            canonical.display()
+        ))
+    })?;
+    let (mime, sha256) = validate_raster_image_bytes(&bytes, max_bytes, label)?;
+    Ok((mime, bytes, sha256))
+}
+
+/// Validates raw avatar image bytes (non-empty, `<= 2 MiB`, PNG/JPEG/WebP magic bytes) and
+/// returns `(canonical_mime, avatar_version)`.
+pub fn validate_avatar_bytes(bytes: &[u8]) -> Result<(&'static str, String), AvatarValidationError> {
+    let (mime, sha256) = validate_raster_image_bytes(bytes, MAX_BOT_AVATAR_BYTES, "avatar")?;
+    Ok((mime, sha256[..16].to_string()))
 }
 
 /// Reads and validates a local avatar image file from disk (canonicalizes path, verifies regular
@@ -92,37 +168,14 @@ pub fn validate_avatar_bytes(bytes: &[u8]) -> Result<(&'static str, String), Ava
 pub fn load_and_validate_avatar_file(
     raw_path: &str,
 ) -> Result<(&'static str, Vec<u8>, String), AvatarValidationError> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return Err(AvatarValidationError::BadRequest(
-            "avatar_path cannot be empty".to_string(),
-        ));
-    }
-    let canonical = std::fs::canonicalize(Path::new(trimmed)).map_err(|e| {
-        AvatarValidationError::BadRequest(format!("avatar_path '{trimmed}' not found or unreadable: {e}"))
-    })?;
-    let meta = std::fs::metadata(&canonical).map_err(|e| {
-        AvatarValidationError::BadRequest(format!("failed to stat avatar_path '{}': {e}", canonical.display()))
-    })?;
-    if !meta.is_file() {
-        return Err(AvatarValidationError::BadRequest(format!(
-            "avatar_path '{}' must be a regular file",
-            canonical.display()
-        )));
-    }
-    if meta.len() > MAX_BOT_AVATAR_BYTES as u64 {
-        return Err(AvatarValidationError::PayloadTooLarge(format!(
-            "avatar file '{}' exceeds maximum size of {} bytes (got {} bytes)",
-            canonical.display(),
-            MAX_BOT_AVATAR_BYTES,
-            meta.len()
-        )));
-    }
-    let bytes = std::fs::read(&canonical).map_err(|e| {
-        AvatarValidationError::BadRequest(format!("failed to read avatar file '{}': {e}", canonical.display()))
-    })?;
-    let (mime, version) = validate_avatar_bytes(&bytes)?;
-    Ok((mime, bytes, version))
+    let (mime, bytes, sha256) = load_and_validate_raster_image_file(
+        raw_path,
+        None,
+        MAX_BOT_AVATAR_BYTES,
+        "avatar_path",
+        "avatar",
+    )?;
+    Ok((mime, bytes, sha256[..16].to_string()))
 }
 
 #[cfg(test)]

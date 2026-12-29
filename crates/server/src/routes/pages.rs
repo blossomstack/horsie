@@ -1,8 +1,11 @@
 use crate::convert::{from_api_page_responses, to_api_page, to_api_page_summary};
 use crate::error::{ApiResult, ServerError};
+use crate::routes::bots::if_none_match_matches;
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use std::sync::Arc;
 use horsie_api::common::OkResponse;
@@ -163,4 +166,41 @@ pub async fn delete_page(
     };
     state.emit_page_deleted(space_id, page_id);
     Ok(Json(OkResponse::new(true)))
+}
+
+/// Serves a hosted image asset belonging to a page (`GET /api/v1/pages/{page_id}/assets/{asset_id}`).
+pub async fn get_page_asset(
+    State(state): State<Arc<ServerState>>,
+    Path((page_id, asset_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let Some(asset) = state.store.get_page_asset(&page_id, &asset_id)? else {
+        return Err(ServerError::not_found(format!(
+            "page asset not found: {page_id}/{asset_id}"
+        )));
+    };
+    let sha_prefix = &asset.sha256[..16.min(asset.sha256.len())];
+    let etag = format!("\"{sha_prefix}\"");
+    if if_none_match_matches(&headers, &etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            ],
+        )
+            .into_response());
+    }
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, asset.mime_type),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        asset.bytes,
+    )
+        .into_response())
 }

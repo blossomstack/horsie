@@ -205,7 +205,7 @@ pub async fn resume_bot(
     Ok(Json(to_api_bot_with_status(&updated, &status)))
 }
 
-fn if_none_match_matches(headers: &HeaderMap, expected_etag: &str) -> bool {
+pub(crate) fn if_none_match_matches(headers: &HeaderMap, expected_etag: &str) -> bool {
     let Some(raw) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())

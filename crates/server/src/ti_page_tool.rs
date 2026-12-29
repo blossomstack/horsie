@@ -1,16 +1,22 @@
+use crate::avatar::{MAX_PAGE_ASSET_BYTES, load_and_validate_raster_image_file};
 use crate::horsie_message_user_tool::resolve_space_comms_sender;
 use crate::space_bot_tools::resolve_space_caller;
 use crate::ti_tools::{TiAdminContext, TiStateChange};
 use async_trait::async_trait;
 use chrono::Utc;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use horsie_core::policy::RuleOutcome;
 use horsie_core::{
     Extension, ExtensionContext, InboxSeverity, PermissionMode, Result, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk, new_id,
 };
-use horsie_extensions::{CommsFeedItemRecord, PageRecord, PageSection, PageStatus, SessionStore};
+use horsie_extensions::{
+    CalloutTone, ChoiceKind, ChoiceOption, CommsFeedItemRecord, MetricItem, PageBlock, PageRecord,
+    PageSection, PageStatus, PendingPageAsset, SessionStore,
+};
 
 pub const TI_PAGE_TOOL_NAME: &str = "horsie_page";
 pub const PAGE_PUBLISHED_SOURCE_KIND: &str = "page_published";
@@ -31,7 +37,215 @@ Each PageBlock requires 'type' and 'id': \
 markdown { type: \"markdown\", id, content } | \
 callout { type: \"callout\", id, tone: \"info\"|\"tip\"|\"warning\", title?, content } | \
 metrics { type: \"metrics\", id, items: [{ label, value, caption? }] } | \
-choice { type: \"choice\", id, title, description?, kind: \"single\"|\"multi\"|\"confirm\"|\"text\", options?: [{ id, label, description?, default? }], allow_note?, required? }.";
+choice { type: \"choice\", id, title, description?, kind: \"single\"|\"multi\"|\"confirm\"|\"text\", options?: [{ id, label, description?, default? }], allow_note?, required? } | \
+image { type: \"image\", id, path? (local PNG/JPEG/WebP <= 5 MiB), asset_url? (existing hosted URL on update), caption?, alt? }.";
+
+#[derive(Debug, Deserialize)]
+struct ToolPageSection {
+    id: String,
+    title: String,
+    blocks: Vec<ToolPageBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ToolPageBlock {
+    Markdown {
+        id: String,
+        content: String,
+    },
+    Callout {
+        id: String,
+        tone: CalloutTone,
+        #[serde(default)]
+        title: Option<String>,
+        content: String,
+    },
+    Metrics {
+        id: String,
+        items: Vec<MetricItem>,
+    },
+    Choice {
+        id: String,
+        title: String,
+        #[serde(default)]
+        description: Option<String>,
+        kind: ChoiceKind,
+        #[serde(default)]
+        options: Vec<ChoiceOption>,
+        #[serde(default)]
+        allow_note: bool,
+        #[serde(default)]
+        required: bool,
+    },
+    Image {
+        id: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        asset_url: Option<String>,
+        #[serde(default)]
+        caption: Option<String>,
+        #[serde(default)]
+        alt: Option<String>,
+    },
+}
+
+fn trim_non_empty(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn extract_existing_page_asset_id<'a>(page_id: &str, asset_url: &'a str) -> Option<&'a str> {
+    let prefix = format!("/api/v1/pages/{page_id}/assets/");
+    let asset_id = asset_url.strip_prefix(&prefix)?;
+    if asset_id.is_empty()
+        || asset_id.contains('/')
+        || asset_id.contains('?')
+        || asset_id.contains('#')
+    {
+        return None;
+    }
+    Some(asset_id)
+}
+
+fn resolve_sections_and_assets(
+    store: &SessionStore,
+    page_id: &str,
+    allow_existing_asset_url: bool,
+    working_dir: &Path,
+    raw_sections: Vec<ToolPageSection>,
+) -> std::result::Result<(Vec<PageSection>, Vec<PendingPageAsset>), String> {
+    let mut sections = Vec::with_capacity(raw_sections.len());
+    let mut pending_assets = Vec::new();
+
+    for section in raw_sections {
+        let mut blocks = Vec::with_capacity(section.blocks.len());
+        for block in section.blocks {
+            match block {
+                ToolPageBlock::Markdown { id, content } => {
+                    blocks.push(PageBlock::Markdown { id, content });
+                }
+                ToolPageBlock::Callout {
+                    id,
+                    tone,
+                    title,
+                    content,
+                } => {
+                    blocks.push(PageBlock::Callout {
+                        id,
+                        tone,
+                        title,
+                        content,
+                    });
+                }
+                ToolPageBlock::Metrics { id, items } => {
+                    blocks.push(PageBlock::Metrics { id, items });
+                }
+                ToolPageBlock::Choice {
+                    id,
+                    title,
+                    description,
+                    kind,
+                    options,
+                    allow_note,
+                    required,
+                } => {
+                    blocks.push(PageBlock::Choice {
+                        id,
+                        title,
+                        description,
+                        kind,
+                        options,
+                        allow_note,
+                        required,
+                    });
+                }
+                ToolPageBlock::Image {
+                    id,
+                    path,
+                    asset_url,
+                    caption,
+                    alt,
+                } => {
+                    let path = trim_non_empty(path);
+                    let asset_url = trim_non_empty(asset_url);
+                    let caption = trim_non_empty(caption);
+                    let alt = trim_non_empty(alt);
+
+                    if let Some(raw_path) = path {
+                        let (mime, bytes, sha256) = load_and_validate_raster_image_file(
+                            &raw_path,
+                            Some(working_dir),
+                            MAX_PAGE_ASSET_BYTES,
+                            "path",
+                            "page image",
+                        )
+                        .map_err(|err| format!("image block '{id}': {}", err.message()))?;
+                        let asset_id = new_id();
+                        let hosted_url = format!("/api/v1/pages/{page_id}/assets/{asset_id}");
+                        pending_assets.push(PendingPageAsset {
+                            id: asset_id,
+                            mime_type: mime.to_string(),
+                            bytes,
+                            sha256,
+                        });
+                        blocks.push(PageBlock::Image {
+                            id,
+                            asset_url: hosted_url,
+                            mime_type: Some(mime.to_string()),
+                            caption,
+                            alt,
+                        });
+                    } else if let Some(raw_url) = asset_url {
+                        if !allow_existing_asset_url {
+                            return Err(format!(
+                                "image block '{id}' on publish requires 'path' pointing to a local PNG, JPEG, or WebP file"
+                            ));
+                        }
+                        let Some(asset_id) = extract_existing_page_asset_id(page_id, &raw_url)
+                        else {
+                            return Err(format!(
+                                "image block '{id}' has invalid asset_url '{raw_url}': expected '/api/v1/pages/{page_id}/assets/<asset_id>'"
+                            ));
+                        };
+                        let existing_mime = store
+                            .get_page_asset_mime(page_id, asset_id)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| {
+                                format!(
+                                    "image block '{id}' references unknown asset '{asset_id}' on page '{page_id}'"
+                                )
+                            })?;
+                        blocks.push(PageBlock::Image {
+                            id,
+                            asset_url: format!("/api/v1/pages/{page_id}/assets/{asset_id}"),
+                            mime_type: Some(existing_mime),
+                            caption,
+                            alt,
+                        });
+                    } else {
+                        return Err(if allow_existing_asset_url {
+                            format!(
+                                "image block '{id}' requires either 'path' (local PNG/JPEG/WebP file) or an existing 'asset_url' for this page"
+                            )
+                        } else {
+                            format!(
+                                "image block '{id}' requires 'path' pointing to a local PNG, JPEG, or WebP file"
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        sections.push(PageSection {
+            id: section.id,
+            title: section.title,
+            blocks,
+        });
+    }
+
+    Ok((sections, pending_assets))
+}
 
 fn invalid_sections_error(err: impl std::fmt::Display) -> String {
     format!("Invalid 'sections' schema: {err}\n{SECTIONS_SCHEMA_HINT}")
@@ -83,7 +297,7 @@ fn page_block_schema() -> Value {
         "properties": {
             "type": {
                 "type": "string",
-                "enum": ["markdown", "callout", "metrics", "choice"],
+                "enum": ["markdown", "callout", "metrics", "choice", "image"],
                 "description": "Block variant."
             },
             "id": {
@@ -129,6 +343,22 @@ fn page_block_schema() -> Value {
             "required": {
                 "type": "boolean",
                 "description": "Optional flag marking this choice as required (for 'choice', default false)."
+            },
+            "path": {
+                "type": "string",
+                "description": "Local file path to a PNG, JPEG, or WebP image (<= 5 MiB) to host with this page (for 'image')."
+            },
+            "asset_url": {
+                "type": "string",
+                "description": "Existing hosted asset URL ('/api/v1/pages/{page_id}/assets/{asset_id}') to preserve an image on 'update' (for 'image')."
+            },
+            "caption": {
+                "type": "string",
+                "description": "Optional caption displayed under an 'image' block."
+            },
+            "alt": {
+                "type": "string",
+                "description": "Optional accessible alt text for an 'image' block."
             }
         },
         "required": ["type", "id"]
@@ -211,7 +441,7 @@ impl Tool for TiPageTool {
         ToolDefinition {
             name: TI_PAGE_TOOL_NAME.to_string(),
             description: "Publish, update, inspect, list, or archive structured multi-section **Pages** \
-                with native blocks (`markdown`, `callout`, `metrics`, `choice`) stored in Ti Agent's database \
+                with native blocks (`markdown`, `callout`, `metrics`, `choice`, `image`) stored in Ti Agent's database \
                 instead of dumping long walls of markdown in chat. Strictly scoped to the caller's own space."
                 .to_string(),
             input_schema: json!({
@@ -307,22 +537,36 @@ impl Tool for TiPageTool {
                         "Missing required argument 'sections' for action 'publish'.",
                     ));
                 };
-                let sections: Vec<PageSection> = match serde_json::from_value(raw_sections.clone()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            invalid_sections_error(e),
-                        ));
-                    }
+                let raw_sections: Vec<ToolPageSection> =
+                    match serde_json::from_value(raw_sections.clone()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                invalid_sections_error(e),
+                            ));
+                        }
+                    };
+                let page_id = new_id();
+                let (sections, pending_assets) = match resolve_sections_and_assets(
+                    &self.admin.store,
+                    &page_id,
+                    false,
+                    &ctx.working_dir,
+                    raw_sections,
+                ) {
+                    Ok(res) => res,
+                    Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
                 };
-                let page = match self.admin.store.create_page(
+                let page = match self.admin.store.create_page_with_id_and_assets(
+                    &page_id,
                     &space_id,
                     &ctx.session_id,
                     title,
                     summary,
                     sections,
+                    pending_assets,
                 ) {
                     Ok(p) => p,
                     Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e.to_string())),
@@ -408,28 +652,51 @@ impl Tool for TiPageTool {
                         "Missing required argument 'sections' for action 'update'.",
                     ));
                 };
-                let sections: Vec<PageSection> = match serde_json::from_value(raw_sections.clone()) {
-                    Ok(s) => s,
-                    Err(e) => {
+                let raw_sections: Vec<ToolPageSection> =
+                    match serde_json::from_value(raw_sections.clone()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                invalid_sections_error(e),
+                            ));
+                        }
+                    };
+                match self.admin.store.get_page(page_id) {
+                    Ok(Some(existing)) if existing.space_id == space_id => {}
+                    Ok(_) => {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
-                            invalid_sections_error(e),
+                            format!("Page '{page_id}' not found."),
                         ));
                     }
+                    Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e.to_string())),
+                }
+                let (sections, new_assets) = match resolve_sections_and_assets(
+                    &self.admin.store,
+                    page_id,
+                    true,
+                    &ctx.working_dir,
+                    raw_sections,
+                ) {
+                    Ok(res) => res,
+                    Err(msg) => return Ok(ToolResult::error(&call.id, &call.name, msg)),
                 };
                 let reset_responses = call
                     .arguments
                     .get("reset_responses")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let page = match self.admin.store.update_page(
+                let page = match self.admin.store.update_page_with_assets(
                     page_id,
                     Some(&space_id),
                     title,
                     summary,
                     sections,
                     reset_responses,
+                    new_assets,
                 ) {
                     Ok(p) => p,
                     Err(e) => return Ok(ToolResult::error(&call.id, &call.name, e.to_string())),
@@ -865,12 +1132,16 @@ mod tests {
             "options",
             "allow_note",
             "required",
+            "path",
+            "asset_url",
+            "caption",
+            "alt",
         ] {
             assert!(block_props.contains_key(key), "missing block prop '{key}'");
         }
         assert_eq!(
             block_props["type"]["enum"],
-            json!(["markdown", "callout", "metrics", "choice"])
+            json!(["markdown", "callout", "metrics", "choice", "image"])
         );
         assert_eq!(
             block_props["tone"]["enum"],
@@ -961,6 +1232,227 @@ mod tests {
                 "update error hint missing '{expected}': {upd_msg}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ti_page_image_publish_validation_and_update_preserve() {
+        let dir = temp_dir("image-blocks");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("ImageSpace").unwrap();
+        let coding = store
+            .create_session_in_space(&space.id, Some("Designer".into()), "demo", "m")
+            .unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let settings = crate::settings::SettingsService::load(
+            store.clone(),
+            ProviderRegistry::new(),
+            tx.clone(),
+        );
+        let admin = TiAdminContext::new(store.clone(), settings, tx);
+        let tool = TiPageTool::new(admin);
+        let ctx = tool_ctx(&coding.id, space.workspace_dir.clone());
+
+        // Write valid PNG and JPEG fixtures (even with misleading extensions to prove magic-byte sniffing)
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+        let jpeg_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        let png_path = dir.join("concept-a.png");
+        let jpeg_path = dir.join("concept-b.jpg");
+        std::fs::write(&png_path, png_bytes).unwrap();
+        std::fs::write(&jpeg_path, jpeg_bytes).unwrap();
+
+        // 1. Publish page with PNG image block -> stores asset, strips local path
+        let pub_res = tool
+            .execute(
+                &call(json!({
+                    "action": "publish",
+                    "title": "Icon Concepts",
+                    "summary": "Review icon options",
+                    "sections": [{
+                        "id": "s1",
+                        "title": "Concepts",
+                        "blocks": [{
+                            "type": "image",
+                            "id": "img-1",
+                            "path": png_path.to_string_lossy(),
+                            "caption": "Concept A",
+                            "alt": "Minimalist icon"
+                        }]
+                    }]
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!pub_res.is_error, "publish failed: {}", result_text(&pub_res));
+        let pub_json: Value = serde_json::from_str(&result_text(&pub_res)).unwrap();
+        let page_id = pub_json["page_id"].as_str().unwrap().to_string();
+
+        let stored_page = store.get_page(&page_id).unwrap().expect("page exists");
+        let serialized_page = serde_json::to_string(&stored_page).unwrap();
+        assert!(
+            !serialized_page.contains(&png_path.to_string_lossy().to_string()),
+            "local filesystem path must never be persisted: {serialized_page}"
+        );
+        let (asset_url, asset_id) = match &stored_page.sections[0].blocks[0] {
+            PageBlock::Image {
+                id,
+                asset_url,
+                mime_type,
+                caption,
+                alt,
+            } => {
+                assert_eq!(id, "img-1");
+                assert_eq!(mime_type.as_deref(), Some("image/png"));
+                assert_eq!(caption.as_deref(), Some("Concept A"));
+                assert_eq!(alt.as_deref(), Some("Minimalist icon"));
+                let prefix = format!("/api/v1/pages/{page_id}/assets/");
+                let aid = asset_url
+                    .strip_prefix(&prefix)
+                    .expect("asset_url must match /api/v1/pages/{page_id}/assets/{asset_id}")
+                    .to_string();
+                (asset_url.clone(), aid)
+            }
+            other => panic!("expected Image block, got {other:?}"),
+        };
+        let asset = store
+            .get_page_asset(&page_id, &asset_id)
+            .unwrap()
+            .expect("asset persisted in SQLite");
+        assert_eq!(asset.mime_type, "image/png");
+        assert_eq!(asset.bytes, png_bytes);
+        assert_eq!(asset.sha256.len(), 64);
+
+        // 2. Reject SVG, HTML, >5 MiB, and missing file
+        let svg_path = dir.join("evil.svg");
+        std::fs::write(&svg_path, b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>").unwrap();
+        let html_path = dir.join("fake.png");
+        std::fs::write(&html_path, b"<html><body>not a png</body></html>").unwrap();
+        let big_path = dir.join("huge.png");
+        let mut big_bytes = vec![0u8; MAX_PAGE_ASSET_BYTES + 1];
+        big_bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        std::fs::write(&big_path, &big_bytes).unwrap();
+        let missing_path = dir.join("does-not-exist.png");
+
+        for (label, bad_path) in [
+            ("svg", &svg_path),
+            ("html", &html_path),
+            ("oversized", &big_path),
+            ("missing", &missing_path),
+        ] {
+            let err_res = tool
+                .execute(
+                    &call(json!({
+                        "action": "publish",
+                        "title": format!("Bad {label}"),
+                        "sections": [{
+                            "id": "s1",
+                            "title": "Bad",
+                            "blocks": [{
+                                "type": "image",
+                                "id": "img-bad",
+                                "path": bad_path.to_string_lossy()
+                            }]
+                        }]
+                    })),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(
+                err_res.is_error,
+                "{label} image must be rejected, got: {}",
+                result_text(&err_res)
+            );
+        }
+
+        // 3. Update preserving existing asset_url + adding a second JPEG image
+        let upd_res = tool
+            .execute(
+                &call(json!({
+                    "action": "update",
+                    "page_id": page_id,
+                    "title": "Icon Concepts v2",
+                    "summary": "Added concept B",
+                    "sections": [{
+                        "id": "s1",
+                        "title": "Concepts",
+                        "blocks": [
+                            {
+                                "type": "image",
+                                "id": "img-1",
+                                "asset_url": asset_url,
+                                "caption": "Concept A (kept)"
+                            },
+                            {
+                                "type": "image",
+                                "id": "img-2",
+                                "path": jpeg_path.to_string_lossy(),
+                                "caption": "Concept B"
+                            }
+                        ]
+                    }]
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!upd_res.is_error, "update failed: {}", result_text(&upd_res));
+        let updated = store.get_page(&page_id).unwrap().unwrap();
+        assert_eq!(updated.version, 2);
+        assert_eq!(updated.sections[0].blocks.len(), 2);
+        match &updated.sections[0].blocks[0] {
+            PageBlock::Image {
+                asset_url: kept_url,
+                mime_type,
+                caption,
+                ..
+            } => {
+                assert_eq!(kept_url, &asset_url);
+                assert_eq!(mime_type.as_deref(), Some("image/png"));
+                assert_eq!(caption.as_deref(), Some("Concept A (kept)"));
+            }
+            other => panic!("expected kept Image block, got {other:?}"),
+        }
+        match &updated.sections[0].blocks[1] {
+            PageBlock::Image {
+                asset_url: second_url,
+                mime_type,
+                ..
+            } => {
+                assert_eq!(mime_type.as_deref(), Some("image/jpeg"));
+                let aid2 = second_url
+                    .strip_prefix(&format!("/api/v1/pages/{page_id}/assets/"))
+                    .expect("second asset url");
+                let asset2 = store.get_page_asset(&page_id, aid2).unwrap().unwrap();
+                assert_eq!(asset2.bytes, jpeg_bytes);
+            }
+            other => panic!("expected second Image block, got {other:?}"),
+        }
+
+        // 4. Reject unknown / cross-page asset_url on update
+        let bad_upd = tool
+            .execute(
+                &call(json!({
+                    "action": "update",
+                    "page_id": page_id,
+                    "title": "Icon Concepts v3",
+                    "sections": [{
+                        "id": "s1",
+                        "title": "Concepts",
+                        "blocks": [{
+                            "type": "image",
+                            "id": "img-x",
+                            "asset_url": format!("/api/v1/pages/other-page/assets/{asset_id}")
+                        }]
+                    }]
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad_upd.is_error, "cross-page asset_url must be rejected");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

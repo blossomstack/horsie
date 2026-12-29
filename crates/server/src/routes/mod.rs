@@ -160,6 +160,10 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         )
         .route("/pages/{page_id}/submit", post(pages::submit_page))
         .route("/pages/{page_id}/reopen", post(pages::reopen_page))
+        .route(
+            "/pages/{page_id}/assets/{asset_id}",
+            get(pages::get_page_asset),
+        )
         // 6c. Inter-Space Comms Feed & Unified Group Chat
         .route("/comms/messages", get(comms::list_comms_messages))
         .route("/comms/feed", get(comms::list_comms_feed))

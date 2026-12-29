@@ -341,6 +341,7 @@ mod tests {
         assert!(out_dir.join("horsie/pages/Page.swift").exists());
         assert!(out_dir.join("horsie/pages/PageSummary.swift").exists());
         assert!(out_dir.join("horsie/pages/PageBlock.swift").exists());
+        assert!(out_dir.join("horsie/pages/ImageBlock.swift").exists());
         assert!(out_dir.join("horsie/pages/SubmitPageResponse.swift").exists());
         assert!(out_dir.join("horsie/comms/InterSpaceMessage.swift").exists());
         assert!(out_dir.join("horsie/comms/InterSpaceMessageKind.swift").exists());
@@ -477,5 +478,41 @@ mod tests {
         let decoded_ev: events::ServerEvent =
             serde_json::from_value(ev_json).expect("deserialize UserInboxUpdated");
         assert_eq!(decoded_ev, ev);
+    }
+
+    #[test]
+    fn camel_case_json_roundtrip_for_page_image_block() {
+        let block = pages::PageBlock::Image(pages::ImageBlock::new(
+            "img-1".to_string(),
+            "/api/v1/pages/p1/assets/a1".to_string(),
+            Some("image/png".to_string()),
+            Some("Concept A".to_string()),
+            Some("Minimalist horsie icon".to_string()),
+        ));
+        let json = serde_json::to_value(&block).expect("serialize ImageBlock");
+        assert_eq!(json["type"], "Image");
+        assert_eq!(json["value"]["id"], "img-1");
+        assert_eq!(json["value"]["assetUrl"], "/api/v1/pages/p1/assets/a1");
+        assert_eq!(json["value"]["mimeType"], "image/png");
+        assert_eq!(json["value"]["caption"], "Concept A");
+        assert_eq!(json["value"]["alt"], "Minimalist horsie icon");
+        let decoded: pages::PageBlock =
+            serde_json::from_value(json).expect("deserialize ImageBlock");
+        assert_eq!(decoded, block);
+
+        let minimal = pages::PageBlock::Image(pages::ImageBlock::new(
+            "img-2".to_string(),
+            "/api/v1/pages/p1/assets/a2".to_string(),
+            None,
+            None,
+            None,
+        ));
+        let min_json = serde_json::to_value(&minimal).expect("serialize minimal ImageBlock");
+        assert!(min_json["value"].get("mimeType").is_none());
+        assert!(min_json["value"].get("caption").is_none());
+        assert!(min_json["value"].get("alt").is_none());
+        let decoded_min: pages::PageBlock =
+            serde_json::from_value(min_json).expect("deserialize minimal ImageBlock");
+        assert_eq!(decoded_min, minimal);
     }
 }
