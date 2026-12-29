@@ -49,7 +49,7 @@ To use a real model, set `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_
 ## Testing
 
 ```bash
-cd ti-agent
+cd horsie
 cargo test --workspace
 ```
 
