@@ -19,7 +19,7 @@ use ti_api::events::{
 };
 use ti_api::issues::CreateIssueRequest;
 use ti_api::sessions::{CreateSessionRequest, SendMessageRequest};
-use ti_client::{StreamItem, TiClient};
+use ti_client::{ConnectionState, StreamItem, TiClient};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -109,6 +109,9 @@ pub async fn run(config: TuiConfig) -> Result<()> {
     let mut sse = client.subscribe_events(None, None)?;
 
     if let Err(err) = bootstrap_state(&client, &mut state).await {
+        state.set_connection(ConnectionState::Disconnected {
+            reason: err.to_string(),
+        });
         state.set_notice(format!("Initial sync failed: {err}"));
     }
 

@@ -45,10 +45,14 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         InputMode::Normal => 2,            // hairline + status
     };
 
+    let banner = connection_banner(&state.connection);
+    let banner_height = if banner.is_some() { 1 } else { 0 };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // clean header + hairline
+            Constraint::Length(2),             // clean header + hairline
+            Constraint::Length(banner_height), // optional offline/reconnecting banner
             Constraint::Min(4),
             Constraint::Length(footer_height),
         ])
@@ -56,16 +60,44 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
 
     render_header(frame, chunks[0], state);
 
-    match state.active_view {
-        ViewKind::SpacesList => render_spaces_list(frame, chunks[1], state),
-        ViewKind::MaintainerSession | ViewKind::RegularSession => {
-            render_session_view(frame, chunks[1], state)
-        }
-        ViewKind::SessionsList => render_sessions_list(frame, chunks[1], state),
-        ViewKind::IssuesList => render_issues_list(frame, chunks[1], state),
+    if let Some((text, color)) = banner {
+        let line = Line::from(Span::styled(
+            truncate_chars(&text, chunks[1].width as usize),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+        frame.render_widget(Paragraph::new(line), chunks[1]);
     }
 
-    render_footer(frame, chunks[2], state, is_chat);
+    match state.active_view {
+        ViewKind::SpacesList => render_spaces_list(frame, chunks[2], state),
+        ViewKind::MaintainerSession | ViewKind::RegularSession => {
+            render_session_view(frame, chunks[2], state)
+        }
+        ViewKind::SessionsList => render_sessions_list(frame, chunks[2], state),
+        ViewKind::IssuesList => render_issues_list(frame, chunks[2], state),
+    }
+
+    render_footer(frame, chunks[3], state, is_chat);
+}
+
+fn connection_banner(conn: &ConnectionState) -> Option<(String, Color)> {
+    match conn {
+        ConnectionState::Connected => None,
+        // Avoid flashing a warning banner for the initial pre-event placeholder.
+        ConnectionState::Reconnecting { attempt: 0, reason } if reason == "connecting" => None,
+        ConnectionState::Reconnecting { attempt, reason } => Some((
+            format!(" Reconnecting (#{attempt}): {reason}"),
+            ACCENT_YELLOW,
+        )),
+        ConnectionState::Disconnected { reason } => {
+            let text = if reason.is_empty() {
+                " Disconnected · r retry".to_string()
+            } else {
+                format!(" Disconnected: {reason} · r retry")
+            };
+            Some((text, ACCENT_RED))
+        }
+    }
 }
 
 fn hairline(width: u16) -> Line<'static> {
@@ -166,6 +198,56 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn render_spaces_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if state.spaces.is_empty() {
+        let content_width = area.width.saturating_sub(4).max(1) as usize;
+        let error_detail = state
+            .status_notice
+            .as_deref()
+            .filter(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower.contains("fail") || lower.contains("error") || lower.contains("refused")
+            })
+            .or(match &state.connection {
+                ConnectionState::Disconnected { reason } if !reason.is_empty() => {
+                    Some(reason.as_str())
+                }
+                ConnectionState::Reconnecting { attempt, reason }
+                    if *attempt > 0 && !reason.is_empty() =>
+                {
+                    Some(reason.as_str())
+                }
+                _ => None,
+            });
+
+        let mut lines = vec![Line::from("")];
+        if let Some(detail) = error_detail {
+            lines.push(Line::from(Span::styled(
+                "  Unable to load spaces",
+                Style::default()
+                    .fg(ACCENT_RED)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for wrapped in wrap_to_width(detail, content_width) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {wrapped}"),
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  No spaces available.",
+                Style::default().fg(FG_MUTED),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Press r to retry",
+            Style::default().fg(ACCENT_CYAN),
+        )));
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
     let items: Vec<ListItem<'_>> = state
         .spaces
         .iter()
@@ -238,27 +320,44 @@ fn render_sessions_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
+    let total_w = area.width as usize;
     let items: Vec<ListItem<'_>> = sessions
         .iter()
         .map(|s| {
-            let mut spans = vec![Span::styled(
-                if s.is_running { "  ● " } else { "    " },
-                Style::default().fg(if s.is_running {
-                    ACCENT_YELLOW
-                } else {
-                    FG_SUBTLE
-                }),
-            )];
-            spans.push(Span::styled(
-                s.title.clone(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                format!("  {} msgs · {}", s.message_count, short_id(&s.id)),
-                Style::default().fg(FG_MUTED),
-            ));
+            let prefix = if s.is_running { "  ● " } else { "    " };
+            let prefix_w = 4usize;
+            let right_meta = format!("{} msgs · {}", s.message_count, short_id(&s.id));
+            let meta_w = right_meta.chars().count();
+            let min_gap = 2usize;
+            let title_max = total_w
+                .saturating_sub(prefix_w + min_gap + meta_w)
+                .max(1);
+            let title_display = truncate_chars(&s.title, title_max);
+            let used_title_w = title_display.chars().count();
+            let gap_w = total_w
+                .saturating_sub(prefix_w + used_title_w + meta_w)
+                .max(min_gap);
+
+            let spans = vec![
+                Span::styled(
+                    prefix,
+                    Style::default().fg(if s.is_running {
+                        ACCENT_YELLOW
+                    } else {
+                        FG_SUBTLE
+                    }),
+                ),
+                Span::styled(
+                    title_display,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}{right_meta}", " ".repeat(gap_w)),
+                    Style::default().fg(FG_MUTED),
+                ),
+            ];
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -824,18 +923,78 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 }
 
+fn footer_help_text(width: u16, input_mode: InputMode, is_chat: bool) -> &'static str {
+    if input_mode == InputMode::Normal && !is_chat {
+        if width >= 100 {
+            "g spaces · m maintainer · s sessions · i issues · n new · r refresh · : cmd · q quit"
+        } else if width >= 72 {
+            "g spaces · m maint · s sess · i issues · n new · : cmd · q quit"
+        } else {
+            "g/m/s/i nav · n new · : cmd · q quit"
+        }
+    } else {
+        match input_mode {
+            InputMode::Compose => {
+                if width >= 100 {
+                    "Enter send · Alt+Enter newline · Esc cancel · Tab normal"
+                } else if width >= 72 {
+                    "Enter send · Alt+Enter nl · Esc cancel · Tab normal"
+                } else {
+                    "Enter send · Esc cancel · Tab norm"
+                }
+            }
+            InputMode::CommandBar => {
+                if width >= 100 {
+                    "space <name> · maintainer · sessions · issues · new-session · new-issue · stop · q"
+                } else if width >= 72 {
+                    "space · maintainer · sessions · issues · ns · ni · stop · q"
+                } else {
+                    "space · m · s · i · ns · ni · q"
+                }
+            }
+            _ => {
+                if width >= 100 {
+                    "g spaces · m maintainer · s sessions · i issues · t thinking · j/k scroll · : cmd · q quit"
+                } else if width >= 72 {
+                    "g spaces · m maint · s sess · i issues · t think · : cmd · q quit"
+                } else {
+                    "g/m/s/i nav · t think · : cmd · q quit"
+                }
+            }
+        }
+    }
+}
+
+fn format_status_line(width: u16, notice: &str, help: &str) -> Line<'static> {
+    if notice.is_empty() {
+        return Line::from(Span::styled(
+            format!(" {help}"),
+            Style::default().fg(FG_MUTED),
+        ));
+    }
+    let avail = (width as usize).saturating_sub(1);
+    let help_w = help.chars().count();
+    let sep = "   ";
+    if avail > help_w + sep.len() + 6 {
+        let max_notice = avail - help_w - sep.len();
+        let trimmed = truncate_chars(notice, max_notice);
+        Line::from(vec![
+            Span::styled(format!(" {trimmed}{sep}"), Style::default().fg(ACCENT_YELLOW)),
+            Span::styled(help.to_string(), Style::default().fg(FG_MUTED)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            format!(" {}", truncate_chars(notice, avail)),
+            Style::default().fg(ACCENT_YELLOW),
+        ))
+    }
+}
+
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: bool) {
     if state.input_mode == InputMode::Normal && !is_chat {
         let notice = state.status_notice.as_deref().unwrap_or("");
-        let help = "g spaces · m maintainer · s sessions · i issues · n new · : cmd · q quit";
-        let status = if notice.is_empty() {
-            Line::from(Span::styled(format!(" {help}"), Style::default().fg(FG_MUTED)))
-        } else {
-            Line::from(vec![
-                Span::styled(format!(" {notice}   "), Style::default().fg(ACCENT_YELLOW)),
-                Span::styled(help, Style::default().fg(FG_MUTED)),
-            ])
-        };
+        let help = footer_help_text(area.width, state.input_mode, is_chat);
+        let status = format_status_line(area.width, notice, help);
         let lines = vec![hairline(area.width), status];
         frame.render_widget(Paragraph::new(lines), area);
         return;
@@ -940,20 +1099,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: b
         }
     }
 
-    let help = match state.input_mode {
-        InputMode::Compose => "Enter send · Alt+Enter newline · Esc cancel · Tab normal",
-        InputMode::CommandBar => "space <name> · maintainer · sessions · issues · new-session · new-issue · stop · q",
-        _ => "g spaces · m maintainer · s sessions · i issues · t thinking · j/k scroll · : cmd · q quit",
-    };
+    let help = footer_help_text(area.width, state.input_mode, is_chat);
     let notice = state.status_notice.as_deref().unwrap_or("");
-    let status_line = if notice.is_empty() {
-        Line::from(Span::styled(format!(" {help}"), Style::default().fg(FG_MUTED)))
-    } else {
-        Line::from(vec![
-            Span::styled(format!(" {notice}   "), Style::default().fg(ACCENT_YELLOW)),
-            Span::styled(help, Style::default().fg(FG_MUTED)),
-        ])
-    };
+    let status_line = format_status_line(area.width, notice, help);
     frame.render_widget(Paragraph::new(status_line), split[3]);
 }
 
@@ -1072,6 +1220,46 @@ fn human_event_label(event_type: &str) -> &'static str {
 
 fn tool_verb_and_summary(name: &str, args: &serde_json::Value) -> (String, String) {
     let lower = name.to_ascii_lowercase();
+    if lower == "ti_page" || lower == "mcp_ti_ti_page" || lower.ends_with("__ti_page") {
+        let obj = args.as_object();
+        let action = obj
+            .and_then(|o| o.get("action"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let title = obj
+            .and_then(|o| o.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return match action.as_str() {
+            "publish" => (
+                "Published page".to_string(),
+                title.map(|t| format!("\"{t}\"")).unwrap_or_default(),
+            ),
+            "update" => (
+                "Updated page".to_string(),
+                title.map(|t| format!("\"{t}\"")).unwrap_or_default(),
+            ),
+            "list" => ("Listed pages".to_string(), String::new()),
+            "get" | "read" => (
+                "Read page".to_string(),
+                title
+                    .map(|t| format!("\"{t}\""))
+                    .or_else(|| {
+                        obj.and_then(|o| o.get("page_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default(),
+            ),
+            "archive" => (
+                "Archived page".to_string(),
+                title.map(|t| format!("\"{t}\"")).unwrap_or_default(),
+            ),
+            _ => ("Page".to_string(), summarize_tool_args(args)),
+        };
+    }
     let verb = match lower.as_str() {
         "edit" | "edit_file" | "write" | "write_file" | "patch" | "apply_patch" | "replace" => {
             "Edited".to_string()
@@ -1574,5 +1762,217 @@ mod tests {
         // Horizontal rule fits on a single line (no wrap).
         let rule_rows: Vec<&String> = chat_rows.iter().filter(|r| r.contains('─')).collect();
         assert_eq!(rule_rows.len(), 1, "rule should not wrap: {rule_rows:?}");
+    }
+
+    #[test]
+    fn narrow_markdown_table_task_lists_and_code_blocks_at_72x24() {
+        let backend = TestBackend::new(72, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.connection = ConnectionState::Connected;
+        state.messages = vec![Message {
+            id: "a1".into(),
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text(TextBlock {
+                text: "- [x] Done item\n- [ ] Pending item\n\n| Column Alpha | Column Beta | Description of narrow layout |\n| --- | --- | --- |\n| Table | Works | Wraps cleanly inside seventy two cols |\n\n```rust\nlet x = some_very_long_function_call(alpha_value, beta_value, gamma_value, delta_value);\n```".into(),
+            })],
+            created_at: "2026-12-29T07:00:00Z".into(),
+            usage: None,
+            stop_reason: None,
+        }];
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        let joined = rows.join("\n");
+
+        assert!(joined.contains("✓ Done item"), "{joined}");
+        assert!(joined.contains("○ Pending item"), "{joined}");
+        assert!(!joined.contains("• ✓") && !joined.contains("• ○"), "{joined}");
+
+        let guttered_code_rows: Vec<&String> =
+            rows.iter().filter(|r| r.starts_with("   │ ")).collect();
+        assert!(
+            guttered_code_rows.len() >= 2,
+            "wrapped code lines should keep │ gutter: {guttered_code_rows:?}"
+        );
+        for row in &rows {
+            assert!(row.chars().count() <= 72, "row overflowed 72 cols: {row:?}");
+        }
+    }
+
+    #[test]
+    fn status_bar_adapts_to_width_tiers() {
+        for (width, height, expected, forbidden) in [
+            (120, 36, "t thinking · j/k scroll · : cmd · q quit", "t think ·"),
+            (72, 24, "g spaces · m maint · s sess · i issues · t think · : cmd · q quit", "j/k scroll"),
+            (60, 20, "g/m/s/i nav · t think · : cmd · q quit", "g spaces"),
+        ] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).expect("terminal");
+            let mut state = AppState::new("http://127.0.0.1:7420".into());
+            state.active_view = ViewKind::MaintainerSession;
+            state.connection = ConnectionState::Connected;
+
+            terminal.draw(|f| render(f, &state)).expect("render frame");
+            let rows = buffer_rows(&terminal);
+            let status_row = rows.last().expect("status row");
+            assert!(
+                status_row.contains(expected),
+                "width {width}: expected {expected:?} in {status_row:?}"
+            );
+            assert!(
+                !status_row.contains(forbidden),
+                "width {width}: did not expect {forbidden:?} in {status_row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_sessions_list_truncates_title_and_preserves_metadata() {
+        let backend = TestBackend::new(72, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.connection = ConnectionState::Connected;
+        state.active_view = ViewKind::SessionsList;
+        state.active_space_id = Some("space-1".into());
+        state.space_cache.insert(
+            "space-1".into(),
+            crate::state::CachedSpace {
+                sessions: vec![ti_api::sessions::Session::new(
+                    "abcdef1234567890".into(),
+                    "space-1".into(),
+                    None,
+                    None,
+                    "A very long session title describing the entire narrow viewport audit and table clamping work".into(),
+                    "2026-12-29T07:00:00Z".into(),
+                    "2026-12-29T07:00:00Z".into(),
+                    "demo".into(),
+                    "demo".into(),
+                    ti_api::common::AgentTarget::Native(
+                        ti_api::common::NativeAgentTarget::new("demo".into(), "demo".into()),
+                    ),
+                    None,
+                    24,
+                    None,
+                    true,
+                    None,
+                    None,
+                    None,
+                )],
+                ..Default::default()
+            },
+        );
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        let session_row = &rows[2];
+        assert!(
+            session_row.contains("…"),
+            "long title should truncate with ellipsis: {session_row:?}"
+        );
+        assert!(
+            session_row.ends_with("24 msgs · abcdef12"),
+            "right-side metadata must stay visible: {session_row:?}"
+        );
+        assert!(session_row.chars().count() <= 72);
+    }
+
+    #[test]
+    fn offline_and_reconnecting_banners_render_below_header() {
+        let backend = TestBackend::new(72, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.connection = ConnectionState::Reconnecting {
+            attempt: 2,
+            reason: "connection refused".into(),
+        };
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        assert!(
+            rows[2].contains("Reconnecting (#2): connection refused"),
+            "reconnecting banner expected on row 2: {rows:?}"
+        );
+        assert_eq!(terminal.backend().buffer()[(1, 2)].fg, ACCENT_YELLOW);
+
+        state.connection = ConnectionState::Disconnected {
+            reason: "server closed".into(),
+        };
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        assert!(
+            rows[2].contains("Disconnected: server closed · r retry"),
+            "disconnected banner expected on row 2: {rows:?}"
+        );
+        assert_eq!(terminal.backend().buffer()[(1, 2)].fg, ACCENT_RED);
+    }
+
+    #[test]
+    fn empty_spaces_list_shows_error_and_retry_hint() {
+        let backend = TestBackend::new(72, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::SpacesList;
+        state.connection = ConnectionState::Disconnected {
+            reason: "connection refused".into(),
+        };
+        state.set_notice("Initial sync failed: could not connect to local server endpoint at 127.0.0.1:7420");
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        let joined = rows.join("\n");
+        assert!(joined.contains("Unable to load spaces"), "{joined}");
+        assert!(joined.contains("Initial sync failed:"), "{joined}");
+        assert!(joined.contains("Press r to retry"), "{joined}");
+    }
+
+    #[test]
+    fn ti_page_tool_calls_render_friendly_summaries() {
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.connection = ConnectionState::Connected;
+        state.messages = vec![Message {
+            id: "a1".into(),
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::ToolCall(ToolCall {
+                    id: "p1".into(),
+                    name: "ti_page".into(),
+                    arguments: serde_json::json!({"action": "publish", "title": "Audit Report"}),
+                }),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "p2".into(),
+                    name: "ti_page".into(),
+                    arguments: serde_json::json!({"action": "update", "title": "Audit Report"}),
+                }),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "p3".into(),
+                    name: "ti_page".into(),
+                    arguments: serde_json::json!({"action": "list"}),
+                }),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "p4".into(),
+                    name: "ti_page".into(),
+                    arguments: serde_json::json!({"action": "get"}),
+                }),
+            ],
+            created_at: "2026-12-29T07:00:00Z".into(),
+            usage: None,
+            stop_reason: None,
+        }];
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        let joined = rows.join("\n");
+
+        assert!(joined.contains("● Published page \"Audit Report\""), "{joined}");
+        assert!(joined.contains("● Updated page \"Audit Report\""), "{joined}");
+        assert!(joined.contains("● Listed pages"), "{joined}");
+        assert!(joined.contains("● Read page"), "{joined}");
+        assert!(!joined.contains("Ti_page"), "{joined}");
     }
 }

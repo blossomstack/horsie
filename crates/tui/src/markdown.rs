@@ -110,26 +110,34 @@ impl MdRenderer {
         if self.blockquote_depth > 0 {
             return self.prefix_spans();
         }
-        // Detect list item marker prefix (e.g. "  • ", "    • ", "  1. ") so wrapped
-        // continuation lines align cleanly under the item text.
-        if spans.len() >= 2
-            && spans[0].content.as_ref() == BASE_INDENT
-            && spans[1]
-                .content
-                .trim_start()
-                .starts_with("• ")
-        {
-            let width = BASE_INDENT.chars().count() + spans[1].content.chars().count();
-            return vec![Span::raw(" ".repeat(width))];
-        }
-        if spans.len() >= 2
-            && spans[0].content.as_ref() == BASE_INDENT
-            && let Some((num_part, _)) = spans[1].content.trim_start().split_once(". ")
-            && !num_part.is_empty()
-            && num_part.bytes().all(|b| b.is_ascii_digit())
-        {
-            let width = BASE_INDENT.chars().count() + spans[1].content.chars().count();
-            return vec![Span::raw(" ".repeat(width))];
+        // Detect list item marker prefix (e.g. "  • ", "    • ", "  ✓ ", "  ○ ", "  1. ")
+        // so wrapped continuation lines align cleanly under the item text.
+        if spans.len() >= 2 && spans[0].content.as_ref() == BASE_INDENT {
+            let s1 = spans[1].content.as_ref();
+            let s1_trim = s1.trim_start();
+            if s1_trim.starts_with("• ")
+                || s1_trim.starts_with("✓ ")
+                || s1_trim.starts_with("○ ")
+            {
+                let width = BASE_INDENT.chars().count() + s1.chars().count();
+                return vec![Span::raw(" ".repeat(width))];
+            }
+            if s1.chars().all(char::is_whitespace)
+                && let Some(s2) = spans.get(2)
+                && (s2.content.starts_with("✓ ") || s2.content.starts_with("○ "))
+            {
+                let width = BASE_INDENT.chars().count()
+                    + s1.chars().count()
+                    + s2.content.chars().count();
+                return vec![Span::raw(" ".repeat(width))];
+            }
+            if let Some((num_part, _)) = s1_trim.split_once(". ")
+                && !num_part.is_empty()
+                && num_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                let width = BASE_INDENT.chars().count() + s1.chars().count();
+                return vec![Span::raw(" ".repeat(width))];
+            }
         }
         vec![Span::raw(BASE_INDENT)]
     }
@@ -372,6 +380,15 @@ impl MdRenderer {
                 } else {
                     ("○ ", FG_MUTED)
                 };
+                if let Some(last) = self.current_spans.last()
+                    && let Some(indent) = last.content.strip_suffix("• ")
+                {
+                    let indent = indent.to_string();
+                    self.current_spans.pop();
+                    if !indent.is_empty() {
+                        self.current_spans.push(Span::raw(indent));
+                    }
+                }
                 self.current_spans
                     .push(Span::styled(marker.to_string(), Style::default().fg(color)));
             }
@@ -436,16 +453,48 @@ impl MdRenderer {
             self.push_line(Line::from(h_spans));
         }
 
-        let code_buf = std::mem::take(&mut self.code_buffer);
-        let raw = code_buf.trim_end_matches('\n');
-        for code_line in raw.split('\n') {
+        let gutter_prefix = {
             let mut spans = self.prefix_spans();
             spans.push(Span::styled("│ ", Style::default().fg(FG_SUBTLE)));
-            spans.push(Span::styled(
-                code_line.to_string(),
-                Style::default().fg(FG_PRIMARY).bg(CODE_BLOCK_BG),
-            ));
-            self.push_line(Line::from(spans));
+            spans
+        };
+        let gutter_w: usize = gutter_prefix
+            .iter()
+            .map(|s| s.content.chars().count())
+            .sum();
+        let content_width = if self.max_width > 0 {
+            self.max_width.saturating_sub(gutter_w).max(1)
+        } else {
+            0
+        };
+
+        let code_buf = std::mem::take(&mut self.code_buffer);
+        let raw = code_buf.trim_end_matches('\n');
+        let code_style = Style::default().fg(FG_PRIMARY).bg(CODE_BLOCK_BG);
+        for code_line in raw.split('\n') {
+            if content_width == 0 || code_line.chars().count() <= content_width {
+                let mut spans = gutter_prefix.clone();
+                spans.push(Span::styled(code_line.to_string(), code_style));
+                self.push_line(Line::from(spans));
+            } else {
+                let mut chunk = String::new();
+                let mut clen = 0usize;
+                for ch in code_line.chars() {
+                    if clen >= content_width {
+                        let mut spans = gutter_prefix.clone();
+                        spans.push(Span::styled(std::mem::take(&mut chunk), code_style));
+                        self.push_line(Line::from(spans));
+                        clen = 0;
+                    }
+                    chunk.push(ch);
+                    clen += 1;
+                }
+                if !chunk.is_empty() {
+                    let mut spans = gutter_prefix.clone();
+                    spans.push(Span::styled(chunk, code_style));
+                    self.push_line(Line::from(spans));
+                }
+            }
         }
         self.code_lang.clear();
     }
@@ -468,47 +517,90 @@ impl MdRenderer {
             }
         }
 
-        if !self.table_headers.is_empty() {
-            let mut spans = vec![Span::raw("  ")];
-            for (i, w) in widths.iter().enumerate() {
-                let text = self
-                    .table_headers
-                    .get(i)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                spans.push(Span::styled(
-                    format!("{text:<w$}"),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                if i + 1 < widths.len() {
-                    spans.push(Span::styled("  ", Style::default().fg(FG_SUBTLE)));
+        if self.max_width > 0 {
+            let sep_w = col_count.saturating_sub(1) * 2;
+            let avail_inner = self
+                .max_width
+                .saturating_sub(BASE_INDENT.len() + sep_w)
+                .max(col_count);
+            let min_col = if avail_inner >= col_count * 3 { 3 } else { 1 };
+            while widths.iter().sum::<usize>() > avail_inner {
+                if let Some((idx, _)) = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &w)| w > min_col)
+                    .max_by_key(|&(_, &w)| w)
+                {
+                    widths[idx] -= 1;
+                } else {
+                    break;
                 }
             }
-            self.push_line(Line::from(spans));
+        }
+
+        let header_style = Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
+        let cell_style = Style::default().fg(FG_PRIMARY);
+
+        if !self.table_headers.is_empty() {
+            let headers = std::mem::take(&mut self.table_headers);
+            let wrapped_cols: Vec<Vec<String>> = widths
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| {
+                    let text = headers.get(i).map(|s| s.as_str()).unwrap_or("");
+                    wrap_cell_text(text, w)
+                })
+                .collect();
+            let row_h = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1);
+            for line_idx in 0..row_h {
+                let mut spans = vec![Span::raw(BASE_INDENT)];
+                for (i, &w) in widths.iter().enumerate() {
+                    let text = wrapped_cols[i]
+                        .get(line_idx)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    spans.push(Span::styled(format!("{text:<w$}"), header_style));
+                    if i + 1 < widths.len() {
+                        spans.push(Span::styled("  ", Style::default().fg(FG_SUBTLE)));
+                    }
+                }
+                self.push_line(Line::from(spans));
+            }
 
             let total_w: usize = widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 2;
             self.push_line(Line::from(Span::styled(
-                format!("  {}", "─".repeat(total_w)),
+                format!("{BASE_INDENT}{}", "─".repeat(total_w)),
                 Style::default().fg(FG_SUBTLE),
             )));
         }
 
         let rows = std::mem::take(&mut self.table_rows);
         for row in rows {
-            let mut spans = vec![Span::raw("  ")];
-            for (i, w) in widths.iter().enumerate() {
-                let text = row.get(i).map(|s| s.as_str()).unwrap_or("");
-                spans.push(Span::styled(
-                    format!("{text:<w$}"),
-                    Style::default().fg(FG_PRIMARY),
-                ));
-                if i + 1 < widths.len() {
-                    spans.push(Span::raw("  "));
+            let wrapped_cols: Vec<Vec<String>> = widths
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| {
+                    let text = row.get(i).map(|s| s.as_str()).unwrap_or("");
+                    wrap_cell_text(text, w)
+                })
+                .collect();
+            let row_h = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1);
+            for line_idx in 0..row_h {
+                let mut spans = vec![Span::raw(BASE_INDENT)];
+                for (i, &w) in widths.iter().enumerate() {
+                    let text = wrapped_cols[i]
+                        .get(line_idx)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    spans.push(Span::styled(format!("{text:<w$}"), cell_style));
+                    if i + 1 < widths.len() {
+                        spans.push(Span::raw("  "));
+                    }
                 }
+                self.push_line(Line::from(spans));
             }
-            self.push_line(Line::from(spans));
         }
     }
 
@@ -526,6 +618,67 @@ impl MdRenderer {
         }
         self.lines
     }
+}
+
+/// Wraps table cell text to `max_width` characters, breaking on whitespace when possible
+/// and hard-breaking words longer than `max_width`.
+fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        if current_len == 0 {
+            if wlen <= max_width {
+                current.push_str(word);
+                current_len = wlen;
+            } else {
+                let mut chunk = String::new();
+                let mut clen = 0usize;
+                for ch in word.chars() {
+                    if clen >= max_width {
+                        out.push(std::mem::take(&mut chunk));
+                        clen = 0;
+                    }
+                    chunk.push(ch);
+                    clen += 1;
+                }
+                current = chunk;
+                current_len = clen;
+            }
+        } else if current_len + 1 + wlen <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            current_len += 1 + wlen;
+        } else {
+            out.push(std::mem::take(&mut current));
+            if wlen <= max_width {
+                current.push_str(word);
+                current_len = wlen;
+            } else {
+                let mut chunk = String::new();
+                let mut clen = 0usize;
+                for ch in word.chars() {
+                    if clen >= max_width {
+                        out.push(std::mem::take(&mut chunk));
+                        clen = 0;
+                    }
+                    chunk.push(ch);
+                    clen += 1;
+                }
+                current = chunk;
+                current_len = clen;
+            }
+        }
+    }
+    if !current.is_empty() || out.is_empty() {
+        out.push(current);
+    }
+    out
 }
 
 /// Word-wraps styled spans to `max_width`, placing `continuation_prefix` at the start
@@ -701,5 +854,69 @@ mod tests {
         let rendered: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         assert!(rendered.iter().any(|l| l.contains("bash")));
         assert!(rendered.iter().any(|l| l.contains("echo hi")));
+    }
+
+    #[test]
+    fn suppresses_double_bullet_on_task_lists() {
+        let md = "- [x] Done task\n- [ ] Open task\n  - [x] Nested done\n";
+        let lines = render_markdown_with_width(md, 60);
+        let rendered: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+
+        assert!(rendered.iter().any(|l| l == "  ✓ Done task"), "{rendered:?}");
+        assert!(rendered.iter().any(|l| l == "  ○ Open task"), "{rendered:?}");
+        assert!(rendered.iter().any(|l| l == "    ✓ Nested done"), "{rendered:?}");
+        assert!(
+            rendered.iter().all(|l| !l.contains("• ✓") && !l.contains("• ○")),
+            "task lists must not render double bullets: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn wraps_long_code_block_lines_with_gutter_and_bg() {
+        let long_code = "let very_long_variable_name = compute_something_important(first_argument, second_argument, third_argument);";
+        let md = format!("```rust\n{long_code}\n```");
+        let max_width = 40;
+        let lines = render_markdown_with_width(&md, max_width);
+
+        let code_lines: Vec<&Line<'static>> = lines
+            .iter()
+            .filter(|l| l.to_string().starts_with("  │ "))
+            .collect();
+        assert!(
+            code_lines.len() >= 3,
+            "long code line should wrap into >=3 guttered lines: {code_lines:?}"
+        );
+        for line in code_lines {
+            let text = line.to_string();
+            assert!(
+                text.chars().count() <= max_width,
+                "wrapped code line exceeds max_width {max_width}: {text:?}"
+            );
+            let last = line.spans.last().expect("code span");
+            assert_eq!(last.style.bg, Some(CODE_BLOCK_BG));
+        }
+    }
+
+    #[test]
+    fn clamps_and_wraps_tables_to_max_width() {
+        let md = "\
+| Component | Status | Notes about rendering on narrow viewports |
+| --- | --- | --- |
+| Markdown Table | Fixed | Clamps column widths and wraps cell text cleanly |
+| Status Bar | Fixed | Tiered keybind hints avoid mid-word chopping |";
+        let max_width = 50;
+        let lines = render_markdown_with_width(md, max_width);
+        let rendered: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+
+        assert!(rendered.iter().any(|l| l.starts_with("  ───")));
+        for line in &rendered {
+            assert!(
+                line.chars().count() <= max_width,
+                "table line exceeds max_width {max_width} ({} chars): {line:?}",
+                line.chars().count()
+            );
+        }
+        assert!(rendered.iter().any(|l| l.contains("Clamps")));
+        assert!(rendered.iter().any(|l| l.contains("cleanly")));
     }
 }
