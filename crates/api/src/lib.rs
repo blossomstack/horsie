@@ -27,6 +27,9 @@ pub mod ti {
     pub mod notifications {
         include!(concat!(env!("OUT_DIR"), "/ti/notifications/mod.rs"));
     }
+    pub mod pages {
+        include!(concat!(env!("OUT_DIR"), "/ti/pages/mod.rs"));
+    }
 }
 
 pub use ti::bots;
@@ -34,6 +37,7 @@ pub use ti::common;
 pub use ti::events;
 pub use ti::issues;
 pub use ti::notifications;
+pub use ti::pages;
 pub use ti::sessions;
 pub use ti::settings;
 pub use ti::spaces;
@@ -322,6 +326,10 @@ mod tests {
                 .join("ti/notifications/TestNotificationResponse.swift")
                 .exists()
         );
+        assert!(out_dir.join("ti/pages/Page.swift").exists());
+        assert!(out_dir.join("ti/pages/PageSummary.swift").exists());
+        assert!(out_dir.join("ti/pages/PageBlock.swift").exists());
+        assert!(out_dir.join("ti/pages/SubmitPageResponse.swift").exists());
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }

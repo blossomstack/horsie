@@ -1,0 +1,154 @@
+package ti.pages;
+
+enum PageStatus {
+    Open,
+    Submitted,
+    Archived,
+}
+
+enum CalloutTone {
+    Info,
+    Tip,
+    Warning,
+}
+
+enum ChoiceKind {
+    Single,
+    Multi,
+    Confirm,
+    Text,
+}
+
+struct MetricItem {
+    label: String,
+    value: String,
+    #[skip_if_none]
+    caption: Option<String>,
+}
+
+struct ChoiceOption {
+    id: String,
+    label: String,
+    #[skip_if_none]
+    description: Option<String>,
+    default: bool,
+}
+
+struct MarkdownBlock {
+    id: String,
+    content: String,
+}
+
+struct CalloutBlock {
+    id: String,
+    tone: CalloutTone,
+    #[skip_if_none]
+    title: Option<String>,
+    content: String,
+}
+
+struct MetricsBlock {
+    id: String,
+    items: Vec<MetricItem>,
+}
+
+struct ChoiceBlock {
+    id: String,
+    title: String,
+    #[skip_if_none]
+    description: Option<String>,
+    kind: ChoiceKind,
+    options: Vec<ChoiceOption>,
+    allow_note: bool,
+    required: bool,
+}
+
+#[type_tag = "type"]
+#[content_tag = "value"]
+union PageBlock {
+    Markdown(MarkdownBlock),
+    Callout(CalloutBlock),
+    Metrics(MetricsBlock),
+    Choice(ChoiceBlock),
+}
+
+struct PageSection {
+    id: String,
+    title: String,
+    blocks: Vec<PageBlock>,
+}
+
+struct PageBlockResponse {
+    #[skip_if_none]
+    selected: Option<Vec<String>>,
+    #[skip_if_none]
+    confirmed: Option<bool>,
+    #[skip_if_none]
+    text: Option<String>,
+    #[skip_if_none]
+    note: Option<String>,
+    #[skip_if_none]
+    updated_at: Option<String>,
+}
+
+struct PageResponseEntry {
+    block_id: String,
+    response: PageBlockResponse,
+}
+
+struct Page {
+    id: String,
+    space_id: String,
+    session_id: String,
+    title: String,
+    summary: String,
+    status: PageStatus,
+    version: i64,
+    sections: Vec<PageSection>,
+    responses: Vec<PageResponseEntry>,
+    #[skip_if_none]
+    submitted_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+struct PageSummary {
+    id: String,
+    space_id: String,
+    session_id: String,
+    title: String,
+    summary: String,
+    status: PageStatus,
+    version: i64,
+    section_count: u64,
+    choice_count: u64,
+    answered_count: u64,
+    #[skip_if_none]
+    submitted_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+struct PageListResponse {
+    pages: Vec<PageSummary>,
+}
+
+struct SavePageResponsesRequest {
+    responses: Vec<PageResponseEntry>,
+}
+
+struct SubmitPageRequest {
+    #[skip_if_none]
+    responses: Option<Vec<PageResponseEntry>>,
+    #[skip_if_none]
+    notify_session: Option<bool>,
+}
+
+struct SubmitPageResponse {
+    page: Page,
+    notified_session: bool,
+    #[skip_if_none]
+    message_id: Option<String>,
+    #[skip_if_none]
+    delivery: Option<String>,
+}

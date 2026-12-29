@@ -1,15 +1,16 @@
+use crate::convert::{from_api_page_responses, to_api_page, to_api_page_summary};
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::Deserialize;
 use std::sync::Arc;
 use ti_api::common::OkResponse;
-use ti_core::ContentBlock;
-use ti_extensions::{
-    PageBlockResponse, PageRecord, PageStatus, PageSummary, format_page_submission_summary,
+use ti_api::pages::{
+    Page, PageListResponse, SavePageResponsesRequest, SubmitPageRequest, SubmitPageResponse,
 };
+use ti_core::ContentBlock;
+use ti_extensions::{PageStatus, format_page_submission_summary};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListPagesQuery {
@@ -17,39 +18,11 @@ pub struct ListPagesQuery {
     pub status: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ListPagesResponse {
-    pub pages: Vec<PageSummary>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SavePageResponsesRequest {
-    pub responses: BTreeMap<String, PageBlockResponse>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct SubmitPageRequest {
-    #[serde(default)]
-    pub responses: Option<BTreeMap<String, PageBlockResponse>>,
-    #[serde(default)]
-    pub notify_session: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SubmitPageResponse {
-    pub page: PageRecord,
-    pub notified_session: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<String>,
-}
-
 pub async fn list_space_pages(
     State(state): State<Arc<ServerState>>,
     Path(space_id): Path<String>,
     Query(query): Query<ListPagesQuery>,
-) -> ApiResult<Json<ListPagesResponse>> {
+) -> ApiResult<Json<PageListResponse>> {
     if state.store.get_space(&space_id)?.is_none() {
         return Err(ServerError::not_found(format!("space not found: {space_id}")));
     }
@@ -73,29 +46,33 @@ pub async fn list_space_pages(
     };
     let pages = state
         .store
-        .list_pages(&space_id, session_filter, status_filter)?;
-    Ok(Json(ListPagesResponse { pages }))
+        .list_pages(&space_id, session_filter, status_filter)?
+        .iter()
+        .map(to_api_page_summary)
+        .collect();
+    Ok(Json(PageListResponse::new(pages)))
 }
 
 pub async fn get_page(
     State(state): State<Arc<ServerState>>,
     Path(page_id): Path<String>,
-) -> ApiResult<Json<PageRecord>> {
+) -> ApiResult<Json<Page>> {
     let page = state
         .store
         .get_page(&page_id)?
         .ok_or_else(|| ServerError::not_found(format!("page not found: {page_id}")))?;
-    Ok(Json(page))
+    Ok(Json(to_api_page(&page)))
 }
 
 pub async fn save_page_responses(
     State(state): State<Arc<ServerState>>,
     Path(page_id): Path<String>,
     Json(req): Json<SavePageResponsesRequest>,
-) -> ApiResult<Json<PageRecord>> {
-    let page = state.store.save_page_responses(&page_id, req.responses)?;
+) -> ApiResult<Json<Page>> {
+    let responses = from_api_page_responses(req.responses);
+    let page = state.store.save_page_responses(&page_id, responses)?;
     state.emit_pages_updated(Some(page.space_id.clone()), Some(page.id.clone()));
-    Ok(Json(page))
+    Ok(Json(to_api_page(&page)))
 }
 
 pub async fn submit_page(
@@ -103,11 +80,19 @@ pub async fn submit_page(
     Path(page_id): Path<String>,
     body: Option<Json<SubmitPageRequest>>,
 ) -> ApiResult<Json<SubmitPageResponse>> {
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    let page = state.store.submit_page_responses(&page_id, req.responses)?;
+    let req = body.map(|Json(r)| r);
+    let responses = req
+        .as_ref()
+        .and_then(|r| r.responses.clone())
+        .map(from_api_page_responses);
+    let should_notify = req
+        .as_ref()
+        .and_then(|r| r.notify_session)
+        .unwrap_or(true);
+
+    let page = state.store.submit_page_responses(&page_id, responses)?;
     state.emit_pages_updated(Some(page.space_id.clone()), Some(page.id.clone()));
 
-    let should_notify = req.notify_session.unwrap_or(true);
     let mut notified_session = false;
     let mut message_id = None;
     let mut delivery = None;
@@ -137,21 +122,21 @@ pub async fn submit_page(
         }
     }
 
-    Ok(Json(SubmitPageResponse {
-        page,
+    Ok(Json(SubmitPageResponse::new(
+        to_api_page(&page),
         notified_session,
         message_id,
         delivery,
-    }))
+    )))
 }
 
 pub async fn reopen_page(
     State(state): State<Arc<ServerState>>,
     Path(page_id): Path<String>,
-) -> ApiResult<Json<PageRecord>> {
+) -> ApiResult<Json<Page>> {
     let page = state.store.reopen_page(&page_id)?;
     state.emit_pages_updated(Some(page.space_id.clone()), Some(page.id.clone()));
-    Ok(Json(page))
+    Ok(Json(to_api_page(&page)))
 }
 
 pub async fn delete_page(

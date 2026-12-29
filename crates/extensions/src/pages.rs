@@ -452,18 +452,43 @@ fn prune_responses_for_sections(
             continue;
         };
         let mut next = resp.clone();
-        if matches!(kind, ChoiceKind::Single | ChoiceKind::Multi) {
-            if let Some(selected) = next.selected.take() {
-                let filtered: Vec<String> = selected
-                    .into_iter()
-                    .filter(|id| valid_opts.contains(id.as_str()))
-                    .collect();
-                if !filtered.is_empty() {
-                    next.selected = Some(filtered);
+        match kind {
+            ChoiceKind::Single => {
+                next.confirmed = None;
+                next.text = None;
+                if let Some(selected) = next.selected.take() {
+                    let filtered: Vec<String> = selected
+                        .into_iter()
+                        .filter(|id| valid_opts.contains(id.as_str()))
+                        .collect();
+                    // A multi -> single transition with >1 surviving selections is ambiguous;
+                    // clear `selected` so subsequent submit without overrides stays valid.
+                    if filtered.len() == 1 {
+                        next.selected = Some(filtered);
+                    }
                 }
             }
-        } else {
-            next.selected = None;
+            ChoiceKind::Multi => {
+                next.confirmed = None;
+                next.text = None;
+                if let Some(selected) = next.selected.take() {
+                    let filtered: Vec<String> = selected
+                        .into_iter()
+                        .filter(|id| valid_opts.contains(id.as_str()))
+                        .collect();
+                    if !filtered.is_empty() {
+                        next.selected = Some(filtered);
+                    }
+                }
+            }
+            ChoiceKind::Confirm => {
+                next.selected = None;
+                next.text = None;
+            }
+            ChoiceKind::Text => {
+                next.selected = None;
+                next.confirmed = None;
+            }
         }
         kept.insert(block_id.clone(), next);
     }
@@ -1167,5 +1192,147 @@ mod tests {
             },
         );
         assert!(validate_and_serialize_responses(&sample_sections(), &bad_opt, "now").is_err());
+    }
+
+    #[test]
+    fn pages_update_prunes_multi_to_single_and_kind_changes() {
+        let (dir, store) = temp_store("prune-kinds");
+        let space = store.create_space("PruneSpace").unwrap();
+        let sess = store
+            .create_session_in_space(&space.id, Some("Coder".into()), "demo", "m")
+            .unwrap();
+
+        let opts = vec![
+            ChoiceOption {
+                id: "a".into(),
+                label: "A".into(),
+                description: None,
+                default: false,
+            },
+            ChoiceOption {
+                id: "b".into(),
+                label: "B".into(),
+                description: None,
+                default: false,
+            },
+        ];
+        let v1_sections = vec![PageSection {
+            id: "s1".into(),
+            title: "Choices".into(),
+            blocks: vec![
+                PageBlock::Choice {
+                    id: "c-multi".into(),
+                    title: "Multi".into(),
+                    description: None,
+                    kind: ChoiceKind::Multi,
+                    options: opts.clone(),
+                    allow_note: true,
+                    required: false,
+                },
+                PageBlock::Choice {
+                    id: "c-confirm".into(),
+                    title: "Confirm".into(),
+                    description: None,
+                    kind: ChoiceKind::Confirm,
+                    options: vec![],
+                    allow_note: false,
+                    required: false,
+                },
+                PageBlock::Choice {
+                    id: "c-text".into(),
+                    title: "Text".into(),
+                    description: None,
+                    kind: ChoiceKind::Text,
+                    options: vec![],
+                    allow_note: false,
+                    required: false,
+                },
+            ],
+        }];
+
+        let page = store
+            .create_page(&space.id, &sess.id, "Prune Test", "", v1_sections)
+            .unwrap();
+
+        let mut resps = BTreeMap::new();
+        resps.insert(
+            "c-multi".into(),
+            PageBlockResponse {
+                selected: Some(vec!["a".into(), "b".into()]),
+                confirmed: None,
+                text: None,
+                note: Some("keep note".into()),
+                updated_at: String::new(),
+            },
+        );
+        resps.insert(
+            "c-confirm".into(),
+            PageBlockResponse {
+                selected: None,
+                confirmed: Some(true),
+                text: None,
+                note: None,
+                updated_at: String::new(),
+            },
+        );
+        resps.insert(
+            "c-text".into(),
+            PageBlockResponse {
+                selected: None,
+                confirmed: None,
+                text: Some("hello".into()),
+                note: None,
+                updated_at: String::new(),
+            },
+        );
+        store.save_page_responses(&page.id, resps).unwrap();
+
+        // v2: multi -> single, confirm -> text, text -> single
+        let v2_sections = vec![PageSection {
+            id: "s1".into(),
+            title: "Choices v2".into(),
+            blocks: vec![
+                PageBlock::Choice {
+                    id: "c-multi".into(),
+                    title: "Now Single".into(),
+                    description: None,
+                    kind: ChoiceKind::Single,
+                    options: opts.clone(),
+                    allow_note: true,
+                    required: false,
+                },
+                PageBlock::Choice {
+                    id: "c-confirm".into(),
+                    title: "Now Text".into(),
+                    description: None,
+                    kind: ChoiceKind::Text,
+                    options: vec![],
+                    allow_note: false,
+                    required: false,
+                },
+                PageBlock::Choice {
+                    id: "c-text".into(),
+                    title: "Now Single".into(),
+                    description: None,
+                    kind: ChoiceKind::Single,
+                    options: opts,
+                    allow_note: false,
+                    required: false,
+                },
+            ],
+        }];
+        let v2 = store
+            .update_page(&page.id, Some(&space.id), "Prune Test v2", "", v2_sections, false)
+            .unwrap();
+        assert_eq!(v2.responses["c-multi"].selected, None);
+        assert_eq!(v2.responses["c-multi"].note.as_deref(), Some("keep note"));
+        assert_eq!(v2.responses["c-confirm"].confirmed, None);
+        assert_eq!(v2.responses["c-text"].text, None);
+
+        // Subsequent submit without overriding responses must succeed (no 400).
+        let submitted = store.submit_page_responses(&page.id, None).unwrap();
+        assert_eq!(submitted.status, PageStatus::Submitted);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
