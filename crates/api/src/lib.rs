@@ -341,6 +341,8 @@ mod tests {
         assert!(out_dir.join("ti/comms/InterSpaceMessage.swift").exists());
         assert!(out_dir.join("ti/comms/InterSpaceMessageKind.swift").exists());
         assert!(out_dir.join("ti/comms/InterSpaceMessageListResponse.swift").exists());
+        assert!(out_dir.join("ti/comms/CommsAttachment.swift").exists());
+        assert!(out_dir.join("ti/comms/UploadCommsAttachmentResponse.swift").exists());
         assert!(out_dir.join("ti/comms/CommsFeedItem.swift").exists());
         assert!(out_dir.join("ti/comms/CommsFeedResponse.swift").exists());
         assert!(out_dir.join("ti/comms/SendCommsMessageRequest.swift").exists());

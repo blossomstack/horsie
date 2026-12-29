@@ -715,7 +715,10 @@ impl ServerState {
 
     fn emit_user_comms_feed_item(&self, sess: &SessionMeta, msg: &Message) {
         let body = ti_extensions::extract_visible_text(msg);
-        if body.is_empty() || ti_extensions::is_synthetic_bot_user_message(&body) {
+        let attachments = ti_extensions::extract_comms_attachments(msg);
+        if (body.is_empty() && attachments.is_empty())
+            || ti_extensions::is_synthetic_bot_user_message(&body)
+        {
             return;
         }
         let is_maintainer = ti_extensions::is_maintainer_bot_session_id(&sess.id);
@@ -755,6 +758,7 @@ impl ServerState {
                 kind: None,
                 thread_id: None,
                 hop_count: None,
+                attachments,
             }
         } else {
             ti_extensions::CommsFeedItemRecord {
@@ -776,6 +780,7 @@ impl ServerState {
                 kind: None,
                 thread_id: None,
                 hop_count: None,
+                attachments,
             }
         };
         self.emit_comms_feed_item_created(&record);
@@ -790,15 +795,16 @@ impl ServerState {
         if !ti_extensions::is_maintainer_bot_session_id(session_id) {
             return;
         }
-        let Some((msg, body)) = turn_messages.iter().rev().find_map(|m| {
+        let Some((msg, body, attachments)) = turn_messages.iter().rev().find_map(|m| {
             if m.role != Role::Assistant {
                 return None;
             }
             let text = ti_extensions::extract_visible_text(m);
-            if ti_extensions::is_silent_assistant_reply(&text) {
+            let atts = ti_extensions::extract_comms_attachments(m);
+            if ti_extensions::is_silent_assistant_reply(&text) && atts.is_empty() {
                 return None;
             }
-            Some((m, text))
+            Some((m, text, atts))
         }) else {
             return;
         };
@@ -840,6 +846,7 @@ impl ServerState {
             kind: None,
             thread_id: None,
             hop_count: None,
+            attachments,
         };
         self.emit_comms_feed_item_created(&record);
     }

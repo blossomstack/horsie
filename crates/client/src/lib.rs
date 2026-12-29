@@ -15,8 +15,9 @@ use ti_api::bots::{
 };
 use ti_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
 use ti_api::comms::{
-    CommsFeedItem, CommsFeedResponse, InterSpaceMessage, InterSpaceMessageListResponse,
-    SendCommsMessageRequest, SendCommsMessageResponse,
+    CommsAttachment, CommsFeedItem, CommsFeedResponse, InterSpaceMessage,
+    InterSpaceMessageListResponse, SendCommsMessageRequest, SendCommsMessageResponse,
+    UploadCommsAttachmentResponse,
 };
 use ti_api::events::{
     BrokerSubmitResponse, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
@@ -1146,6 +1147,23 @@ impl TiClient {
         req: &SendCommsMessageRequest,
     ) -> ClientResult<SendCommsMessageResponse> {
         self.post_json(&["comms", "send"], req).await
+    }
+
+    /// Uploads a raw file or image attachment for Comms group chat (`POST /api/v1/comms/attachments`).
+    pub async fn upload_comms_attachment(
+        &self,
+        filename: &str,
+        media_type: &str,
+        bytes: Vec<u8>,
+    ) -> ClientResult<CommsAttachment> {
+        let url = self.build_url(&["comms", "attachments"], &[])?;
+        let builder = self
+            .request(Method::POST, url)
+            .header(reqwest::header::CONTENT_TYPE, media_type)
+            .header("x-filename", filename)
+            .body(bytes);
+        let resp: UploadCommsAttachmentResponse = self.send_json(builder).await?;
+        Ok(resp.attachment)
     }
 
     // -------------------------------------------------------------------------

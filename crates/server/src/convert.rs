@@ -1371,9 +1371,24 @@ pub fn to_api_inter_space_message(
     )
 }
 
+pub fn to_api_comms_attachment(
+    record: &ti_extensions::CommsAttachmentRecord,
+) -> ti_api::comms::CommsAttachment {
+    ti_api::comms::CommsAttachment::new(
+        record.id.clone(),
+        record.filename.clone(),
+        record.mime_type.clone(),
+        record.size_bytes,
+        record.url.clone(),
+        record.is_image,
+    )
+}
+
 pub fn to_api_comms_feed_item(
     record: &ti_extensions::CommsFeedItemRecord,
 ) -> ti_api::comms::CommsFeedItem {
+    let attachments = (!record.attachments.is_empty())
+        .then(|| record.attachments.iter().map(to_api_comms_attachment).collect());
     ti_api::comms::CommsFeedItem::new(
         record.id.clone(),
         record.source_kind.clone(),
@@ -1393,5 +1408,6 @@ pub fn to_api_comms_feed_item(
         record.kind.clone(),
         record.thread_id.clone(),
         record.hop_count,
+        attachments,
     )
 }

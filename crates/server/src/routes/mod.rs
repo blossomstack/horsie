@@ -162,7 +162,18 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         // 6c. Inter-Space Comms Feed & Unified Group Chat
         .route("/comms/messages", get(comms::list_comms_messages))
         .route("/comms/feed", get(comms::list_comms_feed))
-        .route("/comms/send", axum::routing::post(comms::send_comms_message))
+        .route("/comms/send", post(comms::send_comms_message))
+        .route(
+            "/comms/attachments",
+            post(
+                comms::upload_comms_attachment
+                    .layer(DefaultBodyLimit::max(sessions::MAX_ATTACHMENT_UPLOAD_BYTES)),
+            ),
+        )
+        .route(
+            "/comms/attachments/{id}",
+            get(comms::get_comms_attachment),
+        )
         // 7. Space Maintainer Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))
         .route(

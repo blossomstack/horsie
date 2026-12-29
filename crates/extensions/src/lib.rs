@@ -50,7 +50,8 @@ pub use cli_probe::{
     resolve_cli_binary, resolve_cli_binary_with, run_cli_capture,
 };
 pub use comms::{
-    CheckedInsertOptions, CommsFeedItemRecord, DEFAULT_COMMS_LIST_LIMIT,
+    CheckedInsertOptions, CommsAttachmentRecord, CommsFeedItemRecord, DEFAULT_COMMS_LIST_LIMIT,
+    extract_comms_attachments,
     INTER_SPACE_HOP_WINDOW_SECS, InsertInterSpaceMessageError, InterSpaceMessageKind,
     InterSpaceMessageRecord, MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS,
     MAX_INTER_SPACE_PAIR_HOPS, NewInterSpaceMessage, SpaceBotInfo, extract_visible_text,

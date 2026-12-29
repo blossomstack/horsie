@@ -33,6 +33,19 @@ struct InterSpaceMessageListResponse {
     messages: Vec<InterSpaceMessage>,
 }
 
+struct CommsAttachment {
+    id: String,
+    filename: String,
+    mime_type: String,
+    size_bytes: i64,
+    url: String,
+    is_image: bool,
+}
+
+struct UploadCommsAttachmentResponse {
+    attachment: CommsAttachment,
+}
+
 struct CommsFeedItem {
     id: String,
     source_kind: String,
@@ -63,6 +76,8 @@ struct CommsFeedItem {
     thread_id: Option<String>,
     #[skip_if_none]
     hop_count: Option<i64>,
+    #[skip_if_none]
+    attachments: Option<Vec<CommsAttachment>>,
 }
 
 struct CommsFeedResponse {
@@ -79,6 +94,8 @@ struct SendCommsMessageRequest {
     #[skip_if_none]
     broadcast_all: Option<bool>,
     message: String,
+    #[skip_if_none]
+    attachment_ids: Option<Vec<String>>,
 }
 
 struct CommsSendDelivery {

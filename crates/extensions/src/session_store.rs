@@ -4508,6 +4508,10 @@ impl SessionStore {
         self.attachments_dir().join(session_id)
     }
 
+    pub fn comms_attachments_dir(&self) -> PathBuf {
+        self.attachments_dir().join("comms")
+    }
+
     pub fn delete_session(&self, session_id: &SessionId) -> Result<()> {
         let children = self.list_subagent_sessions(session_id).unwrap_or_default();
         for child in children {

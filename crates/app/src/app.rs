@@ -8972,7 +8972,7 @@ impl TiApp {
         self.comms.mention_menu.close(false);
         cx.notify();
 
-        let req = SendCommsMessageRequest::new(None, None, None, None, trimmed);
+        let req = SendCommsMessageRequest::new(None, None, None, None, trimmed, None);
         match self.runtime.block_on(client.send_comms_message(&req)) {
             Ok(resp) => {
                 self.comms.sending = false;
