@@ -400,6 +400,18 @@ impl Hook for SpaceBotGateHook {
                 .tools
                 .retain(|t| t.name != crate::inter_space_tool::SPACE_MESSAGE_TOOL_NAME);
         }
+        // Single source of truth for `horsie_message_user` visibility: only Space Maintainers
+        // and the built-in Horsie root bot may see or call it.
+        if crate::horsie_message_user_tool::resolve_horsie_message_user_caller(
+            &self.store,
+            session_id,
+        )
+        .is_err()
+        {
+            request
+                .tools
+                .retain(|t| t.name != crate::horsie_message_user_tool::HORSIE_MESSAGE_USER_TOOL_NAME);
+        }
         Ok(HookAction::Continue)
     }
 
@@ -459,6 +471,18 @@ impl Hook for SpaceBotGateHook {
         if call.name == crate::inter_space_tool::SPACE_MESSAGE_TOOL_NAME {
             if let Err(reason) =
                 crate::inter_space_tool::resolve_space_message_caller(&self.store, session_id)
+            {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::horsie_message_user_tool::HORSIE_MESSAGE_USER_TOOL_NAME {
+            if let Err(reason) =
+                crate::horsie_message_user_tool::resolve_horsie_message_user_caller(
+                    &self.store,
+                    session_id,
+                )
             {
                 return Ok(HookAction::Block(reason));
             }

@@ -27971,6 +27971,10 @@ impl TiApp {
                 let api_msg = horsie_server::convert::to_api_inter_space_message(&message, &space_map);
                 self.handle_inter_space_message_created(api_msg, cx);
             }
+            TiStateChange::BotMessageUserCreated { item, .. } => {
+                let api_item = horsie_server::convert::to_api_comms_feed_item(&item);
+                self.handle_comms_feed_item_created(api_item, cx);
+            }
         }
     }
 
