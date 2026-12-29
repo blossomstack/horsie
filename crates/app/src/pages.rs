@@ -452,6 +452,18 @@ pub fn format_qa_context_prefix(context_chip: Option<&str>, message_text: &str) 
     }
 }
 
+/// Filters candidate inline page IDs, dropping any already shown earlier in the same turn.
+pub fn filter_unseen_page_ids_for_turn(
+    candidate_ids: Vec<String>,
+    seen_in_turn: &HashSet<String>,
+) -> Vec<String> {
+    let mut local_seen = seen_in_turn.clone();
+    candidate_ids
+        .into_iter()
+        .filter(|id| local_seen.insert(id.clone()))
+        .collect()
+}
+
 /// Client-side state for the open split-view Page Viewer.
 #[derive(Debug, Clone)]
 pub struct PageViewerState {
@@ -459,6 +471,7 @@ pub struct PageViewerState {
     pub active_section_index: usize,
     pub draft_responses: HashMap<String, PageBlockResponse>,
     pub dirty: bool,
+    pub pending_input_sync: bool,
     pub updated_banner_version: Option<i64>,
     pub qa_panel_open: bool,
     pub qa_context_chip: Option<String>,
@@ -475,6 +488,7 @@ impl PageViewerState {
             active_section_index: 0,
             draft_responses,
             dirty: false,
+            pending_input_sync: false,
             updated_banner_version: None,
             qa_panel_open: true,
             qa_context_chip: None,
@@ -495,7 +509,10 @@ impl PageViewerState {
         }
         let max_idx = (self.page.sections.len() - 1) as isize;
         let next = (self.active_section_index as isize + delta).clamp(0, max_idx);
-        self.active_section_index = next as usize;
+        if next as usize != self.active_section_index {
+            self.active_section_index = next as usize;
+            self.updated_banner_version = None;
+        }
     }
 
     pub fn is_open_for_editing(&self) -> bool {
@@ -534,6 +551,7 @@ impl PageViewerState {
         if updated.version > prev_version {
             self.updated_banner_version = Some(updated.version);
         }
+        self.pending_input_sync = true;
         self.page = updated;
         if self.page.sections.is_empty() {
             self.active_section_index = 0;
@@ -772,11 +790,49 @@ mod tests {
 
         let updated = sample_page(PageStatus::Open, 2);
         state.apply_live_page_update(updated);
+        assert!(state.pending_input_sync);
         assert_eq!(state.updated_banner_version, Some(2));
         assert_eq!(state.page.version, 2);
         assert_eq!(
             state.draft_responses["ch-single"].selected,
             Some(vec!["pg".to_string()])
+        );
+    }
+
+    #[test]
+    fn dedup_inline_page_cards_within_same_turn() {
+        let entries = vec![ActivityEntry::ToolCall(GroupedToolCall {
+            id: "c1".to_string(),
+            name: "ti_page".to_string(),
+            arguments: r#"{"action":"publish","title":"Spec"}"#.to_string(),
+            output: Some(
+                r#"{"page_id":"p-1","title":"Spec","summary":"","status":"open","version":1,"section_count":1,"choice_count":1,"answered_count":0}"#.to_string(),
+            ),
+            is_error: false,
+            running: false,
+        })];
+        let mut seen: HashSet<String> = extract_page_card_refs_from_activity(&entries)
+            .into_iter()
+            .map(|c| c.page_id)
+            .collect();
+        let reply_ids = extract_ti_page_ids_from_text(
+            "Published [Spec](ti://page/p-1) and linked [Other](ti://page/p-2).",
+        );
+        let filtered = filter_unseen_page_ids_for_turn(reply_ids, &seen);
+        assert_eq!(filtered, vec!["p-2".to_string()]);
+
+        // Repeating the same ID within the candidate list itself is also deduped.
+        let dup_candidates = vec!["p-2".to_string(), "p-2".to_string(), "p-3".to_string()];
+        assert_eq!(
+            filter_unseen_page_ids_for_turn(dup_candidates, &seen),
+            vec!["p-2".to_string(), "p-3".to_string()]
+        );
+
+        // Next turn clears `seen`, so referencing p-1 again shows a card.
+        seen.clear();
+        assert_eq!(
+            filter_unseen_page_ids_for_turn(vec!["p-1".to_string()], &seen),
+            vec!["p-1".to_string()]
         );
     }
 

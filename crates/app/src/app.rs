@@ -9,8 +9,8 @@ use crate::notifications::{
 use crate::pages::{
     PageCardRef, PageViewerState, build_page_card_view_model, count_page_choices,
     draft_to_api_entries, extract_page_card_refs_from_activity, extract_ti_page_ids_from_text,
-    format_qa_context_prefix, is_choice_answered, page_has_choices, parse_ti_page_uri,
-    section_choice_progress,
+    filter_unseen_page_ids_for_turn, format_qa_context_prefix, is_choice_answered,
+    page_has_choices, parse_ti_page_uri, section_choice_progress,
 };
 use ti_api::pages::{
     CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
@@ -5775,6 +5775,9 @@ impl TiApp {
                         }
                         if let Some(w) = window {
                             self.sync_page_input_entities(&updated, w, cx);
+                            if let Some(ref mut pv) = self.active_page_viewer {
+                                pv.pending_input_sync = false;
+                            }
                             if updated.version > prev_version {
                                 self.push_toast(
                                     NotificationType::Info,
@@ -5802,7 +5805,9 @@ impl TiApp {
             self.page_summaries.remove(page_id);
         }
         if self.active_page_viewer.as_ref().map(|pv| pv.page.id.as_str()) == Some(page_id) {
-            self.close_page_viewer(cx);
+            self.active_page_viewer = None;
+            self.page_text_inputs.clear();
+            self.page_note_inputs.clear();
             if let Some(w) = window {
                 self.push_toast(NotificationType::Info, "Page was deleted", w, cx);
             }
@@ -5852,10 +5857,54 @@ impl TiApp {
     }
 
     fn close_page_viewer(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_page_viewer
+            .as_ref()
+            .is_some_and(|pv| pv.dirty && pv.is_open_for_editing())
+        {
+            self.save_active_page_draft(cx);
+        }
         self.active_page_viewer = None;
         self.page_text_inputs.clear();
         self.page_note_inputs.clear();
         cx.notify();
+    }
+
+    fn flush_pending_page_input_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.active_page_viewer.as_ref().and_then(|pv| {
+            if pv.pending_input_sync {
+                Some(pv.page.clone())
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        self.sync_page_input_entities(&page, window, cx);
+        if let Some(ref mut pv) = self.active_page_viewer {
+            pv.pending_input_sync = false;
+        }
+    }
+
+    fn page_ids_seen_earlier_in_turn(&self, ix: usize) -> HashSet<String> {
+        let mut seen = HashSet::new();
+        for prev in self.cached_timeline[..ix].iter().rev() {
+            match prev {
+                CachedTimelineItem::UserMessage { .. } => break,
+                CachedTimelineItem::ActivityGroup { entries, .. } => {
+                    for card in extract_page_card_refs_from_activity(entries) {
+                        seen.insert(card.page_id);
+                    }
+                }
+                CachedTimelineItem::AssistantText { text, .. } => {
+                    for pid in extract_ti_page_ids_from_text(text) {
+                        seen.insert(pid);
+                    }
+                }
+                CachedTimelineItem::AskUser { .. } | CachedTimelineItem::Notice { .. } => {}
+            }
+        }
+        seen
     }
 
     fn sync_page_input_entities(
@@ -6348,7 +6397,10 @@ impl TiApp {
                     .gap_2()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(ref mut pv) = this.active_page_viewer {
-                            pv.active_section_index = idx;
+                            if pv.active_section_index != idx {
+                                pv.active_section_index = idx;
+                                pv.updated_banner_version = None;
+                            }
                             cx.notify();
                         }
                     }))
@@ -6838,9 +6890,26 @@ impl TiApp {
                                         .py_0p5()
                                         .rounded_full()
                                         .bg(gpui::Hsla::from(rgb(0xd29922)).opacity(0.18))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .text_xs()
                                         .text_color(gpui::Hsla::from(rgb(0xd29922)))
-                                        .child(format!("Updated to v{v}")),
+                                        .child(format!("Updated to v{v}"))
+                                        .child(
+                                            Button::new("page-updated-banner-dismiss")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ref mut pv) =
+                                                        this.active_page_viewer
+                                                    {
+                                                        pv.updated_banner_version = None;
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
                                 )
                             }),
                     )
@@ -22554,7 +22623,11 @@ impl TiApp {
                 in_progress,
                 live_status,
             } => {
-                let page_cards = extract_page_card_refs_from_activity(entries);
+                let seen_in_turn = self.page_ids_seen_earlier_in_turn(ix);
+                let page_cards: Vec<PageCardRef> = extract_page_card_refs_from_activity(entries)
+                    .into_iter()
+                    .filter(|c| !seen_in_turn.contains(&c.page_id))
+                    .collect();
                 let group_el = self
                     .render_activity_group(
                         id.clone(),
@@ -22632,7 +22705,11 @@ impl TiApp {
                 let group_name = SharedString::from(format!("msg-group-{id}"));
                 let is_highlighted = message_id.is_some()
                     && self.highlighted_message_id.as_deref() == message_id.as_deref();
-                let linked_page_ids = extract_ti_page_ids_from_text(text);
+                let seen_in_turn = self.page_ids_seen_earlier_in_turn(ix);
+                let linked_page_ids = filter_unseen_page_ids_for_turn(
+                    extract_ti_page_ids_from_text(text),
+                    &seen_in_turn,
+                );
                 div()
                     .group(group_name.clone())
                     .w_full()
@@ -26828,6 +26905,9 @@ impl Render for TiApp {
         if matches!(self.active_view, ActiveView::Chat | ActiveView::Bot) {
             self.ensure_timeline_fresh();
         }
+        if self.active_page_viewer.is_some() {
+            self.flush_pending_page_input_sync(window, cx);
+        }
         let theme = cx.theme().clone();
         div()
             .id("ti-app-root")
@@ -26859,24 +26939,37 @@ impl Render for TiApp {
                     && !event.keystroke.modifiers.platform
                     && !event.keystroke.modifiers.control
                     && !event.keystroke.modifiers.alt
-                    && this.page_viewer_focus_handle.is_focused(window)
+                    && this.page_viewer_focus_handle.contains_focused(window, cx)
                 {
-                    match event.keystroke.key.as_str() {
-                        "left" => {
-                            if let Some(ref mut pv) = this.active_page_viewer {
-                                pv.step_section(-1);
-                                cx.notify();
-                                cx.stop_propagation();
+                    let in_text_input = gpui::Focusable::focus_handle(
+                        this.page_qa_composer_input.read(cx),
+                        cx,
+                    )
+                    .is_focused(window)
+                        || this.page_text_inputs.values().any(|ent| {
+                            gpui::Focusable::focus_handle(ent.read(cx), cx).is_focused(window)
+                        })
+                        || this.page_note_inputs.values().any(|ent| {
+                            gpui::Focusable::focus_handle(ent.read(cx), cx).is_focused(window)
+                        });
+                    if !in_text_input {
+                        match event.keystroke.key.as_str() {
+                            "left" => {
+                                if let Some(ref mut pv) = this.active_page_viewer {
+                                    pv.step_section(-1);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
                             }
-                        }
-                        "right" => {
-                            if let Some(ref mut pv) = this.active_page_viewer {
-                                pv.step_section(1);
-                                cx.notify();
-                                cx.stop_propagation();
+                            "right" => {
+                                if let Some(ref mut pv) = this.active_page_viewer {
+                                    pv.step_section(1);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }))
