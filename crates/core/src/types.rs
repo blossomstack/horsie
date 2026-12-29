@@ -1753,7 +1753,9 @@ pub struct InboxMessage {
 pub struct BotInboxSettings {
     pub bot_id: String,
     /// Un-muted events with `severity >= immediate_min_severity` trigger an immediate wake-up.
-    /// `Low` events never trigger a wake-up on their own (see [`Self::can_trigger_wakeup`]).
+    /// Un-muted `session_finished` events (above `Low`) also wake immediately by default unless
+    /// muted in `muted_event_types`. `Low` events never trigger a wake-up on their own (see
+    /// [`Self::can_trigger_wakeup`]).
     pub immediate_min_severity: InboxSeverity,
     /// Periodic digest interval in seconds (`0` = pull-only / no automatic digest).
     pub digest_interval_secs: u64,
@@ -1791,8 +1793,15 @@ impl BotInboxSettings {
         severity > InboxSeverity::Low && !self.is_event_muted(event_type)
     }
 
+    /// Whether an event should trigger an immediate wake-up rather than waiting for the digest.
+    ///
+    /// Un-muted events with `severity >= immediate_min_severity` wake immediately, and un-muted
+    /// `session_finished` events (above `Low`) also wake immediately by default so Space
+    /// Maintainers react right away when coding or review sessions finish.
     pub fn should_wake_immediately(&self, event_type: &str, severity: InboxSeverity) -> bool {
-        self.can_trigger_wakeup(event_type, severity) && severity >= self.immediate_min_severity
+        self.can_trigger_wakeup(event_type, severity)
+            && (severity >= self.immediate_min_severity
+                || event_type.eq_ignore_ascii_case("session_finished"))
     }
 
     /// Returns `true` when a digest wake-up is due given the oldest un-notified un-muted message
@@ -1838,9 +1847,20 @@ mod inbox_tests {
         assert!(!settings.is_event_muted("session_finished"));
 
         assert!(!settings.should_wake_immediately("session_created", InboxSeverity::Urgent));
-        assert!(!settings.should_wake_immediately("session_finished", InboxSeverity::Info));
+        assert!(!settings.should_wake_immediately("issue_reordered", InboxSeverity::Urgent));
+        assert!(!settings.should_wake_immediately("issue_created", InboxSeverity::Info));
+        assert!(settings.should_wake_immediately("session_finished", InboxSeverity::Info));
+        assert!(!settings.should_wake_immediately("session_finished", InboxSeverity::Low));
         assert!(settings.should_wake_immediately("session_failed", InboxSeverity::Urgent));
         assert!(settings.should_wake_immediately("app_started", InboxSeverity::Urgent));
+
+        // Explicitly muting session_finished disables its immediate wake-up.
+        let mut muted_finished = settings.clone();
+        muted_finished
+            .muted_event_types
+            .push("session_finished".to_string());
+        assert!(!muted_finished.should_wake_immediately("session_finished", InboxSeverity::Info));
+        assert!(!muted_finished.can_trigger_wakeup("session_finished", InboxSeverity::Urgent));
 
         // Low never wakes the bot, even with the immediate threshold lowered to Low.
         let mut eager = settings.clone();

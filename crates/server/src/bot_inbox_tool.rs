@@ -93,9 +93,10 @@ pub fn format_coalesced_wakeup(messages: &[InboxMessage], is_digest: bool) -> St
 /// un-notified, un-muted inbox messages by setting `notified_at` (and `last_digest_at` for digests).
 ///
 /// - When `bot_is_idle == true`, any un-muted un-notified message qualifies for immediate wake-up
-///   as long as either `digest_interval_secs > 0` OR `severity >= immediate_min_severity`.
-/// - When `bot_is_idle == false`, `Immediate` mode only wakes if at least one message meets
-///   `severity >= immediate_min_severity`, while `Digest` mode waits for `is_digest_due`.
+///   as long as `digest_interval_secs > 0` OR the event satisfies [`crate::oversight::wakes_immediately`].
+/// - When `bot_is_idle == false`, `Immediate` mode only wakes if at least one message satisfies
+///   [`crate::oversight::wakes_immediately`] (threshold breach or un-muted `session_finished`),
+///   while `Digest` mode waits for `is_digest_due`.
 /// - `Low` and muted messages never cause a wake-up on their own; they are only delivered along
 ///   with a message that does.
 /// - Never wakes a paused bot (`bot.paused == true`) or an archived bot session.
@@ -1915,13 +1916,13 @@ mod tests {
             1
         );
 
-        // 2. Non-urgent un-muted event (`session_finished`, Info) does not wake immediately while busy,
+        // 2. Non-urgent un-muted event (`issue_created`, Info) does not wake immediately while busy,
         //    waits for digest_interval_secs (60s), then coalesces in a digest.
         let fin_msg = store
             .enqueue_bot_inbox_message(
                 &bot.id,
-                "session_event",
-                "session_finished",
+                "issue_event",
+                "issue_created",
                 InboxSeverity::Info,
                 "Finished",
                 "Done",
@@ -1981,8 +1982,8 @@ mod tests {
         let info_msg = store
             .enqueue_bot_inbox_message(
                 &bot.id,
-                "session_event",
-                "session_finished",
+                "issue_event",
+                "issue_created",
                 InboxSeverity::Info,
                 "Finished 2",
                 "Summary 2",
@@ -2063,8 +2064,8 @@ mod tests {
         let pull_msg = store
             .enqueue_bot_inbox_message(
                 &bot.id,
-                "session_event",
-                "session_finished",
+                "issue_event",
+                "issue_created",
                 InboxSeverity::Info,
                 "Pull Only",
                 "Wait",
@@ -2574,8 +2575,8 @@ mod tests {
         let info_msg = store
             .enqueue_bot_inbox_message(
                 &bot.id,
-                "session_event",
-                "session_finished",
+                "issue_event",
+                "issue_created",
                 InboxSeverity::Info,
                 "Info update",
                 "Done",
@@ -2600,6 +2601,132 @@ mod tests {
     }
 
     #[test]
+    fn session_finished_wakes_immediately_unless_muted() {
+        let dir = temp_dir("session_finished_immediate");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("ImmediateFinished").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+
+        let defaults = store.get_bot_inbox_settings(&bot.id).unwrap();
+        assert_eq!(defaults.immediate_min_severity, InboxSeverity::Urgent);
+        assert!(defaults.is_event_muted("session_created"));
+        assert!(defaults.is_event_muted("issue_reordered"));
+
+        // Ordinary Info event still waits for digest when bot is not idle.
+        let ordinary_info = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "issue_event",
+                "issue_created",
+                InboxSeverity::Info,
+                "Issue created",
+                "New issue",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                false,
+                ordinary_info.created_at + Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none(),
+            "ordinary Info event must wait for digest when immediate_min_severity is Urgent"
+        );
+
+        // session_finished (Info) triggers an immediate wake-up (is_digest == false)
+        // even with immediate_min_severity == Urgent and bot_is_idle == false.
+        let finished = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                SESSION_FINISHED_EVENT_TYPE,
+                InboxSeverity::Info,
+                "Session finished: Fix bug",
+                "Completed turn",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        let wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            false,
+            finished.created_at + Duration::seconds(1),
+        )
+        .unwrap()
+        .expect("session_finished should trigger an immediate wake-up by default");
+        assert!(!wakeup.is_digest);
+        let ids: Vec<&str> = wakeup.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec![ordinary_info.id.as_str(), finished.id.as_str()]);
+
+        // Forwarded session_finished copies never wake immediately.
+        let mut forwarded = finished.clone();
+        forwarded.source = crate::oversight::FORWARDED_SOURCE.to_string();
+        assert!(!crate::oversight::wakes_immediately(&defaults, &forwarded));
+
+        // Explicitly muting session_finished prevents immediate (and digest) wake-up.
+        store
+            .update_bot_inbox_settings(
+                &bot.id,
+                Some(InboxSeverity::Urgent),
+                None,
+                Some(vec![
+                    "session_created".to_string(),
+                    "issue_reordered".to_string(),
+                    SESSION_FINISHED_EVENT_TYPE.to_string(),
+                ]),
+                None,
+            )
+            .unwrap();
+        let muted_finished = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                SESSION_FINISHED_EVENT_TYPE,
+                InboxSeverity::Info,
+                "Session finished: Muted",
+                "Should not wake",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Immediate,
+                true,
+                muted_finished.created_at + Duration::seconds(1),
+            )
+            .unwrap()
+            .is_none(),
+            "muted session_finished must not wake immediately"
+        );
+        assert!(
+            claim_bot_inbox_wakeup(
+                &store,
+                &bot.id,
+                BotInboxWakeupMode::Digest,
+                true,
+                muted_finished.created_at + Duration::seconds(120),
+            )
+            .unwrap()
+            .is_none(),
+            "muted session_finished must not trigger a digest"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn idle_bot_in_pull_only_mode_defers_info_but_wakes_on_urgent() {
         let dir = temp_dir("idle_pull_only");
         let store = SessionStore::open(&dir).unwrap();
@@ -2615,8 +2742,8 @@ mod tests {
         let info_msg = store
             .enqueue_bot_inbox_message(
                 &bot.id,
-                "session_event",
-                "session_finished",
+                "issue_event",
+                "issue_created",
                 InboxSeverity::Info,
                 "Pull-only info",
                 "Wait",
@@ -2717,8 +2844,8 @@ mod tests {
         let info_msg = store
             .enqueue_bot_inbox_message(
                 &bot.id,
-                "session_event",
-                "session_finished",
+                "issue_event",
+                "issue_created",
                 InboxSeverity::Info,
                 "Pending before pause",
                 "Body",
@@ -2794,12 +2921,12 @@ mod tests {
             .ensure_space_bot(&space.id, ThinkingLevel::Medium)
             .unwrap();
 
-        // While busy (`bot_is_idle == false`), Info notifications coalesce and wait
+        // While busy (`bot_is_idle == false`), ordinary Info notifications coalesce and wait
         let info1 = store
             .enqueue_bot_inbox_message(
                 &bot.id,
-                "session_event",
-                "session_finished",
+                "issue_event",
+                "issue_created",
                 InboxSeverity::Info,
                 "Session A finished",
                 "Summary A",
@@ -2810,8 +2937,8 @@ mod tests {
         let info2 = store
             .enqueue_bot_inbox_message(
                 &bot.id,
-                "session_event",
-                "session_finished",
+                "issue_event",
+                "issue_updated",
                 InboxSeverity::Low,
                 "Session B finished",
                 "Summary B",
