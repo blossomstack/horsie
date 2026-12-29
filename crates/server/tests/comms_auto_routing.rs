@@ -113,6 +113,7 @@ async fn comms_auto_routing_explicit_bypass_high_single_multi_and_ambiguous_gate
 
     let mock_router = MockCommsRouter::new(Ok(CommsRoutingDecision {
         targets: vec!["Infra".to_string()],
+        suggested_targets: Vec::new(),
         confidence: RoutingConfidence::High,
         reason: Some("Deployment question".to_string()),
         model: Some("mock/flash-lite".to_string()),
@@ -259,6 +260,7 @@ async fn comms_auto_routing_explicit_bypass_high_single_multi_and_ambiguous_gate
     // -------------------------------------------------------------------------
     mock_router.set_result(Ok(CommsRoutingDecision {
         targets: vec!["Infra".to_string(), "Marketing".to_string()],
+        suggested_targets: Vec::new(),
         confidence: RoutingConfidence::High,
         reason: Some("Launch requires infra and marketing".to_string()),
         model: Some("mock/flash-lite".to_string()),
@@ -330,45 +332,81 @@ async fn comms_auto_routing_explicit_bypass_high_single_multi_and_ambiguous_gate
     // -------------------------------------------------------------------------
     let count_before_ambiguous = store.list_comms_feed(None, None, 100).unwrap().len();
 
-    let ambiguous_cases: Vec<(&str, Result<CommsRoutingDecision, String>, Option<&str>)> = vec![
+    let ambiguous_cases: Vec<(
+        &str,
+        Result<CommsRoutingDecision, String>,
+        Option<&str>,
+        Option<Vec<&str>>,
+    )> = vec![
+        (
+            "medium confidence single target",
+            Ok(CommsRoutingDecision {
+                targets: vec!["Infra".to_string()],
+                suggested_targets: Vec::new(),
+                confidence: RoutingConfidence::Medium,
+                reason: Some("Likely Infra".to_string()),
+                model: Some("mock/flash-lite".to_string()),
+            }),
+            Some("medium"),
+            Some(vec!["Infra"]),
+        ),
+        (
+            "medium confidence with suggested_targets only",
+            Ok(CommsRoutingDecision {
+                targets: Vec::new(),
+                suggested_targets: vec!["Marketing".to_string()],
+                confidence: RoutingConfidence::Medium,
+                reason: Some("Likely Marketing".to_string()),
+                model: Some("mock/flash-lite".to_string()),
+            }),
+            Some("medium"),
+            Some(vec!["Marketing"]),
+        ),
         (
             "medium confidence",
             Ok(CommsRoutingDecision {
                 targets: vec!["Infra".to_string(), "Marketing".to_string()],
+                suggested_targets: Vec::new(),
                 confidence: RoutingConfidence::Medium,
                 reason: Some("Could be Infra or Marketing".to_string()),
                 model: Some("mock/flash-lite".to_string()),
             }),
             Some("medium"),
+            Some(vec!["Infra", "Marketing"]),
         ),
         (
             "low confidence",
             Ok(CommsRoutingDecision {
                 targets: vec!["Horsie".to_string()],
+                suggested_targets: Vec::new(),
                 confidence: RoutingConfidence::Low,
                 reason: Some("Too generic".to_string()),
                 model: Some("mock/flash-lite".to_string()),
             }),
             Some("low"),
+            Some(vec!["Horsie"]),
         ),
         (
             "high confidence but unknown target",
             Ok(CommsRoutingDecision {
                 targets: vec!["NonExistentSpace".to_string()],
+                suggested_targets: Vec::new(),
                 confidence: RoutingConfidence::High,
                 reason: Some("Hallucinated target".to_string()),
                 model: Some("mock/flash-lite".to_string()),
             }),
             Some("high"),
+            None,
         ),
         (
             "timeout / provider error",
             Err("auto-router timed out after 4000ms".to_string()),
             None,
+            None,
         ),
     ];
 
-    for (label, mock_outcome, expected_conf) in ambiguous_cases {
+    for (label, mock_outcome, expected_conf, expected_suggested) in ambiguous_cases {
         mock_router.set_result(mock_outcome);
         let msg = format!("ambiguous message: {label}");
         let raw_resp = http
@@ -410,6 +448,14 @@ async fn comms_auto_routing_explicit_bypass_high_single_multi_and_ambiguous_gate
                 .is_some_and(|s| !s.is_empty()),
             "case '{label}' must include suggestedTargets"
         );
+        if let Some(expected) = expected_suggested {
+            let expected_vec: Vec<String> = expected.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                parsed.suggested_targets.as_deref(),
+                Some(expected_vec.as_slice()),
+                "case '{label}' must preserve exact suggestedTargets"
+            );
+        }
         assert!(
             parsed
                 .routing_reason
