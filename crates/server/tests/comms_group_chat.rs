@@ -760,3 +760,288 @@ async fn comms_attachments_upload_serve_send_and_feed() {
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
+    let dir = TempDir::new("ti-comms-compact-sse");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let infra = store.create_space("Infra").expect("create infra");
+    let infra_bot = store
+        .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+        .expect("ensure infra bot");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+
+    // 1. Send a real human message via POST /api/v1/comms/send
+    let resp = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            "@Infra Check staging health before deploy".to_string(),
+            None,
+        ))
+        .send()
+        .await
+        .expect("send comms message");
+    assert_eq!(resp.status().as_u16(), 202);
+    let send_resp: SendCommsMessageResponse = resp.json().await.expect("parse send response");
+    let human_id = send_resp.deliveries[0].item.id.clone();
+
+    // Wait for the human SSE event so we know it was persisted into comms_feed_items.
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e) if e.item.id == human_id)
+    })
+    .await;
+
+    // Seed enough messages in JSONL + a persisted maintainer reply so compaction compacts older turns.
+    let reply_msg = ti_core::Message::new(
+        ti_core::Role::Assistant,
+        vec![ti_core::ContentBlock::Text {
+            text: "Staging is green and ready.".into(),
+        }],
+    );
+    let reply_id = reply_msg.id.clone();
+    store
+        .append_message(&infra_bot.session_id, &reply_msg)
+        .expect("append reply");
+    store
+        .insert_comms_feed_item(&ti_extensions::CommsFeedItemRecord {
+            id: reply_id.clone(),
+            source_kind: "maintainer_to_user".into(),
+            created_at: reply_msg.created_at.to_rfc3339(),
+            sender_type: "bot".into(),
+            sender_name: "Infra".into(),
+            sender_icon: Some(infra_bot.icon.clone()),
+            sender_space_id: Some(infra.id.clone()),
+            sender_space_name: Some("Infra".into()),
+            recipient_alias: "@You".into(),
+            recipient_space_id: None,
+            recipient_space_name: None,
+            recipient_session_id: Some(infra_bot.session_id.clone()),
+            recipient_session_title: None,
+            subject: None,
+            body: "Staging is green and ready.".into(),
+            kind: None,
+            thread_id: None,
+            hop_count: None,
+            attachments: Vec::new(),
+        })
+        .expect("insert reply feed item");
+
+    for i in 0..4 {
+        let mut sys_msg = ti_core::Message::user_text(format!("System wake-up {i}"));
+        sys_msg.origin = Some(ti_core::MESSAGE_ORIGIN_SYSTEM_INBOX.to_string());
+        store
+            .append_message(&infra_bot.session_id, &sys_msg)
+            .expect("append sys msg");
+    }
+
+    // Also verify sending a non-human origin message directly via ServerState never emits/persists "You".
+    let (sys_live_id, _, _, _) = state
+        .send_or_queue_content_message_with_origin(
+            &infra_bot.session_id,
+            vec![ti_core::ContentBlock::Text {
+                text: "Automated system inbox notification".into(),
+            }],
+            None,
+            false,
+            None,
+            Some(ti_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
+        )
+        .expect("send system_inbox message");
+
+    // 2. Compact the maintainer bot session via HTTP POST /api/v1/sessions/{id}/compact
+    let compact_resp = http
+        .post(format!(
+            "{base_url}/api/v1/sessions/{}/compact",
+            infra_bot.session_id
+        ))
+        .bearer_auth("test-token")
+        .json(&serde_json::json!({ "keepRecent": 2 }))
+        .send()
+        .await
+        .expect("compact session");
+    assert_eq!(compact_resp.status().as_u16(), 200);
+
+    // 3. Verify live SSE emits the brief compaction system indicator (NOT "You")
+    let compact_sse = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e) if e.item.source_kind == "compaction")
+    })
+    .await;
+    let compact_item_id = match compact_sse {
+        ServerEvent::CommsFeedItemCreated(e) => {
+            assert_eq!(e.item.source_kind, "compaction");
+            assert_eq!(e.item.sender_type, "system");
+            assert_eq!(e.item.sender_name, "System");
+            assert_eq!(e.item.recipient_alias, "@Infra");
+            assert!(
+                e.item.body.starts_with("Compacted "),
+                "unexpected compaction body: {}",
+                e.item.body
+            );
+            e.item.id
+        }
+        _ => panic!("expected CommsFeedItemCreated"),
+    };
+
+    // 4. Verify GET /api/v1/comms/feed still returns the earlier human message + maintainer reply
+    //    AND the new compaction system indicator, and NEVER the system_inbox message.
+    let feed_resp: CommsFeedResponse = http
+        .get(format!(
+            "{base_url}/api/v1/comms/feed?space_id={}&limit=50",
+            infra.id
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get feed after compaction")
+        .error_for_status()
+        .expect("get feed 2xx")
+        .json()
+        .await
+        .expect("parse feed");
+
+    assert!(
+        feed_resp
+            .items
+            .iter()
+            .any(|i| i.id == human_id && i.sender_type == "user" && i.sender_name == "You"),
+        "human message must survive compaction in comms feed: {:#?}",
+        feed_resp.items
+    );
+    assert!(
+        feed_resp
+            .items
+            .iter()
+            .any(|i| i.id == reply_id && i.sender_type == "bot" && i.source_kind == "maintainer_to_user"),
+        "maintainer reply must survive compaction in comms feed: {:#?}",
+        feed_resp.items
+    );
+    assert!(
+        feed_resp.items.iter().any(|i| {
+            i.id == compact_item_id
+                && i.source_kind == "compaction"
+                && i.sender_type == "system"
+                && i.sender_name == "System"
+        }),
+        "compaction system indicator must be persisted in comms feed: {:#?}",
+        feed_resp.items
+    );
+    assert!(
+        feed_resp.items.iter().all(|i| i.id != sys_live_id),
+        "system_inbox message must never appear in comms feed"
+    );
+
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ti_state_bridge_dispatches_bot_delegated_prompt_even_when_drive_sessions_is_false() {
+    let dir = TempDir::new("ti-comms-bridge-delegated");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let infra = store.create_space("Infra").expect("create infra");
+    let coding_sess = store
+        .create_session_in_space(&infra.id, Some("Delegated task".into()), "demo", "demo-1")
+        .expect("create coding session");
+
+    // Attach a bridge configured like desktop embedded mode (`drive_sessions = false`).
+    let (tx, rx) = tokio::sync::broadcast::channel(16);
+    state.spawn_ti_state_bridge(rx, false);
+
+    tx.send(ti_server::ti_tools::TiStateChange::SendSessionMessage {
+        space_id: infra.id.clone(),
+        session_id: coding_sess.id.clone(),
+        prompt: "Implement delegated feature".to_string(),
+    })
+    .expect("send TiStateChange::SendSessionMessage");
+
+    // Wait for the delegated message to persist into JSONL with `MESSAGE_ORIGIN_BOT_DELEGATED`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let delegated_msg = loop {
+        let msgs = store.load_messages(&coding_sess.id).unwrap_or_default();
+        if let Some(m) = msgs.into_iter().find(|m| {
+            m.role == ti_core::Role::User
+                && ti_extensions::extract_visible_text(m) == "Implement delegated feature"
+        }) {
+            break m;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for delegated prompt to execute via spawn_ti_state_bridge(false)"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(
+        delegated_msg.origin.as_deref(),
+        Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED)
+    );
+
+    // Must NOT emit a CommsFeedItemCreated SSE event for the bot-delegated prompt.
+    let got_sse = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            match sse_rx.recv().await {
+                Ok(ServerEvent::CommsFeedItemCreated(e)) if e.item.id == delegated_msg.id => {
+                    return true;
+                }
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !got_sse,
+        "bot-delegated prompt via desktop embedded bridge must not emit CommsFeedItemCreated SSE"
+    );
+
+    // Must NOT appear in GET /api/v1/comms/feed as "You".
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+    let feed_resp: CommsFeedResponse = http
+        .get(format!(
+            "{base_url}/api/v1/comms/feed?space_id={}&limit=50",
+            infra.id
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get feed")
+        .error_for_status()
+        .expect("get feed 2xx")
+        .json()
+        .await
+        .expect("parse feed");
+    assert!(
+        feed_resp.items.iter().all(|i| i.id != delegated_msg.id),
+        "bot-delegated prompt must never appear in comms feed: {:#?}",
+        feed_resp.items
+    );
+
+    let _ = handle.shutdown().await;
+}

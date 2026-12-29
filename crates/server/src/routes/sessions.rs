@@ -468,9 +468,14 @@ pub async fn compact_session(
         .store
         .get_session(&session_id)?
         .ok_or_else(|| ServerError::not_found(format!("session not found: {session_id}")))?;
-    let compacted = state
-        .store
-        .compact_session_history(&session_id, req.keep_recent as usize, None)?;
+    let (compacted, feed_item) = state.store.compact_session_history_with_feed_item(
+        &session_id,
+        req.keep_recent as usize,
+        None,
+    )?;
+    if let Some(record) = feed_item {
+        state.emit_comms_feed_item_created(&record);
+    }
     let updated = state.store.get_session(&session_id)?.unwrap_or(sess);
     state.emit_session_updated(&updated);
     let status = state.session_status(&updated.id, updated.updated_at);
