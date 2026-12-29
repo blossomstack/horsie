@@ -129,6 +129,20 @@ const PAGES_SCHEMA: &str = "
         ON pages(session_id, updated_at DESC);
 ";
 
+const SECRET_POLICIES_MIGRATION: &str = "secret_policies_schema";
+const SECRET_POLICIES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS secret_policies (
+        alias TEXT PRIMARY KEY,
+        description TEXT NOT NULL DEFAULT '',
+        allowed_spaces_json TEXT NOT NULL DEFAULT '[]',
+        allowed_hosts_json TEXT NOT NULL DEFAULT '[]',
+        allow_stdio_env INTEGER NOT NULL DEFAULT 0,
+        backend TEXT NOT NULL DEFAULT 'broker',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+";
+
 /// Key in `server_settings` holding the serialized `ServerSettings` JSON object.
 pub const SERVER_SETTINGS_KEY: &str = "app_settings";
 
@@ -930,6 +944,7 @@ impl SessionStore {
             AGENT_PLUGIN_FILES_SCHEMA,
         )?;
         run_schema_migration(&mut conn, PAGES_MIGRATION, PAGES_SCHEMA)?;
+        run_schema_migration(&mut conn, SECRET_POLICIES_MIGRATION, SECRET_POLICIES_SCHEMA)?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_target_json TEXT", []);
