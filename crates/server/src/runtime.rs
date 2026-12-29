@@ -225,6 +225,9 @@ pub fn register_engine_extensions(
     extensions.register_extension(Arc::new(
         crate::inter_space_tool::InterSpaceExtension::new(admin_ctx.clone()),
     ))?;
+    extensions.register_extension(Arc::new(
+        crate::horsie_message_user_tool::HorsieMessageUserExtension::new(admin_ctx.clone()),
+    ))?;
     extensions.register_extension(Arc::new(crate::ti_secrets_tool::TiSecretsExtension::new(
         store.clone(),
     )))?;
@@ -457,6 +460,14 @@ impl ServerState {
                             }
                             Ok(TiStateChange::InterSpaceMessageCreated { message }) => {
                                 bridge_state.emit_inter_space_message_created(&message);
+                            }
+                            Ok(TiStateChange::BotMessageUserCreated { item, severity }) => {
+                                bridge_state.emit_comms_feed_item_created(&item);
+                                if severity >= InboxSeverity::Warning {
+                                    bridge_state
+                                        .notifications
+                                        .dispatch_bot_message_user(&item, severity);
+                                }
                             }
                             Ok(TiStateChange::BotInboxUpdated { bot_id }) => {
                                 let space_id = bridge_state

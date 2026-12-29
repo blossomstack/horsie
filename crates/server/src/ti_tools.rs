@@ -39,6 +39,10 @@ pub enum TiStateChange {
     BotInboxUpdated { bot_id: String },
     UserInboxUpdated { item_id: Option<String>, space_id: Option<String> },
     InterSpaceMessageCreated { message: horsie_extensions::InterSpaceMessageRecord },
+    BotMessageUserCreated {
+        item: horsie_extensions::CommsFeedItemRecord,
+        severity: horsie_core::InboxSeverity,
+    },
 }
 
 /// Async hook registered by `ServerState` so admin/bot tools can cancel and await active
@@ -465,6 +469,7 @@ fn is_ti_admin_tool(name: &str) -> bool {
         && name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
         && name != crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME
         && name != crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME
+        && name != crate::horsie_message_user_tool::HORSIE_MESSAGE_USER_TOOL_NAME
 }
 
 struct TiAdminToolGateHook;
