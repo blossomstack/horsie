@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod bot_avatar;
 mod comms;
 mod computer_control;
 mod drafts;
