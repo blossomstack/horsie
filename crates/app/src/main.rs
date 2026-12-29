@@ -15,6 +15,7 @@ mod stats_view;
 mod system_tray;
 mod timeline;
 mod usage;
+mod user_inbox;
 
 use app::TiApp;
 use gpui::{

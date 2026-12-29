@@ -20,10 +20,15 @@ use crate::pages::{
     filter_unseen_page_ids_for_turn, format_qa_context_prefix, is_choice_answered,
     page_has_choices, parse_ti_page_uri, section_choice_progress,
 };
+use crate::user_inbox::{
+    UrgencyTone, UserInboxState, UserInboxStatusFilter, kind_label, link_button_label,
+    status_label, urgency_label, urgency_tone,
+};
 use ti_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
 use ti_api::pages::{
     CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
 };
+use ti_api::user_inbox::{UserInboxItem, UserInboxStatus};
 use ti_server::bot_inbox_tool::turn_end_failure_notice;
 use ti_server::notifications::NotificationPayload;
 use ti_server::ti_tools::TiStateChange;
@@ -874,6 +879,7 @@ enum ActiveView {
     Bot,
     Issues,
     Comms,
+    UserInbox,
     Settings,
 }
 
@@ -1564,6 +1570,10 @@ pub struct TiApp {
     comms_space_select: Entity<SelectState<Vec<SpaceOption>>>,
     comms_scroll_handle: ScrollHandle,
     comms_composer_input: Entity<TextareaState>,
+    // User Inbox ("For Me") View
+    user_inbox: UserInboxState,
+    user_inbox_space_select: Entity<SelectState<Vec<SpaceOption>>>,
+    user_inbox_note_input: Entity<InputState>,
     sessions: Vec<SessionMeta>,
     active_session: Option<SessionMeta>,
     messages: Vec<Message>,
@@ -2051,6 +2061,19 @@ impl TiApp {
                 .auto_grow(1, 5)
                 .placeholder("Message @agent or @all ...")
         });
+        let user_inbox_space_opts = build_comms_space_options(&spaces);
+        let user_inbox_space_select = cx.new(|cx| {
+            SelectState::new(user_inbox_space_opts, Some(IndexPath::new(0)), window, cx)
+        });
+        let user_inbox_note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Add a short resolution note (optional)...")
+        });
+        let mut initial_user_inbox = UserInboxState::default();
+        if let Some(ref c) = initial_client {
+            if let Ok(resp) = runtime.block_on(c.list_user_inbox(None, None)) {
+                initial_user_inbox.replace_items(resp.items, resp.open_count);
+            }
+        }
 
         let (issues, space_labels): (Vec<IssueMeta>, Vec<IssueLabel>) = initial_client
             .as_ref()
@@ -3045,6 +3068,46 @@ impl TiApp {
                 }
             },
         );
+        let sub_user_inbox_space = cx.subscribe_in(
+            &user_inbox_space_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<SpaceOption>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(space_id)) = event {
+                    let filter = if space_id.is_empty() {
+                        None
+                    } else {
+                        Some(space_id.clone())
+                    };
+                    if this.user_inbox.space_filter != filter {
+                        this.user_inbox.space_filter = filter;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let sub_user_inbox_note = cx.subscribe_in(
+            &user_inbox_note_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(item_id) = this.user_inbox.active_note_item_id.clone() {
+                        let val = input.read(cx).value().to_string();
+                        this.user_inbox.set_note_draft(&item_id, val);
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(item_id) = this.user_inbox.active_note_item_id.clone() {
+                        let val = input.read(cx).value().to_string();
+                        this.user_inbox.set_note_draft(&item_id, val);
+                        let note = this.user_inbox.take_note_draft(&item_id);
+                        this.user_inbox.active_note_item_id = None;
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        this.resolve_user_inbox_item(item_id, "done", note, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         let sub_comms_composer = cx.subscribe_in(
             &comms_composer_input,
             window,
@@ -3538,6 +3601,9 @@ impl TiApp {
             comms_space_select,
             comms_scroll_handle: ScrollHandle::new(),
             comms_composer_input,
+            user_inbox: initial_user_inbox,
+            user_inbox_space_select,
+            user_inbox_note_input,
             sessions,
             active_session,
             messages,
@@ -3753,6 +3819,8 @@ impl TiApp {
                 sub_ti_model,
                 sub_ti_q,
                 sub_comms_space,
+                sub_user_inbox_space,
+                sub_user_inbox_note,
                 sub_comms_composer,
                 sub_cc_cand,
                 sub_cc_def_model,
@@ -5153,6 +5221,20 @@ impl TiApp {
         if cleared_comms_filter && self.active_view == ActiveView::Comms {
             self.refresh_comms_messages(cx);
         }
+        let _cleared_user_inbox_filter = self
+            .user_inbox
+            .clear_space_filter_if_missing(&valid_space_ids);
+        let ui_opts = build_comms_space_options(&self.spaces);
+        let ui_ix = self
+            .user_inbox
+            .space_filter
+            .as_deref()
+            .and_then(|fid| ui_opts.iter().position(|o| o.id == fid))
+            .unwrap_or(0);
+        self.user_inbox_space_select.update(cx, |state, cx| {
+            state.set_items(ui_opts, window, cx);
+            state.set_selected_index(Some(IndexPath::new(ui_ix)), window, cx);
+        });
     }
 
     fn persist_last_space(&self) {
@@ -9341,6 +9423,701 @@ impl TiApp {
         }
     }
 
+    fn open_user_inbox_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_space_select(window, cx);
+        self.usage_dropdown_open = false;
+        self.active_view = ActiveView::UserInbox;
+        self.refresh_user_inbox(cx);
+        cx.notify();
+    }
+
+    fn refresh_user_inbox(&mut self, cx: &mut Context<Self>) {
+        let Some(ref client) = self.server_client else {
+            self.user_inbox.error = Some("Not connected to server.".to_string());
+            self.user_inbox.loading = false;
+            cx.notify();
+            return;
+        };
+        self.user_inbox.loading = true;
+        self.user_inbox.error = None;
+        match self.runtime.block_on(client.list_user_inbox(None, None)) {
+            Ok(resp) => {
+                self.user_inbox.replace_items(resp.items, resp.open_count);
+            }
+            Err(err) => {
+                self.user_inbox.loading = false;
+                self.user_inbox.error = Some(format!("Failed to load inbox: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn resolve_user_inbox_item(
+        &mut self,
+        item_id: String,
+        status: &'static str,
+        note: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref client) = self.server_client else {
+            self.user_inbox.error = Some("Not connected to server.".to_string());
+            cx.notify();
+            return;
+        };
+        self.user_inbox.busy_item_id = Some(item_id.clone());
+        match self
+            .runtime
+            .block_on(client.resolve_user_inbox_item(&item_id, status, note.as_deref()))
+        {
+            Ok(updated) => {
+                self.user_inbox.upsert_item(updated);
+                self.user_inbox.note_drafts.remove(&item_id);
+                if self.user_inbox.active_note_item_id.as_deref() == Some(item_id.as_str()) {
+                    self.user_inbox.active_note_item_id = None;
+                }
+            }
+            Err(err) => {
+                self.user_inbox.busy_item_id = None;
+                self.user_inbox.error = Some(format!("Failed to update item: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn reopen_user_inbox_item(&mut self, item_id: String, cx: &mut Context<Self>) {
+        let Some(ref client) = self.server_client else {
+            self.user_inbox.error = Some("Not connected to server.".to_string());
+            cx.notify();
+            return;
+        };
+        self.user_inbox.busy_item_id = Some(item_id.clone());
+        match self
+            .runtime
+            .block_on(client.reopen_user_inbox_item(&item_id))
+        {
+            Ok(updated) => {
+                self.user_inbox.upsert_item(updated);
+            }
+            Err(err) => {
+                self.user_inbox.busy_item_id = None;
+                self.user_inbox.error = Some(format!("Failed to reopen item: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_user_inbox_note_editor(
+        &mut self,
+        item_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self
+            .user_inbox
+            .note_drafts
+            .get(&item_id)
+            .cloned()
+            .unwrap_or_default();
+        self.user_inbox.active_note_item_id = Some(item_id);
+        self.user_inbox_note_input.update(cx, |state, cx| {
+            state.set_value(draft, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_user_inbox_note_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.user_inbox.active_note_item_id = None;
+        self.user_inbox_note_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn handle_user_inbox_updated(&mut self, open_count: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(count) = open_count {
+            self.user_inbox.set_open_count(count);
+        }
+        if self.active_view == ActiveView::UserInbox || open_count.is_none() {
+            self.refresh_user_inbox(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn render_user_inbox_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let visible_items: Vec<UserInboxItem> = self
+            .user_inbox
+            .visible_items()
+            .into_iter()
+            .cloned()
+            .collect();
+        let status_filter = self.user_inbox.status_filter;
+        let open_count = self.user_inbox.open_count;
+        let open_tab_count = self.user_inbox.count_for_filter(UserInboxStatusFilter::Open);
+        let resolved_tab_count = self
+            .user_inbox
+            .count_for_filter(UserInboxStatusFilter::Resolved);
+        let is_loading = self.user_inbox.loading;
+        let error_msg = self.user_inbox.error.clone();
+        let active_note_item_id = self.user_inbox.active_note_item_id.clone();
+        let busy_item_id = self.user_inbox.busy_item_id.clone();
+
+        let header = div()
+            .px_6()
+            .py_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .flex_wrap()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child("📥")
+                            .child("Inbox (\"For Me\")"),
+                    )
+                    .when(open_count > 0, |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(rgb(0xf85149))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(gpui::white())
+                                .child(format!("{open_count} open")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded_md()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("user-inbox-filter-open")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .bg(if status_filter == UserInboxStatusFilter::Open {
+                                        theme.background
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .text_color(if status_filter == UserInboxStatusFilter::Open {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.user_inbox.status_filter = UserInboxStatusFilter::Open;
+                                        cx.notify();
+                                    }))
+                                    .child(format!(
+                                        "{} ({open_tab_count})",
+                                        UserInboxStatusFilter::Open.label()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("user-inbox-filter-resolved")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .bg(if status_filter == UserInboxStatusFilter::Resolved {
+                                        theme.background
+                                    } else {
+                                        gpui::transparent_black().into()
+                                    })
+                                    .text_color(
+                                        if status_filter == UserInboxStatusFilter::Resolved {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        },
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.user_inbox.status_filter =
+                                            UserInboxStatusFilter::Resolved;
+                                        cx.notify();
+                                    }))
+                                    .child(format!(
+                                        "{} ({resolved_tab_count})",
+                                        UserInboxStatusFilter::Resolved.label()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div().w(px(190.0)).child(
+                            Select::new(&self.user_inbox_space_select)
+                                .small()
+                                .menu_width(px(220.0)),
+                        ),
+                    )
+                    .child(
+                        Button::new("user-inbox-refresh-btn")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Redo2)
+                            .tooltip("Refresh inbox")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_user_inbox(cx);
+                            })),
+                    ),
+            );
+
+        let body_content: AnyElement = if visible_items.is_empty() && error_msg.is_none() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    div()
+                        .max_w(px(460.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .text_center()
+                        .child(div().text_2xl().child("🎉"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(if is_loading {
+                                    "Loading inbox..."
+                                } else if status_filter == UserInboxStatusFilter::Open {
+                                    "All clear — nothing waiting on you!"
+                                } else {
+                                    "No resolved items yet"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if status_filter == UserInboxStatusFilter::Open {
+                                    "Decisions, approvals, reviews, and credential requests from your spaces will appear here."
+                                } else {
+                                    "Items you mark Done or Dismissed will show up here for reference or reopening."
+                                }),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let cards: Vec<AnyElement> = visible_items
+                .into_iter()
+                .map(|item| {
+                    let item_id = item.id.clone();
+                    let is_busy = busy_item_id.as_deref() == Some(item_id.as_str());
+                    let is_open = matches!(item.status, UserInboxStatus::Open);
+                    let is_note_open = active_note_item_id.as_deref() == Some(item_id.as_str());
+                    let (urg_bg, urg_fg, urg_border) = match urgency_tone(&item.urgency) {
+                        UrgencyTone::Red => (
+                            gpui::rgba(0xf8514922),
+                            gpui::Hsla::from(rgb(0xf85149)),
+                            gpui::rgba(0xf8514955),
+                        ),
+                        UrgencyTone::Amber => (
+                            gpui::rgba(0xd2992222),
+                            gpui::Hsla::from(rgb(0xd29922)),
+                            gpui::rgba(0xd2992255),
+                        ),
+                        UrgencyTone::Subtle => (
+                            theme.secondary.into(),
+                            theme.foreground,
+                            theme.border.into(),
+                        ),
+                        UrgencyTone::Muted => (
+                            theme.secondary.into(),
+                            theme.muted_foreground,
+                            theme.border.into(),
+                        ),
+                    };
+                    let space_icon = item
+                        .space_icon
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("📁")
+                        .to_string();
+                    let space_label = item
+                        .space_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            self.spaces
+                                .iter()
+                                .find(|s| s.id == item.space_id)
+                                .map(|s| s.name.clone())
+                                .unwrap_or_else(|| item.space_id.clone())
+                        });
+                    let ts_label = format_comms_timestamp(&item.created_at);
+                    let summary_md = item.summary.clone();
+                    let link_opt = item.link.clone().filter(|l| !l.trim().is_empty());
+                    let resolution_note =
+                        item.resolution_note.clone().filter(|n| !n.trim().is_empty());
+                    let status_text = status_label(&item.status);
+
+                    let id_done = item_id.clone();
+                    let id_note_toggle = item_id.clone();
+                    let id_note_save = item_id.clone();
+                    let id_dismiss = item_id.clone();
+                    let id_reopen = item_id.clone();
+
+                    div()
+                        .id(SharedString::from(format!("user-inbox-card-{item_id}")))
+                        .p_4()
+                        .rounded_lg()
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(urg_bg)
+                                                .border_1()
+                                                .border_color(urg_border)
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(urg_fg)
+                                                .child(urgency_label(&item.urgency)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(theme.secondary)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(kind_label(&item.kind)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(theme.secondary)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("{space_icon} {space_label}")),
+                                        )
+                                        .when(!is_open, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(theme.background)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(status_text),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(ts_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(item.title.clone()),
+                        )
+                        .when(!summary_md.trim().is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(self.markdown_view(
+                                        SharedString::from(format!("user-inbox-md-{item_id}")),
+                                        SharedString::from(summary_md),
+                                        cx,
+                                    )),
+                            )
+                        })
+                        .when_some(resolution_note, |el, note| {
+                            el.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(format!("Note: {note}")),
+                            )
+                        })
+                        .when(is_open && is_note_open, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.user_inbox_note_input).small()),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "user-inbox-note-save-{id_note_save}"
+                                        )))
+                                        .primary()
+                                        .small()
+                                        .label("Save & Done")
+                                        .disabled(is_busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let note =
+                                                this.user_inbox.take_note_draft(&id_note_save);
+                                            this.user_inbox.active_note_item_id = None;
+                                            this.user_inbox_note_input.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                            this.resolve_user_inbox_item(
+                                                id_note_save.clone(),
+                                                "done",
+                                                note,
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "user-inbox-note-cancel-{item_id}"
+                                        )))
+                                        .ghost()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_user_inbox_note_editor(window, cx);
+                                        })),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .pt_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(div().flex().items_center().gap_2().when_some(
+                                    link_opt,
+                                    |el, url| {
+                                        let label = link_button_label(&url);
+                                        el.child(
+                                            Button::new(SharedString::from(format!(
+                                                "user-inbox-link-{item_id}"
+                                            )))
+                                            .outline()
+                                            .small()
+                                            .label(label)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.handle_ti_link_url(&url, window, cx);
+                                            })),
+                                        )
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(is_open, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "user-inbox-done-{id_done}"
+                                                )))
+                                                .primary()
+                                                .small()
+                                                .label("Done")
+                                                .disabled(is_busy)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let note =
+                                                        this.user_inbox.take_note_draft(&id_done);
+                                                    this.resolve_user_inbox_item(
+                                                        id_done.clone(),
+                                                        "done",
+                                                        note,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "user-inbox-add-note-{id_note_toggle}"
+                                                )))
+                                                .ghost()
+                                                .small()
+                                                .label("Add note & Done")
+                                                .disabled(is_busy)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_user_inbox_note_editor(
+                                                            id_note_toggle.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "user-inbox-dismiss-{id_dismiss}"
+                                                )))
+                                                .ghost()
+                                                .small()
+                                                .label("Dismiss")
+                                                .disabled(is_busy)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let note = this
+                                                        .user_inbox
+                                                        .take_note_draft(&id_dismiss);
+                                                    this.resolve_user_inbox_item(
+                                                        id_dismiss.clone(),
+                                                        "dismissed",
+                                                        note,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        })
+                                        .when(!is_open, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "user-inbox-reopen-{id_reopen}"
+                                                )))
+                                                .outline()
+                                                .small()
+                                                .label("Reopen")
+                                                .disabled(is_busy)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.reopen_user_inbox_item(
+                                                        id_reopen.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .id("user-inbox-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_6()
+                .py_4()
+                .child(
+                    div()
+                        .max_w(px(860.0))
+                        .w_full()
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .when_some(error_msg, |el, err| {
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(0xf85149))
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(err),
+                            )
+                        })
+                        .children(cards),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .child(header)
+            .child(body_content)
+    }
+
     fn open_comms_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_space_select(window, cx);
         self.usage_dropdown_open = false;
@@ -11171,7 +11948,10 @@ impl TiApp {
                 }
                 if self.active_space_id != space.id {
                     self.switch_space(space.id, window, cx);
-                } else if matches!(self.active_view, ActiveView::Settings | ActiveView::Comms) {
+                } else if matches!(
+                    self.active_view,
+                    ActiveView::Settings | ActiveView::Comms | ActiveView::UserInbox
+                ) {
                     self.active_view = if self.active_bot.is_some() {
                         ActiveView::Bot
                     } else {
@@ -13695,7 +14475,9 @@ impl TiApp {
                     ServerEvent::CommsFeedItemCreated(e) => {
                         self.handle_comms_feed_item_created(e.item, cx);
                     }
-                    ServerEvent::UserInboxUpdated(_) => {}
+                    ServerEvent::UserInboxUpdated(e) => {
+                        self.handle_user_inbox_updated(Some(e.open_count), cx);
+                    }
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
                         if issue.space_id == self.active_space_id {
@@ -14274,6 +15056,8 @@ impl TiApp {
         let in_settings = self.active_view == ActiveView::Settings;
         let in_issues = self.active_view == ActiveView::Issues;
         let in_comms = self.active_view == ActiveView::Comms;
+        let in_user_inbox = self.active_view == ActiveView::UserInbox;
+        let user_inbox_open_count = self.user_inbox.open_count;
         let in_bot = self.active_view == ActiveView::Bot;
         let open_issues_count = self
             .issues
@@ -14422,6 +15206,56 @@ impl TiApp {
                                         .text_xs()
                                         .text_color(color)
                                         .child(label),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-user-inbox-entry")
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if in_user_inbox {
+                                theme.secondary
+                            } else {
+                                theme.sidebar
+                            })
+                            .border_1()
+                            .border_color(if in_user_inbox {
+                                theme.border
+                            } else {
+                                theme.sidebar
+                            })
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_user_inbox_view(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("📥")
+                                    .child("Inbox"),
+                            )
+                            .when(user_inbox_open_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(rgb(0xf85149))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(gpui::white())
+                                        .child(format!("{user_inbox_open_count}")),
                                 )
                             }),
                     )
@@ -27113,7 +27947,9 @@ impl TiApp {
                 let _ = self.refresh_bot_inbox_if_active(&bot_id);
                 cx.notify();
             }
-            TiStateChange::UserInboxUpdated { .. } => {}
+            TiStateChange::UserInboxUpdated { .. } => {
+                self.handle_user_inbox_updated(None, cx);
+            }
             TiStateChange::InterSpaceMessageCreated { message } => {
                 let space_map: HashMap<String, (String, String)> = self
                     .spaces
@@ -29049,6 +29885,9 @@ impl Render for TiApp {
                         ActiveView::Bot => self.render_bot_view(window, cx).into_any_element(),
                         ActiveView::Issues => self.render_issues_view(cx).into_any_element(),
                         ActiveView::Comms => self.render_comms_view(cx).into_any_element(),
+                        ActiveView::UserInbox => {
+                            self.render_user_inbox_view(cx).into_any_element()
+                        }
                         ActiveView::Settings => self.render_settings_page(cx).into_any_element(),
                     })
                     .when_some(
@@ -31059,7 +31898,9 @@ fn active_session_for_notification_suppression<'a>(
     match active_view {
         ActiveView::Chat => (true, active_chat_session_id.or(active_bot_session_id)),
         ActiveView::Bot => (true, active_bot_session_id.or(active_chat_session_id)),
-        ActiveView::Issues | ActiveView::Comms | ActiveView::Settings => (false, None),
+        ActiveView::Issues | ActiveView::Comms | ActiveView::UserInbox | ActiveView::Settings => {
+            (false, None)
+        }
     }
 }
 
@@ -31068,7 +31909,7 @@ fn resolve_space_only_notification_view(
     has_active_bot: bool,
 ) -> ActiveView {
     match active_view {
-        ActiveView::Settings | ActiveView::Issues | ActiveView::Comms => {
+        ActiveView::Settings | ActiveView::Issues | ActiveView::Comms | ActiveView::UserInbox => {
             if has_active_bot {
                 ActiveView::Bot
             } else {
