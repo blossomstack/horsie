@@ -7188,6 +7188,7 @@ dependencies = [
  "thiserror 2.0.21",
  "ti-api",
  "ti-core",
+ "ti-extensions",
  "ti-server",
  "tokio",
  "tokio-util",

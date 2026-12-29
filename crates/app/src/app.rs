@@ -6,6 +6,15 @@ use crate::issue_autocomplete::{
 use crate::notifications::{
     self, ActiveDesktopContext, DesktopNotificationEvent, NotificationClickTarget,
 };
+use crate::pages::{
+    PageCardRef, PageViewerState, build_page_card_view_model, count_page_choices,
+    draft_to_api_entries, extract_page_card_refs_from_activity, extract_ti_page_ids_from_text,
+    format_qa_context_prefix, is_choice_answered, page_has_choices, parse_ti_page_uri,
+    section_choice_progress,
+};
+use ti_api::pages::{
+    CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
+};
 use ti_server::bot_inbox_tool::turn_end_failure_notice;
 use ti_server::notifications::NotificationPayload;
 use ti_server::ti_tools::TiStateChange;
@@ -1627,6 +1636,15 @@ pub struct TiApp {
     issue_new_label_input: Entity<InputState>,
     issue_label_error: Option<String>,
 
+    // Structured Pages cache & split-view Page Viewer state
+    page_summaries: HashMap<String, PageSummary>,
+    active_page_viewer: Option<PageViewerState>,
+    page_viewer_focus_handle: FocusHandle,
+    page_qa_composer_input: Entity<TextareaState>,
+    page_qa_scroll_handle: ScrollHandle,
+    page_text_inputs: HashMap<String, Entity<InputState>>,
+    page_note_inputs: HashMap<String, Entity<InputState>>,
+
     // Active session inline settings selectors (shown in empty chat view so users can adjust defaults)
     session_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     session_thinking_select: Entity<SelectState<Vec<ThinkingOption>>>,
@@ -2923,6 +2941,20 @@ impl TiApp {
         let ti_question_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type an answer and press Enter…")
         });
+        let page_qa_composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 5)
+                .placeholder("Ask about this page…")
+        });
+        let page_summaries: HashMap<String, PageSummary> = initial_client
+            .as_ref()
+            .and_then(|c| {
+                runtime
+                    .block_on(c.list_pages(&active_space_id, None, None))
+                    .ok()
+            })
+            .map(|list| list.into_iter().map(|s| (s.id.clone(), s)).collect())
+            .unwrap_or_default();
         let ti_model_opts = with_default_option(&ti_candidate_models, "Global default");
         let ti_model_ix = default_or_native_index(&ti_model_opts, ti_bot.target.as_ref());
         let ti_model_select = cx.new(|cx| {
@@ -3514,6 +3546,13 @@ impl TiApp {
             issue_comment_input,
             issue_new_label_input,
             issue_label_error: None,
+            page_summaries,
+            active_page_viewer: None,
+            page_viewer_focus_handle: cx.focus_handle(),
+            page_qa_composer_input,
+            page_qa_scroll_handle: ScrollHandle::new(),
+            page_text_inputs: HashMap::new(),
+            page_note_inputs: HashMap::new(),
             session_model_select,
             session_thinking_select,
             new_session_model_select,
@@ -5288,6 +5327,7 @@ impl TiApp {
         }
         self.issue_filter_labels.clear();
         self.issue_filter_match_all = false;
+        self.refresh_pages();
         if self.bots.is_empty() {
             if let Some(bot) = self.ensure_space_bot_for(&self.active_space_id) {
                 self.bots.push(bot);
@@ -5691,6 +5731,1601 @@ impl TiApp {
             }
         }
         self.refresh_selected_issue_detail();
+    }
+
+    // ---- Structured Pages (Phase 2 Desktop UI) ----
+
+    fn refresh_pages(&mut self) {
+        if let Some(ref client) = self.server_client {
+            if let Ok(pages) = self
+                .runtime
+                .block_on(client.list_pages(&self.active_space_id, None, None))
+            {
+                self.page_summaries = pages.into_iter().map(|p| (p.id.clone(), p)).collect();
+            }
+        }
+    }
+
+    fn handle_pages_updated_event(
+        &mut self,
+        space_id: Option<&str>,
+        page_id: Option<&str>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if space_id.is_none() || space_id == Some(self.active_space_id.as_str()) {
+            self.refresh_pages();
+        }
+        let open_page_id = self.active_page_viewer.as_ref().map(|pv| pv.page.id.clone());
+        if let Some(open_id) = open_page_id {
+            let should_reload = match page_id {
+                Some(pid) => pid == open_id,
+                None => space_id.is_none() || space_id == Some(self.active_space_id.as_str()),
+            };
+            if should_reload {
+                if let Some(ref client) = self.server_client {
+                    if let Ok(updated) = self.runtime.block_on(client.get_page(&open_id)) {
+                        let prev_version = self
+                            .active_page_viewer
+                            .as_ref()
+                            .map(|pv| pv.page.version)
+                            .unwrap_or(updated.version);
+                        if let Some(ref mut pv) = self.active_page_viewer {
+                            pv.apply_live_page_update(updated.clone());
+                        }
+                        if let Some(w) = window {
+                            self.sync_page_input_entities(&updated, w, cx);
+                            if updated.version > prev_version {
+                                self.push_toast(
+                                    NotificationType::Info,
+                                    format!("Page updated to v{}", updated.version),
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_page_deleted_event(
+        &mut self,
+        space_id: &str,
+        page_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if space_id == self.active_space_id {
+            self.page_summaries.remove(page_id);
+        }
+        if self.active_page_viewer.as_ref().map(|pv| pv.page.id.as_str()) == Some(page_id) {
+            self.close_page_viewer(cx);
+            if let Some(w) = window {
+                self.push_toast(NotificationType::Info, "Page was deleted", w, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_page_viewer(&mut self, page_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            self.push_toast(
+                NotificationType::Warning,
+                "Not connected to server",
+                window,
+                cx,
+            );
+            return;
+        };
+        let page = match self.runtime.block_on(client.get_page(&page_id)) {
+            Ok(p) => p,
+            Err(err) => {
+                self.push_toast(
+                    NotificationType::Warning,
+                    format!("Could not open page: {err}"),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+        let qa_messages = self
+            .runtime
+            .block_on(client.get_session_view(&page.session_id, Some(100), None, false))
+            .map(|view| view.messages.into_iter().map(from_api_message).collect())
+            .unwrap_or_default();
+
+        let mut state = PageViewerState::new(page.clone());
+        state.qa_messages = qa_messages;
+        self.active_page_viewer = Some(state);
+        self.page_text_inputs.clear();
+        self.page_note_inputs.clear();
+        self.sync_page_input_entities(&page, window, cx);
+        self.page_qa_composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        window.focus(&self.page_viewer_focus_handle, cx);
+        self.page_qa_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn close_page_viewer(&mut self, cx: &mut Context<Self>) {
+        self.active_page_viewer = None;
+        self.page_text_inputs.clear();
+        self.page_note_inputs.clear();
+        cx.notify();
+    }
+
+    fn sync_page_input_entities(
+        &mut self,
+        page: &ti_api::pages::Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self
+            .active_page_viewer
+            .as_ref()
+            .map(|pv| pv.draft_responses.clone())
+            .unwrap_or_default();
+        for section in &page.sections {
+            for block in &section.blocks {
+                let PageBlock::Choice(choice) = block else {
+                    continue;
+                };
+                if choice.kind == ChoiceKind::Text {
+                    let text_val = draft
+                        .get(&choice.id)
+                        .and_then(|r| r.text.clone())
+                        .unwrap_or_default();
+                    if let Some(ent) = self.page_text_inputs.get(&choice.id) {
+                        if ent.read(cx).value().to_string() != text_val {
+                            ent.update(cx, |s, cx| s.set_value(text_val, window, cx));
+                        }
+                    } else {
+                        let block_id = choice.id.clone();
+                        let ent = cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .placeholder("Enter your response…")
+                                .default_value(text_val)
+                        });
+                        cx.subscribe_in(
+                            &ent,
+                            window,
+                            move |this, input, event: &InputEvent, _window, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    let val = input.read(cx).value().to_string();
+                                    this.set_page_text_response(&block_id, val, cx);
+                                }
+                            },
+                        )
+                        .detach();
+                        self.page_text_inputs.insert(choice.id.clone(), ent);
+                    }
+                }
+                if choice.allow_note {
+                    let note_val = draft
+                        .get(&choice.id)
+                        .and_then(|r| r.note.clone())
+                        .unwrap_or_default();
+                    if let Some(ent) = self.page_note_inputs.get(&choice.id) {
+                        if ent.read(cx).value().to_string() != note_val {
+                            ent.update(cx, |s, cx| s.set_value(note_val, window, cx));
+                        }
+                    } else {
+                        let block_id = choice.id.clone();
+                        let ent = cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .placeholder("Add an optional note…")
+                                .default_value(note_val)
+                        });
+                        cx.subscribe_in(
+                            &ent,
+                            window,
+                            move |this, input, event: &InputEvent, _window, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    let val = input.read(cx).value().to_string();
+                                    this.set_page_note_response(&block_id, val, cx);
+                                }
+                            },
+                        )
+                        .detach();
+                        self.page_note_inputs.insert(choice.id.clone(), ent);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_page_text_response(&mut self, block_id: &str, text: String, cx: &mut Context<Self>) {
+        if let Some(ref mut pv) = self.active_page_viewer {
+            if !pv.is_open_for_editing() {
+                return;
+            }
+            let entry = pv
+                .draft_responses
+                .entry(block_id.to_string())
+                .or_insert_with(|| PageBlockResponse::new(None, None, None, None, None));
+            let next = if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            };
+            if entry.text != next {
+                entry.text = next;
+                pv.dirty = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_page_note_response(&mut self, block_id: &str, note: String, cx: &mut Context<Self>) {
+        if let Some(ref mut pv) = self.active_page_viewer {
+            if !pv.is_open_for_editing() {
+                return;
+            }
+            let entry = pv
+                .draft_responses
+                .entry(block_id.to_string())
+                .or_insert_with(|| PageBlockResponse::new(None, None, None, None, None));
+            let next = if note.trim().is_empty() {
+                None
+            } else {
+                Some(note)
+            };
+            if entry.note != next {
+                entry.note = next;
+                pv.dirty = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn save_active_page_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(ref client) = self.server_client else {
+            return;
+        };
+        let Some((page_id, entries)) = self.active_page_viewer.as_ref().and_then(|pv| {
+            if !pv.is_open_for_editing() {
+                return None;
+            }
+            Some((pv.page.id.clone(), draft_to_api_entries(&pv.draft_responses)))
+        }) else {
+            return;
+        };
+        if let Ok(updated) = self
+            .runtime
+            .block_on(client.save_page_responses(&page_id, entries))
+        {
+            if let Some(ref mut pv) = self.active_page_viewer {
+                pv.apply_server_mutation(updated);
+            }
+            self.refresh_pages();
+            cx.notify();
+        }
+    }
+
+    fn use_active_page_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (filled, page_snapshot) = if let Some(ref mut pv) = self.active_page_viewer {
+            if !pv.is_open_for_editing() {
+                return;
+            }
+            let count = pv.use_defaults();
+            (count, Some(pv.page.clone()))
+        } else {
+            (0, None)
+        };
+        if let Some(page) = page_snapshot {
+            self.sync_page_input_entities(&page, window, cx);
+        }
+        if filled > 0 {
+            self.save_active_page_draft(cx);
+            self.push_toast(
+                NotificationType::Info,
+                format!("Filled {filled} unanswered choice(s) with defaults. Review and click Submit."),
+                window,
+                cx,
+            );
+        } else {
+            self.push_toast(
+                NotificationType::Info,
+                "No unanswered choices have defaults.",
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn submit_active_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let Some((page_id, entries)) = self.active_page_viewer.as_ref().and_then(|pv| {
+            if !pv.is_open_for_editing() {
+                return None;
+            }
+            Some((pv.page.id.clone(), draft_to_api_entries(&pv.draft_responses)))
+        }) else {
+            return;
+        };
+        if let Some(ref mut pv) = self.active_page_viewer {
+            pv.submitting = true;
+        }
+        match self
+            .runtime
+            .block_on(client.submit_page(&page_id, Some(entries), Some(true)))
+        {
+            Ok(resp) => {
+                if let Some(ref mut pv) = self.active_page_viewer {
+                    pv.apply_server_mutation(resp.page.clone());
+                }
+                self.refresh_pages();
+                let msg = if resp.notified_session {
+                    "Responses submitted and sent to the session."
+                } else {
+                    "Responses submitted."
+                };
+                self.push_toast(NotificationType::Success, msg, window, cx);
+            }
+            Err(err) => {
+                if let Some(ref mut pv) = self.active_page_viewer {
+                    pv.submitting = false;
+                }
+                self.push_toast(
+                    NotificationType::Warning,
+                    format!("Failed to submit page: {err}"),
+                    window,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn reopen_active_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let Some(page_id) = self.active_page_viewer.as_ref().map(|pv| pv.page.id.clone()) else {
+            return;
+        };
+        match self.runtime.block_on(client.reopen_page(&page_id)) {
+            Ok(updated) => {
+                if let Some(ref mut pv) = self.active_page_viewer {
+                    pv.apply_server_mutation(updated.clone());
+                }
+                self.sync_page_input_entities(&updated, window, cx);
+                self.refresh_pages();
+                self.push_toast(NotificationType::Info, "Page reopened for editing.", window, cx);
+            }
+            Err(err) => {
+                self.push_toast(
+                    NotificationType::Warning,
+                    format!("Failed to reopen page: {err}"),
+                    window,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn attach_page_qa_context(
+        &mut self,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut pv) = self.active_page_viewer {
+            pv.qa_panel_open = true;
+            pv.qa_context_chip = Some(label);
+            pv.qa_error = None;
+        }
+        self.page_qa_composer_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn send_page_qa_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.page_qa_composer_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        let Some((session_id, chip)) = self
+            .active_page_viewer
+            .as_ref()
+            .map(|pv| (pv.page.session_id.clone(), pv.qa_context_chip.clone()))
+        else {
+            return;
+        };
+        let text = format_qa_context_prefix(chip.as_deref(), &raw);
+        let msg = Message::new(Role::User, vec![ContentBlock::Text { text }]);
+        self.start_turn_for_session_inner(&session_id, vec![msg.clone()], false, None, cx);
+        if let Some(ref mut pv) = self.active_page_viewer {
+            pv.qa_context_chip = None;
+            pv.qa_error = None;
+            if !pv.qa_messages.iter().any(|m| m.id == msg.id) {
+                pv.qa_messages.push(msg);
+            }
+        }
+        self.page_qa_composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.page_qa_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn render_inline_page_card(
+        &self,
+        card_ref: PageCardRef,
+        id_prefix: String,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let cached = self.page_summaries.get(&card_ref.page_id);
+        let vm = build_page_card_view_model(&card_ref, cached);
+        let open_id = vm.page_id.clone();
+        let progress_label = vm.progress_label();
+        let is_submitted = vm.status == PageStatus::Submitted;
+        let show_version = vm.version > 1;
+        let section_label = match vm.section_count {
+            0 => None,
+            1 => Some("1 section".to_string()),
+            n => Some(format!("{n} sections")),
+        };
+
+        div()
+            .id(SharedString::from(format!("page-card-{id_prefix}-{}", vm.page_id)))
+            .w_full()
+            .max_w(px(560.0))
+            .px_3()
+            .py_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.45))
+            .hover(|s| s.border_color(theme.primary.opacity(0.6)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Icon::new(IconName::FileText)
+                                    .xsmall()
+                                    .text_color(theme.primary),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(vm.title.clone()),
+                            )
+                            .when(show_version, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.muted)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("v{}", vm.version)),
+                                )
+                            })
+                            .when_some(progress_label, |el, label| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .text_xs()
+                                        .bg(if is_submitted {
+                                            gpui::Hsla::from(rgb(0x238636)).opacity(0.18)
+                                        } else {
+                                            theme.primary.opacity(0.15)
+                                        })
+                                        .text_color(if is_submitted {
+                                            gpui::Hsla::from(rgb(0x3fb950))
+                                        } else {
+                                            theme.primary
+                                        })
+                                        .child(label),
+                                )
+                            }),
+                    )
+                    .when(!vm.summary.trim().is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(vm.summary.clone()),
+                        )
+                    })
+                    .when_some(section_label, |el, label| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                    }),
+            )
+            .child(
+                Button::new(SharedString::from(format!(
+                    "open-page-{id_prefix}-{}",
+                    vm.page_id
+                )))
+                .small()
+                .primary()
+                .label("Open Page")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_page_viewer(open_id.clone(), window, cx);
+                })),
+            )
+            .into_any_element()
+    }
+
+    fn render_page_viewer_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(ref pv) = self.active_page_viewer else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme().clone();
+        let page = &pv.page;
+        let has_choices = page_has_choices(page);
+        let (answered_total, choices_total) = count_page_choices(page, &pv.draft_responses);
+        let is_open = pv.is_open_for_editing();
+        let section_count = page.sections.len();
+        let active_idx = pv.active_section_index;
+        let active_section = pv.active_section().cloned();
+        let updated_banner = pv.updated_banner_version;
+        let qa_open = pv.qa_panel_open;
+        let qa_chip = pv.qa_context_chip.clone();
+        let qa_messages = pv.qa_messages.clone();
+        let submitting = pv.submitting;
+        let status_label = match page.status {
+            PageStatus::Open => "Open",
+            PageStatus::Submitted => "Submitted",
+            PageStatus::Archived => "Archived",
+        };
+
+        // Left TOC rail
+        let mut toc_items = div().flex().flex_col().gap_1();
+        for (idx, sec) in page.sections.iter().enumerate() {
+            let is_active = idx == active_idx;
+            let (sec_ans, sec_tot) = section_choice_progress(sec, &pv.draft_responses);
+            let dot_color = if sec_tot == 0 {
+                None
+            } else if sec_ans >= sec_tot {
+                Some(gpui::Hsla::from(rgb(0x3fb950)))
+            } else {
+                Some(gpui::Hsla::from(rgb(0xd29922)))
+            };
+            let title = sec.title.clone();
+            toc_items = toc_items.child(
+                div()
+                    .id(SharedString::from(format!("page-toc-{idx}")))
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        theme.primary.opacity(0.14)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(theme.secondary)
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(ref mut pv) = this.active_page_viewer {
+                            pv.active_section_index = idx;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(if is_active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .truncate()
+                            .child(format!("{}. {title}", idx + 1)),
+                    )
+                    .when_some(dot_color, |el, color| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().size(px(6.0)).rounded_full().bg(color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("{sec_ans}/{sec_tot}")),
+                                ),
+                        )
+                    }),
+            );
+        }
+
+        let left_rail = div()
+            .w(px(230.0))
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .flex()
+            .flex_col()
+            .justify_between()
+            .p_3()
+            .child(
+                div()
+                    .id("page-toc-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("SECTIONS"),
+                    )
+                    .child(toc_items),
+            )
+            .when(section_count > 1, |el| {
+                el.child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            Button::new("page-prev-sec")
+                                .small()
+                                .outline()
+                                .label("← Prev")
+                                .disabled(active_idx == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut pv) = this.active_page_viewer {
+                                        pv.step_section(-1);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{}/{section_count}", active_idx + 1)),
+                        )
+                        .child(
+                            Button::new("page-next-sec")
+                                .small()
+                                .outline()
+                                .label("Next →")
+                                .disabled(active_idx + 1 >= section_count)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut pv) = this.active_page_viewer {
+                                        pv.step_section(1);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+            });
+
+        // Center canvas
+        let center_body = if let Some(section) = active_section {
+            let sec_label = format!("Section {} — {}", active_idx + 1, section.title);
+            let mut col = div()
+                .w_full()
+                .max_w(px(780.0))
+                .mx_auto()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme.foreground)
+                                .child(section.title.clone()),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("ask-sec-{}", section.id)))
+                                .small()
+                                .ghost()
+                                .label("Ask about this")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.attach_page_qa_context(sec_label.clone(), window, cx);
+                                })),
+                        ),
+                );
+            for block in &section.blocks {
+                col = col.child(self.render_page_block(
+                    block,
+                    &pv.draft_responses,
+                    is_open,
+                    window,
+                    cx,
+                ));
+            }
+            col
+        } else {
+            div()
+                .p_6()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("This page has no sections yet.")
+        };
+
+        let center_pane = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("page-center-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_6()
+                    .child(center_body),
+            )
+            .when(has_choices, |el| {
+                let mut bar = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_6()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.opacity(0.35))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3();
+
+                if is_open {
+                    bar = bar
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{answered_total}/{choices_total} answered")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("page-use-defaults")
+                                        .small()
+                                        .outline()
+                                        .label("Use defaults")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.use_active_page_defaults(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("page-submit")
+                                        .small()
+                                        .primary()
+                                        .label(if submitting { "Submitting…" } else { "Submit" })
+                                        .disabled(submitting)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_active_page(window, cx);
+                                        })),
+                                ),
+                        );
+                } else {
+                    bar = bar
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(gpui::Hsla::from(rgb(0x3fb950)))
+                                .child("Responses submitted (read-only)"),
+                        )
+                        .child(
+                            Button::new("page-reopen")
+                                .small()
+                                .outline()
+                                .label("Reopen / Edit")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reopen_active_page(window, cx);
+                                })),
+                        );
+                }
+                el.child(bar)
+            });
+
+        // Right Contextual Q&A pane (owning session)
+        let qa_pane = div()
+            .w(px(340.0))
+            .flex_shrink_0()
+            .h_full()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(IconName::Bot).xsmall().text_color(theme.primary))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Contextual Q&A"),
+                            ),
+                    )
+                    .child(
+                        Button::new("page-qa-close")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut pv) = this.active_page_viewer {
+                                    pv.qa_panel_open = false;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("page-qa-messages")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.page_qa_scroll_handle)
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(qa_messages.iter().enumerate().filter_map(|(ix, msg)| {
+                        let text: String = msg
+                            .content
+                            .iter()
+                            .filter_map(|b| match b {
+                                ContentBlock::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if text.trim().is_empty() {
+                            return None;
+                        }
+                        let is_user = msg.role == Role::User;
+                        Some(
+                            div()
+                                .w_full()
+                                .px_2p5()
+                                .py_2()
+                                .rounded_md()
+                                .bg(if is_user {
+                                    theme.primary.opacity(0.14)
+                                } else {
+                                    theme.background
+                                })
+                                .border_1()
+                                .border_color(if is_user {
+                                    theme.primary.opacity(0.3)
+                                } else {
+                                    theme.border
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.muted_foreground)
+                                        .child(if is_user { "You" } else { "Agent" }),
+                                )
+                                .child(
+                                    self.markdown_view(
+                                        SharedString::from(format!("page-qa-msg-{ix}-{}", msg.id)),
+                                        text,
+                                        cx,
+                                    )
+                                    .w_full()
+                                    .text_xs()
+                                    .selectable(true),
+                                )
+                                .into_any_element(),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when_some(qa_chip, |el, chip| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .bg(theme.primary.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.primary)
+                                        .truncate()
+                                        .child(format!("Re: {chip}")),
+                                )
+                                .child(
+                                    Button::new("page-qa-chip-clear")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(ref mut pv) = this.active_page_viewer {
+                                                pv.qa_context_chip = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(Textarea::new(&self.page_qa_composer_input).small())
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new("page-qa-send")
+                                .small()
+                                .primary()
+                                .label("Send")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_page_qa_message(window, cx);
+                                })),
+                        ),
+                    ),
+            );
+
+        // Header bar
+        let header = div()
+            .w_full()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(page.title.clone()),
+                            )
+                            .when(page.version > 1, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.muted)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("v{}", page.version)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .text_xs()
+                                    .bg(if page.status == PageStatus::Submitted {
+                                        gpui::Hsla::from(rgb(0x238636)).opacity(0.18)
+                                    } else {
+                                        theme.primary.opacity(0.15)
+                                    })
+                                    .text_color(if page.status == PageStatus::Submitted {
+                                        gpui::Hsla::from(rgb(0x3fb950))
+                                    } else {
+                                        theme.primary
+                                    })
+                                    .child(status_label),
+                            )
+                            .when_some(updated_banner, |el, v| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(gpui::Hsla::from(rgb(0xd29922)).opacity(0.18))
+                                        .text_xs()
+                                        .text_color(gpui::Hsla::from(rgb(0xd29922)))
+                                        .child(format!("Updated to v{v}")),
+                                )
+                            }),
+                    )
+                    .when(!page.summary.trim().is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(page.summary.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("page-qa-toggle")
+                            .small()
+                            .outline()
+                            .label(if qa_open { "Hide Q&A" } else { "Show Q&A" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut pv) = this.active_page_viewer {
+                                    pv.qa_panel_open = !pv.qa_panel_open;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("page-viewer-close")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_page_viewer(cx);
+                            })),
+                    ),
+            );
+
+        div()
+            .id("page-viewer-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.55))
+            .p_5()
+            .flex()
+            .items_center()
+            .justify_center()
+            .track_focus(&self.page_viewer_focus_handle)
+            .child(
+                div()
+                    .id("page-viewer-modal")
+                    .size_full()
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .overflow_hidden()
+                            .child(left_rail)
+                            .child(center_pane)
+                            .when(qa_open, |el| el.child(qa_pane)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_page_block(
+        &self,
+        block: &PageBlock,
+        draft: &HashMap<String, PageBlockResponse>,
+        is_open: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        match block {
+            PageBlock::Markdown(md) => self
+                .markdown_view(
+                    SharedString::from(format!("page-md-{}", md.id)),
+                    md.content.clone(),
+                    cx,
+                )
+                .w_full()
+                .text_sm()
+                .selectable(true)
+                .into_any_element(),
+
+            PageBlock::Callout(co) => {
+                let accent = match co.tone {
+                    CalloutTone::Info => gpui::Hsla::from(rgb(0x58a6ff)),
+                    CalloutTone::Tip => gpui::Hsla::from(rgb(0x3fb950)),
+                    CalloutTone::Warning => gpui::Hsla::from(rgb(0xd29922)),
+                };
+                div()
+                    .w_full()
+                    .rounded_md()
+                    .border_l_4()
+                    .border_color(accent)
+                    .bg(accent.opacity(0.08))
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when_some(co.title.as_ref(), |el, title| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(accent)
+                                .child(title.clone()),
+                        )
+                    })
+                    .child(
+                        self.markdown_view(
+                            SharedString::from(format!("page-co-{}", co.id)),
+                            co.content.clone(),
+                            cx,
+                        )
+                        .w_full()
+                        .text_sm()
+                        .selectable(true),
+                    )
+                    .into_any_element()
+            }
+
+            PageBlock::Metrics(metrics) => div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .children(metrics.items.iter().enumerate().map(|(ix, item)| {
+                    div()
+                        .id(SharedString::from(format!("page-metric-{}-{ix}", metrics.id)))
+                        .min_w(px(140.0))
+                        .flex_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary.opacity(0.45))
+                        .px_3p5()
+                        .py_3()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(item.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme.foreground)
+                                .child(item.value.clone()),
+                        )
+                        .when_some(item.caption.as_ref(), |el, caption| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(caption.clone()),
+                            )
+                        })
+                }))
+                .into_any_element(),
+
+            PageBlock::Choice(choice) => {
+                self.render_page_choice_block(choice, draft.get(&choice.id), is_open, cx)
+            }
+        }
+    }
+
+    fn render_page_choice_block(
+        &self,
+        choice: &ChoiceBlock,
+        resp: Option<&PageBlockResponse>,
+        is_open: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let answered = is_choice_answered(choice, resp);
+        let ask_label = choice.title.clone();
+        let selected_ids: Vec<String> = resp
+            .and_then(|r| r.selected.clone())
+            .unwrap_or_default();
+        let confirmed = resp.and_then(|r| r.confirmed);
+
+        let mut card = div()
+            .w_full()
+            .rounded_lg()
+            .border_1()
+            .border_color(if answered {
+                theme.primary.opacity(0.55)
+            } else {
+                theme.border
+            })
+            .bg(theme.secondary.opacity(0.28))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(choice.title.clone()),
+                                    )
+                                    .when(choice.required, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(gpui::Hsla::from(rgb(0xd29922)))
+                                                .child("Required"),
+                                        )
+                                    }),
+                            )
+                            .when_some(choice.description.as_ref(), |el, desc| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(desc.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("ask-ch-{}", choice.id)))
+                            .xsmall()
+                            .ghost()
+                            .label("Ask about this")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.attach_page_qa_context(ask_label.clone(), window, cx);
+                            })),
+                    ),
+            );
+
+        match choice.kind {
+            ChoiceKind::Single | ChoiceKind::Multi => {
+                let is_multi = choice.kind == ChoiceKind::Multi;
+                let mut opts_col = div().flex().flex_col().gap_1p5();
+                for opt in &choice.options {
+                    let is_selected = selected_ids.iter().any(|s| s == &opt.id);
+                    let block_id = choice.id.clone();
+                    let opt_id = opt.id.clone();
+                    opts_col = opts_col.child(
+                        div()
+                            .id(SharedString::from(format!("page-opt-{}-{}", choice.id, opt.id)))
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if is_selected {
+                                theme.primary
+                            } else {
+                                theme.border
+                            })
+                            .bg(if is_selected {
+                                theme.primary.opacity(0.12)
+                            } else {
+                                theme.background
+                            })
+                            .when(is_open, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.border_color(theme.primary.opacity(0.7)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ref mut pv) = this.active_page_viewer {
+                                            if !pv.is_open_for_editing() {
+                                                return;
+                                            }
+                                            let entry = pv
+                                                .draft_responses
+                                                .entry(block_id.clone())
+                                                .or_insert_with(|| {
+                                                    PageBlockResponse::new(
+                                                        None, None, None, None, None,
+                                                    )
+                                                });
+                                            if is_multi {
+                                                let mut cur =
+                                                    entry.selected.clone().unwrap_or_default();
+                                                if let Some(pos) =
+                                                    cur.iter().position(|s| s == &opt_id)
+                                                {
+                                                    cur.remove(pos);
+                                                } else {
+                                                    cur.push(opt_id.clone());
+                                                }
+                                                entry.selected =
+                                                    if cur.is_empty() { None } else { Some(cur) };
+                                            } else {
+                                                entry.selected = Some(vec![opt_id.clone()]);
+                                            }
+                                            pv.dirty = true;
+                                            cx.notify();
+                                        }
+                                        this.save_active_page_draft(cx);
+                                    }))
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .size(px(14.0))
+                                            .border_1()
+                                            .border_color(if is_selected {
+                                                theme.primary
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .when(!is_multi, |el| el.rounded_full())
+                                            .when(is_multi, |el| el.rounded_sm())
+                                            .bg(if is_selected {
+                                                theme.primary
+                                            } else {
+                                                gpui::transparent_black()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme.foreground)
+                                                    .child(opt.label.clone()),
+                                            )
+                                            .when_some(opt.description.as_ref(), |el, d| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(d.clone()),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when(opt.default, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.primary.opacity(0.14))
+                                        .text_xs()
+                                        .text_color(theme.primary)
+                                        .child("Recommended"),
+                                )
+                            }),
+                    );
+                }
+                card = card.child(opts_col);
+            }
+
+            ChoiceKind::Confirm => {
+                let block_id_yes = choice.id.clone();
+                let block_id_no = choice.id.clone();
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new(SharedString::from(format!("page-yes-{}", choice.id)))
+                                .small()
+                                .when(confirmed == Some(true), |b| b.primary())
+                                .when(confirmed != Some(true), |b| b.outline())
+                                .disabled(!is_open)
+                                .label("Yes")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref mut pv) = this.active_page_viewer {
+                                        if !pv.is_open_for_editing() {
+                                            return;
+                                        }
+                                        let entry = pv
+                                            .draft_responses
+                                            .entry(block_id_yes.clone())
+                                            .or_insert_with(|| {
+                                                PageBlockResponse::new(None, None, None, None, None)
+                                            });
+                                        entry.confirmed = Some(true);
+                                        pv.dirty = true;
+                                        cx.notify();
+                                    }
+                                    this.save_active_page_draft(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("page-no-{}", choice.id)))
+                                .small()
+                                .when(confirmed == Some(false), |b| b.primary())
+                                .when(confirmed != Some(false), |b| b.outline())
+                                .disabled(!is_open)
+                                .label("No")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref mut pv) = this.active_page_viewer {
+                                        if !pv.is_open_for_editing() {
+                                            return;
+                                        }
+                                        let entry = pv
+                                            .draft_responses
+                                            .entry(block_id_no.clone())
+                                            .or_insert_with(|| {
+                                                PageBlockResponse::new(None, None, None, None, None)
+                                            });
+                                        entry.confirmed = Some(false);
+                                        pv.dirty = true;
+                                        cx.notify();
+                                    }
+                                    this.save_active_page_draft(cx);
+                                })),
+                        ),
+                );
+            }
+
+            ChoiceKind::Text => {
+                if let Some(input) = self.page_text_inputs.get(&choice.id) {
+                    card = card.child(Input::new(input).small().disabled(!is_open));
+                }
+            }
+        }
+
+        if choice.allow_note {
+            if let Some(note_input) = self.page_note_inputs.get(&choice.id) {
+                card = card.child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Note (optional)"),
+                        )
+                        .child(Input::new(note_input).small().disabled(!is_open)),
+                );
+            }
+        }
+
+        card.into_any_element()
     }
 
     fn autocomplete_input_entity(
@@ -6109,9 +7744,11 @@ impl TiApp {
         self.refresh_selected_issue_detail();
     }
 
+
     fn refresh_selected_issue_links(&mut self) {
         self.refresh_selected_issue_detail();
     }
+
 
     fn is_in_app_bots_settings(&self) -> bool {
         self.active_view == ActiveView::Settings && self.settings_tab == SettingsTab::Bots
@@ -7615,6 +9252,10 @@ impl TiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(page_id) = parse_ti_page_uri(url) {
+            self.open_page_viewer(page_id, window, cx);
+            return;
+        }
         match TiLink::parse(url) {
             Ok(link) => self.navigate_ti_link(link, window, cx),
             Err(err) => {
@@ -10174,7 +11815,17 @@ impl TiApp {
                     ServerEvent::IssuesUpdated(_) => {
                         self.refresh_issues();
                     }
-                    ServerEvent::PagesUpdated(_) | ServerEvent::PageDeleted(_) => {}
+                    ServerEvent::PagesUpdated(payload) => {
+                        self.handle_pages_updated_event(
+                            payload.space_id.as_deref(),
+                            payload.entity_id.as_deref(),
+                            None,
+                            cx,
+                        );
+                    }
+                    ServerEvent::PageDeleted(e) => {
+                        self.handle_page_deleted_event(&e.space_id, &e.page_id, None, cx);
+                    }
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
                         if issue.space_id == self.active_space_id {
@@ -10509,9 +12160,17 @@ impl TiApp {
                 }
                 if active_sub_id.as_deref() == Some(session_id.as_str()) {
                     if !self.subagent_messages.iter().any(|m| m.id == message.id) {
-                        self.subagent_messages.push(message);
+                        self.subagent_messages.push(message.clone());
                     }
                     should_auto_scroll_subagent = true;
+                }
+                if let Some(ref mut pv) = self.active_page_viewer {
+                    if pv.page.session_id == session_id
+                        && !pv.qa_messages.iter().any(|m| m.id == message.id)
+                    {
+                        pv.qa_messages.push(message);
+                        self.page_qa_scroll_handle.scroll_to_bottom();
+                    }
                 }
                 self.refresh_sessions();
             }
@@ -20894,16 +22553,35 @@ impl TiApp {
                 entries,
                 in_progress,
                 live_status,
-            } => self
-                .render_activity_group(
-                    id.clone(),
-                    entries,
-                    *in_progress,
-                    live_status.as_deref(),
-                    window,
-                    cx,
-                )
-                .into_any_element(),
+            } => {
+                let page_cards = extract_page_card_refs_from_activity(entries);
+                let group_el = self
+                    .render_activity_group(
+                        id.clone(),
+                        entries,
+                        *in_progress,
+                        live_status.as_deref(),
+                        window,
+                        cx,
+                    )
+                    .into_any_element();
+                if page_cards.is_empty() {
+                    group_el
+                } else {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(group_el)
+                        .children(
+                            page_cards
+                                .into_iter()
+                                .map(|card| self.render_inline_page_card(card, format!("ag-{id}"), cx)),
+                        )
+                        .into_any_element()
+                }
+            }
 
             CachedTimelineItem::AskUser {
                 id,
@@ -20954,6 +22632,7 @@ impl TiApp {
                 let group_name = SharedString::from(format!("msg-group-{id}"));
                 let is_highlighted = message_id.is_some()
                     && self.highlighted_message_id.as_deref() == message_id.as_deref();
+                let linked_page_ids = extract_ti_page_ids_from_text(text);
                 div()
                     .group(group_name.clone())
                     .w_full()
@@ -20978,6 +22657,22 @@ impl TiApp {
                             .selectable(true)
                             .stream_fade(is_streaming),
                     )
+                    .when(!linked_page_ids.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .pt_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .children(linked_page_ids.into_iter().map(|pid| {
+                                    self.render_inline_page_card(
+                                        PageCardRef::from_page_id(pid),
+                                        format!("lnk-{id}"),
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
                     .when(is_long, |el| {
                         el.child(self.render_message_collapse_toggle(
                             SharedString::from(format!("toggle-asst-{id}")),
@@ -23391,7 +25086,15 @@ impl TiApp {
                 self.refresh_issues();
                 cx.notify();
             }
-            TiStateChange::PagesUpdated { .. } => {}
+            TiStateChange::PagesUpdated { space_id, page_id } => {
+                self.handle_pages_updated_event(
+                    Some(space_id.as_str()),
+                    page_id.as_deref(),
+                    Some(window),
+                    cx,
+                );
+                cx.notify();
+            }
             TiStateChange::BotInboxUpdated { bot_id } => {
                 let _ = self.refresh_bot_inbox_if_active(&bot_id);
                 cx.notify();
@@ -25140,12 +26843,40 @@ impl Render for TiApp {
                         cx.stop_propagation();
                         return;
                     }
+                    if this.active_page_viewer.is_some() {
+                        this.close_page_viewer(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if matches!(this.active_view, ActiveView::Issues)
                         && this.selected_issue_id.is_some()
                         && !this.ti_panel_open
                     {
                         this.handle_issue_overlay_escape(window, cx);
                         cx.stop_propagation();
+                    }
+                } else if this.active_page_viewer.is_some()
+                    && !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && this.page_viewer_focus_handle.is_focused(window)
+                {
+                    match event.keystroke.key.as_str() {
+                        "left" => {
+                            if let Some(ref mut pv) = this.active_page_viewer {
+                                pv.step_section(-1);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }
+                        "right" => {
+                            if let Some(ref mut pv) = this.active_page_viewer {
+                                pv.step_section(1);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }))
@@ -25300,6 +27031,9 @@ impl Render for TiApp {
                     ),
             )
             .child(self.render_floating_ti_bot(window, cx))
+            .when(self.active_page_viewer.is_some(), |el| {
+                el.child(self.render_page_viewer_overlay(window, cx))
+            })
 
     }
 }

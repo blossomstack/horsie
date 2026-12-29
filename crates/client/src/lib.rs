@@ -24,6 +24,10 @@ use ti_api::issues::{
     MoveIssueRequest, ReorderIssueRequest, SetIssueLabelsRequest, SpaceBoardResponse,
     UpdateIssueLabelRequest, UpdateIssueRequest,
 };
+use ti_api::pages::{
+    Page, PageListResponse, PageResponseEntry, PageSummary, SavePageResponsesRequest,
+    SubmitPageRequest, SubmitPageResponse,
+};
 use ti_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
@@ -650,6 +654,60 @@ impl TiClient {
         req: &CreateIssueLinkRequest,
     ) -> ClientResult<OkResponse> {
         self.post_json(&["issues", issue_id, "links"], req).await
+    }
+
+    // -------------------------------------------------------------------------
+    // 6b. Structured Pages
+    // -------------------------------------------------------------------------
+
+    pub async fn list_pages(
+        &self,
+        space_id: &str,
+        session_id: Option<&str>,
+        status: Option<&str>,
+    ) -> ClientResult<Vec<PageSummary>> {
+        let mut query = Vec::new();
+        if let Some(sid) = session_id {
+            query.push(("session_id", sid));
+        }
+        if let Some(st) = status {
+            query.push(("status", st));
+        }
+        let resp: PageListResponse = self
+            .get_json(&["spaces", space_id, "pages"], &query)
+            .await?;
+        Ok(resp.pages)
+    }
+
+    pub async fn get_page(&self, page_id: &str) -> ClientResult<Page> {
+        self.get_json(&["pages", page_id], &[]).await
+    }
+
+    pub async fn save_page_responses(
+        &self,
+        page_id: &str,
+        responses: Vec<PageResponseEntry>,
+    ) -> ClientResult<Page> {
+        let req = SavePageResponsesRequest::new(responses);
+        self.put_json(&["pages", page_id, "responses"], &req).await
+    }
+
+    pub async fn submit_page(
+        &self,
+        page_id: &str,
+        responses: Option<Vec<PageResponseEntry>>,
+        notify_session: Option<bool>,
+    ) -> ClientResult<SubmitPageResponse> {
+        let req = SubmitPageRequest::new(responses, notify_session);
+        self.post_json(&["pages", page_id, "submit"], &req).await
+    }
+
+    pub async fn reopen_page(&self, page_id: &str) -> ClientResult<Page> {
+        self.post_empty(&["pages", page_id, "reopen"]).await
+    }
+
+    pub async fn delete_page(&self, page_id: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["pages", page_id]).await
     }
 
     // -------------------------------------------------------------------------

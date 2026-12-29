@@ -18,5 +18,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 ti-core = { path = "../core" }
+ti-extensions = { path = "../extensions" }
 ti-server = { path = "../server" }
 uuid = { workspace = true }
