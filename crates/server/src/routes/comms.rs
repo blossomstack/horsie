@@ -664,47 +664,100 @@ pub async fn send_comms_message(
         attachment_records.push(record);
     }
 
+    let is_grouped = broadcast_all || target_space_ids.len() > 1;
     let mut deliveries = Vec::with_capacity(target_space_ids.len());
-    for space_id in target_space_ids {
-        let Some(space) = space_by_id.get(space_id.as_str()).copied() else {
-            return Err(ServerError::bad_request(format!(
-                "unknown target space id '{space_id}'"
-            )));
-        };
-        let bot = state
-            .store
-            .get_space_bot(&space.id)?
-            .ok_or_else(|| {
-                ServerError::bad_request(format!(
-                    "space '{}' has no maintainer bot",
-                    space.name
-                ))
-            })?;
 
-        let (message_id, _queued, delivery_mode, created_at) = state
-            .send_or_queue_content_message_with_origin(
+    if is_grouped {
+        let mut delivered_targets = Vec::with_capacity(target_space_ids.len());
+        let mut first_err: Option<ServerError> = None;
+
+        for space_id in target_space_ids {
+            let Some(space) = space_by_id.get(space_id.as_str()).copied() else {
+                let err = ServerError::bad_request(format!("unknown target space id '{space_id}'"));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            };
+            let bot = match state.store.get_space_bot(&space.id) {
+                Ok(Some(bot)) => bot,
+                Ok(None) => {
+                    let err = ServerError::bad_request(format!(
+                        "space '{}' has no maintainer bot",
+                        space.name
+                    ));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let err = ServerError::from(e);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+
+            match state.send_or_queue_content_message_with_options(
                 &bot.session_id,
                 content_blocks.clone(),
                 None,
                 false,
                 None,
                 Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
-            )
-            .map_err(|e| ServerError::internal(e.to_string()))?;
+                true,
+            ) {
+                Ok((_message_id, _queued, delivery_mode, created_at)) => {
+                    delivered_targets.push((space, bot.session_id, delivery_mode, created_at));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        space_id = %space.id,
+                        session_id = %bot.session_id,
+                        error = %e,
+                        "failed to dispatch grouped comms message to target session"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(ServerError::internal(e.to_string()));
+                    }
+                }
+            }
+        }
 
-        let feed_item = CommsFeedItemRecord {
-            id: message_id,
+        if delivered_targets.is_empty() {
+            return Err(first_err.unwrap_or_else(|| {
+                ServerError::internal("failed to deliver grouped comms message to any target")
+            }));
+        }
+
+        let recipient_alias = if broadcast_all {
+            "@all".to_string()
+        } else {
+            delivered_targets
+                .iter()
+                .map(|(space, ..)| format!("@{}", space.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let recipient_space_ids: Vec<String> = delivered_targets
+            .iter()
+            .map(|(space, ..)| space.id.clone())
+            .collect();
+        let grouped_item = CommsFeedItemRecord {
+            id: horsie_core::new_id(),
             source_kind: "user_to_maintainer".to_string(),
-            created_at: created_at.to_rfc3339(),
+            created_at: delivered_targets[0].3.to_rfc3339(),
             sender_type: "user".to_string(),
             sender_name: "You".to_string(),
             sender_icon: None,
             sender_space_id: None,
             sender_space_name: None,
-            recipient_alias: format!("@{}", space.name),
-            recipient_space_id: Some(space.id.clone()),
-            recipient_space_name: Some(space.name.clone()),
-            recipient_session_id: Some(bot.session_id.clone()),
+            recipient_alias,
+            recipient_space_id: None,
+            recipient_space_name: None,
+            recipient_session_id: None,
             recipient_session_title: None,
             subject: None,
             body: body.clone(),
@@ -714,13 +767,86 @@ pub async fn send_comms_message(
             attachments: attachment_records.clone(),
         };
 
-        deliveries.push(CommsSendDelivery::new(
-            bot.session_id,
-            space.id.clone(),
-            space.name.clone(),
-            delivery_mode.as_str().to_string(),
-            to_api_comms_feed_item(&feed_item),
-        ));
+        if let Err(err) = state
+            .store
+            .insert_comms_feed_item_with_recipient_spaces(&grouped_item, Some(&recipient_space_ids))
+        {
+            tracing::warn!(
+                message_id = %grouped_item.id,
+                error = %err,
+                "failed to persist grouped comms feed item"
+            );
+        }
+        state.emit_comms_feed_item_created(&grouped_item);
+
+        let api_item = to_api_comms_feed_item(&grouped_item);
+        for (space, session_id, delivery_mode, _created_at) in delivered_targets {
+            deliveries.push(CommsSendDelivery::new(
+                session_id,
+                space.id.clone(),
+                space.name.clone(),
+                delivery_mode.as_str().to_string(),
+                api_item.clone(),
+            ));
+        }
+    } else {
+        for space_id in target_space_ids {
+            let Some(space) = space_by_id.get(space_id.as_str()).copied() else {
+                return Err(ServerError::bad_request(format!(
+                    "unknown target space id '{space_id}'"
+                )));
+            };
+            let bot = state
+                .store
+                .get_space_bot(&space.id)?
+                .ok_or_else(|| {
+                    ServerError::bad_request(format!(
+                        "space '{}' has no maintainer bot",
+                        space.name
+                    ))
+                })?;
+
+            let (message_id, _queued, delivery_mode, created_at) = state
+                .send_or_queue_content_message_with_origin(
+                    &bot.session_id,
+                    content_blocks.clone(),
+                    None,
+                    false,
+                    None,
+                    Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
+                )
+                .map_err(|e| ServerError::internal(e.to_string()))?;
+
+            let feed_item = CommsFeedItemRecord {
+                id: message_id,
+                source_kind: "user_to_maintainer".to_string(),
+                created_at: created_at.to_rfc3339(),
+                sender_type: "user".to_string(),
+                sender_name: "You".to_string(),
+                sender_icon: None,
+                sender_space_id: None,
+                sender_space_name: None,
+                recipient_alias: format!("@{}", space.name),
+                recipient_space_id: Some(space.id.clone()),
+                recipient_space_name: Some(space.name.clone()),
+                recipient_session_id: Some(bot.session_id.clone()),
+                recipient_session_title: None,
+                subject: None,
+                body: body.clone(),
+                kind: None,
+                thread_id: None,
+                hop_count: None,
+                attachments: attachment_records.clone(),
+            };
+
+            deliveries.push(CommsSendDelivery::new(
+                bot.session_id,
+                space.id.clone(),
+                space.name.clone(),
+                delivery_mode.as_str().to_string(),
+                to_api_comms_feed_item(&feed_item),
+            ));
+        }
     }
 
     Ok((

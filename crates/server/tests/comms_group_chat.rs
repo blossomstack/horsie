@@ -1104,3 +1104,285 @@ async fn ti_state_bridge_dispatches_bot_delegated_prompt_even_when_drive_session
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn comms_send_grouped_bubble_for_multi_and_all_and_dedup_single() {
+    let dir = TempDir::new("ti-comms-grouped-send");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let horsie_bot = store
+        .ensure_builtin_ti_bot(ThinkingLevel::Medium)
+        .expect("ensure horsie bot");
+    let space_a = store.create_space("SpaceA").expect("create SpaceA");
+    let bot_a = store
+        .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
+        .expect("ensure SpaceA bot");
+    let space_b = store.create_space("SpaceB").expect("create SpaceB");
+    let bot_b = store
+        .ensure_space_bot(&space_b.id, ThinkingLevel::Medium)
+        .expect("ensure SpaceB bot");
+    let space_c = store.create_space("SpaceC").expect("create SpaceC");
+    let bot_c = store
+        .ensure_space_bot(&space_c.id, ThinkingLevel::Medium)
+        .expect("ensure SpaceC bot");
+
+    let demo_target = horsie_core::AgentTarget::native("demo", "demo-default");
+    for sess_id in [
+        &horsie_bot.session_id,
+        &bot_a.session_id,
+        &bot_b.session_id,
+        &bot_c.session_id,
+    ] {
+        store
+            .set_session_target(sess_id, &demo_target)
+            .expect("set demo target");
+    }
+    state
+        .settings
+        .update(|s| {
+            s.default_target = Some(demo_target.clone());
+        })
+        .expect("set global default target");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+
+    async fn collect_comms_sse(
+        rx: &mut broadcast::Receiver<ServerEvent>,
+        body: &str,
+    ) -> Vec<horsie_api::comms::CommsFeedItem> {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(ServerEvent::CommsFeedItemCreated(e))) if e.item.body == body => {
+                    out.push(e.item);
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        out
+    }
+
+    async fn wait_for_session_text(
+        store: &horsie_extensions::SessionStore,
+        session_id: &str,
+        needle: &str,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let msgs = store.load_messages(session_id).expect("load messages");
+            if msgs.iter().any(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, horsie_core::ContentBlock::Text { text } if text == needle))
+            }) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for '{needle}' in session {session_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // 1. Multi-agent send: @SpaceA @SpaceB hello multi
+    let multi_body = "hello multi";
+    let multi_resp: SendCommsMessageResponse = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            format!("@SpaceA @SpaceB {multi_body}"),
+            None,
+        ))
+        .send()
+        .await
+        .expect("send multi")
+        .error_for_status()
+        .expect("send multi 2xx")
+        .json()
+        .await
+        .expect("parse multi response");
+    assert_eq!(multi_resp.deliveries.len(), 2);
+    assert_eq!(multi_resp.deliveries[0].item.id, multi_resp.deliveries[1].item.id);
+    assert_eq!(multi_resp.deliveries[0].item.recipient_alias, "@SpaceA, @SpaceB");
+    assert_eq!(multi_resp.deliveries[0].item.recipient_space_id, None);
+
+    wait_for_session_text(&store, &bot_a.session_id, multi_body).await;
+    wait_for_session_text(&store, &bot_b.session_id, multi_body).await;
+
+    let multi_sse = collect_comms_sse(&mut sse_rx, multi_body).await;
+    assert_eq!(multi_sse.len(), 1, "expected exactly 1 SSE event for multi-agent send");
+    assert_eq!(multi_sse[0].recipient_alias, "@SpaceA, @SpaceB");
+    assert_eq!(multi_sse[0].recipient_space_id, None);
+
+    let full_feed: CommsFeedResponse = http
+        .get(format!("{base_url}/api/v1/comms/feed?limit=50"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get full feed")
+        .json()
+        .await
+        .expect("parse full feed");
+    let multi_rows: Vec<_> = full_feed
+        .items
+        .iter()
+        .filter(|i| i.body == multi_body)
+        .collect();
+    assert_eq!(multi_rows.len(), 1, "expected exactly 1 DB row for multi-agent send");
+    assert_eq!(multi_rows[0].recipient_alias, "@SpaceA, @SpaceB");
+    assert_eq!(multi_rows[0].recipient_space_id, None);
+
+    for (sid, should_include) in [
+        (&space_a.id, true),
+        (&space_b.id, true),
+        (&space_c.id, false),
+    ] {
+        let filtered: CommsFeedResponse = http
+            .get(format!("{base_url}/api/v1/comms/feed?space_id={sid}&limit=50"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("get filtered feed")
+            .json()
+            .await
+            .expect("parse filtered feed");
+        let found = filtered.items.iter().any(|i| i.body == multi_body);
+        assert_eq!(
+            found, should_include,
+            "space_id={sid} inclusion mismatch for multi-agent send"
+        );
+    }
+
+    // 2. Broadcast send: @all hello everyone
+    let all_body = "hello everyone";
+    let all_resp: SendCommsMessageResponse = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            format!("@all {all_body}"),
+            None,
+        ))
+        .send()
+        .await
+        .expect("send @all")
+        .error_for_status()
+        .expect("send @all 2xx")
+        .json()
+        .await
+        .expect("parse @all response");
+    assert_eq!(all_resp.deliveries.len(), 4);
+    assert!(all_resp
+        .deliveries
+        .iter()
+        .all(|d| d.item.id == all_resp.deliveries[0].item.id));
+    assert_eq!(all_resp.deliveries[0].item.recipient_alias, "@all");
+    assert_eq!(all_resp.deliveries[0].item.recipient_space_id, None);
+
+    for sess_id in [
+        &horsie_bot.session_id,
+        &bot_a.session_id,
+        &bot_b.session_id,
+        &bot_c.session_id,
+    ] {
+        wait_for_session_text(&store, sess_id, all_body).await;
+    }
+
+    let all_sse = collect_comms_sse(&mut sse_rx, all_body).await;
+    assert_eq!(all_sse.len(), 1, "expected exactly 1 SSE event for @all send");
+    assert_eq!(all_sse[0].recipient_alias, "@all");
+    assert_eq!(all_sse[0].recipient_space_id, None);
+
+    let full_feed: CommsFeedResponse = http
+        .get(format!("{base_url}/api/v1/comms/feed?limit=50"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get full feed")
+        .json()
+        .await
+        .expect("parse full feed");
+    let all_rows: Vec<_> = full_feed
+        .items
+        .iter()
+        .filter(|i| i.body == all_body)
+        .collect();
+    assert_eq!(all_rows.len(), 1, "expected exactly 1 DB row for @all send");
+    assert_eq!(all_rows[0].recipient_alias, "@all");
+    assert_eq!(all_rows[0].recipient_space_id, None);
+
+    for sid in [ROOT_SPACE_ID, space_a.id.as_str(), space_b.id.as_str(), space_c.id.as_str()] {
+        let filtered: CommsFeedResponse = http
+            .get(format!("{base_url}/api/v1/comms/feed?space_id={sid}&limit=50"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("get filtered feed for @all")
+            .json()
+            .await
+            .expect("parse filtered feed for @all");
+        assert!(
+            filtered.items.iter().any(|i| i.body == all_body),
+            "space_id={sid} should include @all grouped message"
+        );
+    }
+
+    // 3. Duplicate mention of a single agent: @SpaceA @SpaceA hello dedup
+    let dedup_body = "hello dedup";
+    let dedup_resp: SendCommsMessageResponse = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            format!("@SpaceA @SpaceA {dedup_body}"),
+            None,
+        ))
+        .send()
+        .await
+        .expect("send dedup")
+        .error_for_status()
+        .expect("send dedup 2xx")
+        .json()
+        .await
+        .expect("parse dedup response");
+    assert_eq!(dedup_resp.deliveries.len(), 1);
+    assert_eq!(dedup_resp.deliveries[0].item.recipient_alias, "@SpaceA");
+    assert_eq!(
+        dedup_resp.deliveries[0].item.recipient_space_id.as_deref(),
+        Some(space_a.id.as_str())
+    );
+
+    wait_for_session_text(&store, &bot_a.session_id, dedup_body).await;
+    let dedup_sse = collect_comms_sse(&mut sse_rx, dedup_body).await;
+    assert_eq!(dedup_sse.len(), 1, "expected exactly 1 SSE event for dedup single send");
+    assert_eq!(dedup_sse[0].recipient_alias, "@SpaceA");
+    assert_eq!(
+        dedup_sse[0].recipient_space_id.as_deref(),
+        Some(space_a.id.as_str())
+    );
+
+    let _ = handle.shutdown().await;
+}

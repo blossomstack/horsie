@@ -880,18 +880,29 @@ pub(crate) fn insert_comms_feed_item_in_tx(
     tx: &rusqlite::Transaction<'_>,
     item: &CommsFeedItemRecord,
 ) -> Result<()> {
+    insert_comms_feed_item_with_recipient_spaces_in_tx(tx, item, None)
+}
+
+pub(crate) fn insert_comms_feed_item_with_recipient_spaces_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    item: &CommsFeedItemRecord,
+    recipient_space_ids: Option<&[String]>,
+) -> Result<()> {
     let attachments_json = serde_json::to_string(&item.attachments).unwrap_or_else(|_| "[]".into());
+    let recipient_space_ids_json = recipient_space_ids
+        .filter(|ids| !ids.is_empty())
+        .and_then(|ids| serde_json::to_string(ids).ok());
     tx.execute(
         "INSERT OR IGNORE INTO comms_feed_items (
             id, source_kind, created_at, sender_type, sender_name, sender_icon,
             sender_space_id, sender_space_name, recipient_alias, recipient_space_id,
-            recipient_space_name, recipient_session_id, recipient_session_title,
-            subject, body, kind, thread_id, hop_count, attachments_json
+            recipient_space_ids, recipient_space_name, recipient_session_id,
+            recipient_session_title, subject, body, kind, thread_id, hop_count, attachments_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10,
             ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18, ?19
+            ?14, ?15, ?16, ?17, ?18, ?19, ?20
         )",
         params![
             item.id,
@@ -904,6 +915,7 @@ pub(crate) fn insert_comms_feed_item_in_tx(
             item.sender_space_name,
             item.recipient_alias,
             item.recipient_space_id,
+            recipient_space_ids_json,
             item.recipient_space_name,
             item.recipient_session_id,
             item.recipient_session_title,
@@ -963,10 +975,20 @@ impl SessionStore {
     /// Persists a single [`CommsFeedItemRecord`] into the append-only `comms_feed_items` table
     /// (`INSERT OR IGNORE`) inside an `IMMEDIATE` SQLite write transaction.
     pub fn insert_comms_feed_item(&self, item: &CommsFeedItemRecord) -> Result<()> {
+        self.insert_comms_feed_item_with_recipient_spaces(item, None)
+    }
+
+    /// Persists a single [`CommsFeedItemRecord`] with an optional list of target space IDs
+    /// (serialized to `recipient_space_ids`) so grouped multi-agent sends match space filters.
+    pub fn insert_comms_feed_item_with_recipient_spaces(
+        &self,
+        item: &CommsFeedItemRecord,
+        recipient_space_ids: Option<&[String]>,
+    ) -> Result<()> {
         let mut conn = self.lock_db();
         let tx = write_tx(&mut conn)
             .map_err(|e| AgentError::Storage(format!("failed to start write tx: {e}")))?;
-        insert_comms_feed_item_in_tx(&tx, item)?;
+        insert_comms_feed_item_with_recipient_spaces_in_tx(&tx, item, recipient_space_ids)?;
         tx.commit()
             .map_err(|e| AgentError::Storage(format!("failed to commit comms_feed_item: {e}")))?;
         Ok(())
@@ -1265,7 +1287,10 @@ impl SessionStore {
             owned_params.push(rusqlite::types::Value::Text(tid.to_string()));
         }
         if let Some(sid) = space_filter {
-            clauses.push("(sender_space_id = ? OR recipient_space_id = ?)");
+            clauses.push(
+                "(sender_space_id = ? OR recipient_space_id = ? OR recipient_alias = '@all' OR (recipient_space_ids IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(recipient_space_ids) WHERE value = ?)))",
+            );
+            owned_params.push(rusqlite::types::Value::Text(sid.to_string()));
             owned_params.push(rusqlite::types::Value::Text(sid.to_string()));
             owned_params.push(rusqlite::types::Value::Text(sid.to_string()));
         }

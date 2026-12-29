@@ -1576,6 +1576,31 @@ impl ServerState {
         message_id: Option<String>,
         origin: Option<&str>,
     ) -> anyhow::Result<(String, bool, MessageDeliveryMode, chrono::DateTime<Utc>)> {
+        self.send_or_queue_content_message_with_options(
+            session_id,
+            content,
+            thinking_override,
+            unattended,
+            message_id,
+            origin,
+            false,
+        )
+    }
+
+    /// Same as [`Self::send_or_queue_content_message_with_origin`], with an option to suppress
+    /// emitting a per-session user `comms_feed_items` row & SSE event (used by grouped multi-agent
+    /// and `@all` fan-out sends in `POST /api/v1/comms/send`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_or_queue_content_message_with_options(
+        self: &Arc<Self>,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        thinking_override: Option<ThinkingLevel>,
+        unattended: bool,
+        message_id: Option<String>,
+        origin: Option<&str>,
+        suppress_comms_user_emit: bool,
+    ) -> anyhow::Result<(String, bool, MessageDeliveryMode, chrono::DateTime<Utc>)> {
         if self.is_draining() {
             anyhow::bail!("server is draining for restart; new turns are temporarily rejected");
         }
@@ -1666,7 +1691,7 @@ impl ServerState {
                     }
                     delivery
                 };
-                if !unattended {
+                if !unattended && !suppress_comms_user_emit {
                     self.emit_user_comms_feed_item(&sess, &user_msg);
                 }
                 return Ok((message_id, true, delivery, created_at));
@@ -1688,7 +1713,7 @@ impl ServerState {
             tok
         };
 
-        if !unattended {
+        if !unattended && !suppress_comms_user_emit {
             self.emit_user_comms_feed_item(&sess, &user_msg);
         }
         self.emit_session_updated(&sess);
