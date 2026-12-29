@@ -62,7 +62,7 @@ jobs:
       matrix:
         include:
           - name: darwin-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
           - name: linux-x86_64
             os: ubuntu-22.04
@@ -167,7 +167,7 @@ jobs:
                 --title "${TAG}" \
                 --generate-notes
             fi
-          else
+          elif [ "${TAG}" = "tui-latest" ]; then
             git tag -f "${TAG}" "${GITHUB_SHA}"
             git push -f origin "refs/tags/${TAG}"
 
@@ -186,4 +186,7 @@ jobs:
                 --title "ti-tui (${TAG})" \
                 --notes "${NOTES}"
             fi
+          else
+            echo "Refusing to force-push non-rolling tag '${TAG}' from ${GITHUB_REF}." >&2
+            exit 1
           fi
