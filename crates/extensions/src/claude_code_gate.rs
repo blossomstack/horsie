@@ -1013,19 +1013,58 @@ mod tests {
                 .await;
             assert!(res.is_err(), "non-custom bot plugin write must be blocked");
 
-            // 10. Strictly read-only Bash -> ALLOWED
-            let res = gate
-                .evaluate(
-                    &json!({
-                        "tool_name": "Bash",
-                        "tool_input": { "command": "ls -la && git status" },
-                        "cwd": ws_a.to_string_lossy()
-                    }),
-                    &cfg,
-                    CancellationToken::new(),
-                )
-                .await;
-            assert!(res.is_ok(), "read-only bash must be allowed: {res:?}");
+            // 10. Strictly read-only Bash -> ALLOWED (including widened check-in allowlist)
+            for cmd in [
+                "ls -la && git status".to_string(),
+                "date -u".to_string(),
+                "df -h /".to_string(),
+                "ps aux".to_string(),
+                "curl -s https://example.com/apps.json".to_string(),
+                format!("git -C {} status", ws_a.display()),
+                format!("git -C {} log --oneline -3", ws_a.display()),
+                format!("git -C {} diff", ws_a.display()),
+                format!("git -C {} worktree list", ws_a.display()),
+            ] {
+                let res = gate
+                    .evaluate(
+                        &json!({
+                            "tool_name": "Bash",
+                            "tool_input": { "command": cmd },
+                            "cwd": ws_a.to_string_lossy()
+                        }),
+                        &cfg,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(res.is_ok(), "read-only bash '{cmd}' must be allowed: {res:?}");
+            }
+
+            // 10b. Mutating / cross-space variants of widened commands -> BLOCKED
+            for cmd in [
+                format!("git -C {} status", store.workspace_dir(&space_b.id).display()),
+                format!("git -C {} commit -m x", ws_a.display()),
+                format!("git -C {} push", ws_a.display()),
+                format!("git -C {} reset --hard", ws_a.display()),
+                "git -c core.sshCommand=evil status".to_string(),
+                "curl -X POST https://example.com/api".to_string(),
+                "curl -d foo https://example.com/api".to_string(),
+                "curl -o /tmp/x https://example.com/apps.json".to_string(),
+                "date > /tmp/x".to_string(),
+                "df -h / && rm -rf /tmp/x".to_string(),
+            ] {
+                let res = gate
+                    .evaluate(
+                        &json!({
+                            "tool_name": "Bash",
+                            "tool_input": { "command": cmd },
+                            "cwd": ws_a.to_string_lossy()
+                        }),
+                        &cfg,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(res.is_err(), "unsafe/cross-space bash '{cmd}' must be blocked");
+            }
 
             // 11. Bridged Ti MCP tools -> ALLOWED (governed by LocalMcpBridge + BridgePolicy)
             let res = gate
