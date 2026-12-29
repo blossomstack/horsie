@@ -1,0 +1,774 @@
+use crate::protocol::{
+    IssueSnapshot, SessionSnapshot, SpaceSnapshot, StateSnapshot, ViewKind,
+};
+use chrono::Utc;
+use std::collections::HashMap;
+use ti_api::bots::BotSummary;
+use ti_api::common::Role;
+use ti_api::events::ServerEvent;
+use ti_api::issues::Issue;
+use ti_api::sessions::{
+    ApprovalRequest, ContentBlock, Message, QuestionRequest, Session, SessionUsageSummary,
+    SessionViewResponse, TextBlock,
+};
+use ti_api::spaces::{Space, SpaceViewResponse};
+use ti_client::ConnectionState;
+
+#[derive(Debug, Clone, Default)]
+pub struct CachedSpace {
+    pub bots: Vec<BotSummary>,
+    pub sessions: Vec<Session>,
+    pub issues: Vec<Issue>,
+    pub open_issue_count: u64,
+    pub issues_loaded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    Compose,
+    CommandBar,
+    NewSessionPrompt,
+    NewIssuePrompt,
+    QuestionPrompt,
+}
+
+/// Follow-up work requested by the SSE reducer (executed asynchronously by the runtime).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseFollowUp {
+    None,
+    RefreshSpaces,
+    RefreshSpace(String),
+    RefreshIssues(String),
+    RefreshActiveSession,
+}
+
+pub struct AppState {
+    pub server_url: String,
+    pub connection: ConnectionState,
+    pub active_view: ViewKind,
+
+    pub spaces: Vec<Space>,
+    pub space_cache: HashMap<String, CachedSpace>,
+
+    pub active_space_id: Option<String>,
+    pub active_session_id: Option<String>,
+    pub active_session_is_maintainer: bool,
+
+    pub active_session: Option<Session>,
+    pub messages: Vec<Message>,
+    pub usage: Option<SessionUsageSummary>,
+    pub pending_question: Option<QuestionRequest>,
+    pub pending_approval: Option<ApprovalRequest>,
+    pub active_session_running: bool,
+
+    pub streaming_text: String,
+    pub streaming_thinking: String,
+    pub active_tool_calls: Vec<String>,
+    pub show_thinking: bool,
+    pub spinner_frame: usize,
+
+    pub selected_index: usize,
+    pub scroll_from_bottom: u16,
+
+    pub input_mode: InputMode,
+    pub input_buffer: String,
+    /// Character index (not byte index) within `input_buffer`.
+    pub input_cursor: usize,
+    pub status_notice: Option<String>,
+    pub updated_at: String,
+}
+
+impl AppState {
+    pub fn new(server_url: String) -> Self {
+        Self {
+            server_url,
+            connection: ConnectionState::Reconnecting {
+                attempt: 0,
+                reason: "connecting".to_string(),
+            },
+            active_view: ViewKind::SpacesList,
+            spaces: Vec::new(),
+            space_cache: HashMap::new(),
+            active_space_id: None,
+            active_session_id: None,
+            active_session_is_maintainer: false,
+            active_session: None,
+            messages: Vec::new(),
+            usage: None,
+            pending_question: None,
+            pending_approval: None,
+            active_session_running: false,
+            streaming_text: String::new(),
+            streaming_thinking: String::new(),
+            active_tool_calls: Vec::new(),
+            show_thinking: false,
+            spinner_frame: 0,
+            selected_index: 0,
+            scroll_from_bottom: 0,
+            input_mode: InputMode::Normal,
+            input_buffer: String::new(),
+            input_cursor: 0,
+            status_notice: None,
+            updated_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.updated_at = Utc::now().to_rfc3339();
+    }
+
+    pub fn set_notice(&mut self, msg: impl Into<String>) {
+        self.status_notice = Some(msg.into());
+        self.touch();
+    }
+
+    pub fn set_connection(&mut self, conn: ConnectionState) {
+        self.connection = conn;
+        self.touch();
+    }
+
+    // -------------------------------------------------------------------------
+    // UTF-8 safe composer / prompt editing helpers
+    // -------------------------------------------------------------------------
+
+    fn char_to_byte_idx(&self, char_idx: usize) -> usize {
+        self.input_buffer
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.input_buffer.len())
+    }
+
+    pub fn input_char_len(&self) -> usize {
+        self.input_buffer.chars().count()
+    }
+
+    pub fn clear_input(&mut self) {
+        self.input_buffer.clear();
+        self.input_cursor = 0;
+    }
+
+    pub fn set_input(&mut self, text: String) {
+        self.input_cursor = text.chars().count();
+        self.input_buffer = text;
+    }
+
+    pub fn input_insert_char(&mut self, c: char) {
+        let byte_idx = self.char_to_byte_idx(self.input_cursor);
+        self.input_buffer.insert(byte_idx, c);
+        self.input_cursor += 1;
+    }
+
+    pub fn input_backspace(&mut self) {
+        if self.input_cursor == 0 {
+            return;
+        }
+        let end = self.char_to_byte_idx(self.input_cursor);
+        let start = self.char_to_byte_idx(self.input_cursor - 1);
+        self.input_buffer.replace_range(start..end, "");
+        self.input_cursor -= 1;
+    }
+
+    pub fn input_delete(&mut self) {
+        let len = self.input_char_len();
+        if self.input_cursor >= len {
+            return;
+        }
+        let start = self.char_to_byte_idx(self.input_cursor);
+        let end = self.char_to_byte_idx(self.input_cursor + 1);
+        self.input_buffer.replace_range(start..end, "");
+    }
+
+    pub fn input_delete_word(&mut self) {
+        if self.input_cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.input_buffer.chars().collect();
+        let mut target = self.input_cursor;
+        while target > 0 && chars[target - 1].is_whitespace() {
+            target -= 1;
+        }
+        while target > 0 && !chars[target - 1].is_whitespace() {
+            target -= 1;
+        }
+        let start = self.char_to_byte_idx(target);
+        let end = self.char_to_byte_idx(self.input_cursor);
+        self.input_buffer.replace_range(start..end, "");
+        self.input_cursor = target;
+    }
+
+    pub fn input_move_left(&mut self) {
+        self.input_cursor = self.input_cursor.saturating_sub(1);
+    }
+
+    pub fn input_move_right(&mut self) {
+        let len = self.input_char_len();
+        if self.input_cursor < len {
+            self.input_cursor += 1;
+        }
+    }
+
+    pub fn input_move_home(&mut self) {
+        self.input_cursor = 0;
+    }
+
+    pub fn input_move_end(&mut self) {
+        self.input_cursor = self.input_char_len();
+    }
+
+    // -------------------------------------------------------------------------
+    // Optimistic message helpers
+    // -------------------------------------------------------------------------
+
+    pub fn push_optimistic_user_message(&mut self, id: String, text: String) {
+        if self.messages.iter().any(|m| m.id == id) {
+            return;
+        }
+        let msg = Message::new(
+            id,
+            Role::User,
+            vec![ContentBlock::Text(TextBlock::new(text))],
+            Utc::now().to_rfc3339(),
+            None,
+            None,
+        );
+        self.messages.push(msg);
+        self.scroll_from_bottom = 0;
+        self.touch();
+    }
+
+    pub fn remove_message_by_id(&mut self, id: &str) {
+        self.messages.retain(|m| m.id != id);
+        self.touch();
+    }
+
+    // -------------------------------------------------------------------------
+    // Server state reducers
+    // -------------------------------------------------------------------------
+
+    pub fn apply_spaces(&mut self, spaces: Vec<Space>) {
+        self.spaces = spaces;
+        if self.active_space_id.is_none()
+            && let Some(first) = self.spaces.first()
+        {
+            self.active_space_id = Some(first.id.clone());
+        }
+        self.touch();
+    }
+
+    pub fn apply_space_view(&mut self, view: SpaceViewResponse) {
+        self.spaces = view.spaces;
+        let entry = self
+            .space_cache
+            .entry(view.active_space_id.clone())
+            .or_default();
+        entry.bots = view.bots;
+        entry.sessions = view.sessions;
+        entry.open_issue_count = view.open_issue_count;
+        self.touch();
+    }
+
+    pub fn apply_space_issues(&mut self, space_id: &str, issues: Vec<Issue>) {
+        let open_count = issues
+            .iter()
+            .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
+            .count() as u64;
+        let entry = self.space_cache.entry(space_id.to_string()).or_default();
+        entry.issues = issues;
+        entry.open_issue_count = open_count;
+        entry.issues_loaded = true;
+        self.touch();
+    }
+
+    pub fn apply_session_view(&mut self, view: SessionViewResponse, is_maintainer: bool) {
+        self.active_session_id = Some(view.session.id.clone());
+        self.active_space_id = Some(view.session.space_id.clone());
+        self.active_session_is_maintainer = is_maintainer;
+        self.active_session_running = view.session.is_running;
+        self.active_session = Some(view.session);
+        self.messages = view.messages;
+        self.usage = Some(view.usage);
+        self.pending_question = view.pending_question;
+        self.pending_approval = view.pending_approval;
+        self.streaming_text.clear();
+        self.streaming_thinking.clear();
+        self.active_tool_calls.clear();
+        self.scroll_from_bottom = 0;
+        self.active_view = if is_maintainer {
+            ViewKind::MaintainerSession
+        } else {
+            ViewKind::RegularSession
+        };
+        self.touch();
+    }
+
+    /// Resolve a space query by exact ID, exact case-insensitive name, or prefix.
+    pub fn resolve_space_id(&self, query: &str) -> Option<String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return self.active_space_id.clone();
+        }
+        if let Some(s) = self.spaces.iter().find(|s| s.id == q) {
+            return Some(s.id.clone());
+        }
+        let lower = q.to_lowercase();
+        if let Some(s) = self.spaces.iter().find(|s| s.name.to_lowercase() == lower) {
+            return Some(s.id.clone());
+        }
+        if let Some(s) = self
+            .spaces
+            .iter()
+            .find(|s| s.name.to_lowercase().starts_with(&lower) || s.id.starts_with(q))
+        {
+            return Some(s.id.clone());
+        }
+        self.spaces
+            .iter()
+            .find(|s| s.name.to_lowercase().contains(&lower))
+            .map(|s| s.id.clone())
+    }
+
+    pub fn active_space(&self) -> Option<&Space> {
+        let id = self.active_space_id.as_deref()?;
+        self.spaces.iter().find(|s| s.id == id)
+    }
+
+    pub fn maintainer_bot_for(&self, space_id: &str) -> Option<&BotSummary> {
+        self.space_cache.get(space_id)?.bots.first()
+    }
+
+    pub fn is_maintainer_session(&self, session_id: &str) -> bool {
+        self.space_cache.values().any(|cached| {
+            cached
+                .bots
+                .iter()
+                .any(|b| b.bot.session_id == session_id)
+        })
+    }
+
+    pub fn active_space_sessions(&self) -> &[Session] {
+        self.active_space_id
+            .as_deref()
+            .and_then(|id| self.space_cache.get(id))
+            .map(|c| c.sessions.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn active_space_issues(&self) -> &[Issue] {
+        self.active_space_id
+            .as_deref()
+            .and_then(|id| self.space_cache.get(id))
+            .map(|c| c.issues.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn apply_sse_event(&mut self, event: ServerEvent) -> SseFollowUp {
+        let is_active = |sid: &str, active: &Option<String>| {
+            active.as_deref().is_some_and(|a| a == sid)
+        };
+
+        let follow_up = match event {
+            ServerEvent::TurnStart(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    self.active_session_running = true;
+                    self.streaming_text.clear();
+                    self.streaming_thinking.clear();
+                    self.active_tool_calls.clear();
+                }
+                self.mark_session_running(&ev.session_id, true);
+                SseFollowUp::None
+            }
+            ServerEvent::TextDelta(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    self.streaming_text.push_str(&ev.delta);
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::ThinkingDelta(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    self.streaming_thinking.push_str(&ev.delta);
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::ToolCallStarted(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    self.active_tool_calls.push(ev.call.name);
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::ToolCallFinished(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id)
+                    && let Some(pos) = self
+                        .active_tool_calls
+                        .iter()
+                        .position(|n| n == &ev.result.tool_name)
+                {
+                    self.active_tool_calls.remove(pos);
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::MessageAdded(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    if let Some(existing) =
+                        self.messages.iter_mut().find(|m| m.id == ev.message.id)
+                    {
+                        *existing = ev.message;
+                    } else {
+                        self.messages.push(ev.message);
+                    }
+                    self.streaming_text.clear();
+                    self.streaming_thinking.clear();
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::QuestionAsked(ev) => {
+                if is_active(&ev.request.session_id, &self.active_session_id) {
+                    self.pending_question = Some(ev.request);
+                    self.set_notice("Agent is asking a question — press 1-9 or 'a' to answer");
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::QuestionAnswered(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    self.pending_question = None;
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::ApprovalRequested(ev) => {
+                if is_active(&ev.request.session_id, &self.active_session_id) {
+                    self.pending_approval = Some(ev.request);
+                    self.set_notice(
+                        "Tool approval needed — y: allow once, s: allow session, n: deny",
+                    );
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::ApprovalResolved(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    self.pending_approval = None;
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::Interrupted(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    self.active_session_running = false;
+                    self.streaming_text.clear();
+                    self.streaming_thinking.clear();
+                    self.active_tool_calls.clear();
+                    self.set_notice("Turn interrupted");
+                }
+                self.mark_session_running(&ev.session_id, false);
+                SseFollowUp::None
+            }
+            ServerEvent::TurnEnd(ev) => {
+                let active_match = is_active(&ev.session_id, &self.active_session_id);
+                if active_match {
+                    self.active_session_running = false;
+                    self.streaming_text.clear();
+                    self.streaming_thinking.clear();
+                    self.active_tool_calls.clear();
+                }
+                self.mark_session_running(&ev.session_id, false);
+                if active_match {
+                    SseFollowUp::RefreshActiveSession
+                } else {
+                    SseFollowUp::None
+                }
+            }
+            ServerEvent::Error(ev) => {
+                if is_active(&ev.session_id, &self.active_session_id) {
+                    self.active_session_running = false;
+                    self.set_notice(format!("Agent error: {}", ev.message));
+                }
+                self.mark_session_running(&ev.session_id, false);
+                SseFollowUp::None
+            }
+            ServerEvent::SpacesUpdated(_) => SseFollowUp::RefreshSpaces,
+            ServerEvent::SessionsUpdated(p) => {
+                match p.space_id.or_else(|| self.active_space_id.clone()) {
+                    Some(sid) => SseFollowUp::RefreshSpace(sid),
+                    None => SseFollowUp::RefreshSpaces,
+                }
+            }
+            ServerEvent::SessionUpdated(ev) => {
+                let entry = self
+                    .space_cache
+                    .entry(ev.session.space_id.clone())
+                    .or_default();
+                if let Some(existing) = entry.sessions.iter_mut().find(|s| s.id == ev.session.id) {
+                    *existing = ev.session.clone();
+                } else {
+                    entry.sessions.insert(0, ev.session.clone());
+                }
+                if is_active(&ev.session.id, &self.active_session_id) {
+                    self.active_session_running = ev.session.is_running;
+                    self.active_session = Some(ev.session);
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::SessionDeleted(ev) => {
+                if let Some(entry) = self.space_cache.get_mut(&ev.space_id) {
+                    entry.sessions.retain(|s| s.id != ev.session_id);
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::IssuesUpdated(p) => {
+                match p.space_id.or_else(|| self.active_space_id.clone()) {
+                    Some(sid) => SseFollowUp::RefreshIssues(sid),
+                    None => SseFollowUp::None,
+                }
+            }
+            ServerEvent::IssueUpdated(ev) => {
+                let entry = self
+                    .space_cache
+                    .entry(ev.issue.space_id.clone())
+                    .or_default();
+                if let Some(existing) = entry.issues.iter_mut().find(|i| i.id == ev.issue.id) {
+                    *existing = ev.issue;
+                } else {
+                    entry.issues.insert(0, ev.issue);
+                }
+                entry.open_issue_count = entry
+                    .issues
+                    .iter()
+                    .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
+                    .count() as u64;
+                SseFollowUp::None
+            }
+            ServerEvent::IssueDeleted(ev) => {
+                if let Some(entry) = self.space_cache.get_mut(&ev.space_id) {
+                    entry.issues.retain(|i| i.id != ev.issue_id);
+                    entry.open_issue_count = entry
+                        .issues
+                        .iter()
+                        .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
+                        .count() as u64;
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::BotsUpdated(p) => {
+                match p.space_id.or_else(|| self.active_space_id.clone()) {
+                    Some(sid) => SseFollowUp::RefreshSpace(sid),
+                    None => SseFollowUp::RefreshSpaces,
+                }
+            }
+            ServerEvent::BotUpdated(ev) => {
+                let entry = self
+                    .space_cache
+                    .entry(ev.bot.space_id.clone())
+                    .or_default();
+                if let Some(existing) = entry.bots.iter_mut().find(|b| b.bot.id == ev.bot.id) {
+                    existing.bot = ev.bot;
+                    existing.unread_inbox_count = ev.unread_inbox_count;
+                    existing.is_running = ev.is_running;
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::BotDeleted(ev) => {
+                if let Some(entry) = self.space_cache.get_mut(&ev.space_id) {
+                    entry.bots.retain(|b| b.bot.id != ev.bot_id);
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::BotInboxUpdated(ev) => {
+                if let Some(entry) = self.space_cache.get_mut(&ev.space_id)
+                    && let Some(bot) = entry.bots.iter_mut().find(|b| b.bot.id == ev.bot_id)
+                {
+                    bot.unread_inbox_count = ev.unread_count;
+                }
+                SseFollowUp::None
+            }
+            _ => SseFollowUp::None,
+        };
+
+        self.touch();
+        follow_up
+    }
+
+    fn mark_session_running(&mut self, session_id: &str, running: bool) {
+        for cached in self.space_cache.values_mut() {
+            for s in &mut cached.sessions {
+                if s.id == session_id {
+                    s.is_running = running;
+                }
+            }
+            for b in &mut cached.bots {
+                if b.bot.session_id == session_id {
+                    b.is_running = running;
+                }
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> StateSnapshot {
+        let (connected, connection_status) = match &self.connection {
+            ConnectionState::Connected => (true, "connected".to_string()),
+            ConnectionState::Reconnecting { attempt, reason } => {
+                (false, format!("reconnecting (#{attempt}): {reason}"))
+            }
+            ConnectionState::Disconnected { reason } => {
+                (false, format!("disconnected: {reason}"))
+            }
+        };
+
+        let spaces = self
+            .spaces
+            .iter()
+            .map(|sp| {
+                let cached = self.space_cache.get(&sp.id);
+                let maintainer = cached.and_then(|c| c.bots.first());
+                SpaceSnapshot {
+                    id: sp.id.clone(),
+                    name: sp.name.clone(),
+                    is_root: sp.is_root.unwrap_or(false),
+                    workspace_dir: sp.workspace_dir.clone(),
+                    maintainer_bot_id: maintainer.map(|b| b.bot.id.clone()),
+                    maintainer_bot_name: maintainer.map(|b| b.bot.name.clone()),
+                    maintainer_session_id: maintainer.map(|b| b.bot.session_id.clone()),
+                    maintainer_running: maintainer.map(|b| b.is_running).unwrap_or(false),
+                    unread_inbox_count: maintainer.map(|b| b.unread_inbox_count).unwrap_or(0),
+                    open_issue_count: cached.map(|c| c.open_issue_count).unwrap_or(0),
+                    session_count: cached.map(|c| c.sessions.len()).unwrap_or(0),
+                }
+            })
+            .collect();
+
+        let sessions = self
+            .active_space_sessions()
+            .iter()
+            .map(|s| SessionSnapshot {
+                id: s.id.clone(),
+                space_id: s.space_id.clone(),
+                title: s.title.clone(),
+                is_running: s.is_running,
+                message_count: s.message_count,
+                updated_at: s.updated_at.clone(),
+            })
+            .collect();
+
+        let issues = self
+            .active_space_issues()
+            .iter()
+            .map(|i| IssueSnapshot {
+                id: i.id.clone(),
+                space_id: i.space_id.clone(),
+                number: i.number,
+                title: i.title.clone(),
+                status: i.status.clone(),
+                updated_at: i.updated_at.clone(),
+            })
+            .collect();
+
+        let active_space_name = self.active_space().map(|s| s.name.clone());
+        let active_session_title = self.active_session.as_ref().map(|s| s.title.clone());
+
+        StateSnapshot {
+            connected,
+            connection_status,
+            server_url: self.server_url.clone(),
+            active_view: self.active_view,
+            active_space_id: self.active_space_id.clone(),
+            active_space_name,
+            active_session_id: self.active_session_id.clone(),
+            active_session_title,
+            active_session_is_maintainer: self.active_session_is_maintainer,
+            active_session_running: self.active_session_running,
+            spaces,
+            sessions,
+            issues,
+            updated_at: self.updated_at.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ti_api::events::{MessageAddedEvent, TextDeltaEvent, TurnStartEvent};
+
+    fn make_space(id: &str, name: &str, is_root: bool) -> Space {
+        Space::new(
+            id.to_string(),
+            name.to_string(),
+            "2026-01-01T00:00:00Z".to_string(),
+            None,
+            None,
+            false,
+            vec![],
+            format!("/tmp/{id}"),
+            Some(is_root),
+            None,
+        )
+    }
+
+    #[test]
+    fn resolves_spaces_by_id_name_and_prefix() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.apply_spaces(vec![
+            make_space("__ti_root__", "Ti Root", true),
+            make_space("6vvbj9vo", "TiAgent", false),
+        ]);
+
+        assert_eq!(state.resolve_space_id("6vvbj9vo").as_deref(), Some("6vvbj9vo"));
+        assert_eq!(state.resolve_space_id("tiagent").as_deref(), Some("6vvbj9vo"));
+        assert_eq!(state.resolve_space_id("tiag").as_deref(), Some("6vvbj9vo"));
+        assert_eq!(state.resolve_space_id("root").as_deref(), Some("__ti_root__"));
+    }
+
+    #[test]
+    fn streams_text_delta_only_for_active_session() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_session_id = Some("sess-1".into());
+
+        state.apply_sse_event(ServerEvent::TurnStart(TurnStartEvent::new(
+            "sess-1".into(),
+            None,
+        )));
+        assert!(state.active_session_running);
+
+        state.apply_sse_event(ServerEvent::TextDelta(TextDeltaEvent::new(
+            "sess-1".into(),
+            None,
+            "hello ".into(),
+        )));
+        state.apply_sse_event(ServerEvent::TextDelta(TextDeltaEvent::new(
+            "other".into(),
+            None,
+            "ignored".into(),
+        )));
+        assert_eq!(state.streaming_text, "hello ");
+    }
+
+    #[test]
+    fn utf8_input_editing_and_optimistic_message_dedup() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_session_id = Some("sess-1".into());
+        state.set_input("hello 世界".into());
+        state.input_move_left();
+        state.input_insert_char('!');
+        assert_eq!(state.input_buffer, "hello 世!界");
+        state.input_backspace();
+        assert_eq!(state.input_buffer, "hello 世界");
+        state.input_move_end();
+        state.input_delete_word();
+        assert_eq!(state.input_buffer, "hello ");
+
+        state.push_optimistic_user_message("msg-1".into(), "hi".into());
+        assert_eq!(state.messages.len(), 1);
+        let server_echo = Message::new(
+            "msg-1".into(),
+            Role::User,
+            vec![ContentBlock::Text(TextBlock::new("hi".into()))],
+            "2026-01-01T00:00:00Z".into(),
+            None,
+            None,
+        );
+        state.apply_sse_event(ServerEvent::MessageAdded(MessageAddedEvent::new(
+            "sess-1".into(),
+            None,
+            server_echo,
+        )));
+        assert_eq!(state.messages.len(), 1);
+    }
+}
