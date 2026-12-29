@@ -105,11 +105,49 @@ fn skip_mention_separator(mut rest: &str) -> &str {
     rest.trim_start()
 }
 
-/// Parses all leading `@<alias>` tokens from `message` (case-insensitive, longest space name
-/// first, supporting `@Ti`, `@all`, and multi-word space names like `@My Space`).
-/// Returns the matched space IDs (in order, deduplicated), whether `@all` appeared, and the
-/// remaining message body with all matched leading `@<alias>` prefixes stripped.
-fn parse_leading_mentions(message: &str, spaces: &[SpaceMeta]) -> ParsedCommsTargets {
+fn match_mention_at<'a>(
+    after_at: &'a str,
+    candidates: &[(&str, &'a str)],
+) -> Option<(Option<&'a str>, usize)> {
+    // Check @all first.
+    let lower_prefix: String = after_at.chars().take(3).collect();
+    if lower_prefix.eq_ignore_ascii_case("all") {
+        let byte_len: usize = after_at.chars().take(3).map(char::len_utf8).sum();
+        let tail = &after_at[byte_len..];
+        if tail.is_empty() || tail.chars().next().is_some_and(is_alias_boundary) {
+            return Some((None, byte_len));
+        }
+    }
+
+    for &(name, space_id) in candidates {
+        let name_chars = name.chars().count();
+        if name_chars == 0 {
+            continue;
+        }
+        let prefix_chars: String = after_at.chars().take(name_chars).collect();
+        if prefix_chars.chars().count() == name_chars && prefix_chars.eq_ignore_ascii_case(name) {
+            let byte_len: usize = after_at.chars().take(name_chars).map(char::len_utf8).sum();
+            let tail = &after_at[byte_len..];
+            if tail.is_empty() || tail.chars().next().is_some_and(is_alias_boundary) {
+                return Some((Some(space_id), byte_len));
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses all `@<alias>` / `@all` tokens anywhere in `message` (case-insensitive, longest space
+/// name first, supporting `@Ti`, `@all`, and multi-word space names like `@My Space`).
+/// Mentions are only recognized at start-of-string or when preceded by whitespace so emails like
+/// `user@example.com` are never matched.
+///
+/// For the dispatched `stripped_body`:
+/// - Leading `@<alias>` tokens (and separators) are stripped.
+/// - Trailing standalone `@<alias>` tokens are stripped.
+/// - Inline mentions inside a sentence are kept for readability, while `stripped_body` becomes
+///   empty if the entire message consists only of mentions.
+fn parse_mentions(message: &str, spaces: &[SpaceMeta]) -> ParsedCommsTargets {
     let mut candidates: Vec<(&str, &str)> = spaces
         .iter()
         .map(|s| (s.name.as_str(), s.id.as_str()))
@@ -117,56 +155,92 @@ fn parse_leading_mentions(message: &str, spaces: &[SpaceMeta]) -> ParsedCommsTar
     // Match longest alias first so "@My Space" beats "@My".
     candidates.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
 
-    let mut rest = message.trim_start();
     let mut broadcast_all = false;
     let mut matched_space_ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
+    // 1. Consume all leading @<alias> tokens (preserving exact separator stripping behavior).
+    let mut rest = message.trim_start();
     while let Some(after_at) = rest.strip_prefix('@') {
-        // Check @all first.
-        let lower_prefix_len = after_at.chars().take(3).collect::<String>();
-        if lower_prefix_len.eq_ignore_ascii_case("all") {
-            let byte_len: usize = after_at.chars().take(3).map(char::len_utf8).sum();
-            let tail = &after_at[byte_len..];
-            if tail.is_empty() || tail.chars().next().is_some_and(is_alias_boundary) {
-                broadcast_all = true;
-                rest = skip_mention_separator(tail);
-                continue;
-            }
-        }
-
-        let mut matched = None;
-        for &(name, space_id) in &candidates {
-            let name_chars = name.chars().count();
-            if name_chars == 0 {
-                continue;
-            }
-            let prefix_chars: String = after_at.chars().take(name_chars).collect();
-            if prefix_chars.chars().count() == name_chars && prefix_chars.eq_ignore_ascii_case(name)
-            {
-                let byte_len: usize = after_at.chars().take(name_chars).map(char::len_utf8).sum();
-                let tail = &after_at[byte_len..];
-                if tail.is_empty() || tail.chars().next().is_some_and(is_alias_boundary) {
-                    matched = Some((space_id, tail));
-                    break;
+        if let Some((target, byte_len)) = match_mention_at(after_at, &candidates) {
+            match target {
+                None => broadcast_all = true,
+                Some(space_id) => {
+                    if seen.insert(space_id.to_string()) {
+                        matched_space_ids.push(space_id.to_string());
+                    }
                 }
             }
-        }
-
-        if let Some((space_id, tail)) = matched {
-            if seen.insert(space_id.to_string()) {
-                matched_space_ids.push(space_id.to_string());
-            }
-            rest = skip_mention_separator(tail);
+            rest = skip_mention_separator(&after_at[byte_len..]);
         } else {
             break;
         }
     }
 
+    let body_without_leading = rest.trim();
+
+    // 2. Scan the remaining text for inline/trailing mentions preceded by start or whitespace.
+    let mut inline_spans: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0usize;
+    let mut prev_ch: Option<char> = None;
+    while idx < body_without_leading.len() {
+        let ch = body_without_leading[idx..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch == '@' && prev_ch.is_none_or(char::is_whitespace) {
+            let after_at = &body_without_leading[idx + ch_len..];
+            if let Some((target, byte_len)) = match_mention_at(after_at, &candidates) {
+                match target {
+                    None => broadcast_all = true,
+                    Some(space_id) => {
+                        if seen.insert(space_id.to_string()) {
+                            matched_space_ids.push(space_id.to_string());
+                        }
+                    }
+                }
+                let end = idx + ch_len + byte_len;
+                inline_spans.push((idx, end));
+                prev_ch = body_without_leading[..end].chars().last();
+                idx = end;
+                continue;
+            }
+        }
+        prev_ch = Some(ch);
+        idx += ch_len;
+    }
+
+    // 3. Reject as empty if there is no non-mention text left anywhere.
+    let mut has_non_mention_text = false;
+    let mut cursor = 0usize;
+    for &(start, end) in &inline_spans {
+        if !body_without_leading[cursor..start].trim().is_empty() {
+            has_non_mention_text = true;
+            break;
+        }
+        cursor = end;
+    }
+    if !has_non_mention_text && !body_without_leading[cursor..].trim().is_empty() {
+        has_non_mention_text = true;
+    }
+
+    let stripped_body = if !has_non_mention_text {
+        String::new()
+    } else {
+        // Strip trailing standalone matched mentions while keeping inline text clean.
+        let mut end = body_without_leading.len();
+        for &(span_start, span_end) in inline_spans.iter().rev() {
+            if body_without_leading[span_end..end].trim().is_empty() {
+                end = span_start;
+            } else {
+                break;
+            }
+        }
+        body_without_leading[..end].trim().to_string()
+    };
+
     ParsedCommsTargets {
         broadcast_all,
         matched_space_ids,
-        stripped_body: rest.trim().to_string(),
+        stripped_body,
     }
 }
 
@@ -251,8 +325,8 @@ pub async fn send_comms_message(
         }
     }
 
-    // 4. Leading @<alias> tokens in message
-    let parsed = parse_leading_mentions(&req.message, &spaces);
+    // 4. @<alias> / @all tokens anywhere in message
+    let parsed = parse_mentions(&req.message, &spaces);
     if parsed.broadcast_all {
         broadcast_all = true;
     }
@@ -366,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_leading_mentions_supports_single_multi_dedup_multiword_and_all() {
+    fn parse_mentions_supports_leading_inline_trailing_dedup_multiword_all_and_skips_emails() {
         let spaces = vec![
             make_space(ROOT_SPACE_ID, "Ti"),
             make_space("s-infra", "Infra"),
@@ -376,7 +450,7 @@ mod tests {
         ];
 
         assert_eq!(
-            parse_leading_mentions("@Infra check status", &spaces),
+            parse_mentions("@Infra check status", &spaces),
             ParsedCommsTargets {
                 broadcast_all: false,
                 matched_space_ids: vec!["s-infra".into()],
@@ -386,7 +460,7 @@ mod tests {
 
         // Multi-target with case-insensitive deduplication
         assert_eq!(
-            parse_leading_mentions("@infra @Marketing @INFRA: hello team", &spaces),
+            parse_mentions("@infra @Marketing @INFRA: hello team", &spaces),
             ParsedCommsTargets {
                 broadcast_all: false,
                 matched_space_ids: vec!["s-infra".into(), "s-mkt".into()],
@@ -396,7 +470,7 @@ mod tests {
 
         // Longest multi-word match wins over prefix space name
         assert_eq!(
-            parse_leading_mentions("@My Space status?", &spaces),
+            parse_mentions("@My Space status?", &spaces),
             ParsedCommsTargets {
                 broadcast_all: false,
                 matched_space_ids: vec!["s-myspace".into()],
@@ -406,7 +480,7 @@ mod tests {
 
         // @all broadcast
         assert_eq!(
-            parse_leading_mentions("@all status update", &spaces),
+            parse_mentions("@all status update", &spaces),
             ParsedCommsTargets {
                 broadcast_all: true,
                 matched_space_ids: vec![],
@@ -416,7 +490,7 @@ mod tests {
 
         // @Ti root space
         assert_eq!(
-            parse_leading_mentions("@ti, what's up?", &spaces),
+            parse_mentions("@ti, what's up?", &spaces),
             ParsedCommsTargets {
                 broadcast_all: false,
                 matched_space_ids: vec![ROOT_SPACE_ID.into()],
@@ -424,9 +498,57 @@ mod tests {
             }
         );
 
-        // Unknown alias stops parsing cleanly
+        // Trailing mention stripped cleanly
         assert_eq!(
-            parse_leading_mentions("@Unknown hello", &spaces),
+            parse_mentions("check status @Infra", &spaces),
+            ParsedCommsTargets {
+                broadcast_all: false,
+                matched_space_ids: vec!["s-infra".into()],
+                stripped_body: "check status".into(),
+            }
+        );
+
+        // Inline mentions preserved for readability and collected in order
+        assert_eq!(
+            parse_mentions("hey @Infra @Marketing status", &spaces),
+            ParsedCommsTargets {
+                broadcast_all: false,
+                matched_space_ids: vec!["s-infra".into(), "s-mkt".into()],
+                stripped_body: "hey @Infra @Marketing status".into(),
+            }
+        );
+
+        // Email address must NOT be matched as a mention
+        assert_eq!(
+            parse_mentions("email foo@bar.com", &spaces),
+            ParsedCommsTargets {
+                broadcast_all: false,
+                matched_space_ids: vec![],
+                stripped_body: "email foo@bar.com".into(),
+            }
+        );
+        assert_eq!(
+            parse_mentions("email foo@Infra", &spaces),
+            ParsedCommsTargets {
+                broadcast_all: false,
+                matched_space_ids: vec![],
+                stripped_body: "email foo@Infra".into(),
+            }
+        );
+
+        // Only mentions -> empty body (caller rejects with 400)
+        assert_eq!(
+            parse_mentions("@Infra @Marketing", &spaces),
+            ParsedCommsTargets {
+                broadcast_all: false,
+                matched_space_ids: vec!["s-infra".into(), "s-mkt".into()],
+                stripped_body: "".into(),
+            }
+        );
+
+        // Unknown alias stops leading parse and leaves text intact
+        assert_eq!(
+            parse_mentions("@Unknown hello", &spaces),
             ParsedCommsTargets {
                 broadcast_all: false,
                 matched_space_ids: vec![],
