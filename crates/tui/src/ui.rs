@@ -6,11 +6,12 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ti_api::common::Role;
 use ti_api::issues::IssueStatus;
 use ti_api::sessions::ContentBlock;
 use ti_client::ConnectionState;
+use unicode_width::UnicodeWidthChar;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -78,6 +79,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     }
 
     render_footer(frame, chunks[3], state, is_chat);
+
+    if state.show_help {
+        render_help_overlay(frame, frame.area());
+    }
 }
 
 fn connection_banner(conn: &ConnectionState) -> Option<(String, Color)> {
@@ -193,6 +198,18 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ));
     }
 
+    if state.scroll_from_bottom > 0
+        && matches!(
+            state.active_view,
+            ViewKind::MaintainerSession | ViewKind::RegularSession
+        )
+    {
+        spans.push(Span::styled(
+            format!("   ↑ {} lines · G bottom", state.scroll_from_bottom),
+            Style::default().fg(ACCENT_CYAN),
+        ));
+    }
+
     let lines = vec![Line::from(spans), hairline(area.width)];
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -260,7 +277,9 @@ fn render_spaces_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             let issues = cached.map(|c| c.open_issue_count).unwrap_or(0);
             let sessions = cached.map(|c| c.sessions.len()).unwrap_or(0);
 
-            let prefix = if sp.is_root.unwrap_or(false) {
+            let prefix = if sp.is_root.unwrap_or(false) && is_active {
+                "▸ ★ "
+            } else if sp.is_root.unwrap_or(false) {
                 "  ★ "
             } else if is_active {
                 "  ▸ "
@@ -413,12 +432,26 @@ fn render_issues_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_stateful_widget(list, area, &mut list_state);
 }
 
+fn broker_panel_height(state: &AppState, area_height: u16) -> u16 {
+    let desired = if state.pending_approval.is_some() {
+        4u16
+    } else if let Some(ref question) = state.pending_question {
+        let opt_count = question.options.len().min(9) as u16;
+        opt_count + 3 // hairline + prompt + options + footer
+    } else {
+        return 0;
+    };
+    let cap = (area_height / 2).max(4).min(area_height.saturating_sub(1));
+    desired.min(cap)
+}
+
 fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let has_broker = state.pending_approval.is_some() || state.pending_question.is_some();
     let (chat_area, broker_area) = if has_broker {
+        let broker_h = broker_panel_height(state, area.height);
         let split = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(4), Constraint::Length(6)])
+            .constraints([Constraint::Min(4), Constraint::Length(broker_h)])
             .split(area);
         (split[0], Some(split[1]))
     } else {
@@ -911,11 +944,35 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     .fg(ACCENT_YELLOW)
                     .add_modifier(Modifier::BOLD),
             )));
-            for (idx, opt) in question.options.iter().enumerate().take(3) {
-                b_lines.push(Line::from(format!("   [{}] {}", idx + 1, opt.label)));
+            for (idx, opt) in question.options.iter().enumerate().take(9) {
+                if question.allow_multiple {
+                    let mark = if state.selected_question_options.contains(&opt.id) {
+                        "✓"
+                    } else {
+                        " "
+                    };
+                    b_lines.push(Line::from(format!(
+                        "   [{mark}] [{}] {}",
+                        idx + 1,
+                        opt.label
+                    )));
+                } else {
+                    b_lines.push(Line::from(format!("   [{}] {}", idx + 1, opt.label)));
+                }
             }
+            let mut footer_parts = Vec::new();
+            if question.allow_multiple {
+                footer_parts.push("1-9 toggle");
+                footer_parts.push("Enter submit");
+            } else {
+                footer_parts.push("1-9 select");
+            }
+            if question.allow_freeform {
+                footer_parts.push("a freeform");
+            }
+            footer_parts.push("d decline");
             b_lines.push(Line::from(Span::styled(
-                "   1-9 select · a freeform · d decline",
+                format!("   {}", footer_parts.join(" · ")),
                 Style::default().fg(ACCENT_CYAN),
             )));
         }
@@ -926,39 +983,39 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 fn footer_help_text(width: u16, input_mode: InputMode, is_chat: bool) -> &'static str {
     if input_mode == InputMode::Normal && !is_chat {
         if width >= 100 {
-            "g spaces · m maintainer · s sessions · i issues · n new · r refresh · : cmd · q quit"
+            "g spaces · m maintainer · s sessions · i issues · n new · ? help · : cmd · q quit"
         } else if width >= 72 {
-            "g spaces · m maint · s sess · i issues · n new · : cmd · q quit"
+            "g spaces · m maint · s sess · i issues · ? help · : cmd · q quit"
         } else {
-            "g/m/s/i nav · n new · : cmd · q quit"
+            "g/m/s/i nav · ? help · : cmd · q quit"
         }
     } else {
         match input_mode {
             InputMode::Compose => {
                 if width >= 100 {
-                    "Enter send · Alt+Enter newline · Esc cancel · Tab normal"
+                    "Enter send · Ctrl+J newline · Esc cancel · Tab save draft"
                 } else if width >= 72 {
-                    "Enter send · Alt+Enter nl · Esc cancel · Tab normal"
+                    "Enter send · Ctrl+J newline · Esc cancel · Tab draft"
                 } else {
-                    "Enter send · Esc cancel · Tab norm"
+                    "Enter send · Ctrl+J nl · Tab draft"
                 }
             }
             InputMode::CommandBar => {
                 if width >= 100 {
-                    "space <name> · maintainer · sessions · issues · new-session · new-issue · stop · q"
+                    "space <name> · maintainer · sessions · issues · help · stop · q"
                 } else if width >= 72 {
-                    "space · maintainer · sessions · issues · ns · ni · stop · q"
+                    "space · maintainer · sessions · issues · help · stop · q"
                 } else {
-                    "space · m · s · i · ns · ni · q"
+                    "space · m · s · i · help · q"
                 }
             }
             _ => {
                 if width >= 100 {
-                    "g spaces · m maintainer · s sessions · i issues · t thinking · j/k scroll · : cmd · q quit"
+                    "g spaces · m maintainer · s sessions · i issues · t thinking · j/k scroll · ? help · : cmd · q quit"
                 } else if width >= 72 {
-                    "g spaces · m maint · s sess · i issues · t think · : cmd · q quit"
+                    "g spaces · m maint · s sess · i issues · t think · ? help · q quit"
                 } else {
-                    "g/m/s/i nav · t think · : cmd · q quit"
+                    "g/m/s/i nav · t think · ? help · q quit"
                 }
             }
         }
@@ -1028,16 +1085,36 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: b
     let input_area = split[1];
     match state.input_mode {
         InputMode::Normal => {
-            let placeholder = if state.active_session_is_maintainer {
-                "Ask the maintainer… (Enter or Tab to type)"
+            if !state.input_buffer.trim().is_empty() {
+                let single_line = state.input_buffer.trim().replace('\n', " ↵ ");
+                let suffix = " (Enter/Tab to resume)";
+                let prefix_len = 3 + "[draft] ".len() + suffix.len();
+                let avail = (input_area.width as usize).saturating_sub(prefix_len);
+                let preview = truncate_chars(&single_line, avail.max(8));
+                let line = Line::from(vec![
+                    Span::styled(" ❯ ", Style::default().fg(ACCENT_CYAN)),
+                    Span::styled(
+                        "[draft] ",
+                        Style::default()
+                            .fg(ACCENT_YELLOW)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(preview, Style::default().fg(FG_PRIMARY)),
+                    Span::styled(suffix, Style::default().fg(FG_MUTED)),
+                ]);
+                frame.render_widget(Paragraph::new(line), input_area);
             } else {
-                "Message this session… (Enter or Tab to type)"
-            };
-            let line = Line::from(vec![
-                Span::styled(" ❯ ", Style::default().fg(FG_SUBTLE)),
-                Span::styled(placeholder, Style::default().fg(FG_MUTED)),
-            ]);
-            frame.render_widget(Paragraph::new(line), input_area);
+                let placeholder = if state.active_session_is_maintainer {
+                    "Ask the maintainer… (Enter or Tab to type)"
+                } else {
+                    "Message this session… (Enter or Tab to type)"
+                };
+                let line = Line::from(vec![
+                    Span::styled(" ❯ ", Style::default().fg(FG_SUBTLE)),
+                    Span::styled(placeholder, Style::default().fg(FG_MUTED)),
+                ]);
+                frame.render_widget(Paragraph::new(line), input_area);
+            }
         }
         InputMode::Compose => {
             let lines: Vec<Line<'_>> = state
@@ -1105,13 +1182,82 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: b
     frame.render_widget(Paragraph::new(status_line), split[3]);
 }
 
-fn place_cursor(
-    frame: &mut Frame<'_>,
+fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
+    let width = 76u16.min(area.width.saturating_sub(4)).max(20);
+    let height = 24u16.min(area.height.saturating_sub(2)).max(8);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let popup = Rect::new(x, y, width, height);
+
+    frame.render_widget(Clear, popup);
+
+    let section = |title: &'static str| {
+        Line::from(Span::styled(
+            format!(" {title}"),
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ))
+    };
+    let row = |keys: &'static str, desc: &'static str| {
+        Line::from(vec![
+            Span::styled(
+                format!("   {keys:<20}"),
+                Style::default()
+                    .fg(ACCENT_YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(desc, Style::default().fg(FG_PRIMARY)),
+        ])
+    };
+
+    let lines = vec![
+        section("Navigation"),
+        row("g / m / s / i", "Spaces · Maintainer · Sessions · Issues"),
+        row("j/k / ↑/↓ / Enter", "Move selection · Open item"),
+        row("r / q", "Refresh · Quit"),
+        Line::from(""),
+        section("Session / Chat"),
+        row("t", "Toggle thinking & tool output"),
+        row("j/k / PgUp/PgDn", "Scroll history (Ctrl+U / Ctrl+D)"),
+        row("G / Esc", "Jump to bottom · Interrupt active turn"),
+        Line::from(""),
+        section("Composer"),
+        row("Enter / c / Tab", "Start or resume composing"),
+        row("Enter / Ctrl+J", "Send message · Insert newline"),
+        row("Tab / Esc", "Save draft to normal · Discard draft"),
+        Line::from(""),
+        section("Approvals & Questions"),
+        row("y / s / n", "Allow once · Allow session · Deny"),
+        row("1-9 / Enter / a / d", "Select/toggle · Submit multi · Freeform · Decline"),
+        Line::from(""),
+        section("Commands"),
+        row(":space :sessions", ":issues :new-session :new-issue :send :stop :help"),
+        Line::from(Span::styled(
+            "   Press ? or Esc to close",
+            Style::default().fg(FG_MUTED),
+        )),
+    ];
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_CYAN))
+        .title(Span::styled(
+            " Help ",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+}
+
+fn cursor_position_for(
     area: Rect,
     text: &str,
     char_cursor: usize,
     x_prefix: u16,
-) {
+) -> Position {
     let inner_w = area.width.saturating_sub(x_prefix).max(1) as usize;
     let inner_h = area.height.max(1) as usize;
 
@@ -1122,19 +1268,28 @@ fn place_cursor(
             row += 1;
             col = 0;
         } else {
-            col += 1;
-            if col >= inner_w {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if w > 0 && col + w > inner_w {
                 row += 1;
-                col = 0;
+                col = w;
+            } else {
+                col += w;
             }
         }
     }
     let clamped_row = row.min(inner_h.saturating_sub(1)) as u16;
     let clamped_col = col.min(inner_w.saturating_sub(1)) as u16;
-    frame.set_cursor_position(Position::new(
-        area.x + x_prefix + clamped_col,
-        area.y + clamped_row,
-    ));
+    Position::new(area.x + x_prefix + clamped_col, area.y + clamped_row)
+}
+
+fn place_cursor(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    text: &str,
+    char_cursor: usize,
+    x_prefix: u16,
+) {
+    frame.set_cursor_position(cursor_position_for(area, text, char_cursor, x_prefix));
 }
 
 fn format_notification_compact(
@@ -1804,9 +1959,9 @@ mod tests {
     #[test]
     fn status_bar_adapts_to_width_tiers() {
         for (width, height, expected, forbidden) in [
-            (120, 36, "t thinking · j/k scroll · : cmd · q quit", "t think ·"),
-            (72, 24, "g spaces · m maint · s sess · i issues · t think · : cmd · q quit", "j/k scroll"),
-            (60, 20, "g/m/s/i nav · t think · : cmd · q quit", "g spaces"),
+            (120, 36, "t thinking · j/k scroll · ? help · : cmd · q quit", "t think ·"),
+            (72, 24, "g spaces · m maint · s sess · i issues · t think · ? help · q quit", "j/k scroll"),
+            (60, 20, "g/m/s/i nav · t think · ? help · q quit", "g spaces"),
         ] {
             let backend = TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).expect("terminal");
@@ -1974,5 +2129,111 @@ mod tests {
         assert!(joined.contains("● Listed pages"), "{joined}");
         assert!(joined.contains("● Read page"), "{joined}");
         assert!(!joined.contains("Ti_page"), "{joined}");
+    }
+
+    #[test]
+    fn renders_five_option_question_with_multiple_and_no_freeform() {
+        let backend = TestBackend::new(80, 30);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.pending_question = Some(ti_api::sessions::QuestionRequest {
+            id: "q1".into(),
+            session_id: "s1".into(),
+            tool_call_id: "tc1".into(),
+            prompt: "Choose target platforms".into(),
+            options: (1..=5)
+                .map(|i| ti_api::sessions::QuestionOption {
+                    id: format!("opt-{i}"),
+                    label: format!("Choice {i}"),
+                    description: None,
+                })
+                .collect(),
+            allow_multiple: true,
+            allow_freeform: false,
+        });
+        state.toggle_question_option("opt-2");
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let joined = buffer_rows(&terminal).join("\n");
+
+        for i in 1..=5 {
+            assert!(
+                joined.contains(&format!("[{i}] Choice {i}")),
+                "missing option {i} in:\n{joined}"
+            );
+        }
+        assert!(joined.contains("[✓] [2] Choice 2"));
+        assert!(joined.contains("[ ] [1] Choice 1"));
+        assert!(joined.contains("1-9 toggle · Enter submit · d decline"));
+        assert!(!joined.contains("a freeform"));
+    }
+
+    #[test]
+    fn renders_help_overlay_and_scrollback_and_draft_and_active_root() {
+        let backend = TestBackend::new(80, 30);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.scroll_from_bottom = 12;
+        state.set_input("unsent draft text".into());
+        state.input_mode = InputMode::Normal;
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let joined = buffer_rows(&terminal).join("\n");
+        assert!(joined.contains("↑ 12 lines · G bottom"));
+        assert!(joined.contains("[draft]"));
+        assert!(joined.contains("unsent draft text"));
+
+        state.input_mode = InputMode::Compose;
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let compose_joined = buffer_rows(&terminal).join("\n");
+        assert!(compose_joined.contains("Ctrl+J newline"));
+
+        state.input_mode = InputMode::Normal;
+        state.show_help = true;
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let help_joined = buffer_rows(&terminal).join("\n");
+        assert!(help_joined.contains("Help"));
+        assert!(help_joined.contains("Navigation"));
+        assert!(help_joined.contains("Approvals & Questions"));
+        assert!(help_joined.contains("Press ? or Esc to close"));
+
+        // Active root Ti marker in SpacesList
+        state.show_help = false;
+        state.active_view = ViewKind::SpacesList;
+        state.spaces = vec![ti_api::spaces::Space::new(
+            "__ti_root__".into(),
+            "Ti".into(),
+            "2026-01-01T00:00:00Z".into(),
+            None,
+            None,
+            false,
+            vec![],
+            "/tmp/ti".into(),
+            Some(true),
+            None,
+        )];
+        state.active_space_id = Some("__ti_root__".into());
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let spaces_joined = buffer_rows(&terminal).join("\n");
+        assert!(
+            spaces_joined.contains("▸ ★ Ti"),
+            "expected active root marker in:\n{spaces_joined}"
+        );
+    }
+
+    #[test]
+    fn cursor_position_uses_unicode_display_width() {
+        let area = Rect::new(0, 0, 40, 4);
+        // "你" (2) + "好" (2) + "a" (1) + "🚀" (2) = 7 display columns
+        let text = "你好a🚀";
+        let pos = cursor_position_for(area, text, text.chars().count(), 3);
+        assert_eq!(pos, Position::new(3 + 7, 0));
+
+        // Wrapping when a wide char doesn't fit at the end of a line
+        let narrow = Rect::new(0, 0, 6, 4); // prefix 3 => inner_w = 3
+        let pos_wrap = cursor_position_for(narrow, "你好", 2, 3);
+        assert_eq!(pos_wrap, Position::new(3 + 2, 1));
     }
 }
