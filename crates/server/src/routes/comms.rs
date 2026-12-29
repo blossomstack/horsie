@@ -4,7 +4,6 @@ use crate::runtime::ServerState;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -299,8 +298,8 @@ pub async fn send_comms_message(
                 ))
             })?;
 
-        let (message_id, _queued, delivery_mode) = state
-            .send_or_queue_content_message_with_delivery(
+        let (message_id, _queued, delivery_mode, created_at) = state
+            .send_or_queue_content_message_with_delivery_and_timestamp(
                 &bot.session_id,
                 vec![ContentBlock::Text { text: body.clone() }],
                 None,
@@ -312,7 +311,7 @@ pub async fn send_comms_message(
         let feed_item = CommsFeedItemRecord {
             id: message_id,
             source_kind: "user_to_maintainer".to_string(),
-            created_at: Utc::now().to_rfc3339(),
+            created_at: created_at.to_rfc3339(),
             sender_type: "user".to_string(),
             sender_name: "You".to_string(),
             sender_icon: None,
@@ -348,6 +347,7 @@ pub async fn send_comms_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use std::path::PathBuf;
 
     fn make_space(id: &str, name: &str) -> SpaceMeta {

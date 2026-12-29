@@ -129,7 +129,12 @@ async fn comms_send_single_multi_all_and_live_sse() {
         matches!(ev, ServerEvent::CommsFeedItemCreated(e) if e.item.id == d0.item.id)
     })
     .await;
-    assert!(matches!(sse, ServerEvent::CommsFeedItemCreated(_)));
+    match sse {
+        ServerEvent::CommsFeedItemCreated(e) => {
+            assert_eq!(e.item.created_at, d0.item.created_at);
+        }
+        _ => panic!("expected CommsFeedItemCreated"),
+    }
 
     // 4. Multiple @SpaceA @SpaceB with dedup
     let resp = http

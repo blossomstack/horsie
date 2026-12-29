@@ -520,12 +520,13 @@ pub fn is_synthetic_bot_user_message(text: &str) -> bool {
         .unwrap_or(trimmed)
         .trim();
 
-    // Exact `[System]` / `[System: ...]` prefix check (case-insensitive).
-    if first_line.len() >= 8 {
-        let head = &first_line[..8];
-        if head.eq_ignore_ascii_case("[system]") || head.eq_ignore_ascii_case("[system:") {
-            return true;
-        }
+    // Exact `[System]` / `[System: ...]` prefix check (case-insensitive, byte-safe for UTF-8).
+    if first_line
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"[system]") || p.eq_ignore_ascii_case(b"[system:"))
+    {
+        return true;
     }
 
     if !first_line.starts_with('[') || !first_line.ends_with(']') {
@@ -1124,6 +1125,11 @@ mod tests {
         assert!(!is_synthetic_bot_user_message("Hello Ti, what's the status?"));
         assert!(!is_synthetic_bot_user_message("[Bot Inbox] what does this do?"));
         assert!(!is_synthetic_bot_user_message("[RFC] Let's redesign comms"));
+
+        // Multi-byte UTF-8 / CJK / emoji strings crossing byte index 8 must never panic
+        assert!(!is_synthetic_bot_user_message("你好你好世界"));
+        assert!(!is_synthetic_bot_user_message("aéééé"));
+        assert!(!is_synthetic_bot_user_message("🚀🎉🔥 status update"));
 
         assert!(is_silent_assistant_reply(""));
         assert!(is_silent_assistant_reply("   \n\t "));

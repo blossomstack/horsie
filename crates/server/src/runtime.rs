@@ -711,13 +711,7 @@ impl ServerState {
         if body.is_empty() || ti_extensions::is_synthetic_bot_user_message(&body) {
             return;
         }
-        let is_maintainer = ti_extensions::is_maintainer_bot_session_id(&sess.id)
-            || self
-                .store
-                .get_bot_by_session_id(&sess.id)
-                .ok()
-                .flatten()
-                .is_some();
+        let is_maintainer = ti_extensions::is_maintainer_bot_session_id(&sess.id);
         if !is_maintainer && sess.parent_session_id.is_some() {
             return;
         }
@@ -1479,6 +1473,27 @@ impl ServerState {
         unattended: bool,
         message_id: Option<String>,
     ) -> anyhow::Result<(String, bool, MessageDeliveryMode)> {
+        let (msg_id, queued, delivery, _created_at) = self
+            .send_or_queue_content_message_with_delivery_and_timestamp(
+                session_id,
+                content,
+                thinking_override,
+                unattended,
+                message_id,
+            )?;
+        Ok((msg_id, queued, delivery))
+    }
+
+    /// Same as [`Self::send_or_queue_content_message_with_delivery`], also returning the
+    /// persisted `user_msg.created_at` timestamp so HTTP responses match SSE and stored rows.
+    pub fn send_or_queue_content_message_with_delivery_and_timestamp(
+        self: &Arc<Self>,
+        session_id: &str,
+        content: Vec<ContentBlock>,
+        thinking_override: Option<ThinkingLevel>,
+        unattended: bool,
+        message_id: Option<String>,
+    ) -> anyhow::Result<(String, bool, MessageDeliveryMode, chrono::DateTime<Utc>)> {
         if self.is_draining() {
             anyhow::bail!("server is draining for restart; new turns are temporarily rejected");
         }
@@ -1509,6 +1524,7 @@ impl ServerState {
             user_msg.id = custom_id;
         }
         let message_id = user_msg.id.clone();
+        let created_at = user_msg.created_at;
 
         if let Some(level) = thinking_override {
             self.session_thinking_levels
@@ -1570,7 +1586,7 @@ impl ServerState {
                 if !unattended {
                     self.emit_user_comms_feed_item(&sess, &user_msg);
                 }
-                return Ok((message_id, true, delivery));
+                return Ok((message_id, true, delivery, created_at));
             }
             let tok = self.shutdown.child_token();
             runs.insert(session_id.to_string(), tok.clone());
@@ -1603,7 +1619,7 @@ impl ServerState {
                 .await;
         });
 
-        Ok((message_id, false, MessageDeliveryMode::Started))
+        Ok((message_id, false, MessageDeliveryMode::Started, created_at))
     }
 
     /// Points a defaults-following bot's backing session at the current space/global default.
