@@ -143,6 +143,31 @@ const SECRET_POLICIES_SCHEMA: &str = "
     );
 ";
 
+const INTER_SPACE_MESSAGES_MIGRATION: &str = "inter_space_messages_schema";
+const INTER_SPACE_MESSAGES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS inter_space_messages (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        from_space_id TEXT NOT NULL,
+        from_bot_id TEXT,
+        to_space_id TEXT NOT NULL,
+        to_bot_id TEXT,
+        kind TEXT NOT NULL,
+        subject TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL,
+        hop_count INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_inter_space_messages_created_at
+        ON inter_space_messages(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_inter_space_messages_thread_created
+        ON inter_space_messages(thread_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_inter_space_messages_from_space
+        ON inter_space_messages(from_space_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_inter_space_messages_to_space
+        ON inter_space_messages(to_space_id, created_at DESC);
+";
+
 /// Key in `server_settings` holding the serialized `ServerSettings` JSON object.
 pub const SERVER_SETTINGS_KEY: &str = "app_settings";
 
@@ -945,6 +970,11 @@ impl SessionStore {
         )?;
         run_schema_migration(&mut conn, PAGES_MIGRATION, PAGES_SCHEMA)?;
         run_schema_migration(&mut conn, SECRET_POLICIES_MIGRATION, SECRET_POLICIES_SCHEMA)?;
+        run_schema_migration(
+            &mut conn,
+            INTER_SPACE_MESSAGES_MIGRATION,
+            INTER_SPACE_MESSAGES_SCHEMA,
+        )?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_target_json TEXT", []);

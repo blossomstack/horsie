@@ -20,7 +20,7 @@ use ti_core::{
     InboxSeverity, IssueStatus, ModelRequest, ROOT_SPACE_ID, Result, SpaceMeta, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::SessionStore;
+use ti_extensions::{InterSpaceMessageKind, NewInterSpaceMessage, SessionStore};
 
 pub const TI_SPACES_OVERVIEW_TOOL_NAME: &str = "ti_spaces_overview";
 pub const TI_DELEGATE_TOOL_NAME: &str = "ti_delegate";
@@ -681,6 +681,23 @@ impl Tool for TiDelegateTool {
         };
         match delegate_task(&self.admin.store, space, str_arg(call, "title"), task, severity) {
             Ok(d) => {
+                if let Ok(record) = self.admin.store.insert_inter_space_message(NewInterSpaceMessage {
+                    id: None,
+                    thread_id: Some(d.delegation_id.clone()),
+                    from_space_id: ROOT_SPACE_ID.to_string(),
+                    from_bot_id: ti_bot(&self.admin.store).map(|b| b.id),
+                    to_space_id: d.space.id.clone(),
+                    to_bot_id: Some(d.maintainer.id.clone()),
+                    kind: InterSpaceMessageKind::Delegation,
+                    subject: str_arg(call, "title")
+                        .map(|t| truncate_chars(t, 120))
+                        .unwrap_or_else(|| truncate_chars(task.lines().next().unwrap_or(task), 80)),
+                    body: task.to_string(),
+                    hop_count: 1,
+                }) {
+                    self.admin
+                        .emit(TiStateChange::InterSpaceMessageCreated { message: record });
+                }
                 self.admin.emit(TiStateChange::BotInboxUpdated {
                     bot_id: d.maintainer.id.clone(),
                 });
@@ -760,16 +777,58 @@ impl Tool for EscalateToTiTool {
             Ok(s) => s,
             Err(e) => return error(e),
         };
+        let summary_str = str_arg(call, "summary").unwrap_or_default();
+        let details_str = str_arg(call, "details");
+        let delegation_id_str = str_arg(call, "delegation_id");
         match escalate(
             &self.admin.store,
             &maintainer,
             kind,
-            str_arg(call, "summary").unwrap_or_default(),
-            str_arg(call, "details"),
-            str_arg(call, "delegation_id"),
+            summary_str,
+            details_str,
+            delegation_id_str,
             severity,
         ) {
             Ok(msg) => {
+                let msg_kind = match kind {
+                    EscalationKind::Report => InterSpaceMessageKind::Report,
+                    EscalationKind::NeedsUserDecision | EscalationKind::Blocked => {
+                        InterSpaceMessageKind::Escalation
+                    }
+                };
+                let body = match details_str {
+                    Some(d) => format!("{summary_str}\n\n{d}"),
+                    None => summary_str.to_string(),
+                };
+                let thread_id = delegation_id_str.map(ToString::to_string);
+                let hop_count = thread_id
+                    .as_deref()
+                    .and_then(|tid| {
+                        self.admin
+                            .store
+                            .count_recent_thread_hops(
+                                tid,
+                                ti_extensions::INTER_SPACE_HOP_WINDOW_SECS,
+                            )
+                            .ok()
+                    })
+                    .map(|c| (c + 1) as i64)
+                    .unwrap_or(1);
+                if let Ok(record) = self.admin.store.insert_inter_space_message(NewInterSpaceMessage {
+                    id: None,
+                    thread_id,
+                    from_space_id: maintainer.space_id.clone(),
+                    from_bot_id: Some(maintainer.id.clone()),
+                    to_space_id: ROOT_SPACE_ID.to_string(),
+                    to_bot_id: ti_bot(&self.admin.store).map(|b| b.id),
+                    kind: msg_kind,
+                    subject: truncate_chars(summary_str, 120),
+                    body,
+                    hop_count,
+                }) {
+                    self.admin
+                        .emit(TiStateChange::InterSpaceMessageCreated { message: record });
+                }
                 self.admin.emit(TiStateChange::BotInboxUpdated {
                     bot_id: msg.bot_id.clone(),
                 });
@@ -1166,7 +1225,15 @@ mod tests {
         assert_eq!(res["maintainer"]["bot_id"], alpha_bot.id);
         assert_eq!(res["severity"], "warning");
 
-        // Broadcast notification fired for Alpha's maintainer.
+        // Broadcast notifications fired: inter-space log event + inbox update for Alpha's maintainer.
+        match h.changes_rx.try_recv().expect("inter-space message event") {
+            TiStateChange::InterSpaceMessageCreated { message } => {
+                assert_eq!(message.thread_id, delegation_id);
+                assert_eq!(message.kind, InterSpaceMessageKind::Delegation);
+                assert_eq!(message.to_space_id, alpha.id);
+            }
+            other => panic!("unexpected change: {other:?}"),
+        }
         match h.changes_rx.try_recv().expect("inbox update event") {
             TiStateChange::BotInboxUpdated { bot_id } => assert_eq!(bot_id, alpha_bot.id),
             other => panic!("unexpected change: {other:?}"),
@@ -1355,6 +1422,14 @@ mod tests {
         assert_eq!(esc["event_type"], ESCALATION_EVENT_TYPE);
         assert_eq!(esc["severity"], "urgent");
 
+        match h.changes_rx.try_recv().expect("inter-space message event") {
+            TiStateChange::InterSpaceMessageCreated { message } => {
+                assert_eq!(message.kind, InterSpaceMessageKind::Escalation);
+                assert_eq!(message.from_space_id, alpha.id);
+                assert_eq!(message.to_space_id, ROOT_SPACE_ID);
+            }
+            other => panic!("unexpected change: {other:?}"),
+        }
         match h.changes_rx.try_recv().expect("ti inbox event") {
             TiStateChange::BotInboxUpdated { bot_id } => assert_eq!(bot_id, ti.id),
             other => panic!("unexpected change: {other:?}"),

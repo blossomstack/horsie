@@ -22,8 +22,8 @@ use crate::ti_tools::{
 use chrono::{DateTime, Local, Utc};
 use ti_api::bots::BotSummary;
 use ti_api::events::{
-    BotDeletedEvent, BotInboxUpdatedEvent, BotUpdatedEvent, IssueDeletedEvent, IssueUpdatedEvent,
-    PageDeletedEvent,
+    BotDeletedEvent, BotInboxUpdatedEvent, BotUpdatedEvent, InterSpaceMessageCreatedEvent,
+    IssueDeletedEvent, IssueUpdatedEvent, PageDeletedEvent,
     ServerEvent, SessionDeletedEvent, SessionUpdatedEvent, StateChangePayload,
 };
 use ti_api::sessions::{ActiveSubagentInfo, SessionUsageSummary, SessionViewResponse};
@@ -217,6 +217,9 @@ pub fn register_engine_extensions(
     extensions.register_extension(Arc::new(crate::ti_page_tool::TiPageExtension::new(
         admin_ctx.clone(),
     )))?;
+    extensions.register_extension(Arc::new(
+        crate::inter_space_tool::InterSpaceExtension::new(admin_ctx.clone()),
+    ))?;
     extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx.clone())))?;
     extensions.register_extension(Arc::new(ServerControlExtension::new(admin_ctx)))?;
     extensions.register_extension(Arc::new(BotInboxExtension::new(store.clone())))?;
@@ -416,6 +419,9 @@ impl ServerState {
                             }
                             Ok(TiStateChange::PagesUpdated { space_id, page_id }) => {
                                 bridge_state.emit_pages_updated(Some(space_id), page_id);
+                            }
+                            Ok(TiStateChange::InterSpaceMessageCreated { message }) => {
+                                bridge_state.emit_inter_space_message_created(&message);
                             }
                             Ok(TiStateChange::BotInboxUpdated { bot_id }) => {
                                 let space_id = bridge_state
@@ -662,6 +668,32 @@ impl ServerState {
         self.emit_state_change(ServerEvent::PageDeleted(PageDeletedEvent::new(
             space_id, page_id,
         )));
+    }
+
+    pub fn emit_inter_space_message_created(
+        &self,
+        record: &ti_extensions::InterSpaceMessageRecord,
+    ) {
+        let spaces: HashMap<String, (String, String)> = self
+            .store
+            .list_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                let icon = self
+                    .store
+                    .get_space_bot(&s.id)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.icon)
+                    .unwrap_or_default();
+                (s.id, (s.name, icon))
+            })
+            .collect();
+        let message = crate::convert::to_api_inter_space_message(record, &spaces);
+        self.emit_state_change(ServerEvent::InterSpaceMessageCreated(
+            InterSpaceMessageCreatedEvent::new(message),
+        ));
     }
 
     pub fn emit_bots_updated(&self, space_id: Option<String>, bot_id: Option<String>) {

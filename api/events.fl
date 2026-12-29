@@ -4,6 +4,7 @@ use ti.bots.Bot;
 use ti.common.PolicyDecisionSource;
 use ti.common.PolicyVerdict;
 use ti.common.StopReason;
+use ti.comms.InterSpaceMessage;
 use ti.issues.Issue;
 use ti.sessions.ApprovalRequest;
 use ti.sessions.Message;
@@ -208,6 +209,10 @@ struct BotInboxUpdatedEvent {
     unread_count: u64,
 }
 
+struct InterSpaceMessageCreatedEvent {
+    message: InterSpaceMessage,
+}
+
 /// Real-time SSE event union streamed by `GET /api/v1/events`.
 #[type_tag = "type"]
 #[content_tag = "value"]
@@ -241,5 +246,6 @@ union ServerEvent {
     BotUpdated(BotUpdatedEvent),
     BotDeleted(BotDeletedEvent),
     BotInboxUpdated(BotInboxUpdatedEvent),
+    InterSpaceMessageCreated(InterSpaceMessageCreatedEvent),
     SettingsUpdated(StateChangePayload),
 }

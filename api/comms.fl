@@ -1,0 +1,34 @@
+package ti.comms;
+
+enum InterSpaceMessageKind {
+    Request,
+    Reply,
+    Info,
+    Delegation,
+    Escalation,
+    Report,
+}
+
+struct InterSpaceMessage {
+    id: String,
+    thread_id: String,
+    from_space_id: String,
+    from_space_name: String,
+    from_space_icon: String,
+    #[skip_if_none]
+    from_bot_id: Option<String>,
+    to_space_id: String,
+    to_space_name: String,
+    to_space_icon: String,
+    #[skip_if_none]
+    to_bot_id: Option<String>,
+    kind: InterSpaceMessageKind,
+    subject: String,
+    body: String,
+    hop_count: i64,
+    created_at: String,
+}
+
+struct InterSpaceMessageListResponse {
+    messages: Vec<InterSpaceMessage>,
+}

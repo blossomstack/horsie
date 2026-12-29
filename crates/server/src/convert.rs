@@ -1321,3 +1321,52 @@ pub fn to_api_provider_configs(
     ));
     out
 }
+
+pub fn to_api_inter_space_message_kind(
+    kind: ti_extensions::InterSpaceMessageKind,
+) -> ti_api::comms::InterSpaceMessageKind {
+    match kind {
+        ti_extensions::InterSpaceMessageKind::Request => ti_api::comms::InterSpaceMessageKind::Request,
+        ti_extensions::InterSpaceMessageKind::Reply => ti_api::comms::InterSpaceMessageKind::Reply,
+        ti_extensions::InterSpaceMessageKind::Info => ti_api::comms::InterSpaceMessageKind::Info,
+        ti_extensions::InterSpaceMessageKind::Delegation => {
+            ti_api::comms::InterSpaceMessageKind::Delegation
+        }
+        ti_extensions::InterSpaceMessageKind::Escalation => {
+            ti_api::comms::InterSpaceMessageKind::Escalation
+        }
+        ti_extensions::InterSpaceMessageKind::Report => ti_api::comms::InterSpaceMessageKind::Report,
+    }
+}
+
+pub fn to_api_inter_space_message(
+    record: &ti_extensions::InterSpaceMessageRecord,
+    spaces: &std::collections::HashMap<String, (String, String)>,
+) -> ti_api::comms::InterSpaceMessage {
+    let (from_name, from_icon) = spaces
+        .get(&record.from_space_id)
+        .map(|(n, i)| (n.clone(), i.clone()))
+        .unwrap_or_else(|| (record.from_space_id.clone(), String::new()));
+    let (to_name, to_icon) = spaces
+        .get(&record.to_space_id)
+        .map(|(n, i)| (n.clone(), i.clone()))
+        .unwrap_or_else(|| (record.to_space_id.clone(), String::new()));
+
+    ti_api::comms::InterSpaceMessage::new(
+        record.id.clone(),
+        record.thread_id.clone(),
+        record.from_space_id.clone(),
+        from_name,
+        from_icon,
+        record.from_bot_id.clone(),
+        record.to_space_id.clone(),
+        to_name,
+        to_icon,
+        record.to_bot_id.clone(),
+        to_api_inter_space_message_kind(record.kind),
+        record.subject.clone(),
+        record.body.clone(),
+        record.hop_count,
+        record.created_at.clone(),
+    )
+}

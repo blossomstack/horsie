@@ -68,6 +68,17 @@ fn event_matches_filter(
         ServerEvent::BotUpdated(e) => (Some(e.bot.space_id.as_str()), None),
         ServerEvent::BotDeleted(e) => (Some(e.space_id.as_str()), None),
         ServerEvent::BotInboxUpdated(e) => (Some(e.space_id.as_str()), None),
+        ServerEvent::InterSpaceMessageCreated(e) => {
+            if let Some(target_session) = session_filter {
+                let _ = target_session;
+                return false;
+            }
+            if let Some(target_space) = space_filter {
+                return e.message.from_space_id == target_space
+                    || e.message.to_space_id == target_space;
+            }
+            return true;
+        }
     };
 
     if let Some(target_session) = session_filter {

@@ -11895,6 +11895,7 @@ impl TiApp {
                     ServerEvent::PageDeleted(e) => {
                         self.handle_page_deleted_event(&e.space_id, &e.page_id, None, cx);
                     }
+                    ServerEvent::InterSpaceMessageCreated(_) => {}
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
                         if issue.space_id == self.active_space_id {
@@ -25176,6 +25177,7 @@ impl TiApp {
                 let _ = self.refresh_bot_inbox_if_active(&bot_id);
                 cx.notify();
             }
+            TiStateChange::InterSpaceMessageCreated { .. } => {}
         }
     }
 
