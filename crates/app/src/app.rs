@@ -952,7 +952,7 @@ impl SettingsTab {
     fn subtitle(self) -> &'static str {
         match self {
             Self::General => "Theme, hotkey, retention, and local storage",
-            Self::ServerConnection => "Local daemon or remote Ti Agent server",
+            Self::ServerConnection => "Local daemon or remote Horsie server",
             Self::NativeAgent => "Direct LLM API providers for Native Agent",
             Self::ExternalAgents => "Local CLI runtimes (Claude Code, Pi Agent, Antigravity)",
             Self::ClassifierAndUtility => "Models for Auto-mode safety and title generation",
@@ -1865,10 +1865,10 @@ impl TiApp {
             cx.quit();
         });
         cx.set_menus(vec![
-            Menu::new("Ti Agent").items([
+            Menu::new("Horsie").items([
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
-                MenuItem::action("Quit Ti Agent", QuitApp),
+                MenuItem::action("Quit Horsie", QuitApp),
             ]),
             Menu::new("File").items([
                 MenuItem::action("New Session", NewSession),
@@ -2485,7 +2485,7 @@ impl TiApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Add tag (e.g. work, ios)"));
         let space_computer_control_apps_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("e.g. Ti Agent, Safari (empty = all apps)")
+                .placeholder("e.g. Horsie, Safari (empty = all apps)")
         });
 
         let thinking_ix = thinking_opts
@@ -2955,7 +2955,7 @@ impl TiApp {
         let ti_bot = root_bot_opt.unwrap_or_else(|| BotMeta {
             id: "ti".to_string(),
             space_id: horsie_extensions::ROOT_SPACE_ID.to_string(),
-            name: "Ti Agent".to_string(),
+            name: "Horsie".to_string(),
             icon: "🤖".to_string(),
             session_id: "ti-session".to_string(),
             bot_dir: data_dir.join("bots").join("ti"),
@@ -2987,7 +2987,7 @@ impl TiApp {
         let ti_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 6)
-                .placeholder("Ask Ti Agent to manage spaces, models, bots, settings…")
+                .placeholder("Ask Horsie to manage spaces, models, bots, settings…")
         });
         let ti_question_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type an answer and press Enter…")
@@ -4755,7 +4755,7 @@ impl TiApp {
                 "Computer Control is currently supported only on macOS.".to_string()
             } else {
                 format!(
-                    "Still missing macOS {} permission. Grant access in System Settings (and restart Ti Agent if you just enabled Screen Recording).",
+                    "Still missing macOS {} permission. Grant access in System Settings (and restart Horsie if you just enabled Screen Recording).",
                     perms.missing_labels().join(" & ")
                 )
             });
@@ -10516,7 +10516,7 @@ impl TiApp {
                                 .child(if has_filter {
                                     "Try clearing the space or thread filter to see all messages."
                                 } else {
-                                    "Send a message below with @Ti, @Space, or @all to start the group chat."
+                                    "Send a message below with @Horsie, @Space, or @all to start the group chat."
                                 }),
                         ),
                 )
@@ -11716,9 +11716,9 @@ impl TiApp {
         rgb(value).into()
     }
 
-    // ---- Deep Links (ti://) & Markdown Rendering ----
+    // ---- Deep Links (horsie:// & legacy ti://) & Markdown Rendering ----
 
-    /// Builds a Markdown `TextView` that intercepts `ti://` links in-app,
+    /// Builds a Markdown `TextView` that intercepts `horsie://` (and legacy `ti://`) links in-app,
     /// auto-links unambiguous `<SpaceName>#N` Kanban issue references across all
     /// spaces, and passes standard external URLs (`https://`, `http://`, `mailto:`, etc.)
     /// to the OS.
@@ -11901,7 +11901,7 @@ impl TiApp {
             Err(err) => {
                 self.push_toast(
                     NotificationType::Warning,
-                    format!("Invalid Ti Agent link: {err}"),
+                    format!("Invalid Horsie link: {err}"),
                     window,
                     cx,
                 );
@@ -13506,7 +13506,7 @@ impl TiApp {
         let Some(client) = self.server_client.clone() else {
             let run_state = self.session_runs.entry(session.id.clone()).or_default();
             run_state.notices.push((
-                "Not connected to Ti Agent server. Configure Settings -> Server Connection.".into(),
+                "Not connected to Horsie server. Configure Settings -> Server Connection.".into(),
                 true,
             ));
             cx.notify();
@@ -15124,7 +15124,7 @@ impl TiApp {
                             .text_sm()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.foreground)
-                            .child("TI"),
+                            .child("HORSIE"),
                     )
                     .child(
                         div()
@@ -18821,7 +18821,7 @@ impl TiApp {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Note: macOS requires restarting Ti Agent after enabling Screen Recording for the permission to take effect."),
+                                            .child("Note: macOS requires restarting Horsie after enabling Screen Recording for the permission to take effect."),
                                     )
                                 })
                                 .child(
@@ -18882,7 +18882,7 @@ impl TiApp {
                                                 Button::new("prompt-restart-ti")
                                                     .outline()
                                                     .xsmall()
-                                                    .label("Restart Ti Agent")
+                                                    .label("Restart Horsie")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.restart_ti(cx);
                                                     })),
@@ -19399,7 +19399,7 @@ impl TiApp {
             space_name: self.active_space().map(|s| s.name.clone()),
             session_id: self.active_session.as_ref().map(|s| s.id.clone()),
             request_id: None,
-            title: "Ti Agent Test Notification".to_string(),
+            title: "Horsie Test Notification".to_string(),
             body: "Desktop notifications are working.".to_string(),
             timestamp: chrono::Utc::now().to_rfc3339(),
         };
@@ -19410,7 +19410,7 @@ impl TiApp {
             }
             Ok(false) => {
                 self.desktop_notification_status = Some(
-                    "Native macOS notifications require running Ti as a .app bundle.".to_string(),
+                    "Native macOS notifications require running Horsie as a .app bundle.".to_string(),
                 );
             }
             Err(err) => {
@@ -19513,7 +19513,7 @@ impl TiApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Closing the window hides Ti Agent to the menu bar. Press ⌘Q to quit."),
+                                .child("Closing the window hides Horsie to the menu bar. Press ⌘Q to quit."),
                         )
                     })
                     .into_any_element(),
@@ -28205,7 +28205,7 @@ impl TiApp {
             ("List spaces & models", "List all my spaces and configured models."),
             ("Create a new space", "Help me create a new space with sensible defaults."),
             ("Create a bot", "Help me create a new bot in my current space."),
-            ("Inspect settings", "Show my current Ti Agent settings and provider configuration."),
+            ("Inspect settings", "Show my current Horsie settings and provider configuration."),
         ];
 
         div()
@@ -28297,7 +28297,7 @@ impl TiApp {
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
                                                                 .text_color(theme.foreground)
-                                                                .child("Ti Agent"),
+                                                                .child("Horsie"),
                                                         )
                                                         .child(
                                                             div()
@@ -28376,7 +28376,7 @@ impl TiApp {
                                                     .text_sm()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme.foreground)
-                                                    .child("Hi! I'm Ti Agent."),
+                                                    .child("Hi! I'm Horsie."),
                                             )
                                             .child(
                                                 div()
@@ -29120,7 +29120,7 @@ impl TiApp {
             "settings:server",
             QuickSwitchKind::Settings,
             "Settings — Server Connection",
-            "Local auto-managed daemon vs remote Ti Agent server endpoint and token",
+            "Local auto-managed daemon vs remote Horsie server endpoint and token",
             false,
             self.active_view == ActiveView::Settings
                 && self.settings_tab == SettingsTab::ServerConnection,
@@ -29705,7 +29705,7 @@ impl Render for TiApp {
         }
         let theme = cx.theme().clone();
         div()
-            .id("ti-app-root")
+            .id("horsie-app-root")
             .track_focus(&self.app_focus_handle)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
@@ -30330,7 +30330,7 @@ where
 
 /// Rewrites unambiguous `<SpaceName>#N` issue references across all spaces
 /// (where `N` exists in that space's issue numbers) into clickable
-/// `[<SpaceName>#N](ti://issue/<space>/N)` Markdown links.
+/// `[<SpaceName>#N](horsie://issue/<space>/N)` Markdown links.
 ///
 /// Bare `#N` references (e.g. `PR #42`, `Closes #18`) are intentionally left untouched
 /// so GitHub PR/issue references never collide. Fenced code blocks, inline code spans,
@@ -30473,7 +30473,7 @@ fn autolink_issue_refs_line_multi(
             }
         }
 
-        // 3. Raw URLs (`http://`, `https://`, `ti://`, `mailto:`, `file://`).
+        // 3. Raw URLs (`http://`, `https://`, `horsie://`, `ti://`, `mailto:`, `file://`).
         if starts_with_url_scheme(&line[i..]) {
             let start = i;
             while i < len {

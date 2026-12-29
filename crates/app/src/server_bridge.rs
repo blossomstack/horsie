@@ -1,4 +1,4 @@
-//! Bridge between `ti-client` (Fluorite HTTP/SSE API) and `ti-app` desktop UI types.
+//! Bridge between `horsie-client` (Fluorite HTTP/SSE API) and `horsie-app` desktop UI types.
 
 use chrono::{DateTime, Utc};
 use futures::channel::mpsc as futures_mpsc;

@@ -74,11 +74,11 @@ fn restart_ti_help_and_dry_run() {
         String::from_utf8_lossy(&dry_run.stderr)
     );
     let out = String::from_utf8_lossy(&dry_run.stdout);
-    assert!(out.contains("Ti Agent Graceful Restart (dry-run)"));
+    assert!(out.contains("Horsie Graceful Restart (dry-run)"));
     assert!(out.contains("Profile:        debug"));
     assert!(out.contains("Pre-flight test: SKIPPED (--skip-tests)"));
     assert!(out.contains("Build step:     SKIPPED (--skip-build or --binary)"));
-    assert!(out.contains("target/debug/ti"));
+    assert!(out.contains("target/debug/horsie"));
     assert!(out.contains("Window title:   Ti Agent [DRY]"));
     assert!(out.contains("Launch command:"));
     assert!(
@@ -136,8 +136,8 @@ fn test_instance_help_dry_run_and_status() {
         String::from_utf8_lossy(&start_dry.stderr)
     );
     let start_out = String::from_utf8_lossy(&start_dry.stdout);
-    assert!(start_out.contains("Ti Agent Test Instance: start (dry-run)"));
-    assert!(start_out.contains("cargo build --release -p ti-app"));
+    assert!(start_out.contains("Horsie Test Instance: start (dry-run)"));
+    assert!(start_out.contains("cargo build --release -p horsie-app"));
     assert!(start_out.contains("Window title:   Ti Agent [SMOKE]"));
     assert!(!isolated_dir.exists());
 
@@ -153,7 +153,7 @@ fn test_instance_help_dry_run_and_status() {
         .expect("failed to run test-instance.sh stop --dry-run");
     assert!(stop_dry.status.success());
     let stop_out = String::from_utf8_lossy(&stop_dry.stdout);
-    assert!(stop_out.contains("Ti Agent Test Instance: stop (dry-run)"));
+    assert!(stop_out.contains("Horsie Test Instance: stop (dry-run)"));
     assert!(stop_out.contains("Cleanup:"));
 
     let status = Command::new(&script)
@@ -168,14 +168,16 @@ fn test_instance_help_dry_run_and_status() {
 #[test]
 fn test_instance_refuses_live_data_dir() {
     let script = script_path("test-instance.sh");
-    let out = Command::new(&script)
-        .args(["clean", "--data-dir", "~/.ti", "--dry-run"])
-        .output()
-        .expect("failed to run test-instance.sh");
-    assert!(
-        !out.status.success(),
-        "test-instance.sh must refuse to operate on ~/.ti"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("refusing to operate on unsafe/live data dir"));
+    for live_dir in ["~/.horsie", "~/.ti"] {
+        let out = Command::new(&script)
+            .args(["clean", "--data-dir", live_dir, "--dry-run"])
+            .output()
+            .expect("failed to run test-instance.sh");
+        assert!(
+            !out.status.success(),
+            "test-instance.sh must refuse to operate on {live_dir}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("refusing to operate on unsafe/live data dir"));
+    }
 }

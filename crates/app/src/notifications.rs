@@ -140,7 +140,7 @@ pub fn format_notification(payload: &NotificationPayload) -> FormattedNotificati
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Ti Agent");
+        .unwrap_or("Horsie");
 
     let title = format!("{space_prefix} — {kind_label}");
 
@@ -614,7 +614,7 @@ mod tests {
         );
         payload.space_name = None;
         let formatted = format_notification(&payload);
-        assert_eq!(formatted.title, "Ti Agent — Session failed");
+        assert_eq!(formatted.title, "Horsie — Session failed");
         assert_eq!(formatted.body, "Nightly run: Provider timed out");
     }
 
@@ -667,7 +667,7 @@ mod tests {
         ));
 
         // Test notification -> NEVER suppressed even when frontmost
-        let test_payload = sample_payload("test", "Ti Agent Test Notification", "Hello");
+        let test_payload = sample_payload("test", "Horsie Test Notification", "Hello");
         assert!(!should_suppress_notification(
             &test_payload,
             &ActiveDesktopContext {
