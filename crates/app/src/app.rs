@@ -2,9 +2,9 @@ use crate::comms::{
     CommsFeedState, CommsMentionCandidate, PendingCommsAttachment, body_needs_clamp,
     build_mention_candidates, clamp_body_preview, comms_kind_color_str, detect_mention_trigger,
     filter_mention_candidates, format_attachment_size, format_comms_timestamp, insert_mention,
-    is_safe_image_attachment, is_safe_raster_image_mime, recipient_pill_label,
-    safe_attachment_cache_filename, sender_display_icon, sender_display_name, short_thread_id,
-    validate_comms_draft,
+    is_safe_image_attachment, is_safe_raster_image_mime, is_system_notice_item,
+    recipient_pill_label, safe_attachment_cache_filename, sender_display_icon,
+    sender_display_name, short_thread_id, validate_comms_draft,
 };
 use crate::drafts::DraftStore;
 use crate::issue_autocomplete::{
@@ -9748,6 +9748,93 @@ impl TiApp {
             let rows: Vec<AnyElement> = visible_items
                 .iter()
                 .map(|item| {
+                    if is_system_notice_item(item) {
+                        let item_id = item.id.clone();
+                        let timestamp = format_comms_timestamp(&item.created_at);
+                        let raw_body = item.body.trim();
+                        let notice_text = if !raw_body.is_empty() {
+                            raw_body.to_string()
+                        } else if let Some(subj) = item
+                            .subject
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            subj.to_string()
+                        } else {
+                            "System notice".to_string()
+                        };
+                        let raw_alias = item.recipient_alias.trim();
+                        let alias_label = (!raw_alias.is_empty()).then(|| {
+                            if raw_alias.starts_with('@') {
+                                raw_alias.to_string()
+                            } else {
+                                format!("@{raw_alias}")
+                            }
+                        });
+                        let recipient_session_id = item.recipient_session_id.clone();
+                        let recipient_space_id = item.recipient_space_id.clone();
+                        let recipient_alias = item.recipient_alias.clone();
+                        let theme = cx.theme();
+
+                        return div()
+                            .id(SharedString::from(format!("comms-row-{item_id}")))
+                            .w_full()
+                            .py_1()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .max_w(gpui::relative(0.90))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(notice_text)
+                                    .when_some(alias_label, |el, alias| {
+                                        el.child(div().text_color(theme.muted_foreground).child("·"))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comms-sys-to-{item_id}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.accent)
+                                                    .hover(|s| s.opacity(0.85))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.jump_to_comms_target(
+                                                                recipient_session_id.as_deref(),
+                                                                recipient_space_id.as_deref(),
+                                                                &recipient_alias,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(alias),
+                                            )
+                                    })
+                                    .child(div().text_color(theme.muted_foreground).child("·"))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(theme.muted_foreground)
+                                            .child(timestamp),
+                                    ),
+                            )
+                            .into_any_element();
+                    }
+
                     let item_id = item.id.clone();
                     let toggle_id = item.id.clone();
                     let sender_icon = sender_display_icon(item);

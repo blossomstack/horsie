@@ -310,6 +310,13 @@ pub fn feed_item_matches_filters(
     true
 }
 
+/// Returns `true` when a feed item represents a compaction or system notice that should
+/// render as a compact centered indicator rather than a chat bubble.
+pub fn is_system_notice_item(item: &CommsFeedItem) -> bool {
+    item.sender_type.trim().eq_ignore_ascii_case("system")
+        || item.source_kind.trim().eq_ignore_ascii_case("compaction")
+}
+
 /// Resolve the avatar emoji for a feed item sender.
 pub fn sender_display_icon(item: &CommsFeedItem) -> String {
     if let Some(icon) = item
@@ -1054,5 +1061,33 @@ mod tests {
         item.sender_type = "user".to_string();
         assert_eq!(sender_display_icon(&item), "👤");
         assert_eq!(sender_display_name(&item), "You");
+    }
+
+    #[test]
+    fn is_system_notice_item_matches_system_and_compaction() {
+        let mut item = sample_item("s1", None, None, Some("sp-1"), "Compacted 1,170 earlier messages");
+        assert!(!is_system_notice_item(&item));
+
+        item.sender_type = "user".to_string();
+        item.source_kind = "user_chat".to_string();
+        assert!(!is_system_notice_item(&item));
+
+        item.sender_type = "bot".to_string();
+        item.source_kind = "bot_reply".to_string();
+        assert!(!is_system_notice_item(&item));
+
+        item.sender_type = "system".to_string();
+        item.source_kind = "inter_space".to_string();
+        assert!(is_system_notice_item(&item));
+
+        item.sender_type = "SYSTEM".to_string();
+        assert!(is_system_notice_item(&item));
+
+        item.sender_type = "space_bot".to_string();
+        item.source_kind = "compaction".to_string();
+        assert!(is_system_notice_item(&item));
+
+        item.source_kind = "Compaction".to_string();
+        assert!(is_system_notice_item(&item));
     }
 }
