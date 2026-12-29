@@ -35,9 +35,10 @@ use ti_core::{
     evaluate_working_hours_transition, is_in_working_hours,
 };
 use ti_extensions::{
-    AgyRuntime, AgySignIn, ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension, McpManager,
-    MetricsExtension, ParkedCliEvent, PiAgentRuntime, PluginHooksExtension, ScheduleExtension,
-    ScheduledTask, SessionContextExtension, SessionStore, SessionStoreExtension, SqliteMetricsStore,
+    AgyRuntime, AgySignIn, ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension,
+    HttpBrokerResolver, LocalSecretStore, McpManager, MetricsExtension, ParkedCliEvent,
+    PiAgentRuntime, PluginHooksExtension, ScheduleExtension, ScheduledTask, SecretResolver,
+    SessionContextExtension, SessionStore, SessionStoreExtension, SqliteMetricsStore,
     backfill_metrics_from_session_store, resolve_session_subagent_profile,
 };
 use std::collections::{HashMap, HashSet};
@@ -220,6 +221,9 @@ pub fn register_engine_extensions(
     extensions.register_extension(Arc::new(
         crate::inter_space_tool::InterSpaceExtension::new(admin_ctx.clone()),
     ))?;
+    extensions.register_extension(Arc::new(crate::ti_secrets_tool::TiSecretsExtension::new(
+        store.clone(),
+    )))?;
     extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx.clone())))?;
     extensions.register_extension(Arc::new(ServerControlExtension::new(admin_ctx)))?;
     extensions.register_extension(Arc::new(BotInboxExtension::new(store.clone())))?;
@@ -234,6 +238,29 @@ pub fn register_engine_extensions(
     // Last, so the built-in security gates always run before any plugin hook.
     extensions.register_extension(Arc::new(PluginHooksExtension::new(store)))?;
     Ok(())
+}
+
+/// Builds the runtime [`SecretResolver`]: uses [`HttpBrokerResolver::from_env()`] when
+/// `TI_SECRET_BROKER_URL` and `TI_SECRET_BROKER_TOKEN` are configured, falling back to
+/// [`LocalSecretStore`] when unset or invalid.
+pub fn build_secret_resolver() -> Arc<dyn SecretResolver> {
+    match HttpBrokerResolver::from_env() {
+        Ok(Some(broker)) => {
+            tracing::info!("secret handles: using external HTTP secret broker resolver");
+            Arc::new(broker)
+        }
+        Ok(None) => {
+            tracing::debug!("secret handles: broker env unset, using local secret store fallback");
+            Arc::new(LocalSecretStore::new())
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "secret handles: invalid broker env configuration; falling back to local secret store"
+            );
+            Arc::new(LocalSecretStore::new())
+        }
+    }
 }
 
 /// Shared headless Ti Agent server runtime state.
@@ -348,7 +375,8 @@ impl ServerState {
             embedder_extensions(&store),
         )?;
 
-        let mcp_manager = McpManager::new(store.clone());
+        let secret_resolver = build_secret_resolver();
+        let mcp_manager = McpManager::with_secret_resolver(store.clone(), Some(secret_resolver));
 
         let agent = Agent::new(extensions.clone());
         {

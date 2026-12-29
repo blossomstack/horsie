@@ -6,6 +6,7 @@ pub mod issues;
 pub mod notifications;
 pub mod pages;
 pub mod providers;
+pub mod secrets;
 pub mod sessions;
 pub mod settings;
 pub mod spaces;
@@ -311,6 +312,12 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         .route(
             "/notifications/test",
             post(notifications::send_test_notification),
+        )
+        // 10. Secret Policies (metadata only; values never traverse the API)
+        .route("/secrets/policies", get(secrets::list_secret_policies))
+        .route(
+            "/secrets/policies/{alias}",
+            put(secrets::upsert_secret_policy).delete(secrets::delete_secret_policy),
         )
         .route_layer(middleware::from_fn_with_state(auth, bearer_auth_middleware));
 

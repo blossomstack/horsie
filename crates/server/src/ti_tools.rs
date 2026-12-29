@@ -257,7 +257,12 @@ impl TiAdminContext {
             .write()
             .expect("mcp_manager rwlock poisoned");
         guard
-            .get_or_insert_with(|| McpManager::new(self.store.clone()))
+            .get_or_insert_with(|| {
+                McpManager::with_secret_resolver(
+                    self.store.clone(),
+                    Some(crate::runtime::build_secret_resolver()),
+                )
+            })
             .clone()
     }
 
@@ -457,6 +462,7 @@ fn is_ti_admin_tool(name: &str) -> bool {
         && name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
         && name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
         && name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
+        && name != crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME
 }
 
 struct TiAdminToolGateHook;

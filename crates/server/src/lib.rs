@@ -14,6 +14,7 @@ pub mod space_bot_tools;
 pub mod ti_memory_tool;
 pub mod ti_page_tool;
 pub mod ti_plugins_tool;
+pub mod ti_secrets_tool;
 pub mod ti_tools;
 pub mod titles;
 

@@ -496,7 +496,10 @@ fn build_local_engine(
             .drain_pending_messages(session_id)
             .unwrap_or_default()
     }));
-    let mcp_manager = McpManager::new(store);
+    let mcp_manager = McpManager::with_secret_resolver(
+        store,
+        Some(ti_server::runtime::build_secret_resolver()),
+    );
     agent.set_session_tool_provider(mcp_manager.clone());
     LocalEngine {
         extensions,
