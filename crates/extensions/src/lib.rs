@@ -13,8 +13,9 @@ pub mod metrics_store;
 pub mod pages;
 pub mod pi_agent;
 pub mod plugins;
-pub mod session_context;
 pub mod scheduler;
+pub mod secrets;
+pub mod session_context;
 pub mod session_store;
 pub mod skills;
 
@@ -92,6 +93,15 @@ pub use session_context::{
     SessionContextExtension, load_agent_markdown, load_agent_markdown_with_data_dir,
 };
 pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
+pub use secrets::{
+    DEFAULT_BROKER_TIMEOUT_SECS, EvaluatedSecretAccess, HttpBrokerResolver, LocalSecretStore,
+    MAX_BROKER_TTL_SECS, MIN_BROKER_TTL_SECS, MIN_SCRUB_SECRET_BYTES, ResolvedSecret,
+    SECRET_HANDLE_PREFIX, SECRET_HANDLE_SUFFIX, SecretAccessRequest, SecretBackend,
+    SecretDestination, SecretError, SecretPolicy, SecretPolicyUpsert, SecretResolver,
+    SecretScrubber, SecretValue, detokenize_template, detokenize_template_async,
+    evaluate_secret_policy, extract_secret_handles, is_valid_secret_alias,
+    normalize_destination_host, normalize_http_url_host, validate_host_pattern,
+};
 pub use session_store::{
     AgentProfile, BOT_MEMORY_INDEX_FILENAME, BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID,
     FIRST_SPACE_NAME, IssueLabelError, MemoryFileMeta, NotificationDeviceRecord,
