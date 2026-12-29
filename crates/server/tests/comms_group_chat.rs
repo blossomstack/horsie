@@ -69,14 +69,14 @@ async fn comms_send_single_multi_all_and_live_sse() {
     let base_url = format!("http://{}", handle.local_addr);
     let http = Client::new();
 
-    // 1. Unknown target -> 400
+    // 1. Unknown explicit target alias -> 400
     let resp = http
         .post(format!("{base_url}/api/v1/comms/send"))
         .bearer_auth("test-token")
         .json(&SendCommsMessageRequest::new(
             None,
             None,
-            None,
+            Some("@Unknown".to_string()),
             None,
             "hello nobody".to_string(),
             None,
@@ -863,6 +863,7 @@ async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
             thread_id: None,
             hop_count: None,
             attachments: Vec::new(),
+            routed_by: None,
         })
         .expect("insert reply feed item");
 

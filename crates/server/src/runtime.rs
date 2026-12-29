@@ -333,6 +333,8 @@ pub struct ServerState {
     deploying_ref: Mutex<Option<String>>,
     /// Injectable process-level executor for `ti_server_control` (`restart` / `deploy`).
     server_control_executor: std::sync::RwLock<Arc<dyn ServerControlExecutor>>,
+    /// Injectable light-model auto-router for untagged Comms messages.
+    comms_auto_router: std::sync::RwLock<Arc<dyn crate::comms_router::CommsAutoRouter>>,
     pub shutdown: CancellationToken,
 }
 
@@ -605,11 +607,11 @@ impl ServerState {
             store,
             metrics,
             mcp_manager,
-            providers,
+            providers: providers.clone(),
             extensions,
             agent,
             runtimes,
-            settings,
+            settings: settings.clone(),
             notifications,
             event_tx,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -635,6 +637,12 @@ impl ServerState {
             deploying_ref: Mutex::new(None),
             server_control_executor: std::sync::RwLock::new(Arc::new(
                 DefaultServerControlExecutor,
+            )),
+            comms_auto_router: std::sync::RwLock::new(Arc::new(
+                crate::comms_router::LlmCommsAutoRouter::new(
+                    providers.clone(),
+                    settings.clone(),
+                ),
             )),
             shutdown,
         });
@@ -783,6 +791,7 @@ impl ServerState {
                 thread_id: None,
                 hop_count: None,
                 attachments,
+                routed_by: None,
             }
         } else {
             horsie_extensions::CommsFeedItemRecord {
@@ -805,6 +814,7 @@ impl ServerState {
                 thread_id: None,
                 hop_count: None,
                 attachments,
+                routed_by: None,
             }
         };
         if let Err(err) = self.store.insert_comms_feed_item(&record) {
@@ -879,6 +889,7 @@ impl ServerState {
             thread_id: None,
             hop_count: None,
             attachments,
+            routed_by: None,
         };
         if let Err(err) = self.store.insert_comms_feed_item(&record) {
             tracing::warn!(
@@ -1269,6 +1280,20 @@ impl ServerState {
             .server_control_executor
             .write()
             .expect("server_control_executor rwlock poisoned") = executor;
+    }
+
+    pub fn comms_auto_router(&self) -> Arc<dyn crate::comms_router::CommsAutoRouter> {
+        self.comms_auto_router
+            .read()
+            .expect("comms_auto_router rwlock poisoned")
+            .clone()
+    }
+
+    pub fn set_comms_auto_router(&self, router: Arc<dyn crate::comms_router::CommsAutoRouter>) {
+        *self
+            .comms_auto_router
+            .write()
+            .expect("comms_auto_router rwlock poisoned") = router;
     }
 
     pub(crate) fn run_finished_notify(&self) -> &Arc<tokio::sync::Notify> {
@@ -2309,6 +2334,7 @@ impl ServerState {
             thread_id: None,
             hop_count: None,
             attachments: Vec::new(),
+            routed_by: None,
         };
         if let Err(err) = self.store.insert_comms_feed_item(&record) {
             tracing::warn!(

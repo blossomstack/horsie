@@ -524,6 +524,8 @@ pub struct CommsFeedItemRecord {
     pub hop_count: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<CommsAttachmentRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_by: Option<String>,
 }
 
 /// Enrichment metadata for a space and its optional Space Maintainer bot.
@@ -803,6 +805,7 @@ pub fn inter_space_record_to_feed_item(
         thread_id: Some(record.thread_id.clone()),
         hop_count: Some(record.hop_count),
         attachments: Vec::new(),
+        routed_by: None,
     }
 }
 
@@ -897,12 +900,14 @@ pub(crate) fn insert_comms_feed_item_with_recipient_spaces_in_tx(
             id, source_kind, created_at, sender_type, sender_name, sender_icon,
             sender_space_id, sender_space_name, recipient_alias, recipient_space_id,
             recipient_space_ids, recipient_space_name, recipient_session_id,
-            recipient_session_title, subject, body, kind, thread_id, hop_count, attachments_json
+            recipient_session_title, subject, body, kind, thread_id, hop_count,
+            attachments_json, routed_by
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10,
             ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18, ?19, ?20
+            ?14, ?15, ?16, ?17, ?18, ?19,
+            ?20, ?21
         )",
         params![
             item.id,
@@ -925,6 +930,7 @@ pub(crate) fn insert_comms_feed_item_with_recipient_spaces_in_tx(
             item.thread_id,
             item.hop_count,
             attachments_json,
+            item.routed_by,
         ],
     )
     .map_err(|e| AgentError::Storage(format!("failed to insert comms_feed_item: {e}")))?;
@@ -955,6 +961,7 @@ fn row_to_comms_feed_item(row: &Row<'_>) -> rusqlite::Result<CommsFeedItemRecord
         thread_id: row.get(16)?,
         hop_count: row.get(17)?,
         attachments,
+        routed_by: row.get(19)?,
     })
 }
 
@@ -1071,6 +1078,7 @@ impl SessionStore {
                                 thread_id: None,
                                 hop_count: None,
                                 attachments: Vec::new(),
+                                routed_by: None,
                             });
                             continue;
                         }
@@ -1105,6 +1113,7 @@ impl SessionStore {
                             thread_id: None,
                             hop_count: None,
                             attachments,
+                            routed_by: None,
                         });
                     }
                     Role::Assistant => {
@@ -1136,6 +1145,7 @@ impl SessionStore {
                             thread_id: None,
                             hop_count: None,
                             attachments,
+                            routed_by: None,
                         });
                     }
                     _ => {}
@@ -1179,6 +1189,7 @@ impl SessionStore {
                         thread_id: None,
                         hop_count: None,
                         attachments: Vec::new(),
+                        routed_by: None,
                     });
                     continue;
                 }
@@ -1210,6 +1221,7 @@ impl SessionStore {
                     thread_id: None,
                     hop_count: None,
                     attachments,
+                    routed_by: None,
                 });
             }
         }
@@ -1260,6 +1272,46 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Idempotent startup migration that ensures the optional `routed_by` column exists on
+    /// `comms_feed_items` for databases created before Comms auto-routing.
+    pub(crate) fn migrate_comms_feed_items_routed_by_v1(&self) -> Result<()> {
+        const MIGRATION: &str = "comms_feed_items_routed_by_v1";
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("migration {MIGRATION}: {e}")))?;
+        let has_col: bool = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(comms_feed_items)")
+                .map_err(|e| AgentError::Storage(format!("migration {MIGRATION}: {e}")))?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| AgentError::Storage(format!("migration {MIGRATION}: {e}")))?;
+            let mut found = false;
+            for name in names {
+                if name
+                    .map_err(|e| AgentError::Storage(format!("migration {MIGRATION}: {e}")))?
+                    == "routed_by"
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_col {
+            tx.execute("ALTER TABLE comms_feed_items ADD COLUMN routed_by TEXT", [])
+                .map_err(|e| AgentError::Storage(format!("migration {MIGRATION}: {e}")))?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![MIGRATION, Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| AgentError::Storage(format!("migration {MIGRATION}: {e}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("migration {MIGRATION}: {e}")))?;
+        Ok(())
+    }
+
     /// Returns the unified comms group-chat feed directly from the append-only SQLite
     /// `comms_feed_items` table (`O(limit)`), surviving session compaction forever.
     ///
@@ -1305,7 +1357,7 @@ impl SessionStore {
             "SELECT id, source_kind, created_at, sender_type, sender_name, sender_icon,
                     sender_space_id, sender_space_name, recipient_alias, recipient_space_id,
                     recipient_space_name, recipient_session_id, recipient_session_title,
-                    subject, body, kind, thread_id, hop_count, attachments_json
+                    subject, body, kind, thread_id, hop_count, attachments_json, routed_by
              FROM comms_feed_items
              {where_sql}
              ORDER BY created_at DESC, id DESC
@@ -1963,6 +2015,7 @@ mod tests {
                     thread_id: None,
                     hop_count: None,
                     attachments: Vec::new(),
+                    routed_by: None,
                 })
                 .expect("insert user feed item");
             store
@@ -1986,6 +2039,7 @@ mod tests {
                     thread_id: None,
                     hop_count: None,
                     attachments: Vec::new(),
+                    routed_by: None,
                 })
                 .expect("insert reply feed item");
         }

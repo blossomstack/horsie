@@ -223,7 +223,8 @@ const COMMS_FEED_ITEMS_SCHEMA: &str = "
         kind TEXT,
         thread_id TEXT,
         hop_count INTEGER,
-        attachments_json TEXT NOT NULL DEFAULT '[]'
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        routed_by TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_comms_feed_items_created_id
         ON comms_feed_items(created_at DESC, id DESC);
@@ -1504,6 +1505,7 @@ impl SessionStore {
         store.migrate_space_bots_to_maintainer();
         store.migrate_server_settings_from_json();
         store.migrate_comms_feed_items_v1()?;
+        store.migrate_comms_feed_items_routed_by_v1()?;
 
         Ok(store)
     }
@@ -7292,6 +7294,7 @@ impl SessionStore {
                 thread_id: None,
                 hop_count: None,
                 attachments: Vec::new(),
+                routed_by: None,
             })
         } else {
             None

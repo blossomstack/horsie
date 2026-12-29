@@ -1,3 +1,6 @@
+use crate::comms_router::{
+    CommsRouterTarget, RoutingConfidence, build_routing_request, comms_auto_route_enabled,
+};
 use crate::convert::{
     to_api_comms_attachment, to_api_comms_feed_item, to_api_comms_feed_item_with_avatar,
     to_api_inter_space_message,
@@ -611,12 +614,6 @@ pub async fn send_comms_message(
         }
     }
 
-    if target_space_ids.is_empty() {
-        return Err(ServerError::bad_request(
-            "no valid target agent specified; use @Ti, @<SpaceName>, @all, targetSpaceId, targetSpaceIds, or targetAlias",
-        ));
-    }
-
     let body = parsed.stripped_body;
     let attachment_ids: Vec<String> = req
         .attachment_ids
@@ -686,6 +683,117 @@ pub async fn send_comms_message(
             }));
         }
         attachment_records.push(record);
+    }
+
+    let mut routed_by: Option<String> = None;
+    let mut routed_targets: Option<Vec<String>> = None;
+    let mut routing_confidence: Option<String> = None;
+    let mut routing_reason: Option<String> = None;
+
+    if target_space_ids.is_empty() {
+        if !comms_auto_route_enabled() {
+            return Err(ServerError::bad_request(
+                "no valid target agent specified; use @Horsie, @<SpaceName>, @all, targetSpaceId, targetSpaceIds, or targetAlias",
+            ));
+        }
+
+        let attachment_filenames: Vec<String> = attachment_records
+            .iter()
+            .map(|a| a.filename.clone())
+            .collect();
+        let routing_req =
+            build_routing_request(&state.store, &spaces, &body, attachment_filenames);
+
+        let router = state.comms_auto_router();
+        let started = std::time::Instant::now();
+        let outcome = router.route(&routing_req).await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+
+        match outcome {
+            Ok(decision) => {
+                let (resolved_ids, resolved_names, has_unknown) =
+                    resolve_routed_targets(&decision.targets, &routing_req.targets);
+                let model_label = decision.model.as_deref().unwrap_or("unknown");
+
+                if decision.confidence == RoutingConfidence::High
+                    && !resolved_ids.is_empty()
+                    && !has_unknown
+                {
+                    tracing::info!(
+                        model = %model_label,
+                        latency_ms,
+                        confidence = decision.confidence.as_str(),
+                        targets = ?resolved_names,
+                        ambiguous = false,
+                        "comms auto-routing decision"
+                    );
+                    target_space_ids = resolved_ids;
+                    routed_by = Some("auto".to_string());
+                    routed_targets = Some(resolved_names);
+                    routing_confidence = Some(decision.confidence.as_str().to_string());
+                    routing_reason = decision.reason;
+                } else {
+                    let suggested = if !resolved_names.is_empty() {
+                        resolved_names
+                    } else {
+                        fallback_suggested_targets(&routing_req.targets)
+                    };
+                    let reason = decision.reason.unwrap_or_else(|| {
+                        if has_unknown || resolved_ids.is_empty() {
+                            "Auto-router did not match a known target agent.".to_string()
+                        } else {
+                            "Not certain enough to auto-route; please choose a target.".to_string()
+                        }
+                    });
+                    tracing::info!(
+                        model = %model_label,
+                        latency_ms,
+                        confidence = decision.confidence.as_str(),
+                        targets = ?suggested,
+                        ambiguous = true,
+                        "comms auto-routing decision"
+                    );
+                    return Ok((
+                        StatusCode::OK,
+                        Json(SendCommsMessageResponse::new(
+                            false,
+                            Vec::new(),
+                            None,
+                            None,
+                            Some(decision.confidence.as_str().to_string()),
+                            Some(true),
+                            Some(suggested),
+                            Some(reason),
+                        )),
+                    ));
+                }
+            }
+            Err(err) => {
+                let suggested = fallback_suggested_targets(&routing_req.targets);
+                tracing::info!(
+                    model = "unavailable",
+                    latency_ms,
+                    confidence = "error",
+                    targets = ?suggested,
+                    ambiguous = true,
+                    error = %err,
+                    "comms auto-routing decision"
+                );
+                return Ok((
+                    StatusCode::OK,
+                    Json(SendCommsMessageResponse::new(
+                        false,
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        Some(true),
+                        Some(suggested),
+                        Some(err),
+                    )),
+                ));
+            }
+        }
     }
 
     let is_grouped = broadcast_all || target_space_ids.len() > 1;
@@ -789,6 +897,7 @@ pub async fn send_comms_message(
             thread_id: None,
             hop_count: None,
             attachments: attachment_records.clone(),
+            routed_by: routed_by.clone(),
         };
 
         if let Err(err) = state
@@ -830,14 +939,16 @@ pub async fn send_comms_message(
                     ))
                 })?;
 
+            let suppress_emit = routed_by.is_some();
             let (message_id, _queued, delivery_mode, created_at) = state
-                .send_or_queue_content_message_with_origin(
+                .send_or_queue_content_message_with_options(
                     &bot.session_id,
                     content_blocks.clone(),
                     None,
                     false,
                     None,
                     Some(horsie_core::MESSAGE_ORIGIN_HUMAN),
+                    suppress_emit,
                 )
                 .map_err(|e| ServerError::internal(e.to_string()))?;
 
@@ -861,7 +972,19 @@ pub async fn send_comms_message(
                 thread_id: None,
                 hop_count: None,
                 attachments: attachment_records.clone(),
+                routed_by: routed_by.clone(),
             };
+
+            if suppress_emit {
+                if let Err(err) = state.store.insert_comms_feed_item(&feed_item) {
+                    tracing::warn!(
+                        message_id = %feed_item.id,
+                        error = %err,
+                        "failed to persist auto-routed comms feed item"
+                    );
+                }
+                state.emit_comms_feed_item_created(&feed_item);
+            }
 
             deliveries.push(CommsSendDelivery::new(
                 bot.session_id,
@@ -875,8 +998,54 @@ pub async fn send_comms_message(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(SendCommsMessageResponse::new(true, deliveries)),
+        Json(SendCommsMessageResponse::new(
+            true,
+            deliveries,
+            routed_by,
+            routed_targets,
+            routing_confidence,
+            None,
+            None,
+            routing_reason,
+        )),
     ))
+}
+
+fn resolve_routed_targets(
+    proposed: &[String],
+    available: &[CommsRouterTarget],
+) -> (Vec<String>, Vec<String>, bool) {
+    let mut ids = Vec::new();
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut has_unknown = false;
+
+    for raw in proposed {
+        let cleaned = raw.trim().trim_start_matches('@').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let matched = available.iter().find(|t| {
+            t.name.eq_ignore_ascii_case(cleaned)
+                || (t.space_id == ROOT_SPACE_ID
+                    && (cleaned.eq_ignore_ascii_case("horsie")
+                        || cleaned.eq_ignore_ascii_case("ti")))
+        });
+        if let Some(target) = matched {
+            if seen.insert(target.space_id.clone()) {
+                ids.push(target.space_id.clone());
+                names.push(target.name.clone());
+            }
+        } else {
+            has_unknown = true;
+        }
+    }
+
+    (ids, names, has_unknown)
+}
+
+fn fallback_suggested_targets(available: &[CommsRouterTarget]) -> Vec<String> {
+    available.iter().take(3).map(|t| t.name.clone()).collect()
 }
 
 #[cfg(test)]
