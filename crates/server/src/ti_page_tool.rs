@@ -12,6 +12,142 @@ use ti_extensions::{PageRecord, PageSection, PageStatus, SessionStore};
 
 pub const TI_PAGE_TOOL_NAME: &str = "ti_page";
 
+const SECTIONS_SCHEMA_HINT: &str = "Expected array of PageSection: \
+{ id: string, title: string, blocks: PageBlock[] }. \
+Each PageBlock requires 'type' and 'id': \
+markdown { type: \"markdown\", id, content } | \
+callout { type: \"callout\", id, tone: \"info\"|\"tip\"|\"warning\", title?, content } | \
+metrics { type: \"metrics\", id, items: [{ label, value, caption? }] } | \
+choice { type: \"choice\", id, title, description?, kind: \"single\"|\"multi\"|\"confirm\"|\"text\", options?: [{ id, label, description?, default? }], allow_note?, required? }.";
+
+fn invalid_sections_error(err: impl std::fmt::Display) -> String {
+    format!("Invalid 'sections' schema: {err}\n{SECTIONS_SCHEMA_HINT}")
+}
+
+fn page_block_schema() -> Value {
+    let metric_item_schema = json!({
+        "type": "object",
+        "properties": {
+            "label": {
+                "type": "string",
+                "description": "Metric label."
+            },
+            "value": {
+                "type": "string",
+                "description": "Metric value."
+            },
+            "caption": {
+                "type": "string",
+                "description": "Optional metric caption."
+            }
+        },
+        "required": ["label", "value"]
+    });
+    let choice_option_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": {
+                "type": "string",
+                "description": "Unique option ID within this choice block."
+            },
+            "label": {
+                "type": "string",
+                "description": "Non-empty option label."
+            },
+            "description": {
+                "type": "string",
+                "description": "Optional option description."
+            },
+            "default": {
+                "type": "boolean",
+                "description": "Optional pre-selected flag (default false)."
+            }
+        },
+        "required": ["id", "label"]
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "type": {
+                "type": "string",
+                "enum": ["markdown", "callout", "metrics", "choice"],
+                "description": "Block variant."
+            },
+            "id": {
+                "type": "string",
+                "description": "Unique block ID within the page."
+            },
+            "content": {
+                "type": "string",
+                "description": "Markdown text (required for 'markdown' and 'callout')."
+            },
+            "tone": {
+                "type": "string",
+                "enum": ["info", "tip", "warning"],
+                "description": "Visual tone (required for 'callout')."
+            },
+            "title": {
+                "type": "string",
+                "description": "Optional heading for 'callout'; required question title for 'choice'."
+            },
+            "description": {
+                "type": "string",
+                "description": "Optional helper text for 'choice'."
+            },
+            "items": {
+                "type": "array",
+                "description": "Key/value metric items (required for 'metrics').",
+                "items": metric_item_schema
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["single", "multi", "confirm", "text"],
+                "description": "Interaction kind (required for 'choice')."
+            },
+            "options": {
+                "type": "array",
+                "description": "Selectable options (required for 'choice' with kind 'single' or 'multi').",
+                "items": choice_option_schema
+            },
+            "allow_note": {
+                "type": "boolean",
+                "description": "Optional flag allowing an extra note field (for 'choice', default false)."
+            },
+            "required": {
+                "type": "boolean",
+                "description": "Optional flag marking this choice as required (for 'choice', default false)."
+            }
+        },
+        "required": ["type", "id"]
+    })
+}
+
+fn page_sections_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Ordered array of PageSection objects ({ id, title, blocks }). Required for publish and update.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Unique section ID within the page."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Non-empty section heading."
+                },
+                "blocks": {
+                    "type": "array",
+                    "description": "Ordered list of content blocks in this section.",
+                    "items": page_block_schema()
+                }
+            },
+            "required": ["id", "title", "blocks"]
+        }
+    })
+}
+
 /// Resolves the authorized `space_id` for a `ti_page` call from `session_id`.
 ///
 /// Space Maintainers, the built-in Ti bot (root space maintainer), and coding sessions in any
@@ -85,11 +221,7 @@ impl Tool for TiPageTool {
                         "type": "string",
                         "description": "Optional short summary displayed in page lists and cards."
                     },
-                    "sections": {
-                        "type": "array",
-                        "description": "Ordered array of PageSection objects ({ id, title, blocks }). Required for publish and update. Each block has a 'type' of 'markdown', 'callout', 'metrics', or 'choice'.",
-                        "items": { "type": "object" }
-                    },
+                    "sections": page_sections_schema(),
                     "reset_responses": {
                         "type": "boolean",
                         "description": "For 'update': if true, clear all existing user responses instead of preserving surviving choice block IDs (default false)."
@@ -168,7 +300,7 @@ impl Tool for TiPageTool {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
-                            format!("Invalid 'sections' schema: {e}"),
+                            invalid_sections_error(e),
                         ));
                     }
                 };
@@ -232,7 +364,7 @@ impl Tool for TiPageTool {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
-                            format!("Invalid 'sections' schema: {e}"),
+                            invalid_sections_error(e),
                         ));
                     }
                 };
@@ -610,6 +742,175 @@ mod tests {
             tool.permission_rule(PermissionMode::Ask, &c),
             Some(RuleOutcome::Allow(_))
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_no_unsupported_schema_keywords(value: &Value, path: &str) {
+        const FORBIDDEN: &[&str] = &["oneOf", "anyOf", "allOf", "$ref", "$defs"];
+        match value {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    assert!(
+                        !FORBIDDEN.contains(&k.as_str()),
+                        "found unsupported schema keyword '{k}' at {path}"
+                    );
+                    assert_no_unsupported_schema_keywords(v, &format!("{path}.{k}"));
+                }
+            }
+            Value::Array(arr) => {
+                for (idx, v) in arr.iter().enumerate() {
+                    assert_no_unsupported_schema_keywords(v, &format!("{path}[{idx}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn ti_page_definition_exposes_full_provider_safe_sections_schema() {
+        let dir = temp_dir("schema");
+        let store = SessionStore::open(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let settings = crate::settings::SettingsService::load(
+            store.clone(),
+            ProviderRegistry::new(),
+            tx.clone(),
+        );
+        let admin = TiAdminContext::new(store, settings, tx);
+        let def = TiPageTool::new(admin).definition();
+
+        // Round-trip through JSON as MCP tools/list does.
+        let mcp_wire = serde_json::to_string(&json!({
+            "name": def.name,
+            "description": def.description,
+            "inputSchema": def.input_schema,
+        }))
+        .unwrap();
+        let round_tripped: Value = serde_json::from_str(&mcp_wire).unwrap();
+        let schema = &round_tripped["inputSchema"];
+        assert_eq!(schema, &def.input_schema);
+
+        assert_no_unsupported_schema_keywords(schema, "input_schema");
+
+        let section_item = &schema["properties"]["sections"]["items"];
+        assert_eq!(section_item["required"], json!(["id", "title", "blocks"]));
+        let section_props = section_item["properties"].as_object().unwrap();
+        assert!(section_props.contains_key("id"));
+        assert!(section_props.contains_key("title"));
+        assert!(section_props.contains_key("blocks"));
+
+        let block_item = &section_props["blocks"]["items"];
+        assert_eq!(block_item["required"], json!(["type", "id"]));
+        let block_props = block_item["properties"].as_object().unwrap();
+        for key in [
+            "type",
+            "id",
+            "content",
+            "tone",
+            "title",
+            "description",
+            "items",
+            "kind",
+            "options",
+            "allow_note",
+            "required",
+        ] {
+            assert!(block_props.contains_key(key), "missing block prop '{key}'");
+        }
+        assert_eq!(
+            block_props["type"]["enum"],
+            json!(["markdown", "callout", "metrics", "choice"])
+        );
+        assert_eq!(
+            block_props["tone"]["enum"],
+            json!(["info", "tip", "warning"])
+        );
+        assert_eq!(
+            block_props["kind"]["enum"],
+            json!(["single", "multi", "confirm", "text"])
+        );
+        assert_eq!(
+            block_props["items"]["items"]["required"],
+            json!(["label", "value"])
+        );
+        assert!(block_props["items"]["items"]["properties"]["caption"].is_object());
+        assert_eq!(
+            block_props["options"]["items"]["required"],
+            json!(["id", "label"])
+        );
+        assert!(block_props["options"]["items"]["properties"]["description"].is_object());
+        assert!(block_props["options"]["items"]["properties"]["default"].is_object());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ti_page_invalid_sections_return_actionable_hint() {
+        let dir = temp_dir("invalid-sections");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("SchemaSpace").unwrap();
+        let coding = store
+            .create_session_in_space(&space.id, Some("Coder".into()), "demo", "m")
+            .unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let settings = crate::settings::SettingsService::load(
+            store.clone(),
+            ProviderRegistry::new(),
+            tx.clone(),
+        );
+        let admin = TiAdminContext::new(store, settings, tx);
+        let tool = TiPageTool::new(admin);
+        let ctx = tool_ctx(&coding.id, space.workspace_dir);
+
+        let bad_sections = json!([{
+            "id": "s1",
+            "title": "Overview",
+            "blocks": [{ "id": "b1", "content": "missing type field" }]
+        }]);
+
+        let pub_err = tool
+            .execute(
+                &call(json!({
+                    "action": "publish",
+                    "title": "Bad Page",
+                    "sections": bad_sections
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(pub_err.is_error);
+        let pub_msg = result_text(&pub_err);
+        assert!(pub_msg.contains("Invalid 'sections' schema:"), "{pub_msg}");
+        for expected in ["PageSection", "markdown", "callout", "metrics", "choice"] {
+            assert!(
+                pub_msg.contains(expected),
+                "publish error hint missing '{expected}': {pub_msg}"
+            );
+        }
+
+        let upd_err = tool
+            .execute(
+                &call(json!({
+                    "action": "update",
+                    "page_id": "nonexistent-id",
+                    "title": "Bad Update",
+                    "sections": bad_sections
+                })),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(upd_err.is_error);
+        let upd_msg = result_text(&upd_err);
+        assert!(upd_msg.contains("Invalid 'sections' schema:"), "{upd_msg}");
+        for expected in ["PageSection", "markdown", "callout", "metrics", "choice"] {
+            assert!(
+                upd_msg.contains(expected),
+                "update error hint missing '{expected}': {upd_msg}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
