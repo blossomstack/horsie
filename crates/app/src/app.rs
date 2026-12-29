@@ -1981,7 +1981,8 @@ impl TiApp {
             space_memory_dir,
             space_plugins_dir,
         ) = if let Some(ws) = space_view {
-            let spaces: Vec<SpaceMeta> = ws.spaces.into_iter().map(from_api_space).collect();
+            let mut spaces: Vec<SpaceMeta> = ws.spaces.into_iter().map(from_api_space).collect();
+            order_spaces_root_first(&mut spaces);
             let active_space_id = ws.active_space_id;
             let sessions: Vec<SessionMeta> = ws.sessions.into_iter().map(from_api_session).collect();
             let mut bot_unread_inbox_counts = HashMap::new();
@@ -1995,7 +1996,10 @@ impl TiApp {
                 .into_iter()
                 .map(|s| (s.space_name, s.issue_numbers.into_iter().collect()))
                 .collect();
-            let root_bot_opt = ws.root_bot.map(|b| from_api_bot(b.bot));
+            let root_bot_opt = ws.root_bot.map(|b| {
+                bot_unread_inbox_counts.insert(b.bot.id.clone(), b.unread_inbox_count);
+                from_api_bot(b.bot)
+            });
             let space_memory_dir = PathBuf::from(ws.space_memory_dir);
             let space_plugins_dir = PathBuf::from(ws.space_plugins_dir);
             (
@@ -5036,13 +5040,17 @@ impl TiApp {
     fn refresh_spaces(&mut self) {
         if let Some(ref client) = self.server_client {
             if let Ok(list) = self.runtime.block_on(client.list_spaces()) {
-                self.spaces = list.into_iter().map(from_api_space).collect();
+                let mut spaces: Vec<SpaceMeta> = list.into_iter().map(from_api_space).collect();
+                order_spaces_root_first(&mut spaces);
+                self.spaces = spaces;
             }
         }
     }
 
     fn apply_space_view(&mut self, ws: ti_api::spaces::SpaceViewResponse) {
-        self.spaces = ws.spaces.into_iter().map(from_api_space).collect();
+        let mut spaces: Vec<SpaceMeta> = ws.spaces.into_iter().map(from_api_space).collect();
+        order_spaces_root_first(&mut spaces);
+        self.spaces = spaces;
         self.active_space_id = ws.active_space_id;
         self.sessions = ws.sessions.into_iter().map(from_api_session).collect();
         self.bots.clear();
@@ -5057,6 +5065,8 @@ impl TiApp {
             .map(|s| (s.space_name, s.issue_numbers.into_iter().collect()))
             .collect();
         if let Some(rb) = ws.root_bot {
+            self.bot_unread_inbox_counts
+                .insert(rb.bot.id.clone(), rb.unread_inbox_count);
             self.ti_bot = from_api_bot(rb.bot);
         }
         self.space_memory_dir = PathBuf::from(ws.space_memory_dir);
@@ -8994,6 +9004,23 @@ impl TiApp {
             }
         }
         cx.notify();
+    }
+
+    fn open_ti_space_chat(
+        &mut self,
+        ti_space_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_space_id != ti_space_id {
+            self.switch_space(ti_space_id, window, cx);
+        }
+        let ti_bot_id = self.ti_bot.id.clone();
+        if self.active_view != ActiveView::Bot
+            || self.active_bot.as_ref().map(|b| b.id.as_str()) != Some(ti_bot_id.as_str())
+        {
+            self.select_bot(ti_bot_id, window, cx);
+        }
     }
 
     fn open_comms_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -13581,6 +13608,41 @@ impl TiApp {
             .filter(|i| i.status != IssueStatus::Done)
             .count();
         let theme = cx.theme();
+        let ti_space_id = self
+            .spaces
+            .iter()
+            .find(|s| s.is_root())
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| crate::comms::TI_ROOT_SPACE_ID.to_string());
+        let active_is_root = self.active_space_id == ti_space_id
+            || self.active_space().is_some_and(|s| s.is_root());
+        let ti_is_active = in_bot
+            && active_is_root
+            && active_bot_id.as_deref() == Some(self.ti_bot.id.as_str());
+        let ti_run_state = self.session_runs.get(&self.ti_bot.session_id);
+        let ti_is_running = ti_run_state.map(|r| r.is_running).unwrap_or(false);
+        let ti_has_q = ti_run_state
+            .map(|r| r.pending_question.is_some())
+            .unwrap_or(false);
+        let ti_unread_count = self
+            .bot_unread_inbox_counts
+            .get(&self.ti_bot.id)
+            .copied()
+            .unwrap_or(0);
+        let ti_status = if ti_has_q {
+            Some((gpui::Hsla::from(rgb(0xd29922)), "● Input".to_string()))
+        } else if ti_is_running {
+            Some((gpui::Hsla::from(rgb(0x3fb950)), "● Running".to_string()))
+        } else if self.ti_bot.paused {
+            Some((theme.muted_foreground, "Paused".to_string()))
+        } else if ti_unread_count > 0 {
+            Some((theme.muted_foreground, format!("{ti_unread_count}")))
+        } else {
+            None
+        };
+        let ti_space_id_click = ti_space_id.clone();
+        let ti_icon = self.ti_bot.icon.clone();
+        let ti_name = self.ti_bot.name.clone();
 
         div()
             .w(px(260.0))
@@ -13633,7 +13695,7 @@ impl TiApp {
                             ),
                     ),
             )
-            // Pinned Space Maintainer Bot & Issues entries
+            // Pinned HQ entries: Ti (root space) & Comms
             .child(
                 div()
                     .px_2()
@@ -13642,37 +13704,19 @@ impl TiApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(self.bots.iter().take(1).map(|bot| {
-                        let is_active =
-                            in_bot && active_bot_id.as_deref() == Some(bot.id.as_str());
-                        let bid = bot.id.clone();
-                        let run_state = self.session_runs.get(&bot.session_id);
-                        let is_running = run_state.map(|r| r.is_running).unwrap_or(false);
-                        let has_q = run_state
-                            .map(|r| r.pending_question.is_some())
-                            .unwrap_or(false);
-                        let active_status = if has_q {
-                            Some((gpui::Hsla::from(rgb(0xd29922)), "● Input"))
-                        } else if is_running {
-                            Some((gpui::Hsla::from(rgb(0x3fb950)), "● Running"))
-                        } else if bot.paused {
-                            Some((theme.muted_foreground, "Paused"))
-                        } else {
-                            None
-                        };
-
+                    .child(
                         div()
-                            .id(SharedString::from(format!("bot-{}", bot.id)))
+                            .id("sidebar-ti-entry")
                             .px_2()
                             .py_1p5()
                             .rounded_md()
-                            .bg(if is_active {
+                            .bg(if ti_is_active {
                                 theme.secondary
                             } else {
                                 theme.sidebar
                             })
                             .border_1()
-                            .border_color(if is_active {
+                            .border_color(if ti_is_active {
                                 theme.border
                             } else {
                                 theme.sidebar
@@ -13684,7 +13728,7 @@ impl TiApp {
                             .justify_between()
                             .gap_2()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_bot(bid.clone(), window, cx);
+                                this.open_ti_space_chat(ti_space_id_click.clone(), window, cx);
                             }))
                             .child(
                                 div()
@@ -13695,19 +13739,140 @@ impl TiApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(bot.icon.clone())
-                                    .child(div().truncate().child(bot.name.clone())),
+                                    .child(ti_icon)
+                                    .child(div().truncate().child(ti_name)),
                             )
-                            .when_some(active_status, |el, (dot_color, label)| {
+                            .when_some(ti_status, |el, (color, label)| {
                                 el.child(
                                     div()
                                         .flex_shrink_0()
                                         .text_xs()
-                                        .text_color(dot_color)
+                                        .text_color(color)
                                         .child(label),
                                 )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-comms-entry")
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if in_comms {
+                                theme.secondary
+                            } else {
+                                theme.sidebar
                             })
-                    }))
+                            .border_1()
+                            .border_color(if in_comms {
+                                theme.border
+                            } else {
+                                theme.sidebar
+                            })
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_comms_view(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("💬")
+                                    .child("Comms"),
+                            ),
+                    ),
+            )
+            // Active space pinned entries: Space Maintainer Bot (when not root) & Issues
+            .child(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .pb_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(
+                        self.bots
+                            .iter()
+                            .filter(|_| !active_is_root)
+                            .take(1)
+                            .map(|bot| {
+                                let is_active =
+                                    in_bot && active_bot_id.as_deref() == Some(bot.id.as_str());
+                                let bid = bot.id.clone();
+                                let run_state = self.session_runs.get(&bot.session_id);
+                                let is_running = run_state.map(|r| r.is_running).unwrap_or(false);
+                                let has_q = run_state
+                                    .map(|r| r.pending_question.is_some())
+                                    .unwrap_or(false);
+                                let active_status = if has_q {
+                                    Some((gpui::Hsla::from(rgb(0xd29922)), "● Input"))
+                                } else if is_running {
+                                    Some((gpui::Hsla::from(rgb(0x3fb950)), "● Running"))
+                                } else if bot.paused {
+                                    Some((theme.muted_foreground, "Paused"))
+                                } else {
+                                    None
+                                };
+
+                                div()
+                                    .id(SharedString::from(format!("bot-{}", bot.id)))
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(if is_active {
+                                        theme.secondary
+                                    } else {
+                                        theme.sidebar
+                                    })
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        theme.border
+                                    } else {
+                                        theme.sidebar
+                                    })
+                                    .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_bot(bid.clone(), window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .overflow_hidden()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(bot.icon.clone())
+                                            .child(div().truncate().child(bot.name.clone())),
+                                    )
+                                    .when_some(active_status, |el, (dot_color, label)| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(dot_color)
+                                                .child(label),
+                                        )
+                                    })
+                            }),
+                    )
                     .child(
                         div()
                             .id("sidebar-issues-entry")
@@ -13753,43 +13918,6 @@ impl TiApp {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(format!("{open_issues_count}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-comms-entry")
-                            .px_2()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(if in_comms {
-                                theme.secondary
-                            } else {
-                                theme.sidebar
-                            })
-                            .border_1()
-                            .border_color(if in_comms {
-                                theme.border
-                            } else {
-                                theme.sidebar
-                            })
-                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_comms_view(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("💬")
-                                    .child("Comms"),
                             ),
                     ),
             )
@@ -30131,6 +30259,55 @@ fn main() {
             ActiveView::Chat
         );
     }
+
+    #[test]
+    fn order_spaces_root_first_pins_root_and_preserves_relative_order() {
+        use super::{SpaceMeta, order_spaces_root_first};
+        use std::path::PathBuf;
+
+        let mut spaces = vec![
+            SpaceMeta {
+                id: "sp-beta".to_string(),
+                name: "Beta".to_string(),
+                created_at: chrono::Utc::now(),
+                default_target: None,
+                default_thinking_level: None,
+                computer_control_enabled: false,
+                computer_control_allowed_apps: vec![],
+                tags: vec![],
+                workspace_dir: PathBuf::new(),
+            },
+            SpaceMeta {
+                id: crate::comms::TI_ROOT_SPACE_ID.to_string(),
+                name: "Ti".to_string(),
+                created_at: chrono::Utc::now(),
+                default_target: None,
+                default_thinking_level: None,
+                computer_control_enabled: false,
+                computer_control_allowed_apps: vec![],
+                tags: vec![],
+                workspace_dir: PathBuf::new(),
+            },
+            SpaceMeta {
+                id: "sp-alpha".to_string(),
+                name: "Alpha".to_string(),
+                created_at: chrono::Utc::now(),
+                default_target: None,
+                default_thinking_level: None,
+                computer_control_enabled: false,
+                computer_control_allowed_apps: vec![],
+                tags: vec![],
+                workspace_dir: PathBuf::new(),
+            },
+        ];
+
+        order_spaces_root_first(&mut spaces);
+        let ids: Vec<&str> = spaces.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![crate::comms::TI_ROOT_SPACE_ID, "sp-beta", "sp-alpha"]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -30183,6 +30360,10 @@ fn prompt_for_missing_permissions(perms: ComputerControlPermissions) {
     if req.any() {
         request_computer_control_permissions(req);
     }
+}
+
+fn order_spaces_root_first(spaces: &mut [SpaceMeta]) {
+    spaces.sort_by_key(|s| !s.is_root());
 }
 
 fn has_space_id(spaces: &[SpaceMeta], space_id: &str) -> bool {
