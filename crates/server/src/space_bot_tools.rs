@@ -1,6 +1,8 @@
 use crate::ti_tools::{TiAdminContext, TiStateChange, classify_message_delivery};
 use async_trait::async_trait;
-use horsie_core::policy::{is_read_only_bash_command, resolve_path};
+use horsie_core::policy::{
+    extract_read_only_bash_path_args, is_read_only_bash_command, resolve_path,
+};
 use horsie_core::{
     BotMeta, ContentBlock, Extension, ExtensionContext, Hook, HookAction, IssueComment,
     IssueStatus, ModelRequest, Result, SUBAGENT_TOOL_NAME, SessionMeta, Tool, ToolCall,
@@ -598,15 +600,19 @@ impl Hook for SpaceBotGateHook {
                     ));
                 }
                 // Enforce space isolation for any path arguments in the command.
-                for token in raw_cmd.split_whitespace().skip(1) {
-                    if !token.starts_with('-') && token != "&&" {
-                        let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), token);
-                        if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
-                            return Ok(HookAction::Block(
-                                "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
-                                    .to_string(),
-                            ));
-                        }
+                let Some(path_args) = extract_read_only_bash_path_args(raw_cmd) else {
+                    return Ok(HookAction::Block(
+                        "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                            .to_string(),
+                    ));
+                };
+                for token in path_args {
+                    let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), &token);
+                    if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
+                        return Ok(HookAction::Block(
+                            "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
+                                .to_string(),
+                        ));
                     }
                 }
             }
@@ -2312,6 +2318,27 @@ mod tests {
             hook.before_tool_call(&bot_a.session_id, &mut bash_cargo_test).await.unwrap(),
             HookAction::Block(_)
         ));
+
+        // 6b. Cross-space git -C / --git-dir= / --work-tree= (attached, relative, quoted) -> BLOCKED
+        let ws_b = store.workspace_dir(&space_b.id);
+        for cmd in [
+            format!("git -C {} status", ws_b.display()),
+            format!("git -C{} status", ws_b.display()),
+            format!("git -C\"{}\" status", ws_b.display()),
+            format!("git -C../{} status", space_b.id),
+            format!("git --git-dir={}/.git status", ws_b.display()),
+            format!("git --git-dir=\"{}/.git\" status", ws_b.display()),
+            format!("git --work-tree={} status", ws_b.display()),
+        ] {
+            let mut call = mk_call("8b", "bash", json!({ "command": cmd }));
+            assert!(
+                matches!(
+                    hook.before_tool_call(&bot_a.session_id, &mut call).await.unwrap(),
+                    HookAction::Block(_)
+                ),
+                "expected cross-space git command to be blocked: '{cmd}'"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&work_dir);

@@ -35,8 +35,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use horsie_core::policy::{
-    is_plugin_hooks_target, is_read_only_bash_command, is_within_own_custom_plugins_safe_subdir,
-    resolve_path,
+    extract_read_only_bash_path_args, is_plugin_hooks_target, is_read_only_bash_command,
+    is_within_own_custom_plugins_safe_subdir, resolve_path,
 };
 use horsie_core::{
     AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
@@ -502,7 +502,16 @@ fn evaluate_maintainer_tool_call(
                         .to_string(),
                 );
             }
-            for token in extract_path_candidates(raw_cmd, store.data_dir()) {
+            let Some(path_args) = extract_read_only_bash_path_args(raw_cmd) else {
+                return GateDecision::Block(
+                    "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                        .to_string(),
+                );
+            };
+            for token in path_args
+                .into_iter()
+                .chain(extract_path_candidates(raw_cmd, store.data_dir()))
+            {
                 let candidate = resolve_path(effective_cwd, &token);
                 if is_other_space_or_bot_path(store, bot, &candidate) {
                     return GateDecision::Block(
@@ -1013,19 +1022,72 @@ mod tests {
                 .await;
             assert!(res.is_err(), "non-custom bot plugin write must be blocked");
 
-            // 10. Strictly read-only Bash -> ALLOWED
-            let res = gate
-                .evaluate(
-                    &json!({
-                        "tool_name": "Bash",
-                        "tool_input": { "command": "ls -la && git status" },
-                        "cwd": ws_a.to_string_lossy()
-                    }),
-                    &cfg,
-                    CancellationToken::new(),
-                )
-                .await;
-            assert!(res.is_ok(), "read-only bash must be allowed: {res:?}");
+            // 10. Strictly read-only Bash -> ALLOWED (including widened check-in allowlist)
+            for cmd in [
+                "ls -la && git status".to_string(),
+                "date -u".to_string(),
+                "df -h /".to_string(),
+                "ps aux".to_string(),
+                "curl -s https://example.com/apps.json".to_string(),
+                format!("git -C {} status", ws_a.display()),
+                format!("git -C {} log --oneline -3", ws_a.display()),
+                format!("git -C {} diff", ws_a.display()),
+                format!("git -C {} worktree list", ws_a.display()),
+            ] {
+                let res = gate
+                    .evaluate(
+                        &json!({
+                            "tool_name": "Bash",
+                            "tool_input": { "command": cmd },
+                            "cwd": ws_a.to_string_lossy()
+                        }),
+                        &cfg,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(res.is_ok(), "read-only bash '{cmd}' must be allowed: {res:?}");
+            }
+
+            // 10b. Mutating / cross-space variants of widened commands -> BLOCKED
+            let ws_b = store.workspace_dir(&space_b.id);
+            let mut blocked_cmds = vec![
+                format!("git -C {} status", ws_b.display()),
+                format!("git -C{} status", ws_b.display()),
+                format!("git -C\"{}\" status", ws_b.display()),
+                format!("git -C../{} status", space_b.id),
+                format!("git --git-dir={}/.git status", ws_b.display()),
+                format!("git --git-dir=\"{}/.git\" status", ws_b.display()),
+                format!("git --work-tree={} status", ws_b.display()),
+                format!("git -C {} commit -m x", ws_a.display()),
+                format!("git -C {} push", ws_a.display()),
+                format!("git -C {} reset --hard", ws_a.display()),
+                "git -c core.sshCommand=evil status".to_string(),
+                "git diff $'--output=/tmp/pwn'".to_string(),
+                "curl -X POST https://example.com/api".to_string(),
+                "curl -d foo https://example.com/api".to_string(),
+                "curl -o /tmp/x https://example.com/apps.json".to_string(),
+                "date > /tmp/x".to_string(),
+                "df -h / && rm -rf /tmp/x".to_string(),
+            ];
+            if let Ok(home) = std::env::var("HOME") {
+                if let Ok(rel) = ws_b.strip_prefix(&home) {
+                    blocked_cmds.push(format!("git -C~/{} status", rel.display()));
+                }
+            }
+            for cmd in blocked_cmds {
+                let res = gate
+                    .evaluate(
+                        &json!({
+                            "tool_name": "Bash",
+                            "tool_input": { "command": cmd },
+                            "cwd": ws_a.to_string_lossy()
+                        }),
+                        &cfg,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(res.is_err(), "unsafe/cross-space bash '{cmd}' must be blocked");
+            }
 
             // 11. Bridged Ti MCP tools -> ALLOWED (governed by LocalMcpBridge + BridgePolicy)
             let res = gate
