@@ -539,6 +539,67 @@ async fn comms_attachments_upload_serve_send_and_feed() {
         "non-image should use attachment Content-Disposition"
     );
 
+    // 6b. SVG image must NEVER be served inline (XSS prevention) and must have nosniff
+    let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec();
+    let svg_uploaded: UploadCommsAttachmentResponse = http
+        .post(format!("{base_url}/api/v1/comms/attachments"))
+        .bearer_auth("test-token")
+        .header(header::CONTENT_TYPE, "image/svg+xml")
+        .header("x-filename", "icon.svg")
+        .body(svg_bytes)
+        .send()
+        .await
+        .expect("upload svg")
+        .error_for_status()
+        .expect("upload svg 2xx")
+        .json()
+        .await
+        .expect("parse svg upload");
+    let svg = svg_uploaded.attachment;
+    assert!(!svg.is_image, "image/svg+xml must not be marked as safe raster image");
+    let get_svg = http
+        .get(format!("{base_url}{}", svg.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get svg");
+    assert_eq!(get_svg.status().as_u16(), 200);
+    assert_eq!(
+        get_svg
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    let svg_disp = get_svg
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        svg_disp.starts_with("attachment;"),
+        "image/svg+xml must use attachment Content-Disposition, got: {svg_disp}"
+    );
+
+    // 6c. Unknown attachment_ids on POST /api/v1/comms/send must return 400 Bad Request
+    let bad_att_resp = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            "@Infra check".to_string(),
+            Some(vec!["nonexistent-attachment-id".to_string()]),
+        ))
+        .send()
+        .await
+        .expect("send with unknown attachment id");
+    assert_eq!(bad_att_resp.status().as_u16(), 400);
+
     // 7. Send @Infra + image attachment with EMPTY caption text -> 202 + SSE + persisted Image block + feed
     let send_resp: SendCommsMessageResponse = http
         .post(format!("{base_url}/api/v1/comms/send"))

@@ -62,7 +62,21 @@ fn parse_comms_media_type(headers: &HeaderMap, filename: &str) -> String {
     }
 }
 
-fn content_disposition_value(filename: &str, is_image: bool) -> String {
+fn is_safe_raster_image_mime(mime_type: &str) -> bool {
+    matches!(
+        mime_type,
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/heic"
+            | "image/heif"
+    )
+}
+
+fn content_disposition_value(filename: &str, mime_type: &str) -> String {
     let safe: String = filename
         .chars()
         .filter(|&c| c != '\0' && c != '\r' && c != '\n')
@@ -71,7 +85,11 @@ fn content_disposition_value(filename: &str, is_image: bool) -> String {
             _ => c,
         })
         .collect();
-    let disp = if is_image { "inline" } else { "attachment" };
+    let disp = if is_safe_raster_image_mime(mime_type) {
+        "inline"
+    } else {
+        "attachment"
+    };
     format!("{disp}; filename=\"{safe}\"")
 }
 
@@ -88,7 +106,7 @@ pub async fn upload_comms_attachment(
     let raw_filename = headers.get("x-filename").and_then(|v| v.to_str().ok());
     let filename = sanitize_attachment_filename(raw_filename);
     let mime_type = parse_comms_media_type(&headers, &filename);
-    let is_image = mime_type.starts_with("image/");
+    let is_image = is_safe_raster_image_mime(&mime_type);
 
     let comms_dir = state.store.comms_attachments_dir();
     tokio::fs::create_dir_all(&comms_dir)
@@ -124,11 +142,15 @@ pub async fn upload_comms_attachment(
         size_bytes,
         is_image,
     };
-    let meta_bytes = serde_json::to_vec(&meta)
-        .map_err(|e| ServerError::internal(format!("failed to serialize attachment metadata: {e}")))?;
-    tokio::fs::write(&meta_path, &meta_bytes)
-        .await
-        .map_err(|e| ServerError::internal(format!("failed to write attachment metadata: {e}")))?;
+    let meta_bytes = serde_json::to_vec(&meta).map_err(|e| {
+        ServerError::internal(format!("failed to serialize attachment metadata: {e}"))
+    })?;
+    if let Err(e) = tokio::fs::write(&meta_path, &meta_bytes).await {
+        let _ = tokio::fs::remove_file(&target_path).await;
+        return Err(ServerError::internal(format!(
+            "failed to write attachment metadata: {e}"
+        )));
+    }
 
     let record = CommsAttachmentRecord {
         id: id.clone(),
@@ -183,8 +205,20 @@ async fn load_comms_attachment_from_disk(
     if file_path.parent() != Some(canonical_dir.as_path()) || !file_path.starts_with(&canonical_dir) {
         return Err(ServerError::bad_request("invalid attachment path"));
     }
+    let canonical_file_path = tokio::fs::canonicalize(&file_path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ServerError::not_found(format!("attachment file not found: {id}"))
+        } else {
+            ServerError::internal(format!("failed to canonicalize attachment file: {e}"))
+        }
+    })?;
+    if canonical_file_path.parent() != Some(canonical_dir.as_path())
+        || !canonical_file_path.starts_with(&canonical_dir)
+    {
+        return Err(ServerError::bad_request("invalid attachment path"));
+    }
 
-    let bytes = tokio::fs::read(&file_path).await.map_err(|e| {
+    let bytes = tokio::fs::read(&canonical_file_path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ServerError::not_found(format!("attachment file not found: {id}"))
         } else {
@@ -192,7 +226,7 @@ async fn load_comms_attachment_from_disk(
         }
     })?;
 
-    Ok((meta, file_path, bytes))
+    Ok((meta, canonical_file_path, bytes))
 }
 
 /// Serves an uploaded Comms attachment (`GET /api/v1/comms/attachments/{id}`).
@@ -201,7 +235,7 @@ pub async fn get_comms_attachment(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let (meta, _file_path, bytes) = load_comms_attachment_from_disk(&state, &id).await?;
-    let disposition = content_disposition_value(&meta.filename, meta.is_image);
+    let disposition = content_disposition_value(&meta.filename, &meta.mime_type);
     Ok((
         StatusCode::OK,
         [
@@ -576,7 +610,15 @@ pub async fn send_comms_message(
         if !seen_att.insert(att_id.clone()) {
             continue;
         }
-        let (meta, file_path, bytes) = load_comms_attachment_from_disk(&state, &att_id).await?;
+        let (meta, file_path, bytes) = load_comms_attachment_from_disk(&state, &att_id)
+            .await
+            .map_err(|err| {
+                if err.status == StatusCode::NOT_FOUND {
+                    ServerError::bad_request(format!("unknown attachment id '{att_id}'"))
+                } else {
+                    err
+                }
+            })?;
         let record = CommsAttachmentRecord {
             id: meta.id.clone(),
             filename: meta.filename.clone(),
