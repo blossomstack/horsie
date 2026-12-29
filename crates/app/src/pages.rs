@@ -4,6 +4,7 @@
 use crate::timeline::ActivityEntry;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use horsie_api::pages::{
     ChoiceBlock, ChoiceKind, Page, PageBlock, PageBlockResponse, PageResponseEntry, PageSection,
     PageStatus, PageSummary,
@@ -12,6 +13,181 @@ use horsie_core::Message;
 
 pub const TI_PAGE_URI_PREFIX: &str = "horsie://page/";
 pub const LEGACY_TI_PAGE_URI_PREFIX: &str = "ti://page/";
+const PAGE_ASSET_URL_PREFIX: &str = "/api/v1/pages/";
+const PAGE_ASSET_URL_INFIX: &str = "/assets/";
+const KNOWN_PAGE_ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "webp"];
+const MAX_CACHE_SEGMENT_LEN: usize = 96;
+
+/// Parsed representation of a server page image asset URL:
+/// `/api/v1/pages/{page_id}/assets/{asset_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ParsedPageAssetUrl {
+    pub page_id: String,
+    pub asset_id: String,
+}
+
+fn is_safe_path_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains("..") {
+        return false;
+    }
+    seg.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// Parses a relative page asset URL (`/api/v1/pages/{page_id}/assets/{asset_id}`)
+/// into `(page_id, asset_id)`. Rejects external URLs, queries/fragments,
+/// malformed paths, and path traversal attempts.
+pub fn parse_page_asset_url(raw: &str) -> Option<ParsedPageAssetUrl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(PAGE_ASSET_URL_PREFIX)?;
+    let (page_id, asset_id) = rest.split_once(PAGE_ASSET_URL_INFIX)?;
+    if !is_safe_path_segment(page_id) || !is_safe_path_segment(asset_id) {
+        return None;
+    }
+    Some(ParsedPageAssetUrl {
+        page_id: page_id.to_string(),
+        asset_id: asset_id.to_string(),
+    })
+}
+
+/// Maps a safe raster image MIME type to a canonical file extension.
+pub fn page_asset_extension_for_mime(mime: &str) -> Option<&'static str> {
+    let base = mime.split(';').next().unwrap_or("").trim();
+    if base.eq_ignore_ascii_case("image/png") {
+        Some("png")
+    } else if base.eq_ignore_ascii_case("image/jpeg") || base.eq_ignore_ascii_case("image/jpg") {
+        Some("jpg")
+    } else if base.eq_ignore_ascii_case("image/webp") {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn sanitize_cache_segment(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_CACHE_SEGMENT_LEN));
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        if out.len() >= MAX_CACHE_SEGMENT_LEN {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_page_asset_ext(ext: &str) -> &'static str {
+    let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match normalized.as_str() {
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        _ => "png",
+    }
+}
+
+/// Produces a sanitized disk cache filename keyed by `<page_id>-<asset_id>.<ext>`.
+pub fn safe_page_asset_cache_filename(page_id: &str, asset_id: &str, ext: &str) -> String {
+    let safe_page = sanitize_cache_segment(page_id, "page");
+    let safe_asset = sanitize_cache_segment(asset_id, "asset");
+    let safe_ext = sanitize_page_asset_ext(ext);
+    format!("{safe_page}-{safe_asset}.{safe_ext}")
+}
+
+/// Canonical in-memory cache and in-flight dedup key for `(page_id, asset_id)`.
+pub fn page_asset_cache_key(page_id: &str, asset_id: &str) -> String {
+    format!("{page_id}::{asset_id}")
+}
+
+/// Collects unique parsed page asset references from all `Image` blocks in `page`.
+pub fn collect_page_asset_urls(page: &Page) -> Vec<ParsedPageAssetUrl> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for section in &page.sections {
+        for block in &section.blocks {
+            if let PageBlock::Image(img) = block
+                && let Some(parsed) = parse_page_asset_url(&img.asset_url)
+                && seen.insert(parsed.clone())
+            {
+                out.push(parsed);
+            }
+        }
+    }
+    out
+}
+
+/// Tracks cached local page image files, in-flight downloads, and failed lookups.
+#[derive(Debug, Default)]
+pub struct PageAssetCache {
+    /// Maps `page_asset_cache_key(page_id, asset_id)` -> local disk file path.
+    pub paths: HashMap<String, PathBuf>,
+    /// In-flight download dedup set keyed by `page_asset_cache_key(page_id, asset_id)`.
+    pub fetching: HashSet<String>,
+    /// Cache keys that failed to download; cleared on explicit page re-open/update.
+    pub failed: HashSet<String>,
+}
+
+impl PageAssetCache {
+    pub fn resolve_path(&self, page_id: &str, asset_id: &str) -> Option<PathBuf> {
+        let key = page_asset_cache_key(page_id, asset_id);
+        self.paths.get(&key).cloned()
+    }
+
+    pub fn is_failed(&self, page_id: &str, asset_id: &str) -> bool {
+        let key = page_asset_cache_key(page_id, asset_id);
+        self.failed.contains(&key)
+    }
+
+    #[cfg(test)]
+    pub fn is_fetching(&self, page_id: &str, asset_id: &str) -> bool {
+        let key = page_asset_cache_key(page_id, asset_id);
+        self.fetching.contains(&key)
+    }
+
+    /// Checks whether a cached file for `(page_id, asset_id)` already exists on disk
+    /// under `cache_dir` with any supported raster extension.
+    pub fn find_existing_on_disk(
+        cache_dir: &Path,
+        page_id: &str,
+        asset_id: &str,
+    ) -> Option<PathBuf> {
+        for ext in KNOWN_PAGE_ASSET_EXTENSIONS {
+            let candidate = cache_dir.join(safe_page_asset_cache_filename(page_id, asset_id, ext));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Clears failed lookup markers for `page_id` so reopening or updating retries them.
+    pub fn clear_failed_for_page(&mut self, page_id: &str) {
+        let prefix = format!("{page_id}::");
+        self.failed.retain(|k| !k.starts_with(&prefix));
+    }
+
+    /// Removes all cached, failed, and in-flight entries for `page_id`.
+    pub fn invalidate_page(&mut self, page_id: &str) {
+        let prefix = format!("{page_id}::");
+        self.paths.retain(|k, _| !k.starts_with(&prefix));
+        self.failed.retain(|k| !k.starts_with(&prefix));
+        self.fetching.retain(|k| !k.starts_with(&prefix));
+    }
+}
 
 /// Returns true when `name` refers to the `horsie_page` (or legacy `ti_page`) MCP/built-in tool.
 pub fn is_ti_page_tool_name(name: &str) -> bool {
@@ -870,5 +1046,126 @@ mod tests {
         assert_eq!(state.active_section_index, 1);
         state.step_section(-10);
         assert_eq!(state.active_section_index, 0);
+    }
+
+    #[test]
+    fn parse_page_asset_url_accepts_valid_relative_urls() {
+        assert_eq!(
+            parse_page_asset_url("/api/v1/pages/page-123/assets/asset-456"),
+            Some(ParsedPageAssetUrl {
+                page_id: "page-123".to_string(),
+                asset_id: "asset-456".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_page_asset_url("  /api/v1/pages/p_1.a/assets/a_2.b  "),
+            Some(ParsedPageAssetUrl {
+                page_id: "p_1.a".to_string(),
+                asset_id: "a_2.b".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_page_asset_url_rejects_traversal_external_and_malformed() {
+        let invalid = [
+            "",
+            "   ",
+            "https://evil.example/api/v1/pages/p1/assets/a1",
+            "http://localhost:3000/api/v1/pages/p1/assets/a1",
+            "/api/v1/pages//assets/a1",
+            "/api/v1/pages/p1/assets/",
+            "/api/v1/pages/./assets/a1",
+            "/api/v1/pages/../assets/a1",
+            "/api/v1/pages/p1/assets/..",
+            "/api/v1/pages/a..b/assets/a1",
+            "/api/v1/pages/p1/assets/x..y",
+            "/api/v1/pages/p1/p2/assets/a1",
+            "/api/v1/pages/p1/assets/a1/extra",
+            "/api/v1/pages/p1%2f2/assets/a1",
+            "/api/v1/pages/p1/assets/a1%2f2",
+            "/api/v1/pages/p1/assets/a1\\x",
+            "/api/v1/pages/p1/assets/a1?foo=bar",
+            "/api/v1/pages/p1/assets/a1#frag",
+            "/api/v2/pages/p1/assets/a1",
+            "/api/v1/pages/p1/other/a1",
+        ];
+        for url in invalid {
+            assert_eq!(parse_page_asset_url(url), None, "expected None for {url:?}");
+        }
+    }
+
+    #[test]
+    fn safe_page_asset_cache_filename_sanitizes_segments_and_ext() {
+        assert_eq!(
+            safe_page_asset_cache_filename("page-123", "asset-456", "png"),
+            "page-123-asset-456.png"
+        );
+        assert_eq!(
+            safe_page_asset_cache_filename("page-123", "asset-456", "jpeg"),
+            "page-123-asset-456.jpg"
+        );
+        assert_eq!(
+            safe_page_asset_cache_filename("page-123", "asset-456", ".WEBP"),
+            "page-123-asset-456.webp"
+        );
+        assert_eq!(
+            safe_page_asset_cache_filename("page-123", "asset-456", "image/svg+xml"),
+            "page-123-asset-456.png"
+        );
+        let hostile = safe_page_asset_cache_filename("../../etc/passwd", "../a/b?c", ".svg");
+        assert!(!hostile.contains('/'));
+        assert!(!hostile.contains('\\'));
+        assert!(!hostile.contains(".."));
+        assert!(hostile.ends_with(".png"));
+    }
+
+    #[test]
+    fn page_asset_extension_for_mime_maps_safe_raster_types() {
+        assert_eq!(page_asset_extension_for_mime("image/png"), Some("png"));
+        assert_eq!(
+            page_asset_extension_for_mime("image/png; charset=utf-8"),
+            Some("png")
+        );
+        assert_eq!(page_asset_extension_for_mime("image/jpeg"), Some("jpg"));
+        assert_eq!(page_asset_extension_for_mime("IMAGE/WEBP"), Some("webp"));
+        assert_eq!(page_asset_extension_for_mime("image/svg+xml"), None);
+        assert_eq!(page_asset_extension_for_mime("text/html"), None);
+    }
+
+    #[test]
+    fn page_asset_cache_lookup_clear_and_invalidate() {
+        let mut cache = PageAssetCache::default();
+        let k1 = page_asset_cache_key("page-a", "asset-1");
+        let k2 = page_asset_cache_key("page-a", "asset-2");
+        let kb = page_asset_cache_key("page-b", "asset-1");
+
+        cache
+            .paths
+            .insert(k1.clone(), PathBuf::from("/tmp/page-a-asset-1.png"));
+        cache.failed.insert(k2.clone());
+        cache.fetching.insert(k2.clone());
+        cache
+            .paths
+            .insert(kb.clone(), PathBuf::from("/tmp/page-b-asset-1.png"));
+
+        assert_eq!(
+            cache.resolve_path("page-a", "asset-1"),
+            Some(PathBuf::from("/tmp/page-a-asset-1.png"))
+        );
+        assert!(cache.is_failed("page-a", "asset-2"));
+        assert!(cache.is_fetching("page-a", "asset-2"));
+
+        cache.clear_failed_for_page("page-a");
+        assert!(!cache.is_failed("page-a", "asset-2"));
+        assert!(cache.is_fetching("page-a", "asset-2"));
+
+        cache.invalidate_page("page-a");
+        assert_eq!(cache.resolve_path("page-a", "asset-1"), None);
+        assert!(!cache.is_fetching("page-a", "asset-2"));
+        assert_eq!(
+            cache.resolve_path("page-b", "asset-1"),
+            Some(PathBuf::from("/tmp/page-b-asset-1.png"))
+        );
     }
 }

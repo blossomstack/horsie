@@ -21,10 +21,12 @@ use crate::notifications::{
     self, ActiveDesktopContext, DesktopNotificationEvent, NotificationClickTarget,
 };
 use crate::pages::{
-    PageCardRef, PageViewerState, build_page_card_view_model, count_page_choices,
-    draft_to_api_entries, extract_page_card_refs_from_activity, extract_ti_page_ids_from_text,
+    PageAssetCache, PageCardRef, PageViewerState, build_page_card_view_model,
+    collect_page_asset_urls, count_page_choices, draft_to_api_entries,
+    extract_page_card_refs_from_activity, extract_ti_page_ids_from_text,
     filter_unseen_page_ids_for_turn, format_qa_context_prefix, is_choice_answered,
-    page_has_choices, parse_ti_page_uri, section_choice_progress,
+    page_asset_cache_key, page_asset_extension_for_mime, page_has_choices, parse_page_asset_url,
+    parse_ti_page_uri, safe_page_asset_cache_filename, section_choice_progress,
 };
 use crate::user_inbox::{
     UrgencyTone, UserInboxState, UserInboxStatusFilter, kind_label, link_button_label,
@@ -1681,6 +1683,7 @@ pub struct TiApp {
 
     // Structured Pages cache & split-view Page Viewer state
     page_summaries: HashMap<String, PageSummary>,
+    page_asset_cache: PageAssetCache,
     active_page_viewer: Option<PageViewerState>,
     page_viewer_focus_handle: FocusHandle,
     page_qa_composer_input: Entity<TextareaState>,
@@ -3708,6 +3711,7 @@ impl TiApp {
             issue_new_label_input,
             issue_label_error: None,
             page_summaries,
+            page_asset_cache: PageAssetCache::default(),
             active_page_viewer: None,
             page_viewer_focus_handle: cx.focus_handle(),
             page_qa_composer_input,
@@ -6019,6 +6023,8 @@ impl TiApp {
                         if let Some(ref mut pv) = self.active_page_viewer {
                             pv.apply_live_page_update(updated.clone());
                         }
+                        self.page_asset_cache.clear_failed_for_page(&updated.id);
+                        self.prefetch_page_assets(&updated, cx);
                         if let Some(w) = window {
                             self.sync_page_input_entities(&updated, w, cx);
                             if let Some(ref mut pv) = self.active_page_viewer {
@@ -6050,6 +6056,7 @@ impl TiApp {
         if space_id == self.active_space_id {
             self.page_summaries.remove(page_id);
         }
+        self.page_asset_cache.invalidate_page(page_id);
         if self.active_page_viewer.as_ref().map(|pv| pv.page.id.as_str()) == Some(page_id) {
             self.active_page_viewer = None;
             self.page_text_inputs.clear();
@@ -6092,6 +6099,8 @@ impl TiApp {
         let mut state = PageViewerState::new(page.clone());
         state.qa_messages = qa_messages;
         self.active_page_viewer = Some(state);
+        self.page_asset_cache.clear_failed_for_page(&page.id);
+        self.prefetch_page_assets(&page, cx);
         self.page_text_inputs.clear();
         self.page_note_inputs.clear();
         self.sync_page_input_entities(&page, window, cx);
@@ -7345,23 +7354,121 @@ impl TiApp {
                 self.render_page_choice_block(choice, draft.get(&choice.id), is_open, cx)
             }
 
-            PageBlock::Image(img) => div()
-                .w_full()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary.opacity(0.35))
-                .px_3()
-                .py_2()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(
-                    img.caption
-                        .clone()
-                        .or_else(|| img.alt.clone())
-                        .unwrap_or_else(|| img.asset_url.clone()),
-                )
-                .into_any_element(),
+            PageBlock::Image(image_block) => {
+                let caption = image_block
+                    .caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let alt = image_block
+                    .alt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let parsed = parse_page_asset_url(&image_block.asset_url);
+                let cached_path = parsed
+                    .as_ref()
+                    .and_then(|p| self.page_asset_cache.resolve_path(&p.page_id, &p.asset_id));
+                let is_failed = match parsed.as_ref() {
+                    Some(p) => self.page_asset_cache.is_failed(&p.page_id, &p.asset_id),
+                    None => true,
+                };
+
+                let media_area = if let Some(path) = cached_path {
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.secondary.opacity(0.2))
+                        .p_2()
+                        .child(
+                            img(path)
+                                .w_full()
+                                .max_h(px(360.))
+                                .object_fit(ObjectFit::Contain)
+                                .rounded_md(),
+                        )
+                        .into_any_element()
+                } else if is_failed {
+                    let fallback_label = alt
+                        .map(str::to_string)
+                        .or_else(|| {
+                            if caption.is_none() {
+                                None
+                            } else {
+                                Some("Image unavailable".to_string())
+                            }
+                        })
+                        .or_else(|| caption.map(str::to_string))
+                        .unwrap_or_else(|| "Image unavailable".to_string());
+                    div()
+                        .w_full()
+                        .min_h(px(96.))
+                        .px_4()
+                        .py_5()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .bg(theme.secondary.opacity(0.3))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child("Could not load image"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground.opacity(0.85))
+                                .child(fallback_label),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .min_h(px(120.))
+                        .px_4()
+                        .py_6()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.secondary.opacity(0.25))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Loading image...")
+                        .into_any_element()
+                };
+
+                div()
+                    .id(SharedString::from(format!("page-img-{}", image_block.id)))
+                    .w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.opacity(0.18))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(media_area)
+                    .when_some(caption, |el, text| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(text.to_string()),
+                        )
+                    })
+                    .into_any_element()
+            }
         }
     }
 
@@ -9149,6 +9256,94 @@ impl TiApp {
 
     fn bot_avatar_cache_dir(&self) -> PathBuf {
         self.data_dir.join("bot-avatars-cache")
+    }
+
+    fn page_asset_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("page-assets-cache")
+    }
+
+    fn prefetch_page_assets(&mut self, page: &horsie_api::pages::Page, cx: &mut Context<Self>) {
+        for parsed in collect_page_asset_urls(page) {
+            self.prefetch_page_asset(&parsed.page_id, &parsed.asset_id, cx);
+        }
+    }
+
+    fn prefetch_page_asset(
+        &mut self,
+        page_id: &str,
+        asset_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.server_client.clone() else {
+            return;
+        };
+        let key = page_asset_cache_key(page_id, asset_id);
+        if self.page_asset_cache.paths.contains_key(&key)
+            || self.page_asset_cache.failed.contains(&key)
+        {
+            return;
+        }
+        let cache_dir = self.page_asset_cache_dir();
+        if let Some(existing) = PageAssetCache::find_existing_on_disk(&cache_dir, page_id, asset_id)
+        {
+            self.page_asset_cache.paths.insert(key, existing);
+            return;
+        }
+        if !self.page_asset_cache.fetching.insert(key.clone()) {
+            return;
+        }
+        let page_id_owned = page_id.to_string();
+        let asset_id_owned = asset_id.to_string();
+        let key_cb = key;
+        let runtime_handle = self.runtime.handle().clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime_handle
+                .spawn(async move {
+                    let (bytes, mime) = client
+                        .download_page_asset(&page_id_owned, &asset_id_owned)
+                        .await?;
+                    let ext = page_asset_extension_for_mime(&mime).ok_or_else(|| {
+                        horsie_client::ClientError::Decode(format!(
+                            "unsupported page asset MIME type: {mime}"
+                        ))
+                    })?;
+                    std::fs::create_dir_all(&cache_dir).map_err(|e| {
+                        horsie_client::ClientError::Decode(format!(
+                            "failed to create page asset cache dir: {e}"
+                        ))
+                    })?;
+                    let filename =
+                        safe_page_asset_cache_filename(&page_id_owned, &asset_id_owned, ext);
+                    let cache_path = cache_dir.join(&filename);
+                    let tmp_path = cache_dir.join(format!(".{filename}.tmp"));
+                    std::fs::write(&tmp_path, &bytes).map_err(|e| {
+                        horsie_client::ClientError::Decode(format!(
+                            "failed to write page asset cache file: {e}"
+                        ))
+                    })?;
+                    std::fs::rename(&tmp_path, &cache_path).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        horsie_client::ClientError::Decode(format!(
+                            "failed to finalize page asset cache file: {e}"
+                        ))
+                    })?;
+                    Ok::<PathBuf, horsie_client::ClientError>(cache_path)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.page_asset_cache.fetching.remove(&key_cb);
+                match result {
+                    Ok(Ok(path)) => {
+                        app.page_asset_cache.paths.insert(key_cb, path);
+                    }
+                    _ => {
+                        app.page_asset_cache.failed.insert(key_cb);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn bot_avatar_path(&self, bot: &BotMeta) -> Option<PathBuf> {
