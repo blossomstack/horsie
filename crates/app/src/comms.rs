@@ -1,6 +1,7 @@
 use chrono::{DateTime, Local, Utc};
-use std::collections::HashSet;
-use ti_api::comms::{CommsFeedItem, InterSpaceMessageKind};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use ti_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessageKind};
 
 /// Maximum characters shown in a collapsed comms message preview.
 pub const COMMS_BODY_PREVIEW_MAX_CHARS: usize = 320;
@@ -62,6 +63,29 @@ impl CommsMentionMenuState {
     }
 }
 
+/// A file or image staged in the Comms composer waiting to be uploaded on send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCommsAttachment {
+    pub id: String,
+    pub filename: String,
+    pub media_type: String,
+    pub size_bytes: i64,
+    pub is_image: bool,
+    pub source_path: Option<PathBuf>,
+    /// In-memory fallback bytes when a pasted image could not be written to disk.
+    pub fallback_bytes: Option<Vec<u8>>,
+}
+
+impl PendingCommsAttachment {
+    pub fn label(&self) -> String {
+        if self.is_image {
+            format!("🖼 {}", self.filename)
+        } else {
+            format!("📄 {}", self.filename)
+        }
+    }
+}
+
 /// In-memory state for the Group Chat Comms View.
 #[derive(Debug, Clone, Default)]
 pub struct CommsFeedState {
@@ -73,6 +97,12 @@ pub struct CommsFeedState {
     pub error: Option<String>,
     /// Per-item expanded state for `Show more` / `Show less` toggling.
     pub expanded_item_ids: HashSet<String>,
+    /// Pending attachments staged in the Comms composer.
+    pub pending_attachments: Vec<PendingCommsAttachment>,
+    /// Cached local paths for downloaded Comms attachments (`attachment_id -> local_path`).
+    pub attachment_cache: HashMap<String, PathBuf>,
+    /// Attachment IDs currently being downloaded to avoid duplicate requests.
+    pub attachment_fetching: HashSet<String>,
     pub sending: bool,
     pub send_error: Option<String>,
     pub send_hint: Option<String>,
@@ -157,6 +187,106 @@ impl CommsFeedState {
         }
         self.space_filter = None;
         true
+    }
+
+    /// Stage a pending attachment in the Comms composer.
+    pub fn add_pending_attachment(&mut self, attachment: PendingCommsAttachment) {
+        self.pending_attachments.push(attachment);
+    }
+
+    /// Remove a pending attachment by ID. Returns `true` if removed.
+    pub fn remove_pending_attachment(&mut self, id: &str) -> bool {
+        let before = self.pending_attachments.len();
+        self.pending_attachments.retain(|att| att.id != id);
+        self.pending_attachments.len() != before
+    }
+
+    /// Clear all pending attachments from the Comms composer.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn clear_pending_attachments(&mut self) {
+        self.pending_attachments.clear();
+    }
+
+    /// Drain pending attachments for upload on send.
+    pub fn take_pending_attachments(&mut self) -> Vec<PendingCommsAttachment> {
+        std::mem::take(&mut self.pending_attachments)
+    }
+
+    /// Restore pending attachments after a failed send, keeping their original order.
+    pub fn restore_pending_attachments(&mut self, mut restored: Vec<PendingCommsAttachment>) {
+        if restored.is_empty() {
+            return;
+        }
+        let existing = std::mem::take(&mut self.pending_attachments);
+        restored.extend(existing);
+        self.pending_attachments = restored;
+    }
+
+    /// Return `true` when at least one attachment is staged in the Comms composer.
+    pub fn has_pending_attachments(&self) -> bool {
+        !self.pending_attachments.is_empty()
+    }
+}
+
+/// Returns `true` when a MIME type is a safe raster image format suitable for inline display.
+pub fn is_safe_raster_image_mime(mime_type: &str) -> bool {
+    matches!(
+        mime_type.trim().to_ascii_lowercase().as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/heic"
+            | "image/heif"
+    )
+}
+
+/// Returns `true` when a `CommsAttachment` should be rendered as an inline image thumbnail.
+pub fn is_safe_image_attachment(att: &CommsAttachment) -> bool {
+    att.is_image && is_safe_raster_image_mime(&att.mime_type)
+}
+
+/// Format a byte count into a compact human-readable size label (e.g. `512 B`, `1.4 KB`, `2.3 MB`).
+pub fn format_attachment_size(bytes: i64) -> String {
+    let bytes = bytes.max(0) as f64;
+    if bytes < 1024.0 {
+        format!("{:.0} B", bytes)
+    } else if bytes < 1024.0 * 1024.0 {
+        format!("{:.1} KB", bytes / 1024.0)
+    } else if bytes < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", bytes / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// Build a safe local cache filename for a downloaded Comms attachment, preserving an ASCII extension.
+pub fn safe_attachment_cache_filename(id: &str, filename: &str) -> String {
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let stem = if safe_id.is_empty() {
+        "attachment".to_string()
+    } else {
+        safe_id
+    };
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(10)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|e| !e.is_empty());
+    match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
     }
 }
 
@@ -422,10 +552,12 @@ fn skip_mention_separator(mut rest: &str) -> &str {
 }
 
 /// Validate that a comms composer draft contains at least one valid `@target` (or `@all`)
-/// at the start or preceded by whitespace, and has a non-empty message body.
+/// at the start or preceded by whitespace, and has either a non-empty message body or at least
+/// one pending attachment.
 pub fn validate_comms_draft(
     draft: &str,
     pool: &[CommsMentionCandidate],
+    has_attachments: bool,
 ) -> Result<(Vec<String>, String), &'static str> {
     let mut aliases: Vec<&str> = pool.iter().map(|c| c.alias.as_str()).collect();
     // Match longest alias first so "@My Space" beats "@My".
@@ -501,7 +633,7 @@ pub fn validate_comms_draft(
         return Err("Include @agent or @all to send a message");
     }
     let body = draft[leading_body_start..].trim().to_string();
-    if body.is_empty() {
+    if body.is_empty() && !has_attachments {
         return Err("Enter a message with @agent or @all");
     }
     Ok((matched, body))
@@ -600,6 +732,7 @@ mod tests {
             kind: Some("request".to_string()),
             thread_id: thread_id.map(str::to_string),
             hop_count: Some(1),
+            attachments: None,
         }
     }
 
@@ -766,35 +899,140 @@ mod tests {
             ),
         ]);
 
-        assert!(validate_comms_draft("hello world", &pool).is_err());
-        assert!(validate_comms_draft("@unknown hi", &pool).is_err());
-        assert!(validate_comms_draft("@Infra   ", &pool).is_err());
+        assert!(validate_comms_draft("hello world", &pool, false).is_err());
+        assert!(validate_comms_draft("@unknown hi", &pool, false).is_err());
+        assert!(validate_comms_draft("@Infra   ", &pool, false).is_err());
 
-        let (targets, body) = validate_comms_draft("@all check status", &pool).unwrap();
+        // Attachment-only messages require a valid @target.
+        assert!(validate_comms_draft("", &pool, true).is_err());
+        assert!(validate_comms_draft("   ", &pool, true).is_err());
+        assert!(validate_comms_draft("@unknown", &pool, true).is_err());
+
+        let (targets, body) = validate_comms_draft("@Infra", &pool, true).unwrap();
+        assert_eq!(targets, vec!["Infra"]);
+        assert!(body.is_empty());
+
+        let (targets, body) = validate_comms_draft("@all   ", &pool, true).unwrap();
+        assert_eq!(targets, vec!["all"]);
+        assert!(body.is_empty());
+
+        let (targets, body) = validate_comms_draft("@all check status", &pool, false).unwrap();
         assert_eq!(targets, vec!["all"]);
         assert_eq!(body, "check status");
 
         let (targets, body) =
-            validate_comms_draft("@Infra @Marketing: please sync", &pool).unwrap();
+            validate_comms_draft("@Infra @Marketing: please sync", &pool, false).unwrap();
         assert_eq!(targets, vec!["Infra", "Marketing"]);
         assert_eq!(body, "please sync");
 
-        let (targets, body) = validate_comms_draft("@My Space @Ti deploy?", &pool).unwrap();
+        let (targets, body) = validate_comms_draft("@My Space @Ti deploy?", &pool, false).unwrap();
         assert_eq!(targets, vec!["My Space", "Ti"]);
         assert_eq!(body, "deploy?");
 
         // Mentions after leading text should also be accepted.
-        let (targets, body) = validate_comms_draft("check status @Infra", &pool).unwrap();
+        let (targets, body) = validate_comms_draft("check status @Infra", &pool, false).unwrap();
         assert_eq!(targets, vec!["Infra"]);
         assert_eq!(body, "check status @Infra");
 
         let (targets, body) =
-            validate_comms_draft("hey @Infra and @Marketing please sync", &pool).unwrap();
+            validate_comms_draft("hey @Infra and @Marketing please sync", &pool, false).unwrap();
         assert_eq!(targets, vec!["Infra", "Marketing"]);
         assert_eq!(body, "hey @Infra and @Marketing please sync");
 
         // Email-like token must not count as a mention.
-        assert!(validate_comms_draft("contact user@Infra.com", &pool).is_err());
+        assert!(validate_comms_draft("contact user@Infra.com", &pool, false).is_err());
+    }
+
+    #[test]
+    fn pending_comms_attachment_add_remove_clear_and_restore() {
+        let mut state = CommsFeedState::default();
+        assert!(!state.has_pending_attachments());
+
+        let img = PendingCommsAttachment {
+            id: "att-1".to_string(),
+            filename: "shot.png".to_string(),
+            media_type: "image/png".to_string(),
+            size_bytes: 2048,
+            is_image: true,
+            source_path: Some(PathBuf::from("/tmp/shot.png")),
+            fallback_bytes: None,
+        };
+        let doc = PendingCommsAttachment {
+            id: "att-2".to_string(),
+            filename: "notes.txt".to_string(),
+            media_type: "text/plain".to_string(),
+            size_bytes: 128,
+            is_image: false,
+            source_path: Some(PathBuf::from("/tmp/notes.txt")),
+            fallback_bytes: None,
+        };
+
+        state.add_pending_attachment(img.clone());
+        state.add_pending_attachment(doc.clone());
+        assert!(state.has_pending_attachments());
+        assert_eq!(state.pending_attachments.len(), 2);
+
+        assert!(state.remove_pending_attachment("att-1"));
+        assert!(!state.remove_pending_attachment("missing"));
+        assert_eq!(state.pending_attachments.len(), 1);
+        assert_eq!(state.pending_attachments[0].id, "att-2");
+
+        let drained = state.take_pending_attachments();
+        assert!(!state.has_pending_attachments());
+        assert_eq!(drained.len(), 1);
+
+        state.add_pending_attachment(img);
+        state.restore_pending_attachments(drained);
+        let ids: Vec<&str> = state
+            .pending_attachments
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["att-2", "att-1"]);
+
+        state.clear_pending_attachments();
+        assert!(!state.has_pending_attachments());
+    }
+
+    #[test]
+    fn comms_attachment_helpers_format_and_safety() {
+        assert_eq!(format_attachment_size(0), "0 B");
+        assert_eq!(format_attachment_size(512), "512 B");
+        assert_eq!(format_attachment_size(1536), "1.5 KB");
+        assert_eq!(format_attachment_size(2 * 1024 * 1024), "2.0 MB");
+
+        assert_eq!(
+            safe_attachment_cache_filename("abc-123", "photo.PNG"),
+            "abc-123.png"
+        );
+        assert_eq!(
+            safe_attachment_cache_filename("../evil", "file.tar.gz"),
+            "evil.gz"
+        );
+        assert_eq!(
+            safe_attachment_cache_filename("id1", "noext"),
+            "id1"
+        );
+
+        let png = CommsAttachment {
+            id: "1".to_string(),
+            filename: "a.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 100,
+            url: "/api/v1/comms/attachments/1".to_string(),
+            is_image: true,
+        };
+        assert!(is_safe_image_attachment(&png));
+
+        let svg = CommsAttachment {
+            id: "2".to_string(),
+            filename: "a.svg".to_string(),
+            mime_type: "image/svg+xml".to_string(),
+            size_bytes: 100,
+            url: "/api/v1/comms/attachments/2".to_string(),
+            is_image: true,
+        };
+        assert!(!is_safe_image_attachment(&svg));
     }
 
     #[test]

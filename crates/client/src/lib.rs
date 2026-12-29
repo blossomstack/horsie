@@ -1166,6 +1166,16 @@ impl TiClient {
         Ok(resp.attachment)
     }
 
+    /// Downloads a Comms attachment payload (`GET /api/v1/comms/attachments/{id}`).
+    pub async fn download_comms_attachment(&self, id: &str) -> ClientResult<Vec<u8>> {
+        let url = self.build_url(&["comms", "attachments", id], &[])?;
+        let resp = self.request(Method::GET, url).send().await?;
+        if !resp.status().is_success() {
+            return Err(ClientError::from_response(resp).await);
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     // -------------------------------------------------------------------------
     // 10. Secret Policies (metadata only; values never traverse the API)
     // -------------------------------------------------------------------------
