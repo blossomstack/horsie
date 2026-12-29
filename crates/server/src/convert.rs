@@ -160,6 +160,19 @@ pub fn to_api_page_block(v: &PageBlock) -> pages::PageBlock {
             *allow_note,
             *required,
         )),
+        PageBlock::Image {
+            id,
+            asset_url,
+            mime_type,
+            caption,
+            alt,
+        } => pages::PageBlock::Image(pages::ImageBlock::new(
+            id.clone(),
+            asset_url.clone(),
+            mime_type.clone(),
+            caption.clone(),
+            alt.clone(),
+        )),
     }
 }
 

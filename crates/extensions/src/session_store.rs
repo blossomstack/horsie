@@ -137,6 +137,21 @@ const PAGES_SCHEMA: &str = "
         ON pages(session_id, updated_at DESC);
 ";
 
+const PAGE_ASSETS_MIGRATION: &str = "page_assets_schema";
+const PAGE_ASSETS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS page_assets (
+        id TEXT PRIMARY KEY,
+        page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        mime_type TEXT NOT NULL,
+        bytes BLOB NOT NULL,
+        sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_page_assets_page
+        ON page_assets(page_id);
+";
+
 const USER_INBOX_MIGRATION: &str = "user_inbox_schema";
 const USER_INBOX_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS user_inbox_items (
@@ -1125,6 +1140,7 @@ impl SessionStore {
             AGENT_PLUGIN_FILES_SCHEMA,
         )?;
         run_schema_migration(&mut conn, PAGES_MIGRATION, PAGES_SCHEMA)?;
+        run_schema_migration(&mut conn, PAGE_ASSETS_MIGRATION, PAGE_ASSETS_SCHEMA)?;
         run_schema_migration(&mut conn, USER_INBOX_MIGRATION, USER_INBOX_SCHEMA)?;
         run_schema_migration(&mut conn, SECRET_POLICIES_MIGRATION, SECRET_POLICIES_SCHEMA)?;
         run_schema_migration(

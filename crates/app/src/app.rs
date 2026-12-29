@@ -7344,6 +7344,24 @@ impl TiApp {
             PageBlock::Choice(choice) => {
                 self.render_page_choice_block(choice, draft.get(&choice.id), is_open, cx)
             }
+
+            PageBlock::Image(img) => div()
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary.opacity(0.35))
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    img.caption
+                        .clone()
+                        .or_else(|| img.alt.clone())
+                        .unwrap_or_else(|| img.asset_url.clone()),
+                )
+                .into_any_element(),
         }
     }
 

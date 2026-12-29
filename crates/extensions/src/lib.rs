@@ -82,9 +82,10 @@ pub use metrics_store::{
 };
 pub use migration::{HORSIE_REBRAND_ROOT_MIGRATION, TiMigrationReport, migrate_from_ti};
 pub use pages::{
-    CalloutTone, ChoiceKind, ChoiceOption, MAX_PAGE_JSON_BYTES, MetricItem, PageBlock,
-    PageBlockResponse, PageError, PageRecord, PageSection, PageStatus, PageSummary,
-    format_page_submission_summary, validate_and_serialize_responses, validate_page_content,
+    CalloutTone, ChoiceKind, ChoiceOption, MAX_PAGE_JSON_BYTES, MetricItem, PageAssetRecord,
+    PageBlock, PageBlockResponse, PageError, PageRecord, PageSection, PageStatus, PageSummary,
+    PendingPageAsset, format_page_submission_summary, validate_and_serialize_responses,
+    validate_page_content,
 };
 pub use pi_agent::PiAgentRuntime;
 pub use plugins::{

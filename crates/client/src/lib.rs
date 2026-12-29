@@ -717,6 +717,31 @@ impl TiClient {
         self.delete_json(&["pages", page_id]).await
     }
 
+    /// Downloads a hosted page image asset (`GET /api/v1/pages/{page_id}/assets/{asset_id}`),
+    /// returning `(bytes, mime)`.
+    pub async fn download_page_asset(
+        &self,
+        page_id: &str,
+        asset_id: &str,
+    ) -> ClientResult<(Vec<u8>, String)> {
+        let url = self.build_url(&["pages", page_id, "assets", asset_id], &[])?;
+        let resp = self.request(Method::GET, url).send().await?;
+        if !resp.status().is_success() {
+            return Err(ClientError::from_response(resp).await);
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((bytes, mime))
+    }
+
     // -------------------------------------------------------------------------
     // 6d. User Inbox ("For Me")
     // -------------------------------------------------------------------------
