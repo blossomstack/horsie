@@ -422,20 +422,20 @@ pub fn clamp_body_preview(body: &str) -> String {
     }
 }
 
-/// Build the `@mention` autocomplete pool: `@all`, `@Ti`, then all active spaces.
+/// Build the `@mention` autocomplete pool: `@all`, `@Horsie`, then all active spaces.
 pub fn build_mention_candidates(spaces: &[(String, String, String)]) -> Vec<CommsMentionCandidate> {
     let mut candidates = Vec::with_capacity(spaces.len() + 2);
     candidates.push(CommsMentionCandidate {
         alias: "all".to_string(),
         icon: "📢".to_string(),
         label: "All Agents".to_string(),
-        subtitle: "Ti + all active Spaces".to_string(),
+        subtitle: "Horsie + all active Spaces".to_string(),
         space_id: None,
     });
     candidates.push(CommsMentionCandidate {
-        alias: "Ti".to_string(),
+        alias: "Horsie".to_string(),
         icon: "🤖".to_string(),
-        label: "Ti".to_string(),
+        label: "Horsie".to_string(),
         subtitle: "Root Orchestrator".to_string(),
         space_id: Some(TI_ROOT_SPACE_ID.to_string()),
     });
@@ -444,7 +444,7 @@ pub fn build_mention_candidates(spaces: &[(String, String, String)]) -> Vec<Comm
         let trimmed_name = name.trim();
         if space_id == TI_ROOT_SPACE_ID
             || trimmed_name.is_empty()
-            || trimmed_name.eq_ignore_ascii_case("ti")
+            || trimmed_name.eq_ignore_ascii_case("horsie")
             || trimmed_name.eq_ignore_ascii_case("all")
         {
             continue;
@@ -567,6 +567,11 @@ pub fn validate_comms_draft(
     has_attachments: bool,
 ) -> Result<(Vec<String>, String), &'static str> {
     let mut aliases: Vec<&str> = pool.iter().map(|c| c.alias.as_str()).collect();
+    if pool.iter().any(|c| c.space_id.as_deref() == Some(TI_ROOT_SPACE_ID))
+        && !aliases.iter().any(|a| a.eq_ignore_ascii_case("ti"))
+    {
+        aliases.push("Ti");
+    }
     // Match longest alias first so "@My Space" beats "@My".
     aliases.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
 
@@ -866,7 +871,7 @@ mod tests {
     #[test]
     fn mention_candidates_filter_and_insert() {
         let spaces = vec![
-            (TI_ROOT_SPACE_ID.to_string(), "Ti".to_string(), "🤖".to_string()),
+            (TI_ROOT_SPACE_ID.to_string(), "Horsie".to_string(), "🤖".to_string()),
             ("sp-infra".to_string(), "Infra".to_string(), "🏗️".to_string()),
             (
                 "sp-mkt".to_string(),
@@ -876,7 +881,7 @@ mod tests {
         ];
         let pool = build_mention_candidates(&spaces);
         let aliases: Vec<&str> = pool.iter().map(|c| c.alias.as_str()).collect();
-        assert_eq!(aliases, vec!["all", "Ti", "Infra", "Marketing"]);
+        assert_eq!(aliases, vec!["all", "Horsie", "Infra", "Marketing"]);
 
         assert_eq!(filter_mention_candidates(&pool, "").len(), 4);
         assert_eq!(filter_mention_candidates(&pool, "al")[0].alias, "all");
@@ -932,6 +937,11 @@ mod tests {
         assert_eq!(targets, vec!["Infra", "Marketing"]);
         assert_eq!(body, "please sync");
 
+        let (targets, body) = validate_comms_draft("@My Space @Horsie deploy?", &pool, false).unwrap();
+        assert_eq!(targets, vec!["My Space", "Horsie"]);
+        assert_eq!(body, "deploy?");
+
+        // Legacy @Ti alias is also accepted in draft validation.
         let (targets, body) = validate_comms_draft("@My Space @Ti deploy?", &pool, false).unwrap();
         assert_eq!(targets, vec!["My Space", "Ti"]);
         assert_eq!(body, "deploy?");

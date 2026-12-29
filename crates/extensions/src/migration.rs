@@ -336,6 +336,8 @@ pub(crate) fn migrate_db_ti_to_horsie(
     let tbl_bots = table_exists(conn, "bots");
     let col_bots_profile = column_exists(conn, "bots", "agent_profile_id");
     let tbl_issues = table_exists(conn, "issues");
+    let col_issues_assigned_bot = column_exists(conn, "issues", "assigned_bot_id");
+    let col_issues_image_paths = column_exists(conn, "issues", "image_paths");
     let tbl_issue_labels = table_exists(conn, "issue_labels");
     let tbl_issue_links = table_exists(conn, "issue_session_links");
     let tbl_schedules = table_exists(conn, "schedules");
@@ -506,6 +508,15 @@ pub(crate) fn migrate_db_ti_to_horsie(
                     params![ROOT_SPACE_ID, LEGACY_ROOT_SPACE_ID],
                 )
                 .map_err(|e| AgentError::Storage(format!("migrate issues: {e}")))?;
+                if col_issues_assigned_bot {
+                    tx.execute(
+                        "UPDATE issues SET assigned_bot_id = ?1 WHERE assigned_bot_id = ?2",
+                        params![BUILTIN_HORSIE_BOT_ID, LEGACY_TI_BOT_ID],
+                    )
+                    .map_err(|e| {
+                        AgentError::Storage(format!("migrate issues.assigned_bot_id: {e}"))
+                    })?;
+                }
             }
 
             if tbl_issue_labels {
@@ -751,10 +762,20 @@ pub(crate) fn migrate_db_ti_to_horsie(
                     )
                     .map_err(|e| AgentError::Storage(format!("rewrite comms attachments: {e}")))?;
                 }
+                if tbl_issues && col_issues_image_paths {
+                    tx.execute(
+                        "UPDATE issues SET image_paths = replace(image_paths, ?1, ?2) WHERE instr(image_paths, ?1) > 0",
+                        params![from_str, to_str],
+                    )
+                    .map_err(|e| AgentError::Storage(format!("rewrite issues.image_paths: {e}")))?;
+                }
             }
         }
 
-        if has_legacy_root || has_path_rewrite {
+        // Only rewrite on-disk root bot/workspace directory segments when `migrate_from_ti`
+        // actually renamed those directories inside `to_dir`. Direct-open fallback
+        // (`rewrite_data_dir.is_none()`) preserves existing on-disk paths so files aren't orphaned.
+        if has_path_rewrite {
             let old_bot_seg = format!("/bots/{LEGACY_TI_BOT_ID}");
             let new_bot_seg = format!("/bots/{BUILTIN_HORSIE_BOT_ID}");
             let old_ws_seg = format!("/workspaces/{LEGACY_ROOT_SPACE_ID}");
@@ -917,6 +938,15 @@ mod tests {
             conn.execute("UPDATE bots SET id = 'ti-root-bot', space_id = '__ti_root__', session_id = 'bot-ti-root-bot', name = 'Ti Agent', agent_profile_id = 'bot:ti-root-bot', bot_dir = replace(bot_dir, '/bots/horsie-root-bot', '/bots/ti-root-bot') WHERE id = 'horsie-root-bot'", []).unwrap();
             conn.execute("UPDATE sessions SET jsonl_path = replace(jsonl_path, '/bots/horsie-root-bot', '/bots/ti-root-bot')", []).unwrap();
             conn.execute("UPDATE inter_space_messages SET to_space_id = '__ti_root__', to_bot_id = 'ti-root-bot' WHERE to_space_id = '__horsie_root__'", []).unwrap();
+            let legacy_img_path = from_dir.join("attachments").join("shot.png");
+            std::fs::create_dir_all(legacy_img_path.parent().unwrap()).unwrap();
+            std::fs::write(&legacy_img_path, b"png-bytes").unwrap();
+            let legacy_imgs_json = serde_json::to_string(&vec![legacy_img_path.to_string_lossy().to_string()]).unwrap();
+            conn.execute(
+                "UPDATE issues SET assigned_bot_id = 'ti-root-bot', image_paths = ?1 WHERE id = ?2",
+                params![legacy_imgs_json, issue_id],
+            )
+            .unwrap();
             conn.execute("UPDATE agent_memory_files SET profile_id = 'space:__ti_root__' WHERE profile_id = 'space:__horsie_root__'", []).unwrap();
             conn.execute("UPDATE agent_memory_files SET profile_id = 'bot:ti-root-bot' WHERE profile_id = 'bot:horsie-root-bot'", []).unwrap();
             conn.execute("DELETE FROM migrations WHERE name = ?1", params![HORSIE_REBRAND_ROOT_MIGRATION]).unwrap();
@@ -983,6 +1013,16 @@ mod tests {
         assert_eq!(work_space.name, "ProjectAlpha");
         let issue = migrated.get_issue(&issue_id).unwrap().expect("issue");
         assert_eq!(issue.title, "Launch Horsie");
+        assert_eq!(
+            issue.assigned_bot_id.as_deref(),
+            Some(BUILTIN_HORSIE_BOT_ID)
+        );
+        assert_eq!(issue.image_paths.len(), 1);
+        assert!(
+            Path::new(&issue.image_paths[0]).starts_with(&report.to_dir),
+            "issue image_paths must point into migrated to_dir, got: {:?}",
+            issue.image_paths
+        );
         let sess = migrated.get_session(&sess_id).unwrap().expect("session");
         assert_eq!(sess.title, "Alpha chat");
         assert!(sess.jsonl_path.starts_with(&report.to_dir));

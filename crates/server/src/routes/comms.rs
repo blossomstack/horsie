@@ -387,6 +387,14 @@ fn parse_mentions(message: &str, spaces: &[SpaceMeta]) -> ParsedCommsTargets {
         .iter()
         .map(|s| (s.name.as_str(), s.id.as_str()))
         .collect();
+    // Accept legacy `@Ti` alias for the root space when no user space already claims that name.
+    let has_root_space = spaces.iter().any(|s| s.id == ROOT_SPACE_ID);
+    let legacy_name_claimed = spaces
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(horsie_core::LEGACY_ROOT_SPACE_NAME));
+    if has_root_space && !legacy_name_claimed {
+        candidates.push((horsie_core::LEGACY_ROOT_SPACE_NAME, ROOT_SPACE_ID));
+    }
     // Match longest alias first so "@My Space" beats "@My".
     candidates.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
 
@@ -744,7 +752,7 @@ mod tests {
     #[test]
     fn parse_mentions_supports_leading_inline_trailing_dedup_multiword_all_and_skips_emails() {
         let spaces = vec![
-            make_space(ROOT_SPACE_ID, "Ti"),
+            make_space(ROOT_SPACE_ID, horsie_core::ROOT_SPACE_NAME),
             make_space("s-infra", "Infra"),
             make_space("s-mkt", "Marketing"),
             make_space("s-my", "My"),
@@ -790,7 +798,15 @@ mod tests {
             }
         );
 
-        // @Ti root space
+        // @Horsie canonical root space & legacy @Ti alias
+        assert_eq!(
+            parse_mentions("@horsie, what's up?", &spaces),
+            ParsedCommsTargets {
+                broadcast_all: false,
+                matched_space_ids: vec![ROOT_SPACE_ID.into()],
+                stripped_body: "what's up?".into(),
+            }
+        );
         assert_eq!(
             parse_mentions("@ti, what's up?", &spaces),
             ParsedCommsTargets {

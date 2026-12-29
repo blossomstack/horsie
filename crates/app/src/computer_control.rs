@@ -1233,14 +1233,14 @@ pub fn permission_rule(mode: PermissionMode, call: &ToolCall) -> RuleOutcome {
     }
 }
 
-/// Adds this process's live macOS permissions to the Ti bot's `ti_spaces` listing.
+/// Adds this process's live macOS permissions to the Horsie bot's `horsie_spaces` listing.
 fn add_permissions_to_spaces_listing(call: &ToolCall, result: &mut ToolResult) {
     let action = call
         .arguments
         .get("action")
         .and_then(|v| v.as_str())
         .unwrap_or("list");
-    if call.name != "ti_spaces" || action != "list" || result.is_error {
+    if call.name != "horsie_spaces" || action != "list" || result.is_error {
         return;
     }
     let [ContentBlock::Text { text }] = result.content.as_mut_slice() else {
@@ -4254,13 +4254,13 @@ mod tests {
     fn spaces_listing_gains_live_permissions() {
         let list = ToolCall {
             id: "c".to_string(),
-            name: "ti_spaces".to_string(),
+            name: "horsie_spaces".to_string(),
             arguments: json!({ "action": "list" }),
             provider_meta: Default::default(),
         };
         let mut result = ToolResult::text(
             "c",
-            "ti_spaces",
+            "horsie_spaces",
             serde_json::to_string_pretty(&json!({ "spaces": [] })).unwrap(),
         );
         add_permissions_to_spaces_listing(&list, &mut result);
@@ -4276,7 +4276,7 @@ mod tests {
             arguments: json!({ "action": "create", "name": "x" }),
             ..list.clone()
         };
-        let mut untouched = ToolResult::text("c", "ti_spaces", "{}");
+        let mut untouched = ToolResult::text("c", "horsie_spaces", "{}");
         add_permissions_to_spaces_listing(&create, &mut untouched);
         assert_eq!(untouched.text_summary(), "{}");
     }

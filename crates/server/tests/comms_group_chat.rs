@@ -216,6 +216,29 @@ async fn comms_send_single_multi_all_and_live_sse() {
     assert_eq!(root_resp.deliveries[0].session_id, ti_bot.session_id);
     assert_eq!(root_resp.deliveries[0].item.recipient_alias, "@Horsie");
 
+    // 6b. Mentioning @Horsie and legacy @Ti in message body both resolve to root space
+    for mention_msg in ["@Horsie status check", "@Ti legacy status check"] {
+        let resp = http
+            .post(format!("{base_url}/api/v1/comms/send"))
+            .bearer_auth("test-token")
+            .json(&SendCommsMessageRequest::new(
+                None,
+                None,
+                None,
+                None,
+                mention_msg.to_string(),
+                None,
+            ))
+            .send()
+            .await
+            .expect("send root mention");
+        assert_eq!(resp.status().as_u16(), 202, "failed for {mention_msg}");
+        let m_resp: SendCommsMessageResponse = resp.json().await.expect("parse mention response");
+        assert_eq!(m_resp.deliveries.len(), 1);
+        assert_eq!(m_resp.deliveries[0].session_id, ti_bot.session_id);
+        assert_eq!(m_resp.deliveries[0].item.recipient_alias, "@Horsie");
+    }
+
     // 7. Inter-space message emits CommsFeedItemCreated too
     let rec = store
         .insert_inter_space_message(NewInterSpaceMessage {
