@@ -168,6 +168,39 @@ const INTER_SPACE_MESSAGES_SCHEMA: &str = "
         ON inter_space_messages(to_space_id, created_at DESC);
 ";
 
+const COMMS_FEED_ITEMS_SCHEMA_MIGRATION: &str = "comms_feed_items_schema";
+const COMMS_FEED_ITEMS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS comms_feed_items (
+        id TEXT PRIMARY KEY,
+        source_kind TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        sender_type TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        sender_icon TEXT,
+        sender_space_id TEXT,
+        sender_space_name TEXT,
+        recipient_alias TEXT NOT NULL,
+        recipient_space_id TEXT,
+        recipient_space_name TEXT,
+        recipient_session_id TEXT,
+        recipient_session_title TEXT,
+        subject TEXT,
+        body TEXT NOT NULL,
+        kind TEXT,
+        thread_id TEXT,
+        hop_count INTEGER,
+        attachments_json TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE INDEX IF NOT EXISTS idx_comms_feed_items_created_id
+        ON comms_feed_items(created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_comms_feed_items_sender_space
+        ON comms_feed_items(sender_space_id, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_comms_feed_items_recipient_space
+        ON comms_feed_items(recipient_space_id, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_comms_feed_items_thread
+        ON comms_feed_items(thread_id, created_at DESC, id DESC);
+";
+
 /// Key in `server_settings` holding the serialized `ServerSettings` JSON object.
 pub const SERVER_SETTINGS_KEY: &str = "app_settings";
 
@@ -975,6 +1008,11 @@ impl SessionStore {
             INTER_SPACE_MESSAGES_MIGRATION,
             INTER_SPACE_MESSAGES_SCHEMA,
         )?;
+        run_schema_migration(
+            &mut conn,
+            COMMS_FEED_ITEMS_SCHEMA_MIGRATION,
+            COMMS_FEED_ITEMS_SCHEMA,
+        )?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_target_json TEXT", []);
@@ -1332,6 +1370,7 @@ impl SessionStore {
 
         store.migrate_space_bots_to_maintainer();
         store.migrate_server_settings_from_json();
+        store.migrate_comms_feed_items_v1()?;
 
         Ok(store)
     }
@@ -2287,7 +2326,7 @@ impl SessionStore {
         }
     }
 
-    fn migration_applied(&self, name: &str) -> bool {
+    pub(crate) fn migration_applied(&self, name: &str) -> bool {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.query_row(
             "SELECT 1 FROM migrations WHERE name = ?1",
@@ -6761,22 +6800,36 @@ impl SessionStore {
         keep_recent: usize,
         summary_text: Option<String>,
     ) -> Result<usize> {
+        self.compact_session_history_with_feed_item(session_id, keep_recent, summary_text)
+            .map(|(count, _)| count)
+    }
+
+    /// Same as [`Self::compact_session_history`], also returning the persisted `compaction`
+    /// [`crate::CommsFeedItemRecord`] (if the session is a maintainer bot or top-level space
+    /// session) so the server can emit a live `CommsFeedItemCreated` SSE event.
+    pub fn compact_session_history_with_feed_item(
+        &self,
+        session_id: &str,
+        keep_recent: usize,
+        summary_text: Option<String>,
+    ) -> Result<(usize, Option<crate::CommsFeedItemRecord>)> {
         let Some(meta) = self.get_session(session_id)? else {
-            return Ok(0);
+            return Ok((0, None));
         };
         let messages = self.load_messages(session_id)?;
         if messages.len() <= keep_recent.max(2) {
-            return Ok(0);
+            return Ok((0, None));
         }
         let split_at = messages.len().saturating_sub(keep_recent);
         let older = &messages[..split_at];
         if older.len() == 1
-            && older[0]
-                .plain_text()
-                .trim_start()
-                .starts_with("<compacted_history")
+            && (older[0].origin.as_deref() == Some(ti_core::MESSAGE_ORIGIN_COMPACTION)
+                || older[0]
+                    .plain_text()
+                    .trim_start()
+                    .starts_with("<compacted_history"))
         {
-            return Ok(0);
+            return Ok((0, None));
         }
         let recent = &messages[split_at..];
 
@@ -6805,7 +6858,7 @@ impl SessionStore {
                 lines.join("\n")
             });
 
-        let summary_msg = Message::new(
+        let mut summary_msg = Message::new(
             Role::User,
             vec![ContentBlock::Text {
                 text: format!(
@@ -6815,8 +6868,11 @@ impl SessionStore {
                 ),
             }],
         );
+        summary_msg.origin = Some(ti_core::MESSAGE_ORIGIN_COMPACTION.to_string());
 
         let now = Utc::now();
+        summary_msg.created_at = now;
+        let summary_msg_id = summary_msg.id.clone();
         let mut new_entries = Vec::with_capacity(recent.len() + 3);
         new_entries.push(SessionEntry::SessionCreated {
             id: meta.id.clone(),
@@ -6848,17 +6904,67 @@ impl SessionStore {
             writeln!(file, "{line}")?;
         }
 
+        let feed_item = if meta.parent_session_id.is_none() {
+            let space_name = self
+                .get_space(&meta.space_id)
+                .ok()
+                .flatten()
+                .map(|s| s.name)
+                .unwrap_or_else(|| {
+                    if meta.space_id == ROOT_SPACE_ID {
+                        ROOT_SPACE_NAME.to_string()
+                    } else {
+                        meta.space_id.clone()
+                    }
+                });
+            let is_maintainer = crate::is_maintainer_bot_session_id(&meta.id);
+            Some(crate::CommsFeedItemRecord {
+                id: summary_msg_id,
+                source_kind: "compaction".to_string(),
+                created_at: now.to_rfc3339(),
+                sender_type: "system".to_string(),
+                sender_name: "System".to_string(),
+                sender_icon: None,
+                sender_space_id: None,
+                sender_space_name: None,
+                recipient_alias: if is_maintainer {
+                    format!("@{space_name}")
+                } else {
+                    format!("@{space_name} · {}", meta.title)
+                },
+                recipient_space_id: Some(meta.space_id.clone()),
+                recipient_space_name: Some(space_name),
+                recipient_session_id: Some(meta.id.clone()),
+                recipient_session_title: (!is_maintainer).then(|| meta.title.clone()),
+                subject: None,
+                body: crate::format_compaction_body(older.len()),
+                kind: None,
+                thread_id: None,
+                hop_count: None,
+                attachments: Vec::new(),
+            })
+        } else {
+            None
+        };
+
         let new_count = (recent.len() + 1) as i64;
         {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            conn.execute(
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to start write tx: {e}")))?;
+            tx.execute(
                 "UPDATE sessions SET message_count = ?1, updated_at = ?2 WHERE id = ?3",
                 params![new_count, now.to_rfc3339(), session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
+            if let Some(ref item) = feed_item {
+                crate::comms::insert_comms_feed_item_in_tx(&tx, item)?;
+            }
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit compaction: {e}")))?;
         }
 
-        Ok(older.len())
+        Ok((older.len(), feed_item))
     }
 
     // ---- Issues (Kanban) ----

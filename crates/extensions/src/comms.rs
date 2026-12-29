@@ -6,8 +6,13 @@ use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use ti_core::{
-    AgentError, BotMeta, ContentBlock, MESSAGE_ORIGIN_HUMAN, Message, Result, Role, new_id,
+    AgentError, BotMeta, ContentBlock, MESSAGE_ORIGIN_COMPACTION, MESSAGE_ORIGIN_HUMAN, Message,
+    Result, Role, new_id,
 };
+
+/// One-time migration marker for backfilling `comms_feed_items` from `inter_space_messages`
+/// and existing session JSONL histories.
+pub const COMMS_FEED_ITEMS_BACKFILL_MIGRATION: &str = "comms_feed_items_backfill_v1";
 
 /// Maximum number of inter-space messages allowed in a single thread within
 /// [`INTER_SPACE_HOP_WINDOW_SECS`] before the loop guard blocks further delivery.
@@ -343,6 +348,19 @@ impl SessionStore {
             ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to insert inter_space_message: {e}")))?;
+
+        let mut spaces = HashMap::new();
+        if let Some(info) = load_space_bot_info_in_tx(&tx, &record.from_space_id) {
+            spaces.insert(record.from_space_id.clone(), info);
+        }
+        if record.to_space_id != record.from_space_id {
+            if let Some(info) = load_space_bot_info_in_tx(&tx, &record.to_space_id) {
+                spaces.insert(record.to_space_id.clone(), info);
+            }
+        }
+        let feed_item = inter_space_record_to_feed_item(&record, &spaces);
+        insert_comms_feed_item_in_tx(&tx, &feed_item)?;
+
         tx.commit().map_err(|e| {
             AgentError::Storage(format!("failed to commit inter_space_message: {e}"))
         })?;
@@ -360,6 +378,7 @@ impl SessionStore {
             .map_err(|e| {
                 AgentError::Storage(format!("failed to delete inter_space_message: {e}"))
             })?;
+        let _ = tx.execute("DELETE FROM comms_feed_items WHERE id = ?1", params![id]);
         tx.commit().map_err(|e| {
             AgentError::Storage(format!("failed to commit inter_space_message delete: {e}"))
         })?;
@@ -484,10 +503,10 @@ pub struct CommsAttachmentRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommsFeedItemRecord {
     pub id: String,
-    /// `"inter_space"` | `"user_to_maintainer"` | `"maintainer_to_user"` | `"user_to_session"`.
+    /// `"inter_space"` | `"user_to_maintainer"` | `"maintainer_to_user"` | `"user_to_session"` | `"compaction"`.
     pub source_kind: String,
     pub created_at: String,
-    /// `"user"` | `"bot"`.
+    /// `"user"` | `"bot"` | `"system"`.
     pub sender_type: String,
     pub sender_name: String,
     pub sender_icon: Option<String>,
@@ -520,6 +539,92 @@ pub struct SpaceBotInfo {
 /// or `bot-space-bot-*`).
 pub fn is_maintainer_bot_session_id(session_id: &str) -> bool {
     session_id == BUILTIN_TI_SESSION_ID || session_id.starts_with("bot-space-bot-")
+}
+
+/// Returns `true` if `msg` is a human-authored `Role::User` message using an allowlist-first
+/// policy on `Message.origin`:
+/// - When `msg.origin` is present, returns `true` **only** if it equals `MESSAGE_ORIGIN_HUMAN`
+///   (`"human"`). Any non-human origin (`"system_inbox"`, `"bot_delegated"`, `"compaction"`, or
+///   any future origin) is never attributed to `"You"`.
+/// - When `msg.origin` is `None` (pre-migration legacy JSONL rows only):
+///   - Returns `false` when `allow_legacy_untagged == false` (coding sessions and live turns).
+///   - When `allow_legacy_untagged == true` (pre-migration maintainer session backfill), excludes
+///     `<compacted_history` summaries and synthetic Bot Inbox / System envelopes.
+pub fn is_human_user_message(msg: &Message, allow_legacy_untagged: bool) -> bool {
+    if msg.role != Role::User {
+        return false;
+    }
+    if let Some(origin) = msg.origin.as_deref() {
+        return origin == MESSAGE_ORIGIN_HUMAN;
+    }
+    if !allow_legacy_untagged {
+        return false;
+    }
+    let body = extract_visible_text(msg);
+    if body.trim_start().starts_with("<compacted_history") {
+        return false;
+    }
+    !is_synthetic_bot_user_message(&body)
+}
+
+/// Parses the compacted message count from a `<compacted_history count="N">...` message body.
+/// Returns `Some(count)` when the text begins with `<compacted_history` (defaulting to `0` if
+/// the `count` attribute is missing or unparseable), or `None` otherwise.
+pub fn parse_compacted_history_count(text: &str) -> Option<usize> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<compacted_history") {
+        return None;
+    }
+    let header_end = trimmed.find('>').unwrap_or(trimmed.len());
+    let header = &trimmed[..header_end];
+    if let Some(idx) = header.find("count=\"") {
+        let rest = &header[idx + 7..];
+        if let Some(end_quote) = rest.find('"') {
+            if let Ok(n) = rest[..end_quote].trim().parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    Some(0)
+}
+
+/// Returns `Some(compacted_count)` if `msg` is a history-compaction summary message (either
+/// explicitly tagged with `MESSAGE_ORIGIN_COMPACTION` or a legacy untagged `<compacted_history`
+/// entry).
+pub fn parse_compacted_history_message(msg: &Message) -> Option<usize> {
+    if msg.role != Role::User {
+        return None;
+    }
+    let body = extract_visible_text(msg);
+    if msg.origin.as_deref() == Some(MESSAGE_ORIGIN_COMPACTION) {
+        return Some(parse_compacted_history_count(&body).unwrap_or(0));
+    }
+    if msg.origin.is_none() {
+        return parse_compacted_history_count(&body);
+    }
+    None
+}
+
+fn format_with_commas(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats a concise system indicator body for a session compaction event.
+pub fn format_compaction_body(count: usize) -> String {
+    match count {
+        0 => "Compacted earlier messages".to_string(),
+        1 => "Compacted 1 earlier message".to_string(),
+        n => format!("Compacted {} earlier messages", format_with_commas(n)),
+    }
 }
 
 /// Returns `true` if a `Role::User` message body is a synthetic Bot Inbox digest/alert,
@@ -726,13 +831,119 @@ fn normalized_bot_info(space_id: &str, space_name: &str, bot: Option<&BotMeta>) 
     }
 }
 
-fn parse_rfc3339_sort_key(ts: &str) -> (i64, u32) {
-    DateTime::parse_from_rfc3339(ts)
-        .map(|dt| {
-            let utc = dt.with_timezone(&Utc);
-            (utc.timestamp(), utc.timestamp_subsec_nanos())
-        })
-        .unwrap_or((i64::MIN, 0))
+fn load_space_bot_info_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    space_id: &str,
+) -> Option<SpaceBotInfo> {
+    let space_name: String = tx
+        .query_row(
+            "SELECT name FROM spaces WHERE id = ?1",
+            params![space_id],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let bot_row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT name, icon, session_id FROM bots WHERE space_id = ?1 ORDER BY created_at ASC LIMIT 1",
+            params![space_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok();
+    let bot_name = bot_row
+        .as_ref()
+        .map(|(n, _, _)| n.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if space_id == ROOT_SPACE_ID {
+                ROOT_SPACE_NAME.to_string()
+            } else {
+                space_name.clone()
+            }
+        });
+    let bot_icon = bot_row
+        .as_ref()
+        .map(|(_, icon, _)| icon.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (space_id == ROOT_SPACE_ID).then(|| "🤖".to_string()));
+    let bot_session_id = bot_row.map(|(_, _, sid)| sid);
+    Some(SpaceBotInfo {
+        space_name,
+        bot_name,
+        bot_icon,
+        bot_session_id,
+    })
+}
+
+pub(crate) fn insert_comms_feed_item_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    item: &CommsFeedItemRecord,
+) -> Result<()> {
+    let attachments_json = serde_json::to_string(&item.attachments).unwrap_or_else(|_| "[]".into());
+    tx.execute(
+        "INSERT OR IGNORE INTO comms_feed_items (
+            id, source_kind, created_at, sender_type, sender_name, sender_icon,
+            sender_space_id, sender_space_name, recipient_alias, recipient_space_id,
+            recipient_space_name, recipient_session_id, recipient_session_title,
+            subject, body, kind, thread_id, hop_count, attachments_json
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18, ?19
+        )",
+        params![
+            item.id,
+            item.source_kind,
+            item.created_at,
+            item.sender_type,
+            item.sender_name,
+            item.sender_icon,
+            item.sender_space_id,
+            item.sender_space_name,
+            item.recipient_alias,
+            item.recipient_space_id,
+            item.recipient_space_name,
+            item.recipient_session_id,
+            item.recipient_session_title,
+            item.subject,
+            item.body,
+            item.kind,
+            item.thread_id,
+            item.hop_count,
+            attachments_json,
+        ],
+    )
+    .map_err(|e| AgentError::Storage(format!("failed to insert comms_feed_item: {e}")))?;
+    Ok(())
+}
+
+fn row_to_comms_feed_item(row: &Row<'_>) -> rusqlite::Result<CommsFeedItemRecord> {
+    let attachments_json: String = row.get(18)?;
+    let attachments: Vec<CommsAttachmentRecord> =
+        serde_json::from_str(&attachments_json).unwrap_or_default();
+    Ok(CommsFeedItemRecord {
+        id: row.get(0)?,
+        source_kind: row.get(1)?,
+        created_at: row.get(2)?,
+        sender_type: row.get(3)?,
+        sender_name: row.get(4)?,
+        sender_icon: row.get(5)?,
+        sender_space_id: row.get(6)?,
+        sender_space_name: row.get(7)?,
+        recipient_alias: row.get(8)?,
+        recipient_space_id: row.get(9)?,
+        recipient_space_name: row.get(10)?,
+        recipient_session_id: row.get(11)?,
+        recipient_session_title: row.get(12)?,
+        subject: row.get(13)?,
+        body: row.get(14)?,
+        kind: row.get(15)?,
+        thread_id: row.get(16)?,
+        hop_count: row.get(17)?,
+        attachments,
+    })
 }
 
 impl SessionStore {
@@ -749,13 +960,288 @@ impl SessionStore {
             .collect()
     }
 
-    /// Returns the unified comms group-chat feed merging:
-    /// 1. `inter_space_messages`
-    /// 2. Real human `role = 'user'` messages in maintainer bot sessions (excluding synthetic inbox/system wake-ups)
-    /// 3. Non-empty, non-`"No response requested."` `role = 'assistant'` replies in maintainer bot sessions
-    /// 4. Real human `role = 'user'` messages in normal space coding sessions
+    /// Persists a single [`CommsFeedItemRecord`] into the append-only `comms_feed_items` table
+    /// (`INSERT OR IGNORE`) inside an `IMMEDIATE` SQLite write transaction.
+    pub fn insert_comms_feed_item(&self, item: &CommsFeedItemRecord) -> Result<()> {
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start write tx: {e}")))?;
+        insert_comms_feed_item_in_tx(&tx, item)?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit comms_feed_item: {e}")))?;
+        Ok(())
+    }
+
+    /// Collects backfill feed items from all existing `inter_space_messages` and uncompacted
+    /// session JSONL histories using the allowlist-first origin rule.
+    fn collect_backfill_comms_feed_items(&self) -> Result<Vec<CommsFeedItemRecord>> {
+        let space_map = self.comms_space_bot_map();
+        let mut items: Vec<CommsFeedItemRecord> = Vec::new();
+
+        // 1. All inter-space messages (unbounded)
+        let all_inter_space: Vec<InterSpaceMessageRecord> = {
+            let conn = self.lock_db();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, from_space_id, from_bot_id, to_space_id, to_bot_id,
+                            kind, subject, body, hop_count, created_at
+                     FROM inter_space_messages
+                     ORDER BY created_at ASC, rowid ASC",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "failed to prepare inter_space backfill query: {e}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map([], row_to_record)
+                .map_err(|e| {
+                    AgentError::Storage(format!("failed to query inter_space backfill rows: {e}"))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    AgentError::Storage(format!("failed to read inter_space backfill row: {e}"))
+                })?);
+            }
+            out
+        };
+        for rec in &all_inter_space {
+            items.push(inter_space_record_to_feed_item(rec, &space_map));
+        }
+
+        // 2 & 3. Maintainer bot sessions
+        let mut seen_bot_sessions = BTreeSet::new();
+        for (sid, info) in &space_map {
+            let Some(bot_session_id) = info.bot_session_id.as_deref() else {
+                continue;
+            };
+            if !is_maintainer_bot_session_id(bot_session_id) {
+                continue;
+            }
+            if !seen_bot_sessions.insert(bot_session_id.to_string()) {
+                continue;
+            }
+            let messages = self.load_messages(bot_session_id).unwrap_or_default();
+            let mut last_user_was_human = false;
+            for msg in &messages {
+                match msg.role {
+                    Role::User => {
+                        if let Some(compacted_count) = parse_compacted_history_message(msg) {
+                            last_user_was_human = false;
+                            items.push(CommsFeedItemRecord {
+                                id: msg.id.clone(),
+                                source_kind: "compaction".to_string(),
+                                created_at: msg.created_at.to_rfc3339(),
+                                sender_type: "system".to_string(),
+                                sender_name: "System".to_string(),
+                                sender_icon: None,
+                                sender_space_id: None,
+                                sender_space_name: None,
+                                recipient_alias: format!("@{}", info.space_name),
+                                recipient_space_id: Some(sid.clone()),
+                                recipient_space_name: Some(info.space_name.clone()),
+                                recipient_session_id: Some(bot_session_id.to_string()),
+                                recipient_session_title: None,
+                                subject: None,
+                                body: format_compaction_body(compacted_count),
+                                kind: None,
+                                thread_id: None,
+                                hop_count: None,
+                                attachments: Vec::new(),
+                            });
+                            continue;
+                        }
+                        if !is_human_user_message(msg, true) {
+                            last_user_was_human = false;
+                            continue;
+                        }
+                        let body = extract_visible_text(msg);
+                        let attachments = extract_comms_attachments(msg);
+                        if body.is_empty() && attachments.is_empty() {
+                            last_user_was_human = false;
+                            continue;
+                        }
+                        last_user_was_human = true;
+                        items.push(CommsFeedItemRecord {
+                            id: msg.id.clone(),
+                            source_kind: "user_to_maintainer".to_string(),
+                            created_at: msg.created_at.to_rfc3339(),
+                            sender_type: "user".to_string(),
+                            sender_name: "You".to_string(),
+                            sender_icon: None,
+                            sender_space_id: None,
+                            sender_space_name: None,
+                            recipient_alias: format!("@{}", info.space_name),
+                            recipient_space_id: Some(sid.clone()),
+                            recipient_space_name: Some(info.space_name.clone()),
+                            recipient_session_id: Some(bot_session_id.to_string()),
+                            recipient_session_title: None,
+                            subject: None,
+                            body,
+                            kind: None,
+                            thread_id: None,
+                            hop_count: None,
+                            attachments,
+                        });
+                    }
+                    Role::Assistant => {
+                        if !last_user_was_human {
+                            continue;
+                        }
+                        let body = extract_visible_text(msg);
+                        let attachments = extract_comms_attachments(msg);
+                        if is_silent_assistant_reply(&body) && attachments.is_empty() {
+                            continue;
+                        }
+                        items.push(CommsFeedItemRecord {
+                            id: msg.id.clone(),
+                            source_kind: "maintainer_to_user".to_string(),
+                            created_at: msg.created_at.to_rfc3339(),
+                            sender_type: "bot".to_string(),
+                            sender_name: info.space_name.clone(),
+                            sender_icon: info.bot_icon.clone(),
+                            sender_space_id: Some(sid.clone()),
+                            sender_space_name: Some(info.space_name.clone()),
+                            recipient_alias: "@You".to_string(),
+                            recipient_space_id: None,
+                            recipient_space_name: None,
+                            recipient_session_id: Some(bot_session_id.to_string()),
+                            recipient_session_title: None,
+                            subject: None,
+                            body,
+                            kind: None,
+                            thread_id: None,
+                            hop_count: None,
+                            attachments,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 4. Normal space coding sessions (non-bot, non-archived, non-subagent)
+        let sessions = self.list_sessions().unwrap_or_default();
+        for sess in &sessions {
+            if seen_bot_sessions.contains(&sess.id) || is_maintainer_bot_session_id(&sess.id) {
+                continue;
+            }
+            let space_name = space_map
+                .get(&sess.space_id)
+                .map(|s| s.space_name.clone())
+                .unwrap_or_else(|| sess.space_id.clone());
+            let messages = self.load_messages(&sess.id).unwrap_or_default();
+            for msg in &messages {
+                if msg.role != Role::User {
+                    continue;
+                }
+                if let Some(compacted_count) = parse_compacted_history_message(msg) {
+                    items.push(CommsFeedItemRecord {
+                        id: msg.id.clone(),
+                        source_kind: "compaction".to_string(),
+                        created_at: msg.created_at.to_rfc3339(),
+                        sender_type: "system".to_string(),
+                        sender_name: "System".to_string(),
+                        sender_icon: None,
+                        sender_space_id: None,
+                        sender_space_name: None,
+                        recipient_alias: format!("@{space_name} · {}", sess.title),
+                        recipient_space_id: Some(sess.space_id.clone()),
+                        recipient_space_name: Some(space_name.clone()),
+                        recipient_session_id: Some(sess.id.clone()),
+                        recipient_session_title: Some(sess.title.clone()),
+                        subject: None,
+                        body: format_compaction_body(compacted_count),
+                        kind: None,
+                        thread_id: None,
+                        hop_count: None,
+                        attachments: Vec::new(),
+                    });
+                    continue;
+                }
+                if !is_human_user_message(msg, false) {
+                    continue;
+                }
+                let body = extract_visible_text(msg);
+                let attachments = extract_comms_attachments(msg);
+                if body.is_empty() && attachments.is_empty() {
+                    continue;
+                }
+                items.push(CommsFeedItemRecord {
+                    id: msg.id.clone(),
+                    source_kind: "user_to_session".to_string(),
+                    created_at: msg.created_at.to_rfc3339(),
+                    sender_type: "user".to_string(),
+                    sender_name: "You".to_string(),
+                    sender_icon: None,
+                    sender_space_id: None,
+                    sender_space_name: None,
+                    recipient_alias: format!("@{space_name} · {}", sess.title),
+                    recipient_space_id: Some(sess.space_id.clone()),
+                    recipient_space_name: Some(space_name.clone()),
+                    recipient_session_id: Some(sess.id.clone()),
+                    recipient_session_title: Some(sess.title.clone()),
+                    subject: None,
+                    body,
+                    kind: None,
+                    thread_id: None,
+                    hop_count: None,
+                    attachments,
+                });
+            }
+        }
+
+        Ok(items)
+    }
+
+    /// Idempotently backfills `comms_feed_items` from `inter_space_messages` and current
+    /// session JSONL histories using `INSERT OR IGNORE`.
+    pub fn backfill_comms_feed_from_history(&self) -> Result<usize> {
+        let items = self.collect_backfill_comms_feed_items()?;
+        let count = items.len();
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start backfill write tx: {e}")))?;
+        for item in &items {
+            insert_comms_feed_item_in_tx(&tx, item)?;
+        }
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit comms backfill: {e}")))?;
+        Ok(count)
+    }
+
+    /// One-time startup migration that backfills `comms_feed_items` from existing
+    /// `inter_space_messages` and JSONL histories and records the migration marker atomically.
+    pub(crate) fn migrate_comms_feed_items_v1(&self) -> Result<()> {
+        if self.migration_applied(COMMS_FEED_ITEMS_BACKFILL_MIGRATION) {
+            return Ok(());
+        }
+        let items = self.collect_backfill_comms_feed_items()?;
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("migration {COMMS_FEED_ITEMS_BACKFILL_MIGRATION}: {e}"))
+        })?;
+        for item in &items {
+            insert_comms_feed_item_in_tx(&tx, item)?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![COMMS_FEED_ITEMS_BACKFILL_MIGRATION, Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!("migration {COMMS_FEED_ITEMS_BACKFILL_MIGRATION}: {e}"))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("migration {COMMS_FEED_ITEMS_BACKFILL_MIGRATION}: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Returns the unified comms group-chat feed directly from the append-only SQLite
+    /// `comms_feed_items` table (`O(limit)`), surviving session compaction forever.
     ///
-    /// Always returned newest-first (`created_at DESC`, tie-broken deterministically by `id DESC`).
+    /// Always returned newest-first (`created_at DESC, id DESC`).
     pub fn list_comms_feed(
         &self,
         space_id: Option<&str>,
@@ -768,171 +1254,58 @@ impl SessionStore {
             DEFAULT_COMMS_LIST_LIMIT
         } else {
             limit.min(MAX_COMMS_LIST_LIMIT)
+        } as i64;
+
+        let conn = self.lock_db();
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut owned_params: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(tid) = thread_filter {
+            clauses.push("thread_id = ?");
+            owned_params.push(rusqlite::types::Value::Text(tid.to_string()));
+        }
+        if let Some(sid) = space_filter {
+            clauses.push("(sender_space_id = ? OR recipient_space_id = ?)");
+            owned_params.push(rusqlite::types::Value::Text(sid.to_string()));
+            owned_params.push(rusqlite::types::Value::Text(sid.to_string()));
+        }
+        owned_params.push(rusqlite::types::Value::Integer(capped_limit));
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
         };
+        let sql = format!(
+            "SELECT id, source_kind, created_at, sender_type, sender_name, sender_icon,
+                    sender_space_id, sender_space_name, recipient_alias, recipient_space_id,
+                    recipient_space_name, recipient_session_id, recipient_session_title,
+                    subject, body, kind, thread_id, hop_count, attachments_json
+             FROM comms_feed_items
+             {where_sql}
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?"
+        );
 
-        let space_map = self.comms_space_bot_map();
-        let mut items: Vec<CommsFeedItemRecord> = Vec::new();
+        let mut stmt = conn.prepare(&sql).map_err(|e| {
+            AgentError::Storage(format!("failed to prepare comms_feed_items query: {e}"))
+        })?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(owned_params.iter()),
+                row_to_comms_feed_item,
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to query comms_feed_items: {e}"))
+            })?;
 
-        // 1. Inter-space messages
-        let inter_space = self.list_inter_space_messages(space_filter, thread_filter, capped_limit)?;
-        for rec in &inter_space {
-            items.push(inter_space_record_to_feed_item(rec, &space_map));
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| {
+                AgentError::Storage(format!("failed to read comms_feed_item row: {e}"))
+            })?);
         }
-
-        // Sources 2, 3, and 4 do not carry a `thread_id`, so skip them when filtering by thread.
-        if thread_filter.is_none() {
-            // 2 & 3. Maintainer bot sessions
-            let mut seen_bot_sessions = BTreeSet::new();
-            for (sid, info) in &space_map {
-                if let Some(filter_sid) = space_filter {
-                    if sid != filter_sid {
-                        continue;
-                    }
-                }
-                let Some(bot_session_id) = info.bot_session_id.as_deref() else {
-                    continue;
-                };
-                if !is_maintainer_bot_session_id(bot_session_id) {
-                    continue;
-                }
-                if !seen_bot_sessions.insert(bot_session_id.to_string()) {
-                    continue;
-                }
-                let messages = self.load_messages(bot_session_id).unwrap_or_default();
-                let mut last_user_was_human = false;
-                for msg in &messages {
-                    match msg.role {
-                        Role::User => {
-                            let body = extract_visible_text(msg);
-                            let attachments = extract_comms_attachments(msg);
-                            if (body.is_empty() && attachments.is_empty())
-                                || is_synthetic_bot_user_message(&body)
-                            {
-                                last_user_was_human = false;
-                                continue;
-                            }
-                            last_user_was_human = true;
-                            items.push(CommsFeedItemRecord {
-                                id: msg.id.clone(),
-                                source_kind: "user_to_maintainer".to_string(),
-                                created_at: msg.created_at.to_rfc3339(),
-                                sender_type: "user".to_string(),
-                                sender_name: "You".to_string(),
-                                sender_icon: None,
-                                sender_space_id: None,
-                                sender_space_name: None,
-                                recipient_alias: format!("@{}", info.space_name),
-                                recipient_space_id: Some(sid.clone()),
-                                recipient_space_name: Some(info.space_name.clone()),
-                                recipient_session_id: Some(bot_session_id.to_string()),
-                                recipient_session_title: None,
-                                subject: None,
-                                body,
-                                kind: None,
-                                thread_id: None,
-                                hop_count: None,
-                                attachments,
-                            });
-                        }
-                        Role::Assistant => {
-                            if !last_user_was_human {
-                                continue;
-                            }
-                            let body = extract_visible_text(msg);
-                            let attachments = extract_comms_attachments(msg);
-                            if is_silent_assistant_reply(&body) && attachments.is_empty() {
-                                continue;
-                            }
-                            items.push(CommsFeedItemRecord {
-                                id: msg.id.clone(),
-                                source_kind: "maintainer_to_user".to_string(),
-                                created_at: msg.created_at.to_rfc3339(),
-                                sender_type: "bot".to_string(),
-                                sender_name: info.space_name.clone(),
-                                sender_icon: info.bot_icon.clone(),
-                                sender_space_id: Some(sid.clone()),
-                                sender_space_name: Some(info.space_name.clone()),
-                                recipient_alias: "@You".to_string(),
-                                recipient_space_id: None,
-                                recipient_space_name: None,
-                                recipient_session_id: Some(bot_session_id.to_string()),
-                                recipient_session_title: None,
-                                subject: None,
-                                body,
-                                kind: None,
-                                thread_id: None,
-                                hop_count: None,
-                                attachments,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            // 4. Normal space coding sessions (non-bot, non-archived, non-subagent)
-            let sessions = self.list_sessions().unwrap_or_default();
-            for sess in &sessions {
-                if let Some(filter_sid) = space_filter {
-                    if sess.space_id != filter_sid {
-                        continue;
-                    }
-                }
-                if seen_bot_sessions.contains(&sess.id) || is_maintainer_bot_session_id(&sess.id) {
-                    continue;
-                }
-                let space_name = space_map
-                    .get(&sess.space_id)
-                    .map(|s| s.space_name.clone())
-                    .unwrap_or_else(|| sess.space_id.clone());
-                let messages = self.load_messages(&sess.id).unwrap_or_default();
-                for msg in &messages {
-                    if msg.role != Role::User {
-                        continue;
-                    }
-                    if msg.origin.as_deref() != Some(MESSAGE_ORIGIN_HUMAN) {
-                        continue;
-                    }
-                    let body = extract_visible_text(msg);
-                    let attachments = extract_comms_attachments(msg);
-                    if (body.is_empty() && attachments.is_empty())
-                        || is_synthetic_bot_user_message(&body)
-                    {
-                        continue;
-                    }
-                    items.push(CommsFeedItemRecord {
-                        id: msg.id.clone(),
-                        source_kind: "user_to_session".to_string(),
-                        created_at: msg.created_at.to_rfc3339(),
-                        sender_type: "user".to_string(),
-                        sender_name: "You".to_string(),
-                        sender_icon: None,
-                        sender_space_id: None,
-                        sender_space_name: None,
-                        recipient_alias: format!("@{space_name} · {}", sess.title),
-                        recipient_space_id: Some(sess.space_id.clone()),
-                        recipient_space_name: Some(space_name.clone()),
-                        recipient_session_id: Some(sess.id.clone()),
-                        recipient_session_title: Some(sess.title.clone()),
-                        subject: None,
-                        body,
-                        kind: None,
-                        thread_id: None,
-                        hop_count: None,
-                        attachments,
-                    });
-                }
-            }
-        }
-
-        // Deterministic newest-first ordering: (timestamp DESC, id DESC).
-        items.sort_by(|a, b| {
-            let ka = parse_rfc3339_sort_key(&a.created_at);
-            let kb = parse_rfc3339_sort_key(&b.created_at);
-            kb.cmp(&ka).then_with(|| b.id.cmp(&a.id))
-        });
-        items.truncate(capped_limit);
-        Ok(items)
+        Ok(out)
     }
 
     /// Returns the distinct, sorted space IDs that have sent or received a message in `thread_id`.
@@ -1347,6 +1720,11 @@ mod tests {
             .append_message(&coding_sess.id, &coding_legacy_msg)
             .expect("append legacy untagged user_to_session");
 
+        // Backfill JSONL histories into comms_feed_items and query the SQLite feed.
+        store
+            .backfill_comms_feed_from_history()
+            .expect("backfill comms feed");
+
         // Full merged feed: exactly 4 items (no synthetic inbox/replies, no bot_delegated, no legacy untagged)
         let feed = store.list_comms_feed(None, None, 100).expect("list feed");
         assert_eq!(feed.len(), 4, "got feed: {feed:#?}");
@@ -1395,5 +1773,235 @@ mod tests {
             .expect("list thread feed");
         assert_eq!(thread_feed.len(), 1);
         assert_eq!(thread_feed[0].id, inter.id);
+    }
+
+    #[test]
+    fn origin_allowlist_never_treats_non_human_as_you() {
+        use ti_core::{
+            MESSAGE_ORIGIN_BOT_DELEGATED, MESSAGE_ORIGIN_COMPACTION, MESSAGE_ORIGIN_SYSTEM_INBOX,
+        };
+
+        let make = |text: &str, origin: Option<&str>| {
+            let mut m = Message::user_text(text);
+            m.origin = origin.map(str::to_string);
+            m
+        };
+
+        // Strict allowlist when origin is present
+        assert!(is_human_user_message(&make("hello", Some(MESSAGE_ORIGIN_HUMAN)), false));
+        assert!(is_human_user_message(&make("hello", Some(MESSAGE_ORIGIN_HUMAN)), true));
+        assert!(!is_human_user_message(&make("hello", Some(MESSAGE_ORIGIN_SYSTEM_INBOX)), false));
+        assert!(!is_human_user_message(&make("hello", Some(MESSAGE_ORIGIN_SYSTEM_INBOX)), true));
+        assert!(!is_human_user_message(&make("hello", Some(MESSAGE_ORIGIN_BOT_DELEGATED)), false));
+        assert!(!is_human_user_message(&make("hello", Some(MESSAGE_ORIGIN_BOT_DELEGATED)), true));
+        assert!(!is_human_user_message(&make("hello", Some(MESSAGE_ORIGIN_COMPACTION)), false));
+        assert!(!is_human_user_message(&make("hello", Some(MESSAGE_ORIGIN_COMPACTION)), true));
+        assert!(!is_human_user_message(&make("hello", Some("future_automated_origin")), false));
+        assert!(!is_human_user_message(&make("hello", Some("future_automated_origin")), true));
+
+        // Legacy untagged (origin == None)
+        assert!(!is_human_user_message(&make("legacy coding prompt", None), false));
+        assert!(is_human_user_message(&make("legacy maintainer prompt", None), true));
+        assert!(!is_human_user_message(
+            &make("<compacted_history count=\"1170\">\nsummary\n</compacted_history>", None),
+            true
+        ));
+        assert!(!is_human_user_message(
+            &make("[Bot Inbox Digest: 1 new notification]\n1. Item", None),
+            true
+        ));
+        assert!(!is_human_user_message(&make("[System] server restarted", None), true));
+    }
+
+    #[test]
+    fn backfill_converts_legacy_compacted_history_to_system_indicator() {
+        use ti_core::ThinkingLevel;
+
+        let dir = TempDir::new("ti-comms-legacy-compact-backfill");
+        let infra_id;
+        let legacy_compact_id;
+        let real_human_id;
+        {
+            let store = SessionStore::open(&dir.0).expect("open store");
+            let infra = store.create_space("Infra").expect("create infra");
+            infra_id = infra.id.clone();
+            let infra_bot = store
+                .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+                .expect("ensure infra bot");
+
+            // Simulate a pre-migration JSONL with an untagged <compacted_history count="1170">
+            // and a real human message.
+            let legacy_compact = Message::user_text(
+                "<compacted_history count=\"1170\">\n[Compacted 1170 earlier messages]\n</compacted_history>",
+            );
+            legacy_compact_id = legacy_compact.id.clone();
+            let real_human = Message::user_text("Status update please");
+            real_human_id = real_human.id.clone();
+
+            store
+                .append_message(&infra_bot.session_id, &legacy_compact)
+                .expect("append legacy compact");
+            store
+                .append_message(&infra_bot.session_id, &real_human)
+                .expect("append real human");
+
+            // Simulate upgrading from an older DB that did not yet have the backfill migration marker.
+            let mut conn = store.lock_db();
+            let tx = write_tx(&mut conn).expect("write tx");
+            tx.execute(
+                "DELETE FROM migrations WHERE name = ?1",
+                params![COMMS_FEED_ITEMS_BACKFILL_MIGRATION],
+            )
+            .expect("delete migration marker");
+            tx.commit().expect("commit");
+        }
+
+        // Re-opening runs `migrate_comms_feed_items_v1` automatically.
+        let store = SessionStore::open(&dir.0).expect("reopen store");
+        assert!(store.migration_applied(COMMS_FEED_ITEMS_BACKFILL_MIGRATION));
+
+        let feed = store
+            .list_comms_feed(Some(&infra_id), None, 50)
+            .expect("list feed");
+        assert_eq!(feed.len(), 2, "got feed: {feed:#?}");
+
+        let compact_item = feed
+            .iter()
+            .find(|i| i.id == legacy_compact_id)
+            .expect("compaction indicator present");
+        assert_eq!(compact_item.source_kind, "compaction");
+        assert_eq!(compact_item.sender_type, "system");
+        assert_eq!(compact_item.sender_name, "System");
+        assert_eq!(compact_item.recipient_alias, "@Infra");
+        assert_eq!(compact_item.body, "Compacted 1,170 earlier messages");
+
+        let human_item = feed
+            .iter()
+            .find(|i| i.id == real_human_id)
+            .expect("human message present");
+        assert_eq!(human_item.source_kind, "user_to_maintainer");
+        assert_eq!(human_item.sender_type, "user");
+        assert_eq!(human_item.sender_name, "You");
+    }
+
+    #[test]
+    fn compaction_preserves_existing_comms_feed_and_appends_system_indicator() {
+        use ti_core::ThinkingLevel;
+
+        let dir = TempDir::new("ti-comms-survives-compaction");
+        let store = SessionStore::open(&dir.0).expect("open store");
+        let infra = store.create_space("Infra").expect("create infra");
+        let infra_bot = store
+            .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+            .expect("ensure infra bot");
+
+        // Persist 6 messages in JSONL and record the first human + reply in comms_feed_items.
+        let mut first_human_id = String::new();
+        let mut first_reply_id = String::new();
+        for i in 0..3 {
+            let mut u = Message::user_text(format!("Human question {i}"));
+            u.origin = Some(MESSAGE_ORIGIN_HUMAN.to_string());
+            let a = Message::new(
+                Role::Assistant,
+                vec![ContentBlock::Text {
+                    text: format!("Maintainer reply {i}"),
+                }],
+            );
+            if i == 0 {
+                first_human_id = u.id.clone();
+                first_reply_id = a.id.clone();
+            }
+            store
+                .append_message(&infra_bot.session_id, &u)
+                .expect("append user");
+            store
+                .append_message(&infra_bot.session_id, &a)
+                .expect("append assistant");
+            store
+                .insert_comms_feed_item(&CommsFeedItemRecord {
+                    id: u.id.clone(),
+                    source_kind: "user_to_maintainer".into(),
+                    created_at: u.created_at.to_rfc3339(),
+                    sender_type: "user".into(),
+                    sender_name: "You".into(),
+                    sender_icon: None,
+                    sender_space_id: None,
+                    sender_space_name: None,
+                    recipient_alias: "@Infra".into(),
+                    recipient_space_id: Some(infra.id.clone()),
+                    recipient_space_name: Some("Infra".into()),
+                    recipient_session_id: Some(infra_bot.session_id.clone()),
+                    recipient_session_title: None,
+                    subject: None,
+                    body: format!("Human question {i}"),
+                    kind: None,
+                    thread_id: None,
+                    hop_count: None,
+                    attachments: Vec::new(),
+                })
+                .expect("insert user feed item");
+            store
+                .insert_comms_feed_item(&CommsFeedItemRecord {
+                    id: a.id.clone(),
+                    source_kind: "maintainer_to_user".into(),
+                    created_at: a.created_at.to_rfc3339(),
+                    sender_type: "bot".into(),
+                    sender_name: "Infra".into(),
+                    sender_icon: Some(infra_bot.icon.clone()),
+                    sender_space_id: Some(infra.id.clone()),
+                    sender_space_name: Some("Infra".into()),
+                    recipient_alias: "@You".into(),
+                    recipient_space_id: None,
+                    recipient_space_name: None,
+                    recipient_session_id: Some(infra_bot.session_id.clone()),
+                    recipient_session_title: None,
+                    subject: None,
+                    body: format!("Maintainer reply {i}"),
+                    kind: None,
+                    thread_id: None,
+                    hop_count: None,
+                    attachments: Vec::new(),
+                })
+                .expect("insert reply feed item");
+        }
+
+        // Compact older messages from JSONL (keep only 2 most recent).
+        let (compacted, maybe_indicator) = store
+            .compact_session_history_with_feed_item(&infra_bot.session_id, 2, None)
+            .expect("compact session");
+        assert_eq!(compacted, 4);
+        let indicator = maybe_indicator.expect("compaction feed item returned");
+        assert_eq!(indicator.source_kind, "compaction");
+        assert_eq!(indicator.sender_type, "system");
+        assert_eq!(indicator.sender_name, "System");
+        assert_eq!(indicator.recipient_alias, "@Infra");
+        assert_eq!(indicator.body, "Compacted 4 earlier messages");
+
+        // Verify compacted JSONL summary carries explicit MESSAGE_ORIGIN_COMPACTION.
+        let remaining_jsonl = store
+            .load_messages(&infra_bot.session_id)
+            .expect("load compacted jsonl");
+        assert_eq!(
+            remaining_jsonl[0].origin.as_deref(),
+            Some(MESSAGE_ORIGIN_COMPACTION)
+        );
+        assert!(remaining_jsonl.iter().all(|m| m.id != first_human_id));
+        assert!(remaining_jsonl.iter().all(|m| m.id != first_reply_id));
+
+        // Verify SQLite comms_feed_items STILL has the earlier human message & maintainer reply,
+        // PLUS the compaction system indicator (and never a "You" bubble for the summary).
+        let feed = store
+            .list_comms_feed(Some(&infra.id), None, 50)
+            .expect("list feed after compaction");
+        assert_eq!(feed.len(), 7, "6 original items + 1 compaction indicator");
+        assert!(feed.iter().any(|i| i.id == first_human_id && i.sender_type == "user"));
+        assert!(feed.iter().any(|i| i.id == first_reply_id && i.sender_type == "bot"));
+        let persisted_indicator = feed
+            .iter()
+            .find(|i| i.id == indicator.id)
+            .expect("persisted compaction indicator");
+        assert_eq!(persisted_indicator.source_kind, "compaction");
+        assert_eq!(persisted_indicator.sender_type, "system");
+        assert_eq!(persisted_indicator.sender_name, "System");
     }
 }

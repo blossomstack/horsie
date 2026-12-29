@@ -415,13 +415,13 @@ impl ServerState {
         self.extensions.tools.get(COMPUTER_CONTROL_TOOL_NAME).is_ok()
     }
 
-    /// Forwards `ti_*` / space-bot tool state changes to SSE clients. With `drive_sessions`,
-    /// the server itself runs delegated prompts and cancels archived sessions; the desktop
-    /// app's embedded server leaves those to the app, which handles them in the UI.
+    /// Forwards `ti_*` / space-bot tool state changes to SSE clients and dispatches
+    /// server-owned session operations (`SendSessionMessage` with `MESSAGE_ORIGIN_BOT_DELEGATED`
+    /// and `CancelSession`) on `ServerState` in both standalone and desktop embedded modes.
     pub fn spawn_ti_state_bridge(
         self: &Arc<Self>,
         mut state_rx: broadcast::Receiver<TiStateChange>,
-        drive_sessions: bool,
+        _drive_sessions: bool,
     ) {
         let bridge_state = self.clone();
         let bridge_shutdown = self.shutdown.clone();
@@ -463,9 +463,11 @@ impl ServerState {
                                 bridge_state.emit_bot_inbox_updated(space_id, bot_id);
                                 bridge_state.process_bot_inbox_wakeups(Utc::now());
                             }
-                            Ok(TiStateChange::SendSessionMessage { session_id, prompt, .. })
-                                if drive_sessions =>
-                            {
+                            Ok(TiStateChange::SendSessionMessage { session_id, prompt, .. }) => {
+                                // Always dispatch on ServerState (which owns `active_runs` in both
+                                // standalone and desktop embedded modes) with explicit
+                                // `MESSAGE_ORIGIN_BOT_DELEGATED` so bot-delegated prompts never
+                                // route through the human HTTP endpoint or appear as "You" in Comms.
                                 if let Err(err) = bridge_state
                                     .send_or_queue_content_message_with_origin(
                                         &session_id,
@@ -714,21 +716,16 @@ impl ServerState {
     }
 
     fn emit_user_comms_feed_item(&self, sess: &SessionMeta, msg: &Message) {
+        if !ti_extensions::is_human_user_message(msg, false) {
+            return;
+        }
         let body = ti_extensions::extract_visible_text(msg);
         let attachments = ti_extensions::extract_comms_attachments(msg);
-        if (body.is_empty() && attachments.is_empty())
-            || ti_extensions::is_synthetic_bot_user_message(&body)
-        {
+        if body.is_empty() && attachments.is_empty() {
             return;
         }
         let is_maintainer = ti_extensions::is_maintainer_bot_session_id(&sess.id);
-        if is_maintainer {
-            if msg.origin.as_deref() == Some(ti_core::MESSAGE_ORIGIN_BOT_DELEGATED) {
-                return;
-            }
-        } else if sess.parent_session_id.is_some()
-            || msg.origin.as_deref() != Some(ti_core::MESSAGE_ORIGIN_HUMAN)
-        {
+        if !is_maintainer && sess.parent_session_id.is_some() {
             return;
         }
         let space_name = self
@@ -783,6 +780,14 @@ impl ServerState {
                 attachments,
             }
         };
+        if let Err(err) = self.store.insert_comms_feed_item(&record) {
+            tracing::warn!(
+                session_id = %sess.id,
+                message_id = %record.id,
+                error = %err,
+                "failed to persist user comms feed item"
+            );
+        }
         self.emit_comms_feed_item_created(&record);
     }
 
@@ -848,6 +853,14 @@ impl ServerState {
             hop_count: None,
             attachments,
         };
+        if let Err(err) = self.store.insert_comms_feed_item(&record) {
+            tracing::warn!(
+                session_id = %session_id,
+                message_id = %record.id,
+                error = %err,
+                "failed to persist maintainer reply comms feed item"
+            );
+        }
         self.emit_comms_feed_item_created(&record);
     }
 
@@ -1990,8 +2003,9 @@ impl ServerState {
                     .rev()
                     .find(|m| m.role == Role::User)
                     .is_some_and(|m| {
-                        let text = ti_extensions::extract_visible_text(m);
-                        !text.is_empty() && !ti_extensions::is_synthetic_bot_user_message(&text)
+                        ti_extensions::is_human_user_message(m, false)
+                            && (!ti_extensions::extract_visible_text(m).is_empty()
+                                || !ti_extensions::extract_comms_attachments(m).is_empty())
                     });
             let history_len_before = history.len();
 
@@ -2435,7 +2449,14 @@ impl ServerState {
                 .unwrap_or_default(),
             task.prompt
         );
-        let _ = self.send_or_queue_message(&task.session_id, prompt, None, true);
+        let _ = self.send_or_queue_content_message_with_origin(
+            &task.session_id,
+            vec![ContentBlock::Text { text: prompt }],
+            None,
+            true,
+            None,
+            Some(ti_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
+        );
     }
 
     fn evaluate_bot_working_hours(&self, last_states: &mut HashMap<String, Option<bool>>) {
@@ -2571,14 +2592,15 @@ impl ServerState {
                     .update_bot_inbox_settings(&bot.id, None, None, None, Some(now));
             }
             let (prompt, _) = format_coalesced_wakeup(&unmuted, !has_immediate, earlier > 0);
-            match self.send_or_queue_content_message_with_id(
+            match self.send_or_queue_content_message_with_origin(
                 &bot.session_id,
                 vec![ContentBlock::Text { text: prompt }],
                 None,
                 true,
                 Some(prompt_id.clone()),
+                Some(ti_core::MESSAGE_ORIGIN_SYSTEM_INBOX),
             ) {
-                Ok((_, queued)) => {
+                Ok((_, queued, _, _)) => {
                     self.wake_hold_logged
                         .lock()
                         .expect("wake_hold_logged mutex poisoned")
@@ -3018,12 +3040,15 @@ impl ServerState {
             if (now - last_activity).num_seconds() < BOT_IDLE_AUTOCOMPACT_SECS {
                 continue;
             }
-            if let Ok(compacted) = self.store.compact_session_history(
+            if let Ok((compacted, feed_item)) = self.store.compact_session_history_with_feed_item(
                 &bot.session_id,
                 BOT_AUTOCOMPACT_KEEP_RECENT,
                 None,
             ) {
                 if compacted > 0 {
+                    if let Some(record) = feed_item {
+                        self.emit_comms_feed_item_created(&record);
+                    }
                     tracing::info!(
                         bot_id = %bot.id,
                         compacted,

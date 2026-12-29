@@ -26999,16 +26999,13 @@ impl TiApp {
                 }
                 self.select_session(session_id, window, cx);
             }
-            TiStateChange::SendSessionMessage {
-                space_id,
-                session_id,
-                prompt,
-            } => {
+            TiStateChange::SendSessionMessage { space_id, .. } => {
+                // Dispatched directly on ServerState with `MESSAGE_ORIGIN_BOT_DELEGATED`
+                // by `spawn_ti_state_bridge`; only refresh the local session list here
+                // so bot-delegated prompts never route through the human HTTP endpoint.
                 if self.active_space_id == space_id {
                     self.refresh_sessions();
                 }
-                let content = vec![ContentBlock::Text { text: prompt.clone() }];
-                self.start_turn_for_session(&session_id, content, cx);
                 cx.notify();
             }
             TiStateChange::IssuesUpdated => {
