@@ -53,6 +53,7 @@ fn event_matches_filter(
         ServerEvent::SpacesUpdated(p)
         | ServerEvent::SessionsUpdated(p)
         | ServerEvent::IssuesUpdated(p)
+        | ServerEvent::PagesUpdated(p)
         | ServerEvent::BotsUpdated(p)
         | ServerEvent::SettingsUpdated(p) => (p.space_id.as_deref(), None),
         ServerEvent::SessionUpdated(e) => {
@@ -63,6 +64,7 @@ fn event_matches_filter(
         }
         ServerEvent::IssueUpdated(e) => (Some(e.issue.space_id.as_str()), None),
         ServerEvent::IssueDeleted(e) => (Some(e.space_id.as_str()), None),
+        ServerEvent::PageDeleted(e) => (Some(e.space_id.as_str()), None),
         ServerEvent::BotUpdated(e) => (Some(e.bot.space_id.as_str()), None),
         ServerEvent::BotDeleted(e) => (Some(e.space_id.as_str()), None),
         ServerEvent::BotInboxUpdated(e) => (Some(e.space_id.as_str()), None),

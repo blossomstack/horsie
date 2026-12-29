@@ -1,6 +1,6 @@
 use crate::settings::ServerSettings;
 use crate::ti_tools::SessionStatusSnapshot;
-use ti_api::{bots, common, events, issues, sessions, settings, spaces};
+use ti_api::{bots, common, events, issues, pages, sessions, settings, spaces};
 use ti_core::{
     AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig,
@@ -11,7 +11,9 @@ use ti_core::{
     SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig, ToolCall, ToolResult, Usage,
 };
 use ti_extensions::{
-    DiscoveredPlugin, McpServerSnapshot, McpServerStatus, ScheduleKind, ScheduledTask,
+    CalloutTone, ChoiceKind, ChoiceOption, DiscoveredPlugin, McpServerSnapshot, McpServerStatus,
+    MetricItem, PageBlock, PageBlockResponse, PageRecord, PageSection, PageStatus, PageSummary,
+    ScheduleKind, ScheduledTask,
 };
 
 pub fn to_api_thinking_level(v: ThinkingLevel) -> common::ThinkingLevel {
@@ -30,6 +32,163 @@ pub fn from_api_thinking_level(v: common::ThinkingLevel) -> ThinkingLevel {
         common::ThinkingLevel::Medium => ThinkingLevel::Medium,
         common::ThinkingLevel::High => ThinkingLevel::High,
     }
+}
+
+pub fn to_api_page_status(v: PageStatus) -> pages::PageStatus {
+    match v {
+        PageStatus::Open => pages::PageStatus::Open,
+        PageStatus::Submitted => pages::PageStatus::Submitted,
+        PageStatus::Archived => pages::PageStatus::Archived,
+    }
+}
+
+pub fn to_api_callout_tone(v: CalloutTone) -> pages::CalloutTone {
+    match v {
+        CalloutTone::Info => pages::CalloutTone::Info,
+        CalloutTone::Tip => pages::CalloutTone::Tip,
+        CalloutTone::Warning => pages::CalloutTone::Warning,
+    }
+}
+
+pub fn to_api_choice_kind(v: ChoiceKind) -> pages::ChoiceKind {
+    match v {
+        ChoiceKind::Single => pages::ChoiceKind::Single,
+        ChoiceKind::Multi => pages::ChoiceKind::Multi,
+        ChoiceKind::Confirm => pages::ChoiceKind::Confirm,
+        ChoiceKind::Text => pages::ChoiceKind::Text,
+    }
+}
+
+pub fn to_api_metric_item(v: &MetricItem) -> pages::MetricItem {
+    pages::MetricItem::new(v.label.clone(), v.value.clone(), v.caption.clone())
+}
+
+pub fn to_api_choice_option(v: &ChoiceOption) -> pages::ChoiceOption {
+    pages::ChoiceOption::new(
+        v.id.clone(),
+        v.label.clone(),
+        v.description.clone(),
+        v.default,
+    )
+}
+
+pub fn to_api_page_block(v: &PageBlock) -> pages::PageBlock {
+    match v {
+        PageBlock::Markdown { id, content } => {
+            pages::PageBlock::Markdown(pages::MarkdownBlock::new(id.clone(), content.clone()))
+        }
+        PageBlock::Callout {
+            id,
+            tone,
+            title,
+            content,
+        } => pages::PageBlock::Callout(pages::CalloutBlock::new(
+            id.clone(),
+            to_api_callout_tone(*tone),
+            title.clone(),
+            content.clone(),
+        )),
+        PageBlock::Metrics { id, items } => pages::PageBlock::Metrics(pages::MetricsBlock::new(
+            id.clone(),
+            items.iter().map(to_api_metric_item).collect(),
+        )),
+        PageBlock::Choice {
+            id,
+            title,
+            description,
+            kind,
+            options,
+            allow_note,
+            required,
+        } => pages::PageBlock::Choice(pages::ChoiceBlock::new(
+            id.clone(),
+            title.clone(),
+            description.clone(),
+            to_api_choice_kind(*kind),
+            options.iter().map(to_api_choice_option).collect(),
+            *allow_note,
+            *required,
+        )),
+    }
+}
+
+pub fn to_api_page_section(v: &PageSection) -> pages::PageSection {
+    pages::PageSection::new(
+        v.id.clone(),
+        v.title.clone(),
+        v.blocks.iter().map(to_api_page_block).collect(),
+    )
+}
+
+pub fn to_api_page_block_response(v: &PageBlockResponse) -> pages::PageBlockResponse {
+    pages::PageBlockResponse::new(
+        v.selected.clone(),
+        v.confirmed,
+        v.text.clone(),
+        v.note.clone(),
+        (!v.updated_at.is_empty()).then(|| v.updated_at.clone()),
+    )
+}
+
+pub fn from_api_page_responses(
+    entries: Vec<pages::PageResponseEntry>,
+) -> std::collections::BTreeMap<String, PageBlockResponse> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            let r = entry.response;
+            (
+                entry.block_id,
+                PageBlockResponse {
+                    selected: r.selected,
+                    confirmed: r.confirmed,
+                    text: r.text,
+                    note: r.note,
+                    updated_at: r.updated_at.unwrap_or_default(),
+                },
+            )
+        })
+        .collect()
+}
+
+pub fn to_api_page(v: &PageRecord) -> pages::Page {
+    pages::Page::new(
+        v.id.clone(),
+        v.space_id.clone(),
+        v.session_id.clone(),
+        v.title.clone(),
+        v.summary.clone(),
+        to_api_page_status(v.status),
+        v.version,
+        v.sections.iter().map(to_api_page_section).collect(),
+        v.responses
+            .iter()
+            .map(|(block_id, resp)| {
+                pages::PageResponseEntry::new(block_id.clone(), to_api_page_block_response(resp))
+            })
+            .collect(),
+        v.submitted_at.clone(),
+        v.created_at.clone(),
+        v.updated_at.clone(),
+    )
+}
+
+pub fn to_api_page_summary(v: &PageSummary) -> pages::PageSummary {
+    pages::PageSummary::new(
+        v.id.clone(),
+        v.space_id.clone(),
+        v.session_id.clone(),
+        v.title.clone(),
+        v.summary.clone(),
+        to_api_page_status(v.status),
+        v.version,
+        v.section_count as u64,
+        v.choice_count as u64,
+        v.answered_count as u64,
+        v.submitted_at.clone(),
+        v.created_at.clone(),
+        v.updated_at.clone(),
+    )
 }
 
 pub fn to_api_permission_mode(v: PermissionMode) -> common::PermissionMode {

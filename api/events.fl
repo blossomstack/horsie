@@ -186,6 +186,11 @@ struct IssueDeletedEvent {
     issue_id: String,
 }
 
+struct PageDeletedEvent {
+    space_id: String,
+    page_id: String,
+}
+
 struct BotUpdatedEvent {
     bot: Bot,
     unread_inbox_count: u64,
@@ -230,6 +235,8 @@ union ServerEvent {
     IssuesUpdated(StateChangePayload),
     IssueUpdated(IssueUpdatedEvent),
     IssueDeleted(IssueDeletedEvent),
+    PagesUpdated(StateChangePayload),
+    PageDeleted(PageDeletedEvent),
     BotsUpdated(StateChangePayload),
     BotUpdated(BotUpdatedEvent),
     BotDeleted(BotDeletedEvent),

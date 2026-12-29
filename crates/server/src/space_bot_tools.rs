@@ -159,13 +159,13 @@ pub(crate) fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Optio
     (maintainer.id == bot.id).then_some(bot)
 }
 
-enum SpaceIssueCaller {
+pub(crate) enum SpaceIssueCaller {
     Bot(BotMeta),
     Session(SessionMeta),
 }
 
 impl SpaceIssueCaller {
-    fn space_id(&self) -> &str {
+    pub(crate) fn space_id(&self) -> &str {
         match self {
             Self::Bot(bot) => &bot.space_id,
             Self::Session(session) => &session.space_id,
@@ -196,7 +196,10 @@ impl SpaceIssueCaller {
     }
 }
 
-fn resolve_space_caller(store: &SessionStore, session_id: &str) -> Option<SpaceIssueCaller> {
+pub(crate) fn resolve_space_caller(
+    store: &SessionStore,
+    session_id: &str,
+) -> Option<SpaceIssueCaller> {
     if let Some(bot) = resolve_space_bot(store, session_id) {
         return Some(SpaceIssueCaller::Bot(bot));
     }
@@ -382,6 +385,7 @@ impl Hook for SpaceBotGateHook {
                 .is_some();
             request.tools.retain(|t| {
                 !is_space_tool_name(&t.name)
+                    && t.name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
                     && (is_any_bot
                         || (t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
                             && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME))
@@ -421,6 +425,14 @@ impl Hook for SpaceBotGateHook {
                 session_id,
                 scope_arg,
             ) {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::ti_page_tool::TI_PAGE_TOOL_NAME {
+            if let Err(reason) = crate::ti_page_tool::resolve_ti_page_space(&self.store, session_id)
+            {
                 return Ok(HookAction::Block(reason));
             }
             return Ok(HookAction::Continue);

@@ -10174,6 +10174,7 @@ impl TiApp {
                     ServerEvent::IssuesUpdated(_) => {
                         self.refresh_issues();
                     }
+                    ServerEvent::PagesUpdated(_) | ServerEvent::PageDeleted(_) => {}
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
                         if issue.space_id == self.active_space_id {
@@ -23390,6 +23391,7 @@ impl TiApp {
                 self.refresh_issues();
                 cx.notify();
             }
+            TiStateChange::PagesUpdated { .. } => {}
             TiStateChange::BotInboxUpdated { bot_id } => {
                 let _ = self.refresh_bot_inbox_if_active(&bot_id);
                 cx.notify();

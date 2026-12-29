@@ -35,6 +35,7 @@ pub enum TiStateChange {
         prompt: String,
     },
     IssuesUpdated,
+    PagesUpdated { space_id: String, page_id: Option<String> },
     BotInboxUpdated { bot_id: String },
 }
 
@@ -454,6 +455,7 @@ fn is_ti_admin_tool(name: &str) -> bool {
     name.starts_with("ti_")
         && name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
         && name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
+        && name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
 }
 
 struct TiAdminToolGateHook;

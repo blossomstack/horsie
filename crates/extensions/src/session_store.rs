@@ -107,6 +107,28 @@ const NOTIFICATION_DEVICES_SCHEMA: &str = "
         ON notification_devices(platform);
 ";
 
+const PAGES_MIGRATION: &str = "pages_schema";
+const PAGES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS pages (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        version INTEGER NOT NULL DEFAULT 1,
+        sections_json TEXT NOT NULL,
+        responses_json TEXT NOT NULL DEFAULT '{}',
+        submitted_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pages_space_updated
+        ON pages(space_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_pages_session_updated
+        ON pages(session_id, updated_at DESC);
+";
+
 /// Key in `server_settings` holding the serialized `ServerSettings` JSON object.
 pub const SERVER_SETTINGS_KEY: &str = "app_settings";
 
@@ -528,6 +550,10 @@ pub struct SessionStore {
 pub type RunningSessionsProbe = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
 
 impl SessionStore {
+    pub(crate) fn lock_db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().expect("sqlite mutex poisoned")
+    }
+
     /// Returns whether the session is linked to at least one Kanban issue.
     pub fn session_has_issue_links(&self, session_id: &str) -> Result<bool> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
@@ -903,6 +929,7 @@ impl SessionStore {
             AGENT_PLUGIN_FILES_SCHEMA_MIGRATION,
             AGENT_PLUGIN_FILES_SCHEMA,
         )?;
+        run_schema_migration(&mut conn, PAGES_MIGRATION, PAGES_SCHEMA)?;
 
         // Non-destructive migration for existing ti.db files created before spaces/archiving/bots
         let _ = conn.execute("ALTER TABLE spaces ADD COLUMN default_target_json TEXT", []);
