@@ -6,13 +6,77 @@ use std::collections::HashMap;
 use ti_api::bots::BotSummary;
 use ti_api::common::Role;
 use ti_api::events::ServerEvent;
-use ti_api::issues::Issue;
+use ti_api::issues::{Issue, IssueDetail, IssueStatus};
+use ti_api::pages::{
+    ChoiceBlock, ChoiceKind, Page, PageBlock, PageBlockResponse, PageResponseEntry, PageSection,
+    PageSummary,
+};
 use ti_api::sessions::{
     ApprovalRequest, ContentBlock, Message, QuestionRequest, Session, SessionUsageSummary,
     SessionViewResponse, TextBlock,
 };
 use ti_api::spaces::{Space, SpaceViewResponse};
 use ti_client::ConnectionState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IssueStatusFilter {
+    #[default]
+    All,
+    Todo,
+    InProgress,
+    Review,
+    Done,
+}
+
+impl IssueStatusFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Todo,
+            Self::Todo => Self::InProgress,
+            Self::InProgress => Self::Review,
+            Self::Review => Self::Done,
+            Self::Done => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Todo => "Todo",
+            Self::InProgress => "In Progress",
+            Self::Review => "Review",
+            Self::Done => "Done",
+        }
+    }
+
+    pub fn matches(self, status: &IssueStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Todo => matches!(status, IssueStatus::Todo),
+            Self::InProgress => matches!(status, IssueStatus::InProgress),
+            Self::Review => matches!(status, IssueStatus::Review),
+            Self::Done => matches!(status, IssueStatus::Done),
+        }
+    }
+}
+
+pub fn next_issue_status(status: &IssueStatus) -> IssueStatus {
+    match status {
+        IssueStatus::Todo => IssueStatus::InProgress,
+        IssueStatus::InProgress => IssueStatus::Review,
+        IssueStatus::Review => IssueStatus::Done,
+        IssueStatus::Done => IssueStatus::Todo,
+    }
+}
+
+pub fn issue_status_label(status: &IssueStatus) -> &'static str {
+    match status {
+        IssueStatus::Todo => "todo",
+        IssueStatus::InProgress => "in progress",
+        IssueStatus::Review => "review",
+        IssueStatus::Done => "done",
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CachedSpace {
@@ -21,6 +85,8 @@ pub struct CachedSpace {
     pub issues: Vec<Issue>,
     pub open_issue_count: u64,
     pub issues_loaded: bool,
+    pub pages: Vec<PageSummary>,
+    pub pages_loaded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +97,7 @@ pub enum InputMode {
     NewSessionPrompt,
     NewIssuePrompt,
     QuestionPrompt,
+    PageTextPrompt,
 }
 
 /// Follow-up work requested by the SSE reducer (executed asynchronously by the runtime).
@@ -40,6 +107,7 @@ pub enum SseFollowUp {
     RefreshSpaces,
     RefreshSpace(String),
     RefreshIssues(String),
+    RefreshPages(String),
     RefreshActiveSession,
 }
 
@@ -72,6 +140,25 @@ pub struct AppState {
 
     pub selected_index: usize,
     pub scroll_from_bottom: u16,
+
+    // Issues detail & filter state
+    pub issue_filter: IssueStatusFilter,
+    pub active_issue_detail: Option<IssueDetail>,
+    pub detail_scroll: u16,
+
+    // Sessions archive filter
+    pub show_archived_sessions: bool,
+
+    // Pages viewer state
+    pub pages_unavailable: bool,
+    pub pages_return_view: ViewKind,
+    pub active_page: Option<Page>,
+    pub page_section_index: usize,
+    pub page_selected_choice: usize,
+    pub page_drafts: HashMap<String, PageBlockResponse>,
+    pub page_scroll: u16,
+    pub page_text_target_block_id: Option<String>,
+    pub page_text_is_note: bool,
 
     pub input_mode: InputMode,
     pub input_buffer: String,
@@ -110,6 +197,19 @@ impl AppState {
             spinner_frame: 0,
             selected_index: 0,
             scroll_from_bottom: 0,
+            issue_filter: IssueStatusFilter::All,
+            active_issue_detail: None,
+            detail_scroll: 0,
+            show_archived_sessions: false,
+            pages_unavailable: false,
+            pages_return_view: ViewKind::SpacesList,
+            active_page: None,
+            page_section_index: 0,
+            page_selected_choice: 0,
+            page_drafts: HashMap::new(),
+            page_scroll: 0,
+            page_text_target_block_id: None,
+            page_text_is_note: false,
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             input_cursor: 0,
@@ -381,6 +481,246 @@ impl AppState {
             .unwrap_or(&[])
     }
 
+    pub fn filtered_issues(&self) -> Vec<&Issue> {
+        self.active_space_issues()
+            .iter()
+            .filter(|i| self.issue_filter.matches(&i.status))
+            .collect()
+    }
+
+    pub fn cycle_issue_filter(&mut self) -> IssueStatusFilter {
+        self.issue_filter = self.issue_filter.next();
+        self.selected_index = 0;
+        self.touch();
+        self.issue_filter
+    }
+
+    pub fn visible_sessions(&self) -> Vec<&Session> {
+        self.active_space_sessions()
+            .iter()
+            .filter(|s| self.show_archived_sessions || s.archived_at.is_none())
+            .collect()
+    }
+
+    pub fn apply_space_pages(&mut self, space_id: &str, pages: Vec<PageSummary>) {
+        let entry = self.space_cache.entry(space_id.to_string()).or_default();
+        entry.pages = pages;
+        entry.pages_loaded = true;
+        self.touch();
+    }
+
+    pub fn active_space_pages(&self) -> &[PageSummary] {
+        self.active_space_id
+            .as_deref()
+            .and_then(|id| self.space_cache.get(id))
+            .map(|c| c.pages.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn apply_active_page(&mut self, page: Page) {
+        let same_page = self
+            .active_page
+            .as_ref()
+            .is_some_and(|p| p.id == page.id);
+        let mut drafts = HashMap::new();
+        for entry in &page.responses {
+            drafts.insert(entry.block_id.clone(), entry.response.clone());
+        }
+        self.page_drafts = drafts;
+        if !same_page {
+            self.page_section_index = 0;
+            self.page_selected_choice = 0;
+            self.page_scroll = 0;
+        } else {
+            let max_sec = page.sections.len().saturating_sub(1);
+            self.page_section_index = self.page_section_index.min(max_sec);
+            let choice_count = page
+                .sections
+                .get(self.page_section_index)
+                .map(|s| {
+                    s.blocks
+                        .iter()
+                        .filter(|b| matches!(b, PageBlock::Choice(_)))
+                        .count()
+                })
+                .unwrap_or(0);
+            self.page_selected_choice = if choice_count == 0 {
+                0
+            } else {
+                self.page_selected_choice.min(choice_count - 1)
+            };
+        }
+        self.active_page = Some(page);
+        self.touch();
+    }
+
+    pub fn current_page_section(&self) -> Option<&PageSection> {
+        let page = self.active_page.as_ref()?;
+        page.sections.get(self.page_section_index)
+    }
+
+    pub fn current_section_choice_blocks(&self) -> Vec<&ChoiceBlock> {
+        let Some(section) = self.current_page_section() else {
+            return Vec::new();
+        };
+        section
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                PageBlock::Choice(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn selected_choice_block(&self) -> Option<&ChoiceBlock> {
+        let choices = self.current_section_choice_blocks();
+        choices.get(self.page_selected_choice).copied()
+    }
+
+    fn is_choice_answered(resp: Option<&PageBlockResponse>, kind: &ChoiceKind) -> bool {
+        let Some(r) = resp else {
+            return false;
+        };
+        match kind {
+            ChoiceKind::Single | ChoiceKind::Multi => {
+                r.selected.as_ref().is_some_and(|v| !v.is_empty())
+            }
+            ChoiceKind::Confirm => r.confirmed.is_some(),
+            ChoiceKind::Text => r.text.as_deref().is_some_and(|t| !t.trim().is_empty()),
+        }
+    }
+
+    pub fn page_set_single_option(&mut self, block_id: &str, option_id: &str) {
+        let entry = self
+            .page_drafts
+            .entry(block_id.to_string())
+            .or_insert_with(|| PageBlockResponse::new(None, None, None, None, None));
+        entry.selected = Some(vec![option_id.to_string()]);
+        entry.updated_at = Some(Utc::now().to_rfc3339());
+        self.touch();
+    }
+
+    pub fn page_toggle_multi_option(&mut self, block_id: &str, option_id: &str) {
+        let entry = self
+            .page_drafts
+            .entry(block_id.to_string())
+            .or_insert_with(|| PageBlockResponse::new(None, None, None, None, None));
+        let mut selected = entry.selected.take().unwrap_or_default();
+        if let Some(pos) = selected.iter().position(|id| id == option_id) {
+            selected.remove(pos);
+        } else {
+            selected.push(option_id.to_string());
+        }
+        entry.selected = if selected.is_empty() {
+            None
+        } else {
+            Some(selected)
+        };
+        entry.updated_at = Some(Utc::now().to_rfc3339());
+        self.touch();
+    }
+
+    pub fn page_set_confirm(&mut self, block_id: &str, value: bool) {
+        let entry = self
+            .page_drafts
+            .entry(block_id.to_string())
+            .or_insert_with(|| PageBlockResponse::new(None, None, None, None, None));
+        entry.confirmed = Some(value);
+        entry.updated_at = Some(Utc::now().to_rfc3339());
+        self.touch();
+    }
+
+    pub fn page_set_text(&mut self, block_id: &str, text: String) {
+        let entry = self
+            .page_drafts
+            .entry(block_id.to_string())
+            .or_insert_with(|| PageBlockResponse::new(None, None, None, None, None));
+        entry.text = if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        };
+        entry.updated_at = Some(Utc::now().to_rfc3339());
+        self.touch();
+    }
+
+    pub fn page_set_note(&mut self, block_id: &str, note: String) {
+        let entry = self
+            .page_drafts
+            .entry(block_id.to_string())
+            .or_insert_with(|| PageBlockResponse::new(None, None, None, None, None));
+        entry.note = if note.trim().is_empty() {
+            None
+        } else {
+            Some(note)
+        };
+        entry.updated_at = Some(Utc::now().to_rfc3339());
+        self.touch();
+    }
+
+    /// Fill unanswered choice blocks across all sections using their default options.
+    /// Does not overwrite existing draft answers and does not auto-submit.
+    pub fn page_use_defaults(&mut self) -> usize {
+        let Some(page) = self.active_page.as_ref() else {
+            return 0;
+        };
+        let mut to_fill: Vec<(String, Vec<String>)> = Vec::new();
+        for section in &page.sections {
+            for block in &section.blocks {
+                if let PageBlock::Choice(choice) = block {
+                    let existing = self.page_drafts.get(&choice.id);
+                    if Self::is_choice_answered(existing, &choice.kind) {
+                        continue;
+                    }
+                    let defaults: Vec<String> = choice
+                        .options
+                        .iter()
+                        .filter(|o| o.default)
+                        .map(|o| o.id.clone())
+                        .collect();
+                    match choice.kind {
+                        ChoiceKind::Single => {
+                            if let Some(first) = defaults.into_iter().next() {
+                                to_fill.push((choice.id.clone(), vec![first]));
+                            }
+                        }
+                        ChoiceKind::Multi => {
+                            if !defaults.is_empty() {
+                                to_fill.push((choice.id.clone(), defaults));
+                            }
+                        }
+                        ChoiceKind::Confirm | ChoiceKind::Text => {}
+                    }
+                }
+            }
+        }
+        let count = to_fill.len();
+        let now = Utc::now().to_rfc3339();
+        for (block_id, selected) in to_fill {
+            let entry = self
+                .page_drafts
+                .entry(block_id)
+                .or_insert_with(|| PageBlockResponse::new(None, None, None, None, None));
+            entry.selected = Some(selected);
+            entry.updated_at = Some(now.clone());
+        }
+        if count > 0 {
+            self.touch();
+        }
+        count
+    }
+
+    pub fn page_draft_entries(&self) -> Vec<PageResponseEntry> {
+        let mut entries: Vec<PageResponseEntry> = self
+            .page_drafts
+            .iter()
+            .map(|(block_id, resp)| PageResponseEntry::new(block_id.clone(), resp.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.block_id.cmp(&b.block_id));
+        entries
+    }
+
     pub fn apply_sse_event(&mut self, event: ServerEvent) -> SseFollowUp {
         let is_active = |sid: &str, active: &Option<String>| {
             active.as_deref().is_some_and(|a| a == sid)
@@ -546,6 +886,11 @@ impl AppState {
                 }
             }
             ServerEvent::IssueUpdated(ev) => {
+                if let Some(ref mut detail) = self.active_issue_detail
+                    && detail.issue.id == ev.issue.id
+                {
+                    detail.issue = ev.issue.clone();
+                }
                 let entry = self
                     .space_cache
                     .entry(ev.issue.space_id.clone())
@@ -560,9 +905,25 @@ impl AppState {
                     .iter()
                     .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
                     .count() as u64;
+                if self.active_view == ViewKind::IssuesList {
+                    let max_idx = self.filtered_issues().len().saturating_sub(1);
+                    self.selected_index = self.selected_index.min(max_idx);
+                }
                 SseFollowUp::None
             }
             ServerEvent::IssueDeleted(ev) => {
+                let closed_open_detail = self
+                    .active_issue_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.id == ev.issue_id);
+                if closed_open_detail {
+                    self.active_issue_detail = None;
+                    if self.active_view == ViewKind::IssueDetail {
+                        self.active_view = ViewKind::IssuesList;
+                        self.detail_scroll = 0;
+                        self.status_notice = Some("Issue was deleted".to_string());
+                    }
+                }
                 if let Some(entry) = self.space_cache.get_mut(&ev.space_id) {
                     entry.issues.retain(|i| i.id != ev.issue_id);
                     entry.open_issue_count = entry
@@ -570,6 +931,39 @@ impl AppState {
                         .iter()
                         .filter(|i| i.status != ti_api::issues::IssueStatus::Done)
                         .count() as u64;
+                }
+                if self.active_view == ViewKind::IssuesList {
+                    let max_idx = self.filtered_issues().len().saturating_sub(1);
+                    self.selected_index = self.selected_index.min(max_idx);
+                }
+                SseFollowUp::None
+            }
+            ServerEvent::PagesUpdated(p) => {
+                match p.space_id.or_else(|| self.active_space_id.clone()) {
+                    Some(sid) => SseFollowUp::RefreshPages(sid),
+                    None => SseFollowUp::None,
+                }
+            }
+            ServerEvent::PageDeleted(ev) => {
+                if let Some(entry) = self.space_cache.get_mut(&ev.space_id) {
+                    entry.pages.retain(|p| p.id != ev.page_id);
+                }
+                if self
+                    .active_page
+                    .as_ref()
+                    .is_some_and(|p| p.id == ev.page_id)
+                {
+                    self.active_page = None;
+                    self.page_drafts.clear();
+                    if self.active_view == ViewKind::PageViewer {
+                        self.active_view = ViewKind::PagesList;
+                        self.page_scroll = 0;
+                        self.status_notice = Some("Page was deleted".to_string());
+                    }
+                }
+                if self.active_view == ViewKind::PagesList {
+                    let max_idx = self.active_space_pages().len().saturating_sub(1);
+                    self.selected_index = self.selected_index.min(max_idx);
                 }
                 SseFollowUp::None
             }
@@ -796,5 +1190,185 @@ mod tests {
             server_echo,
         )));
         assert_eq!(state.messages.len(), 1);
+    }
+
+    #[test]
+    fn issue_filter_cycling_and_filtered_issues() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_space_id = Some("s1".into());
+        let mk_issue = |id: &str, num: i64, status: IssueStatus| Issue {
+            id: id.into(),
+            space_id: "s1".into(),
+            number: num,
+            title: format!("Issue {num}"),
+            description: String::new(),
+            status,
+            position: num,
+            assigned_bot_id: None,
+            image_paths: vec![],
+            created_at: "2026-12-29T00:00:00Z".into(),
+            updated_at: "2026-12-29T00:00:00Z".into(),
+            labels: None,
+        };
+        state.apply_space_issues(
+            "s1",
+            vec![
+                mk_issue("i1", 1, IssueStatus::Todo),
+                mk_issue("i2", 2, IssueStatus::InProgress),
+                mk_issue("i3", 3, IssueStatus::Review),
+                mk_issue("i4", 4, IssueStatus::Done),
+            ],
+        );
+
+        assert_eq!(state.filtered_issues().len(), 4);
+        assert_eq!(state.cycle_issue_filter(), IssueStatusFilter::Todo);
+        assert_eq!(state.filtered_issues().len(), 1);
+        assert_eq!(state.filtered_issues()[0].number, 1);
+
+        assert_eq!(state.cycle_issue_filter(), IssueStatusFilter::InProgress);
+        assert_eq!(state.filtered_issues()[0].number, 2);
+
+        assert_eq!(state.cycle_issue_filter(), IssueStatusFilter::Review);
+        assert_eq!(state.filtered_issues()[0].number, 3);
+
+        assert_eq!(state.cycle_issue_filter(), IssueStatusFilter::Done);
+        assert_eq!(state.filtered_issues()[0].number, 4);
+
+        assert_eq!(state.cycle_issue_filter(), IssueStatusFilter::All);
+        assert_eq!(state.filtered_issues().len(), 4);
+    }
+
+    #[test]
+    fn pages_camel_case_deserialization_and_use_defaults_and_submit_payload() {
+        let json = serde_json::json!({
+            "id": "pg-1",
+            "spaceId": "s1",
+            "sessionId": "sess-1",
+            "title": "Design Review",
+            "summary": "Review UX decisions",
+            "status": "Open",
+            "version": 1,
+            "sections": [
+                {
+                    "id": "sec-1",
+                    "title": "Overview",
+                    "blocks": [
+                        {
+                            "type": "Markdown",
+                            "value": { "id": "b-md", "content": "## Hello\n**World**" }
+                        },
+                        {
+                            "type": "Callout",
+                            "value": { "id": "b-co", "tone": "Tip", "title": "Heads up", "content": "Check this carefully" }
+                        },
+                        {
+                            "type": "Metrics",
+                            "value": {
+                                "id": "b-mt",
+                                "items": [
+                                    { "label": "PRs", "value": "3", "caption": "stacked" },
+                                    { "label": "Tests", "value": "24" }
+                                ]
+                            }
+                        },
+                        {
+                            "type": "Choice",
+                            "value": {
+                                "id": "b-ch-single",
+                                "title": "Layout",
+                                "description": "Pick one",
+                                "kind": "Single",
+                                "options": [
+                                    { "id": "opt-a", "label": "Compact", "default": true },
+                                    { "id": "opt-b", "label": "Spacious", "default": false }
+                                ],
+                                "allowNote": true,
+                                "required": true
+                            }
+                        },
+                        {
+                            "type": "Choice",
+                            "value": {
+                                "id": "b-ch-multi",
+                                "title": "Platforms",
+                                "kind": "Multi",
+                                "options": [
+                                    { "id": "m-1", "label": "macOS", "default": true },
+                                    { "id": "m-2", "label": "Linux", "default": true },
+                                    { "id": "m-3", "label": "iOS", "default": false }
+                                ],
+                                "allowNote": false,
+                                "required": false
+                            }
+                        }
+                    ]
+                }
+            ],
+            "responses": [],
+            "createdAt": "2026-12-29T00:00:00Z",
+            "updatedAt": "2026-12-29T00:00:00Z"
+        });
+
+        let page: Page = serde_json::from_value(json).expect("deserialize Page");
+        assert_eq!(page.space_id, "s1");
+        assert_eq!(page.sections[0].blocks.len(), 5);
+
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.apply_active_page(page);
+
+        // Pre-answer single choice with opt-b; Use defaults must NOT overwrite it.
+        state.page_set_single_option("b-ch-single", "opt-b");
+        let filled = state.page_use_defaults();
+        assert_eq!(filled, 1);
+
+        let entries = state.page_draft_entries();
+        let single = entries
+            .iter()
+            .find(|e| e.block_id == "b-ch-single")
+            .expect("single response");
+        assert_eq!(single.response.selected.as_deref(), Some(&["opt-b".to_string()][..]));
+
+        let multi = entries
+            .iter()
+            .find(|e| e.block_id == "b-ch-multi")
+            .expect("multi response");
+        assert_eq!(
+            multi.response.selected.as_deref(),
+            Some(&["m-1".to_string(), "m-2".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn sse_issue_deleted_exits_detail_and_clamps_selected_index() {
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_space_id = Some("s1".into());
+        let mk_issue = |id: &str, num: i64| Issue {
+            id: id.into(),
+            space_id: "s1".into(),
+            number: num,
+            title: format!("Issue {num}"),
+            description: String::new(),
+            status: IssueStatus::Todo,
+            position: num,
+            assigned_bot_id: None,
+            image_paths: vec![],
+            created_at: "2026-12-29T00:00:00Z".into(),
+            updated_at: "2026-12-29T00:00:00Z".into(),
+            labels: None,
+        };
+        let i1 = mk_issue("i1", 1);
+        let i2 = mk_issue("i2", 2);
+        state.apply_space_issues("s1", vec![i1.clone(), i2.clone()]);
+        state.selected_index = 1;
+        state.active_view = ViewKind::IssueDetail;
+        state.active_issue_detail = Some(IssueDetail::new(i2, vec![], vec![]));
+
+        state.apply_sse_event(ServerEvent::IssueDeleted(
+            ti_api::events::IssueDeletedEvent::new("s1".into(), "i2".into()),
+        ));
+        assert_eq!(state.active_view, ViewKind::IssuesList);
+        assert!(state.active_issue_detail.is_none());
+        assert_eq!(state.status_notice.as_deref(), Some("Issue was deleted"));
+        assert_eq!(state.selected_index, 0);
     }
 }

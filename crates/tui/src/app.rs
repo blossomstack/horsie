@@ -1,7 +1,7 @@
 use crate::config::TuiConfig;
 use crate::ipc::{IncomingIpc, start_ipc_server};
 use crate::protocol::{AppCommand, IpcRequest, IpcResponse, ViewKind};
-use crate::state::{AppState, InputMode, SseFollowUp};
+use crate::state::{AppState, InputMode, SseFollowUp, issue_status_label, next_issue_status};
 use crate::ui;
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
@@ -17,11 +17,16 @@ use std::time::Duration;
 use ti_api::events::{
     ApprovalDecision, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
-use ti_api::issues::CreateIssueRequest;
+use ti_api::issues::{CreateIssueRequest, IssueStatus, UpdateIssueRequest};
+use ti_api::pages::{ChoiceKind, PageStatus};
 use ti_api::sessions::{CreateSessionRequest, SendMessageRequest};
-use ti_client::{ConnectionState, StreamItem, TiClient};
+use ti_client::{ClientError, ConnectionState, StreamItem, TiClient};
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+fn is_not_found(err: &ClientError) -> bool {
+    matches!(err, ClientError::Api { status: 404, .. })
+}
 
 /// Parses a `:` command bar line into the shared [`AppCommand`] enum.
 pub fn parse_command_line(input: &str) -> Result<AppCommand, String> {
@@ -60,6 +65,15 @@ pub fn parse_command_line(input: &str) -> Result<AppCommand, String> {
         "issues" | "i" => Ok(AppCommand::ShowIssues {
             space: rest.map(str::to_string),
         }),
+        "pages" | "p" => Ok(AppCommand::ShowPages {
+            space: rest.map(str::to_string),
+        }),
+        "page" => {
+            let page_id = rest.ok_or_else(|| "usage: page <page-id>".to_string())?;
+            Ok(AppCommand::OpenPage {
+                page_id: page_id.to_string(),
+            })
+        }
         "new-issue" | "ni" => {
             let title = rest.ok_or_else(|| "usage: new-issue <title>".to_string())?;
             Ok(AppCommand::CreateIssue {
@@ -259,6 +273,24 @@ async fn handle_sse_followup(client: &TiClient, state: &mut AppState, follow_up:
             if let Ok(issues) = client.list_space_issues(&space_id, None).await {
                 state.apply_space_issues(&space_id, issues);
             }
+            if let Some(detail_id) = state.active_issue_detail.as_ref().map(|d| d.issue.id.clone())
+                && state.active_view == ViewKind::IssueDetail
+                && let Ok(detail) = client.get_issue(&detail_id).await
+            {
+                state.active_issue_detail = Some(detail);
+            }
+        }
+        SseFollowUp::RefreshPages(space_id) => {
+            if let Ok(pages) = client.list_pages(&space_id, None, None).await {
+                state.pages_unavailable = false;
+                state.apply_space_pages(&space_id, pages);
+            }
+            if let Some(page_id) = state.active_page.as_ref().map(|p| p.id.clone())
+                && state.active_view == ViewKind::PageViewer
+                && let Ok(page) = client.get_page(&page_id).await
+            {
+                state.apply_active_page(page);
+            }
         }
         SseFollowUp::RefreshActiveSession => {
             if let Some(sess_id) = state.active_session_id.clone()
@@ -348,12 +380,19 @@ pub async fn execute_command(
                     .or_else(|| state.spaces.first().map(|s| s.id.clone()))
                     .ok_or_else(|| anyhow::anyhow!("no spaces available"))?,
             };
-            let view = client.get_space_view(&space_id, false).await?;
+            let view = client
+                .get_space_view(&space_id, state.show_archived_sessions)
+                .await?;
             state.apply_space_view(view);
             state.active_space_id = Some(space_id.clone());
             state.active_view = ViewKind::SessionsList;
             state.selected_index = 0;
-            state.set_notice("Sessions");
+            let notice = if state.show_archived_sessions {
+                "Sessions (including archived)"
+            } else {
+                "Sessions"
+            };
+            state.set_notice(notice);
             Ok(format!("showing sessions for {space_id}"))
         }
 
@@ -403,8 +442,200 @@ pub async fn execute_command(
             state.active_space_id = Some(space_id.clone());
             state.active_view = ViewKind::IssuesList;
             state.selected_index = 0;
-            state.set_notice("Issues");
+            state.set_notice(format!("Issues [{}]", state.issue_filter.label()));
             Ok(format!("showing issues for {space_id}"))
+        }
+
+        AppCommand::OpenIssue { issue_id } => {
+            let detail = client.get_issue(&issue_id).await?;
+            let num = detail.issue.number;
+            state.active_issue_detail = Some(detail);
+            state.detail_scroll = 0;
+            state.active_view = ViewKind::IssueDetail;
+            state.set_notice(format!("Issue #{num}"));
+            Ok(format!("opened issue #{num}"))
+        }
+
+        AppCommand::MoveIssueStatus { issue_id, status } => {
+            let req = UpdateIssueRequest::new(None, None, Some(status.clone()), None, None);
+            let updated = client.update_issue(&issue_id, &req).await?;
+            let space_id = updated.space_id.clone();
+            let num = updated.number;
+            let status_label = issue_status_label(&updated.status);
+            if let Some(ref mut detail) = state.active_issue_detail
+                && detail.issue.id == updated.id
+            {
+                detail.issue = updated;
+            }
+            if let Ok(issues) = client.list_space_issues(&space_id, None).await {
+                state.apply_space_issues(&space_id, issues);
+            }
+            let max_idx = state.filtered_issues().len().saturating_sub(1);
+            state.selected_index = state.selected_index.min(max_idx);
+            state.set_notice(format!("Moved #{num} → {status_label}"));
+            Ok(format!("moved issue #{num} to {status_label}"))
+        }
+
+        AppCommand::StopSession { session_id } => {
+            client.interrupt_session(&session_id).await?;
+            if let Some(sid) = state.active_space_id.clone()
+                && let Ok(view) = client
+                    .get_space_view(&sid, state.show_archived_sessions)
+                    .await
+            {
+                state.apply_space_view(view);
+            }
+            state.set_notice("Stop requested");
+            Ok(format!("stopped session {session_id}"))
+        }
+
+        AppCommand::ArchiveSession { session_id } => {
+            client.archive_session(&session_id).await?;
+            if let Some(sid) = state.active_space_id.clone()
+                && let Ok(view) = client
+                    .get_space_view(&sid, state.show_archived_sessions)
+                    .await
+            {
+                state.apply_space_view(view);
+            }
+            let max_idx = state.visible_sessions().len().saturating_sub(1);
+            state.selected_index = state.selected_index.min(max_idx);
+            state.set_notice("Session archived");
+            Ok(format!("archived session {session_id}"))
+        }
+
+        AppCommand::ShowPages { space } => {
+            if !matches!(state.active_view, ViewKind::PagesList | ViewKind::PageViewer) {
+                state.pages_return_view = state.active_view;
+            }
+            let space_id = match space {
+                Some(q) => resolve_or_refresh_space(client, state, &q).await?,
+                None => state
+                    .active_space_id
+                    .clone()
+                    .or_else(|| state.spaces.first().map(|s| s.id.clone()))
+                    .ok_or_else(|| anyhow::anyhow!("no spaces available"))?,
+            };
+            state.active_space_id = Some(space_id.clone());
+            match client.list_pages(&space_id, None, None).await {
+                Ok(pages) => {
+                    state.pages_unavailable = false;
+                    let open_pages: Vec<String> = pages
+                        .iter()
+                        .filter(|p| matches!(p.status, PageStatus::Open))
+                        .map(|p| p.id.clone())
+                        .collect();
+                    let active_sess_idx = state
+                        .active_session_id
+                        .as_deref()
+                        .and_then(|sid| pages.iter().position(|p| p.session_id == sid));
+                    state.apply_space_pages(&space_id, pages);
+
+                    if open_pages.len() == 1 {
+                        let page_id = open_pages[0].clone();
+                        match client.get_page(&page_id).await {
+                            Ok(page) => {
+                                let title = page.title.clone();
+                                state.apply_active_page(page);
+                                state.active_view = ViewKind::PageViewer;
+                                state.set_notice(format!("Opened page: {title}"));
+                                return Ok(format!("opened page {page_id}"));
+                            }
+                            Err(err) if is_not_found(&err) => {
+                                state.pages_unavailable = true;
+                                state.active_view = ViewKind::PagesList;
+                                state.set_notice("Pages not available on this server");
+                                return Ok("pages unavailable".to_string());
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+
+                    state.active_view = ViewKind::PagesList;
+                    state.selected_index = active_sess_idx.unwrap_or(0);
+                    state.set_notice("Pages");
+                    Ok(format!("showing pages for {space_id}"))
+                }
+                Err(err) if is_not_found(&err) => {
+                    state.pages_unavailable = true;
+                    state.active_view = ViewKind::PagesList;
+                    state.set_notice("Pages not available on this server");
+                    Ok("pages unavailable".to_string())
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+
+        AppCommand::OpenPage { page_id } => {
+            match client.get_page(&page_id).await {
+                Ok(page) => {
+                    state.pages_unavailable = false;
+                    let title = page.title.clone();
+                    state.apply_active_page(page);
+                    state.active_view = ViewKind::PageViewer;
+                    state.set_notice(format!("Page: {title}"));
+                    Ok(format!("opened page {page_id}"))
+                }
+                Err(err) if is_not_found(&err) => {
+                    state.pages_unavailable = true;
+                    state.active_view = ViewKind::PagesList;
+                    state.set_notice("Pages not available on this server");
+                    Ok("pages unavailable".to_string())
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+
+        AppCommand::SubmitPage { page_id } => {
+            let responses = state.page_draft_entries();
+            match client
+                .submit_page(&page_id, Some(responses), Some(true))
+                .await
+            {
+                Ok(resp) => {
+                    let notified = resp.notified_session;
+                    state.apply_active_page(resp.page);
+                    if let Some(sid) = state.active_space_id.clone()
+                        && let Ok(pages) = client.list_pages(&sid, None, None).await
+                    {
+                        state.apply_space_pages(&sid, pages);
+                    }
+                    let note = if notified {
+                        "Page submitted — session notified"
+                    } else {
+                        "Page submitted"
+                    };
+                    state.set_notice(note);
+                    Ok(note.to_string())
+                }
+                Err(err) if is_not_found(&err) => {
+                    state.pages_unavailable = true;
+                    state.set_notice("Pages not available on this server");
+                    Ok("pages unavailable".to_string())
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+
+        AppCommand::ReopenPage { page_id } => {
+            match client.reopen_page(&page_id).await {
+                Ok(page) => {
+                    state.apply_active_page(page);
+                    if let Some(sid) = state.active_space_id.clone()
+                        && let Ok(pages) = client.list_pages(&sid, None, None).await
+                    {
+                        state.apply_space_pages(&sid, pages);
+                    }
+                    state.set_notice("Page reopened");
+                    Ok("page reopened".to_string())
+                }
+                Err(err) if is_not_found(&err) => {
+                    state.pages_unavailable = true;
+                    state.set_notice("Pages not available on this server");
+                    Ok("pages unavailable".to_string())
+                }
+                Err(err) => Err(err.into()),
+            }
         }
 
         AppCommand::CreateIssue {
@@ -494,14 +725,41 @@ pub async fn execute_command(
             let spaces = client.list_spaces().await?;
             state.apply_spaces(spaces);
             if let Some(sid) = state.active_space_id.clone() {
-                if let Ok(view) = client.get_space_view(&sid, false).await {
+                if let Ok(view) = client
+                    .get_space_view(&sid, state.show_archived_sessions)
+                    .await
+                {
                     state.apply_space_view(view);
                 }
-                if state.active_view == ViewKind::IssuesList
+                if matches!(state.active_view, ViewKind::IssuesList | ViewKind::IssueDetail)
                     && let Ok(issues) = client.list_space_issues(&sid, None).await
                 {
                     state.apply_space_issues(&sid, issues);
                 }
+                if matches!(state.active_view, ViewKind::PagesList | ViewKind::PageViewer) {
+                    match client.list_pages(&sid, None, None).await {
+                        Ok(pages) => {
+                            state.pages_unavailable = false;
+                            state.apply_space_pages(&sid, pages);
+                        }
+                        Err(err) if is_not_found(&err) => {
+                            state.pages_unavailable = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            if state.active_view == ViewKind::IssueDetail
+                && let Some(issue_id) = state.active_issue_detail.as_ref().map(|d| d.issue.id.clone())
+                && let Ok(detail) = client.get_issue(&issue_id).await
+            {
+                state.active_issue_detail = Some(detail);
+            }
+            if state.active_view == ViewKind::PageViewer
+                && let Some(page_id) = state.active_page.as_ref().map(|p| p.id.clone())
+                && let Ok(page) = client.get_page(&page_id).await
+            {
+                state.apply_active_page(page);
             }
             if let Some(sess_id) = state.active_session_id.clone()
                 && matches!(
@@ -593,6 +851,26 @@ async fn handle_key_event(
                         state.selected_question_options.clear();
                         state.set_notice("Answer submitted");
                     }
+                }
+            }
+            None
+        }
+        InputMode::PageTextPrompt => {
+            if let Some(submitted) = handle_text_edit_key(state, key, true)
+                && let Some(block_id) = state.page_text_target_block_id.take()
+            {
+                let is_note = state.page_text_is_note;
+                state.page_text_is_note = false;
+                if is_note {
+                    state.page_set_note(&block_id, submitted);
+                    state.set_notice("Note saved to draft");
+                } else {
+                    state.page_set_text(&block_id, submitted);
+                    state.set_notice("Answer saved to draft");
+                }
+                if let Some(page_id) = state.active_page.as_ref().map(|p| p.id.clone()) {
+                    let responses = state.page_draft_entries();
+                    let _ = client.save_page_responses(&page_id, responses).await;
                 }
             }
             None
@@ -796,11 +1074,16 @@ async fn handle_normal_key(
     key: KeyEvent,
 ) -> Option<AppCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     if state.show_help {
         if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
             state.show_help = false;
         }
+        return None;
+    }
+
+    if alt {
         return None;
     }
 
@@ -870,6 +1153,45 @@ async fn handle_normal_key(
         }
     }
 
+    // View-local keys that take precedence over global shortcuts (q, m, p, etc.)
+    if state.active_view == ViewKind::PageViewer {
+        return handle_page_viewer_key(client, state, key).await;
+    }
+
+    if state.active_view == ViewKind::IssueDetail {
+        if let Some(cmd) = handle_issue_detail_key(state, key) {
+            return Some(cmd);
+        }
+        // Only fall through for explicit navigation keys like ?, :, g, r
+        if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('m')) {
+            return None;
+        }
+    }
+
+    if state.active_view == ViewKind::PagesList
+        && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+        && !ctrl
+    {
+        state.active_view = state.pages_return_view;
+        state.selected_index = 0;
+        return None;
+    }
+
+    if state.active_view == ViewKind::IssuesList
+        && !ctrl
+        && matches!(
+            key.code,
+            KeyCode::Char('1')
+                | KeyCode::Char('2')
+                | KeyCode::Char('3')
+                | KeyCode::Char('4')
+                | KeyCode::Char('m')
+                | KeyCode::Char('f')
+        )
+    {
+        return handle_issues_action_key(state, key);
+    }
+
     match key.code {
         KeyCode::Char('q') if !ctrl => return Some(AppCommand::Quit),
         KeyCode::Char('?') if !ctrl => {
@@ -883,6 +1205,7 @@ async fn handle_normal_key(
         }
         KeyCode::Char('g') if !ctrl => return Some(AppCommand::ShowSpaces),
         KeyCode::Char('m') if !ctrl => return Some(AppCommand::OpenMaintainer { space: None }),
+        KeyCode::Char('p') if !ctrl => return Some(AppCommand::ShowPages { space: None }),
         KeyCode::Char('r') if !ctrl => return Some(AppCommand::Refresh),
         _ => {}
     }
@@ -922,46 +1245,104 @@ async fn handle_normal_key(
             }
         }
         ViewKind::SessionsList => {
-            let len = state.active_space_sessions().len();
+            let visible = state.visible_sessions();
+            let len = visible.len();
+            let selected_session = visible.get(state.selected_index).map(|s| ((*s).id.clone(), s.is_running, s.archived_at.is_some()));
             match key.code {
-                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                KeyCode::Down | KeyCode::Char('j') if !ctrl && len > 0 => {
                     state.selected_index = (state.selected_index + 1).min(len - 1);
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up | KeyCode::Char('k') if !ctrl => {
                     state.selected_index = state.selected_index.saturating_sub(1);
                 }
-                KeyCode::Enter => {
-                    if let Some(sess) = state.active_space_sessions().get(state.selected_index) {
+                KeyCode::Enter if !ctrl => {
+                    if let Some((sess_id, _, _)) = selected_session {
                         return Some(AppCommand::OpenSession {
-                            session_id: sess.id.clone(),
+                            session_id: sess_id,
                         });
                     }
                 }
-                KeyCode::Char('n') => {
+                KeyCode::Char('x') if !ctrl => {
+                    if let Some((sess_id, is_running, _)) = selected_session {
+                        if is_running {
+                            return Some(AppCommand::StopSession {
+                                session_id: sess_id,
+                            });
+                        } else {
+                            state.set_notice("Selected session is not running");
+                        }
+                    }
+                }
+                KeyCode::Char('a') if !ctrl => {
+                    if let Some((sess_id, _, is_archived)) = selected_session {
+                        if !is_archived {
+                            return Some(AppCommand::ArchiveSession {
+                                session_id: sess_id,
+                            });
+                        } else {
+                            state.set_notice("Session is already archived");
+                        }
+                    }
+                }
+                KeyCode::Char('A') if !ctrl => {
+                    state.show_archived_sessions = !state.show_archived_sessions;
+                    return Some(AppCommand::ShowSessions { space: None });
+                }
+                KeyCode::Char('n') if !ctrl => {
                     state.input_mode = InputMode::NewSessionPrompt;
                     state.clear_input();
                 }
-                KeyCode::Char('i') => return Some(AppCommand::ShowIssues { space: None }),
+                KeyCode::Char('i') if !ctrl => return Some(AppCommand::ShowIssues { space: None }),
                 _ => {}
             }
         }
         ViewKind::IssuesList => {
-            let len = state.active_space_issues().len();
+            let filtered = state.filtered_issues();
+            let len = filtered.len();
+            let selected_issue_id = filtered.get(state.selected_index).map(|i| i.id.clone());
             match key.code {
-                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                KeyCode::Down | KeyCode::Char('j') if !ctrl && len > 0 => {
                     state.selected_index = (state.selected_index + 1).min(len - 1);
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up | KeyCode::Char('k') if !ctrl => {
                     state.selected_index = state.selected_index.saturating_sub(1);
                 }
-                KeyCode::Char('n') => {
+                KeyCode::Enter if !ctrl => {
+                    if let Some(issue_id) = selected_issue_id {
+                        return Some(AppCommand::OpenIssue { issue_id });
+                    }
+                }
+                KeyCode::Char('n') if !ctrl => {
                     state.input_mode = InputMode::NewIssuePrompt;
                     state.clear_input();
                 }
-                KeyCode::Char('s') => return Some(AppCommand::ShowSessions { space: None }),
+                KeyCode::Char('s') if !ctrl => return Some(AppCommand::ShowSessions { space: None }),
                 _ => {}
             }
         }
+        ViewKind::IssueDetail => {}
+        ViewKind::PagesList => {
+            let len = state.active_space_pages().len();
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') if !ctrl && len > 0 => {
+                    state.selected_index = (state.selected_index + 1).min(len - 1);
+                }
+                KeyCode::Up | KeyCode::Char('k') if !ctrl => {
+                    state.selected_index = state.selected_index.saturating_sub(1);
+                }
+                KeyCode::Enter if !ctrl => {
+                    if let Some(page) = state.active_space_pages().get(state.selected_index) {
+                        return Some(AppCommand::OpenPage {
+                            page_id: page.id.clone(),
+                        });
+                    }
+                }
+                KeyCode::Char('s') if !ctrl => return Some(AppCommand::ShowSessions { space: None }),
+                KeyCode::Char('i') if !ctrl => return Some(AppCommand::ShowIssues { space: None }),
+                _ => {}
+            }
+        }
+        ViewKind::PageViewer => {}
         ViewKind::MaintainerSession | ViewKind::RegularSession => match key.code {
             KeyCode::Enter | KeyCode::Char('c') | KeyCode::Tab => {
                 state.input_mode = InputMode::Compose;
@@ -1001,6 +1382,350 @@ async fn handle_normal_key(
             }
             _ => {}
         },
+    }
+
+    None
+}
+
+fn handle_issues_action_key(state: &mut AppState, key: KeyEvent) -> Option<AppCommand> {
+    if key.code == KeyCode::Char('f') {
+        let next = state.cycle_issue_filter();
+        state.set_notice(format!("Filter: {}", next.label()));
+        return None;
+    }
+
+    let issue = {
+        let filtered = state.filtered_issues();
+        filtered
+            .get(state.selected_index)
+            .map(|i| (i.id.clone(), i.status.clone()))
+    }?;
+
+    let target_status = match key.code {
+        KeyCode::Char('1') => IssueStatus::Todo,
+        KeyCode::Char('2') => IssueStatus::InProgress,
+        KeyCode::Char('3') => IssueStatus::Review,
+        KeyCode::Char('4') => IssueStatus::Done,
+        KeyCode::Char('m') => next_issue_status(&issue.1),
+        _ => return None,
+    };
+
+    if target_status == issue.1 {
+        return None;
+    }
+
+    Some(AppCommand::MoveIssueStatus {
+        issue_id: issue.0,
+        status: target_status,
+    })
+}
+
+fn handle_issue_detail_key(state: &mut AppState, key: KeyEvent) -> Option<AppCommand> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if alt {
+        return None;
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
+            state.active_view = ViewKind::IssuesList;
+            state.detail_scroll = 0;
+            None
+        }
+        KeyCode::Down | KeyCode::Char('j') if !ctrl => {
+            state.detail_scroll = state.detail_scroll.saturating_add(2);
+            None
+        }
+        KeyCode::Up | KeyCode::Char('k') if !ctrl => {
+            state.detail_scroll = state.detail_scroll.saturating_sub(2);
+            None
+        }
+        KeyCode::PageDown => {
+            state.detail_scroll = state.detail_scroll.saturating_add(12);
+            None
+        }
+        KeyCode::PageUp => {
+            state.detail_scroll = state.detail_scroll.saturating_sub(12);
+            None
+        }
+        KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') | KeyCode::Char('4')
+        | KeyCode::Char('m')
+            if !ctrl =>
+        {
+            let detail = state.active_issue_detail.as_ref()?;
+            let target_status = match key.code {
+                KeyCode::Char('1') => IssueStatus::Todo,
+                KeyCode::Char('2') => IssueStatus::InProgress,
+                KeyCode::Char('3') => IssueStatus::Review,
+                KeyCode::Char('4') => IssueStatus::Done,
+                KeyCode::Char('m') => next_issue_status(&detail.issue.status),
+                _ => return None,
+            };
+            if target_status == detail.issue.status {
+                return None;
+            }
+            Some(AppCommand::MoveIssueStatus {
+                issue_id: detail.issue.id.clone(),
+                status: target_status,
+            })
+        }
+        _ => None,
+    }
+}
+
+async fn handle_page_viewer_key(
+    client: &TiClient,
+    state: &mut AppState,
+    key: KeyEvent,
+) -> Option<AppCommand> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if alt {
+        return None;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
+            state.active_view = ViewKind::PagesList;
+            state.page_scroll = 0;
+            return None;
+        }
+        KeyCode::Char('?') if !ctrl => {
+            state.show_help = true;
+            return None;
+        }
+        KeyCode::Char(':') => {
+            state.input_mode = InputMode::CommandBar;
+            state.clear_input();
+            return None;
+        }
+        KeyCode::Char('g') if !ctrl => return Some(AppCommand::ShowSpaces),
+        KeyCode::Char('r') if !ctrl => return Some(AppCommand::Refresh),
+        _ => {}
+    }
+
+    let Some(page_meta) = state
+        .active_page
+        .as_ref()
+        .map(|p| (p.id.clone(), p.status.clone(), p.sections.len()))
+    else {
+        return None;
+    };
+    let (page_id, page_status, section_count) = page_meta;
+
+    // Section stepping (always available)
+    match key.code {
+        KeyCode::Char('h') | KeyCode::Left if !ctrl => {
+            if state.page_section_index > 0 {
+                state.page_section_index -= 1;
+                state.page_selected_choice = 0;
+                state.page_scroll = 0;
+            }
+            return None;
+        }
+        KeyCode::Char('l') | KeyCode::Right if !ctrl => {
+            if state.page_section_index + 1 < section_count {
+                state.page_section_index += 1;
+                state.page_selected_choice = 0;
+                state.page_scroll = 0;
+            }
+            return None;
+        }
+        KeyCode::Char('j') if !ctrl => {
+            state.page_scroll = state.page_scroll.saturating_add(2);
+            return None;
+        }
+        KeyCode::Char('k') if !ctrl => {
+            state.page_scroll = state.page_scroll.saturating_sub(2);
+            return None;
+        }
+        KeyCode::PageDown => {
+            state.page_scroll = state.page_scroll.saturating_add(12);
+            return None;
+        }
+        KeyCode::PageUp => {
+            state.page_scroll = state.page_scroll.saturating_sub(12);
+            return None;
+        }
+        _ => {}
+    }
+
+    // Reopen submitted page
+    if matches!(page_status, PageStatus::Submitted) && key.code == KeyCode::Char('R') && !ctrl {
+        return Some(AppCommand::ReopenPage { page_id });
+    }
+
+    if !matches!(page_status, PageStatus::Open) {
+        return None;
+    }
+
+    // Interactive controls for open pages
+    match key.code {
+        KeyCode::Char('s') if ctrl => {
+            return Some(AppCommand::SubmitPage { page_id });
+        }
+        KeyCode::Char('S') if !ctrl => {
+            return Some(AppCommand::SubmitPage { page_id });
+        }
+        KeyCode::Char('u') if !ctrl => {
+            let filled = state.page_use_defaults();
+            if filled > 0 {
+                state.set_notice(format!("Applied defaults to {filled} choice(s) — press S to submit"));
+                let responses = state.page_draft_entries();
+                let _ = client.save_page_responses(&page_id, responses).await;
+            } else {
+                state.set_notice("No unanswered choices with defaults");
+            }
+            return None;
+        }
+        _ => {}
+    }
+
+    let choice_count = state.current_section_choice_blocks().len();
+    if choice_count == 0 {
+        return None;
+    }
+
+    let selected_info = state.selected_choice_block().map(|c| {
+        (
+            c.id.clone(),
+            c.kind.clone(),
+            c.allow_note,
+            c.options.iter().map(|o| (o.id.clone(), o.default)).collect::<Vec<_>>(),
+        )
+    })?;
+    let (block_id, kind, allow_note, options) = selected_info;
+
+    let mut save_draft = false;
+
+    match key.code {
+        KeyCode::Tab | KeyCode::Down if !ctrl => {
+            state.page_selected_choice = (state.page_selected_choice + 1) % choice_count;
+        }
+        KeyCode::BackTab | KeyCode::Up | KeyCode::Char('p') if !ctrl => {
+            state.page_selected_choice = if state.page_selected_choice == 0 {
+                choice_count - 1
+            } else {
+                state.page_selected_choice - 1
+            };
+        }
+        KeyCode::Char('n') if !ctrl => {
+            if matches!(kind, ChoiceKind::Confirm) {
+                state.page_set_confirm(&block_id, false);
+                save_draft = true;
+            } else {
+                state.page_selected_choice = (state.page_selected_choice + 1) % choice_count;
+            }
+        }
+        KeyCode::Char('y') if !ctrl => {
+            if matches!(kind, ChoiceKind::Confirm) {
+                state.page_set_confirm(&block_id, true);
+                save_draft = true;
+            }
+        }
+        KeyCode::Char(' ') if !ctrl => match kind {
+            ChoiceKind::Confirm => {
+                let current = state
+                    .page_drafts
+                    .get(&block_id)
+                    .and_then(|r| r.confirmed)
+                    .unwrap_or(false);
+                state.page_set_confirm(&block_id, !current);
+                save_draft = true;
+            }
+            ChoiceKind::Single => {
+                if !options.is_empty() {
+                    let current = state
+                        .page_drafts
+                        .get(&block_id)
+                        .and_then(|r| r.selected.as_ref())
+                        .and_then(|s| s.first())
+                        .cloned();
+                    let next_idx = match current
+                        .as_deref()
+                        .and_then(|cid| options.iter().position(|(id, _)| id == cid))
+                    {
+                        Some(idx) => (idx + 1) % options.len(),
+                        None => options.iter().position(|(_, d)| *d).unwrap_or(0),
+                    };
+                    state.page_set_single_option(&block_id, &options[next_idx].0);
+                    save_draft = true;
+                }
+            }
+            ChoiceKind::Multi => {
+                if let Some((first_id, _)) = options.first() {
+                    state.page_toggle_multi_option(&block_id, first_id);
+                    save_draft = true;
+                }
+            }
+            ChoiceKind::Text => {
+                let existing = state
+                    .page_drafts
+                    .get(&block_id)
+                    .and_then(|r| r.text.clone())
+                    .unwrap_or_default();
+                state.page_text_target_block_id = Some(block_id);
+                state.page_text_is_note = false;
+                state.set_input(existing);
+                state.input_mode = InputMode::PageTextPrompt;
+            }
+        },
+        KeyCode::Char(c) if !ctrl && c.is_ascii_digit() && c != '0' => {
+            let idx = (c as usize) - ('1' as usize);
+            if let Some((opt_id, _)) = options.get(idx) {
+                match kind {
+                    ChoiceKind::Single => {
+                        state.page_set_single_option(&block_id, opt_id);
+                        save_draft = true;
+                    }
+                    ChoiceKind::Multi => {
+                        state.page_toggle_multi_option(&block_id, opt_id);
+                        save_draft = true;
+                    }
+                    ChoiceKind::Confirm | ChoiceKind::Text => {}
+                }
+            }
+        }
+        KeyCode::Char('i') if !ctrl => {
+            if matches!(kind, ChoiceKind::Text) {
+                let existing = state
+                    .page_drafts
+                    .get(&block_id)
+                    .and_then(|r| r.text.clone())
+                    .unwrap_or_default();
+                state.page_text_target_block_id = Some(block_id);
+                state.page_text_is_note = false;
+                state.set_input(existing);
+                state.input_mode = InputMode::PageTextPrompt;
+            } else if allow_note {
+                let existing = state
+                    .page_drafts
+                    .get(&block_id)
+                    .and_then(|r| r.note.clone())
+                    .unwrap_or_default();
+                state.page_text_target_block_id = Some(block_id);
+                state.page_text_is_note = true;
+                state.set_input(existing);
+                state.input_mode = InputMode::PageTextPrompt;
+            }
+        }
+        KeyCode::Char('N') if !ctrl && allow_note => {
+            let existing = state
+                .page_drafts
+                .get(&block_id)
+                .and_then(|r| r.note.clone())
+                .unwrap_or_default();
+            state.page_text_target_block_id = Some(block_id);
+            state.page_text_is_note = true;
+            state.set_input(existing);
+            state.input_mode = InputMode::PageTextPrompt;
+        }
+        _ => {}
+    }
+
+    if save_draft {
+        let responses = state.page_draft_entries();
+        let _ = client.save_page_responses(&page_id, responses).await;
     }
 
     None
@@ -1169,5 +1894,245 @@ mod tests {
         state.set_input("help".into());
         handle_prompt_key(&mut state, KeyEvent::from(KeyCode::Enter), false, |_| None);
         assert!(!state.show_help);
+    }
+
+    #[tokio::test]
+    async fn issues_list_and_detail_status_move_and_filter() {
+        let client = TiClient::new("http://127.0.0.1:7420", None).expect("client");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_space_id = Some("s1".into());
+        state.active_view = ViewKind::IssuesList;
+        state.apply_space_issues(
+            "s1",
+            vec![
+                ti_api::issues::Issue::new(
+                    "iss-1".into(),
+                    "s1".into(),
+                    42,
+                    "Fix pages viewer".into(),
+                    "**Markdown** body".into(),
+                    IssueStatus::Todo,
+                    0,
+                    None,
+                    vec![],
+                    "2026-12-29T00:00:00Z".into(),
+                    "2026-12-29T00:00:00Z".into(),
+                    None,
+                ),
+            ],
+        );
+
+        // 'f' cycles filter
+        let cmd = handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('f'))).await;
+        assert!(cmd.is_none());
+        assert_eq!(state.issue_filter, crate::state::IssueStatusFilter::Todo);
+
+        // '3' moves selected issue to Review
+        let cmd = handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('3'))).await;
+        assert_eq!(
+            cmd,
+            Some(AppCommand::MoveIssueStatus {
+                issue_id: "iss-1".into(),
+                status: IssueStatus::Review,
+            })
+        );
+
+        // 'm' cycles Todo -> InProgress (does NOT jump to Maintainer)
+        let cmd = handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('m'))).await;
+        assert_eq!(
+            cmd,
+            Some(AppCommand::MoveIssueStatus {
+                issue_id: "iss-1".into(),
+                status: IssueStatus::InProgress,
+            })
+        );
+
+        // Enter opens IssueDetail
+        let cmd = handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Enter)).await;
+        assert_eq!(
+            cmd,
+            Some(AppCommand::OpenIssue {
+                issue_id: "iss-1".into(),
+            })
+        );
+
+        // Esc in IssueDetail returns to IssuesList
+        state.active_view = ViewKind::IssueDetail;
+        let cmd = handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Esc)).await;
+        assert!(cmd.is_none());
+        assert_eq!(state.active_view, ViewKind::IssuesList);
+    }
+
+    #[tokio::test]
+    async fn sessions_list_stop_archive_and_toggle_archived() {
+        let client = TiClient::new("http://127.0.0.1:7420", None).expect("client");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_space_id = Some("s1".into());
+        state.active_view = ViewKind::SessionsList;
+        state.space_cache.insert(
+            "s1".into(),
+            crate::state::CachedSpace {
+                sessions: vec![ti_api::sessions::Session::new(
+                    "sess-run".into(),
+                    "s1".into(),
+                    None,
+                    None,
+                    "Running task".into(),
+                    "2026-12-29T00:00:00Z".into(),
+                    "2026-12-29T00:00:00Z".into(),
+                    "demo".into(),
+                    "demo".into(),
+                    ti_api::common::AgentTarget::Native(
+                        ti_api::common::NativeAgentTarget::new("demo".into(), "demo".into()),
+                    ),
+                    None,
+                    5,
+                    None,
+                    true,
+                    None,
+                    None,
+                    None,
+                )],
+                ..Default::default()
+            },
+        );
+
+        let stop_cmd =
+            handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('x'))).await;
+        assert_eq!(
+            stop_cmd,
+            Some(AppCommand::StopSession {
+                session_id: "sess-run".into(),
+            })
+        );
+
+        let arch_cmd =
+            handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('a'))).await;
+        assert_eq!(
+            arch_cmd,
+            Some(AppCommand::ArchiveSession {
+                session_id: "sess-run".into(),
+            })
+        );
+
+        let toggle_cmd =
+            handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('A'))).await;
+        assert_eq!(toggle_cmd, Some(AppCommand::ShowSessions { space: None }));
+        assert!(state.show_archived_sessions);
+
+        // Ctrl+A / Ctrl+X / Alt+a / Alt+x must NOT archive or stop
+        assert_eq!(
+            handle_normal_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            handle_normal_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            handle_normal_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            handle_normal_key(
+                &client,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)
+            )
+            .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn page_viewer_section_stepping_defaults_and_submit() {
+        let client = TiClient::new("http://127.0.0.1:1", None).expect("client");
+        let mut state = AppState::new("http://127.0.0.1:1".into());
+        let page: ti_api::pages::Page = serde_json::from_value(serde_json::json!({
+            "id": "pg-99",
+            "spaceId": "s1",
+            "sessionId": "sess-1",
+            "title": "Audit Plan",
+            "summary": "",
+            "status": "Open",
+            "version": 1,
+            "sections": [
+                {
+                    "id": "sec-1",
+                    "title": "First",
+                    "blocks": [
+                        {
+                            "type": "Choice",
+                            "value": {
+                                "id": "c1",
+                                "title": "Strategy",
+                                "kind": "Single",
+                                "options": [
+                                    { "id": "a", "label": "Fast", "default": true },
+                                    { "id": "b", "label": "Thorough", "default": false }
+                                ],
+                                "allowNote": false,
+                                "required": true
+                            }
+                        }
+                    ]
+                },
+                {
+                    "id": "sec-2",
+                    "title": "Second",
+                    "blocks": [
+                        { "type": "Markdown", "value": { "id": "m1", "content": "Done" } }
+                    ]
+                }
+            ],
+            "responses": [],
+            "createdAt": "2026-12-29T00:00:00Z",
+            "updatedAt": "2026-12-29T00:00:00Z"
+        }))
+        .expect("page");
+        state.apply_active_page(page);
+        state.active_view = ViewKind::PageViewer;
+
+        // Step section forward and back
+        handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('l'))).await;
+        assert_eq!(state.page_section_index, 1);
+        handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('h'))).await;
+        assert_eq!(state.page_section_index, 0);
+
+        // Apply defaults ('u')
+        handle_normal_key(&client, &mut state, KeyEvent::from(KeyCode::Char('u'))).await;
+        assert_eq!(
+            state.page_drafts.get("c1").and_then(|r| r.selected.as_deref()),
+            Some(&["a".to_string()][..])
+        );
+
+        // Submit via Ctrl+S
+        let submit = handle_normal_key(
+            &client,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        )
+        .await;
+        assert_eq!(
+            submit,
+            Some(AppCommand::SubmitPage {
+                page_id: "pg-99".into(),
+            })
+        );
     }
 }

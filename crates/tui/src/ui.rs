@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ti_api::common::Role;
 use ti_api::issues::IssueStatus;
+use ti_api::pages::{CalloutTone, ChoiceKind, PageBlock, PageStatus};
 use ti_api::sessions::ContentBlock;
 use ti_client::ConnectionState;
 use unicode_width::UnicodeWidthChar;
@@ -41,7 +42,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         InputMode::CommandBar
         | InputMode::NewSessionPrompt
         | InputMode::NewIssuePrompt
-        | InputMode::QuestionPrompt => 4,
+        | InputMode::QuestionPrompt
+        | InputMode::PageTextPrompt => 4,
         InputMode::Normal if is_chat => 4, // hairline + prompt + hairline + status
         InputMode::Normal => 2,            // hairline + status
     };
@@ -76,6 +78,9 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         }
         ViewKind::SessionsList => render_sessions_list(frame, chunks[2], state),
         ViewKind::IssuesList => render_issues_list(frame, chunks[2], state),
+        ViewKind::IssueDetail => render_issue_detail(frame, chunks[2], state),
+        ViewKind::PagesList => render_pages_list(frame, chunks[2], state),
+        ViewKind::PageViewer => render_page_viewer(frame, chunks[2], state),
     }
 
     render_footer(frame, chunks[3], state, is_chat);
@@ -166,9 +171,50 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         }
         ViewKind::SessionsList => {
             spans.push(Span::styled("  /  Sessions", Style::default().fg(FG_MUTED)));
+            if state.show_archived_sessions {
+                spans.push(Span::styled(
+                    "  [+archived]",
+                    Style::default().fg(ACCENT_YELLOW),
+                ));
+            }
         }
         ViewKind::IssuesList => {
             spans.push(Span::styled("  /  Issues", Style::default().fg(FG_MUTED)));
+            spans.push(Span::styled(
+                format!("  [{}]", state.issue_filter.label()),
+                Style::default().fg(ACCENT_CYAN),
+            ));
+        }
+        ViewKind::IssueDetail => {
+            spans.push(Span::styled("  /  Issues", Style::default().fg(FG_MUTED)));
+            if let Some(ref detail) = state.active_issue_detail {
+                spans.push(Span::styled(
+                    format!("  /  #{}", detail.issue.number),
+                    Style::default().fg(ACCENT_CYAN),
+                ));
+            }
+        }
+        ViewKind::PagesList => {
+            spans.push(Span::styled("  /  Pages", Style::default().fg(FG_MUTED)));
+        }
+        ViewKind::PageViewer => {
+            spans.push(Span::styled("  /  Pages", Style::default().fg(FG_MUTED)));
+            if let Some(ref page) = state.active_page {
+                let title = truncate_chars(&page.title, 36);
+                spans.push(Span::styled(
+                    format!("  /  {title}"),
+                    Style::default().fg(FG_PRIMARY),
+                ));
+                let (badge, color) = match page.status {
+                    PageStatus::Open => ("OPEN", ACCENT_GREEN),
+                    PageStatus::Submitted => ("SUBMITTED", ACCENT_CYAN),
+                    PageStatus::Archived => ("ARCHIVED", FG_MUTED),
+                };
+                spans.push(Span::styled(
+                    format!("  [{badge}]"),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ));
+            }
         }
     }
 
@@ -329,10 +375,15 @@ fn render_spaces_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn render_sessions_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let sessions = state.active_space_sessions();
+    let sessions = state.visible_sessions();
     if sessions.is_empty() {
+        let msg = if state.show_archived_sessions {
+            "  No sessions in this space. Press 'n' to create one, or 'm' for the maintainer."
+        } else {
+            "  No active sessions. Press 'n' to create one, or 'A' to show archived."
+        };
         let p = Paragraph::new(Line::from(Span::styled(
-            "  No sessions in this space. Press 'n' to create one, or 'm' for the maintainer.",
+            msg,
             Style::default().fg(FG_MUTED),
         )));
         frame.render_widget(p, area);
@@ -343,9 +394,20 @@ fn render_sessions_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let items: Vec<ListItem<'_>> = sessions
         .iter()
         .map(|s| {
-            let prefix = if s.is_running { "  ● " } else { "    " };
+            let prefix = if s.is_running {
+                "  ● "
+            } else if s.archived_at.is_some() {
+                "  ◌ "
+            } else {
+                "    "
+            };
             let prefix_w = 4usize;
-            let right_meta = format!("{} msgs · {}", s.message_count, short_id(&s.id));
+            let arch_tag = if s.archived_at.is_some() {
+                "archived · "
+            } else {
+                ""
+            };
+            let right_meta = format!("{arch_tag}{} msgs · {}", s.message_count, short_id(&s.id));
             let meta_w = right_meta.chars().count();
             let min_gap = 2usize;
             let title_max = total_w
@@ -356,6 +418,12 @@ fn render_sessions_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             let gap_w = total_w
                 .saturating_sub(prefix_w + used_title_w + meta_w)
                 .max(min_gap);
+
+            let title_color = if s.archived_at.is_some() {
+                FG_MUTED
+            } else {
+                Color::White
+            };
 
             let spans = vec![
                 Span::styled(
@@ -369,7 +437,7 @@ fn render_sessions_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Span::styled(
                     title_display,
                     Style::default()
-                        .fg(Color::White)
+                        .fg(title_color)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -393,10 +461,18 @@ fn render_sessions_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn render_issues_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let issues = state.active_space_issues();
+    let issues = state.filtered_issues();
     if issues.is_empty() {
+        let msg = if state.issue_filter == crate::state::IssueStatusFilter::All {
+            "  No issues in this space. Press 'n' to create one.".to_string()
+        } else {
+            format!(
+                "  No {} issues. Press 'f' to cycle filter or 'n' to create one.",
+                state.issue_filter.label()
+            )
+        };
         let p = Paragraph::new(Line::from(Span::styled(
-            "  No issues in this space. Press 'n' to create one.",
+            msg,
             Style::default().fg(FG_MUTED),
         )));
         frame.render_widget(p, area);
@@ -406,18 +482,21 @@ fn render_issues_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let items: Vec<ListItem<'_>> = issues
         .iter()
         .map(|issue| {
-            let (badge, color) = match issue.status {
-                IssueStatus::Todo => ("todo", FG_MUTED),
-                IssueStatus::InProgress => ("in progress", ACCENT_YELLOW),
-                IssueStatus::Review => ("review", ACCENT_CYAN),
-                IssueStatus::Done => ("done", ACCENT_GREEN),
-            };
-            let line = Line::from(vec![
+            let (badge, color) = issue_status_style(&issue.status);
+            let mut spans = vec![
                 Span::styled(format!("  #{:<4} ", issue.number), Style::default().fg(FG_MUTED)),
                 Span::styled(format!("{badge:<12} "), Style::default().fg(color)),
                 Span::styled(issue.title.clone(), Style::default().fg(FG_PRIMARY)),
-            ]);
-            ListItem::new(line)
+            ];
+            if let Some(ref labels) = issue.labels {
+                for lbl in labels.iter().take(3) {
+                    spans.push(Span::styled(
+                        format!("  [{}]", lbl.name),
+                        Style::default().fg(ACCENT_MAGENTA),
+                    ));
+                }
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -430,6 +509,515 @@ fn render_issues_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .add_modifier(Modifier::BOLD),
     );
     frame.render_stateful_widget(list, area, &mut list_state);
+}
+
+fn issue_status_style(status: &IssueStatus) -> (&'static str, Color) {
+    match status {
+        IssueStatus::Todo => ("todo", FG_MUTED),
+        IssueStatus::InProgress => ("in progress", ACCENT_YELLOW),
+        IssueStatus::Review => ("review", ACCENT_CYAN),
+        IssueStatus::Done => ("done", ACCENT_GREEN),
+    }
+}
+
+fn render_issue_detail(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let Some(ref detail) = state.active_issue_detail else {
+        let p = Paragraph::new(Line::from(Span::styled(
+            "  No issue selected. Press Esc to return to Issues.",
+            Style::default().fg(FG_MUTED),
+        )));
+        frame.render_widget(p, area);
+        return;
+    };
+
+    let padded = Rect {
+        x: area.x.saturating_add(1),
+        y: area.y,
+        width: area.width.saturating_sub(2).max(1),
+        height: area.height,
+    };
+    let content_width = padded.width.saturating_sub(2).max(1) as usize;
+    let issue = &detail.issue;
+    let (badge, badge_color) = issue_status_style(&issue.status);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" #{} ", issue.number),
+            Style::default().fg(FG_MUTED),
+        ),
+        Span::styled(
+            issue.title.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    let mut meta_spans = vec![
+        Span::styled(" ", Style::default()),
+        Span::styled(
+            format!("[{badge}]"),
+            Style::default()
+                .fg(badge_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(ref labels) = issue.labels {
+        for lbl in labels {
+            meta_spans.push(Span::styled(
+                format!("  [{}]", lbl.name),
+                Style::default().fg(ACCENT_MAGENTA),
+            ));
+        }
+    }
+    lines.push(Line::from(meta_spans));
+    lines.push(hairline(padded.width));
+    lines.push(Line::from(""));
+
+    if issue.description.trim().is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (No description)",
+            Style::default().fg(FG_MUTED),
+        )));
+    } else {
+        lines.extend(render_markdown_with_width(
+            &issue.description,
+            content_width,
+        ));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(hairline(padded.width));
+    lines.push(Line::from(Span::styled(
+        format!(" Comments ({})", detail.comments.len()),
+        Style::default()
+            .fg(ACCENT_CYAN)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    if detail.comments.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No comments yet.",
+            Style::default().fg(FG_MUTED),
+        )));
+    } else {
+        for comment in &detail.comments {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} ", comment.author_name),
+                    Style::default()
+                        .fg(ACCENT_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    comment.created_at.chars().take(10).collect::<String>(),
+                    Style::default().fg(FG_SUBTLE),
+                ),
+            ]));
+            lines.extend(render_markdown_with_width(&comment.body, content_width));
+        }
+    }
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_lines = paragraph.line_count(padded.width);
+    let max_scroll = total_lines
+        .saturating_sub(padded.height as usize)
+        .min(u16::MAX as usize) as u16;
+    let scroll_y = state.detail_scroll.min(max_scroll);
+    frame.render_widget(paragraph.scroll((scroll_y, 0)), padded);
+}
+
+fn render_pages_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if state.pages_unavailable {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Pages not available on this server",
+                Style::default()
+                    .fg(ACCENT_YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Press Esc to go back.",
+                Style::default().fg(FG_MUTED),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    let pages = state.active_space_pages();
+    if pages.is_empty() {
+        let p = Paragraph::new(Line::from(Span::styled(
+            "  No pages in this space yet. Press Esc to go back.",
+            Style::default().fg(FG_MUTED),
+        )));
+        frame.render_widget(p, area);
+        return;
+    }
+
+    let active_sess = state.active_session_id.as_deref();
+    let total_w = area.width as usize;
+    let items: Vec<ListItem<'_>> = pages
+        .iter()
+        .map(|page| {
+            let is_active_sess = active_sess == Some(page.session_id.as_str());
+            let (badge, badge_color) = match page.status {
+                PageStatus::Open => ("open", ACCENT_GREEN),
+                PageStatus::Submitted => ("submitted", ACCENT_CYAN),
+                PageStatus::Archived => ("archived", FG_MUTED),
+            };
+            let prefix = if is_active_sess { "  ★ " } else { "    " };
+            let meta = if page.choice_count > 0 {
+                format!(
+                    "{}/{} answered · {} sec",
+                    page.answered_count, page.choice_count, page.section_count
+                )
+            } else {
+                format!("{} sec", page.section_count)
+            };
+            let left_w = 4 + 10 + 1;
+            let meta_w = meta.chars().count();
+            let title_max = total_w.saturating_sub(left_w + meta_w + 3).max(8);
+            let title = truncate_chars(&page.title, title_max);
+            let gap = total_w
+                .saturating_sub(left_w + title.chars().count() + meta_w)
+                .max(2);
+
+            let line = Line::from(vec![
+                Span::styled(prefix, Style::default().fg(ACCENT_YELLOW)),
+                Span::styled(
+                    format!("{badge:<10} "),
+                    Style::default().fg(badge_color),
+                ),
+                Span::styled(
+                    title,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}{meta}", " ".repeat(gap)),
+                    Style::default().fg(FG_MUTED),
+                ),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(state.selected_index.min(pages.len() - 1)));
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(SELECT_BG)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_stateful_widget(list, area, &mut list_state);
+}
+
+fn render_page_viewer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if state.pages_unavailable {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Pages not available on this server",
+                Style::default()
+                    .fg(ACCENT_YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Press Esc to go back.",
+                Style::default().fg(FG_MUTED),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    let Some(ref page) = state.active_page else {
+        let p = Paragraph::new(Line::from(Span::styled(
+            "  No page loaded. Press Esc to return to Pages.",
+            Style::default().fg(FG_MUTED),
+        )));
+        frame.render_widget(p, area);
+        return;
+    };
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2), // section nav bar + hairline
+            Constraint::Min(3),    // scrollable section body
+        ])
+        .split(area);
+
+    // Section navigation header
+    let sec_count = page.sections.len();
+    let mut nav_spans = Vec::new();
+    if sec_count == 0 {
+        nav_spans.push(Span::styled(
+            "  (No sections)",
+            Style::default().fg(FG_MUTED),
+        ));
+    } else {
+        let idx = state.page_section_index.min(sec_count - 1);
+        let cur_title = page.sections[idx].title.as_str();
+        nav_spans.push(Span::styled(" ‹ ", Style::default().fg(FG_MUTED)));
+        nav_spans.push(Span::styled(
+            format!("{}/{sec_count}  ", idx + 1),
+            Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
+        ));
+        nav_spans.push(Span::styled(
+            cur_title.to_string(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+        nav_spans.push(Span::styled(" ›", Style::default().fg(FG_MUTED)));
+        if sec_count > 1 {
+            nav_spans.push(Span::styled(
+                "   (h/l section)",
+                Style::default().fg(FG_SUBTLE),
+            ));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(nav_spans), hairline(split[0].width)]),
+        split[0],
+    );
+
+    let padded = Rect {
+        x: split[1].x.saturating_add(1),
+        y: split[1].y,
+        width: split[1].width.saturating_sub(2).max(1),
+        height: split[1].height,
+    };
+    let content_width = padded.width.saturating_sub(2).max(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if let Some(section) = state.current_page_section() {
+        let mut choice_idx = 0usize;
+        let is_open = matches!(page.status, PageStatus::Open);
+
+        for block in &section.blocks {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            match block {
+                PageBlock::Markdown(md) => {
+                    lines.extend(render_markdown_with_width(&md.content, content_width));
+                }
+                PageBlock::Callout(c) => {
+                    let (border_color, label) = match c.tone {
+                        CalloutTone::Info => (ACCENT_BLUE, "INFO"),
+                        CalloutTone::Tip => (ACCENT_GREEN, "TIP"),
+                        CalloutTone::Warning => (ACCENT_YELLOW, "WARNING"),
+                    };
+                    let title_text = c
+                        .title
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or(label);
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(border_color)),
+                        Span::styled(
+                            title_text.to_string(),
+                            Style::default()
+                                .fg(border_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    for raw in c.content.lines() {
+                        for wrapped in wrap_to_width(raw, content_width.saturating_sub(2).max(1)) {
+                            lines.push(Line::from(vec![
+                                Span::styled("│ ", Style::default().fg(border_color)),
+                                Span::styled(wrapped, Style::default().fg(FG_PRIMARY)),
+                            ]));
+                        }
+                    }
+                }
+                PageBlock::Metrics(m) => {
+                    let mut spans = vec![Span::styled("  ", Style::default())];
+                    for (i, item) in m.items.iter().enumerate() {
+                        if i > 0 {
+                            spans.push(Span::styled("  │  ", Style::default().fg(FG_SUBTLE)));
+                        }
+                        spans.push(Span::styled(
+                            format!("{}: ", item.label),
+                            Style::default().fg(FG_MUTED),
+                        ));
+                        spans.push(Span::styled(
+                            item.value.clone(),
+                            Style::default()
+                                .fg(ACCENT_CYAN)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        if let Some(ref cap) = item.caption {
+                            spans.push(Span::styled(
+                                format!(" ({cap})"),
+                                Style::default().fg(FG_SUBTLE),
+                            ));
+                        }
+                    }
+                    lines.push(Line::from(spans));
+                }
+                PageBlock::Choice(choice) => {
+                    let is_selected = is_open && choice_idx == state.page_selected_choice;
+                    choice_idx += 1;
+                    let border_color = if is_selected { ACCENT_CYAN } else { FG_SUBTLE };
+                    let marker = if is_selected { "▸ " } else { "  " };
+                    let draft = state.page_drafts.get(&choice.id);
+
+                    let mut title_spans = vec![
+                        Span::styled(marker, Style::default().fg(border_color)),
+                        Span::styled(
+                            choice.title.clone(),
+                            Style::default()
+                                .fg(if is_selected {
+                                    Color::White
+                                } else {
+                                    FG_PRIMARY
+                                })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if choice.required {
+                        title_spans.push(Span::styled(
+                            " *",
+                            Style::default().fg(ACCENT_RED),
+                        ));
+                    }
+                    lines.push(Line::from(title_spans));
+
+                    if let Some(ref desc) = choice.description {
+                        for wrapped in wrap_to_width(desc, content_width.saturating_sub(4).max(1)) {
+                            lines.push(Line::from(vec![
+                                Span::styled("│   ", Style::default().fg(border_color)),
+                                Span::styled(wrapped, Style::default().fg(FG_MUTED)),
+                            ]));
+                        }
+                    }
+
+                    match choice.kind {
+                        ChoiceKind::Single | ChoiceKind::Multi => {
+                            let is_multi = matches!(choice.kind, ChoiceKind::Multi);
+                            let selected_ids = draft
+                                .and_then(|r| r.selected.as_deref())
+                                .unwrap_or(&[]);
+                            for (i, opt) in choice.options.iter().enumerate() {
+                                let picked = selected_ids.iter().any(|id| id == &opt.id);
+                                let glyph = if is_multi {
+                                    if picked { "[✓]" } else { "[ ]" }
+                                } else if picked {
+                                    "(●)"
+                                } else {
+                                    "( )"
+                                };
+                                let mut opt_spans = vec![
+                                    Span::styled("│   ", Style::default().fg(border_color)),
+                                    Span::styled(
+                                        format!("{glyph} [{}] ", i + 1),
+                                        Style::default().fg(if picked {
+                                            ACCENT_GREEN
+                                        } else {
+                                            FG_MUTED
+                                        }),
+                                    ),
+                                    Span::styled(
+                                        opt.label.clone(),
+                                        Style::default().fg(if picked {
+                                            Color::White
+                                        } else {
+                                            FG_PRIMARY
+                                        }),
+                                    ),
+                                ];
+                                if opt.default {
+                                    opt_spans.push(Span::styled(
+                                        "  [Default]",
+                                        Style::default().fg(ACCENT_CYAN),
+                                    ));
+                                }
+                                lines.push(Line::from(opt_spans));
+                                if let Some(ref odesc) = opt.description {
+                                    lines.push(Line::from(vec![
+                                        Span::styled("│          ", Style::default().fg(border_color)),
+                                        Span::styled(odesc.clone(), Style::default().fg(FG_MUTED)),
+                                    ]));
+                                }
+                            }
+                        }
+                        ChoiceKind::Confirm => {
+                            let conf = draft.and_then(|r| r.confirmed);
+                            let yes_style = if conf == Some(true) {
+                                Style::default()
+                                    .fg(ACCENT_GREEN)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(FG_MUTED)
+                            };
+                            let no_style = if conf == Some(false) {
+                                Style::default()
+                                    .fg(ACCENT_RED)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(FG_MUTED)
+                            };
+                            lines.push(Line::from(vec![
+                                Span::styled("│   ", Style::default().fg(border_color)),
+                                Span::styled("[y] Yes", yes_style),
+                                Span::styled("   ", Style::default()),
+                                Span::styled("[n] No", no_style),
+                            ]));
+                        }
+                        ChoiceKind::Text => {
+                            let text_val = draft.and_then(|r| r.text.as_deref()).unwrap_or("");
+                            let display = if text_val.trim().is_empty() {
+                                "(press i to enter text)".to_string()
+                            } else {
+                                text_val.to_string()
+                            };
+                            lines.push(Line::from(vec![
+                                Span::styled("│   > ", Style::default().fg(border_color)),
+                                Span::styled(
+                                    display,
+                                    Style::default().fg(if text_val.trim().is_empty() {
+                                        FG_MUTED
+                                    } else {
+                                        Color::White
+                                    }),
+                                ),
+                            ]));
+                        }
+                    }
+
+                    if let Some(note) = draft.and_then(|r| r.note.as_deref()) {
+                        lines.push(Line::from(vec![
+                            Span::styled("│   note: ", Style::default().fg(FG_SUBTLE)),
+                            Span::styled(note.to_string(), Style::default().fg(FG_MUTED)),
+                        ]));
+                    } else if choice.allow_note && is_selected {
+                        lines.push(Line::from(vec![
+                            Span::styled("│   ", Style::default().fg(border_color)),
+                            Span::styled("N add note", Style::default().fg(FG_SUBTLE)),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_lines = paragraph.line_count(padded.width);
+    let max_scroll = total_lines
+        .saturating_sub(padded.height as usize)
+        .min(u16::MAX as usize) as u16;
+    let scroll_y = state.page_scroll.min(max_scroll);
+    frame.render_widget(paragraph.scroll((scroll_y, 0)), padded);
 }
 
 fn broker_panel_height(state: &AppState, area_height: u16) -> u16 {
@@ -980,15 +1568,53 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 }
 
-fn footer_help_text(width: u16, input_mode: InputMode, is_chat: bool) -> &'static str {
+fn footer_help_text(width: u16, input_mode: InputMode, is_chat: bool, active_view: ViewKind, page_open: bool) -> &'static str {
+    if input_mode == InputMode::PageTextPrompt {
+        return "Enter save draft · Ctrl+J newline · Esc cancel";
+    }
     if input_mode == InputMode::Normal && !is_chat {
-        if width >= 100 {
-            "g spaces · m maintainer · s sessions · i issues · n new · ? help · : cmd · q quit"
-        } else if width >= 72 {
-            "g spaces · m maint · s sess · i issues · ? help · : cmd · q quit"
-        } else {
-            "g/m/s/i nav · ? help · : cmd · q quit"
-        }
+        return match active_view {
+            ViewKind::IssuesList => {
+                if width >= 96 {
+                    "Enter detail · f filter · 1-4/m status · n new · s sess · p pages · ? help · q quit"
+                } else {
+                    "Enter detail · f filter · 1-4/m status · ? help · q quit"
+                }
+            }
+            ViewKind::IssueDetail => {
+                "j/k scroll · 1-4/m status · ? help · Esc/q back"
+            }
+            ViewKind::SessionsList => {
+                if width >= 96 {
+                    "Enter open · x stop · a archive · A archived · n new · i issues · p pages · ? help · q quit"
+                } else {
+                    "Enter open · x stop · a/A archive · n new · ? help · q quit"
+                }
+            }
+            ViewKind::PagesList => {
+                "Enter open · j/k move · s sess · i issues · ? help · Esc/q back"
+            }
+            ViewKind::PageViewer => {
+                if page_open {
+                    if width >= 100 {
+                        "h/l section · Tab/n/p choice · 1-9/Space pick · y/n confirm · i text · u defaults · S submit · Esc back"
+                    } else {
+                        "h/l sec · Tab/n/p · 1-9 pick · y/n · i text · u defaults · S submit · Esc"
+                    }
+                } else {
+                    "h/l section · j/k scroll · R reopen · ? help · Esc/q back"
+                }
+            }
+            _ => {
+                if width >= 100 {
+                    "g spaces · m maintainer · s sessions · i issues · p pages · n new · ? help · : cmd · q quit"
+                } else if width >= 72 {
+                    "g spaces · m maint · s sess · i issues · p pages · ? help · : cmd · q quit"
+                } else {
+                    "g/m/s/i/p nav · ? help · : cmd · q quit"
+                }
+            }
+        };
     } else {
         match input_mode {
             InputMode::Compose => {
@@ -1002,16 +1628,16 @@ fn footer_help_text(width: u16, input_mode: InputMode, is_chat: bool) -> &'stati
             }
             InputMode::CommandBar => {
                 if width >= 100 {
-                    "space <name> · maintainer · sessions · issues · help · stop · q"
+                    "space <name> · maintainer · sessions · issues · pages · help · stop · q"
                 } else if width >= 72 {
-                    "space · maintainer · sessions · issues · help · stop · q"
+                    "space · maintainer · sessions · issues · pages · help · stop · q"
                 } else {
-                    "space · m · s · i · help · q"
+                    "space · m · s · i · p · help · q"
                 }
             }
             _ => {
                 if width >= 100 {
-                    "g spaces · m maintainer · s sessions · i issues · t thinking · j/k scroll · ? help · : cmd · q quit"
+                    "g spaces · m maintainer · s sessions · i issues · p pages · t thinking · j/k scroll · ? help · : cmd · q quit"
                 } else if width >= 72 {
                     "g spaces · m maint · s sess · i issues · t think · ? help · q quit"
                 } else {
@@ -1048,9 +1674,13 @@ fn format_status_line(width: u16, notice: &str, help: &str) -> Line<'static> {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: bool) {
+    let page_open = state
+        .active_page
+        .as_ref()
+        .is_some_and(|p| matches!(p.status, PageStatus::Open));
     if state.input_mode == InputMode::Normal && !is_chat {
         let notice = state.status_notice.as_deref().unwrap_or("");
-        let help = footer_help_text(area.width, state.input_mode, is_chat);
+        let help = footer_help_text(area.width, state.input_mode, is_chat, state.active_view, page_open);
         let status = format_status_line(area.width, notice, help);
         let lines = vec![hairline(area.width), status];
         frame.render_widget(Paragraph::new(lines), area);
@@ -1072,6 +1702,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: b
         InputMode::CommandBar => ACCENT_MAGENTA,
         InputMode::NewSessionPrompt | InputMode::NewIssuePrompt => ACCENT_GREEN,
         InputMode::QuestionPrompt => ACCENT_YELLOW,
+        InputMode::PageTextPrompt => ACCENT_CYAN,
         InputMode::Normal => FG_SUBTLE,
     };
 
@@ -1174,17 +1805,31 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: b
             frame.render_widget(Paragraph::new(line), input_area);
             place_cursor(frame, input_area, &state.input_buffer, state.input_cursor, 9);
         }
+        InputMode::PageTextPrompt => {
+            let label = if state.page_text_is_note {
+                " Note: "
+            } else {
+                " Response: "
+            };
+            let prefix_len = label.chars().count() as u16;
+            let line = Line::from(vec![
+                Span::styled(label, Style::default().fg(ACCENT_CYAN)),
+                Span::styled(state.input_buffer.as_str(), Style::default().fg(Color::White)),
+            ]);
+            frame.render_widget(Paragraph::new(line), input_area);
+            place_cursor(frame, input_area, &state.input_buffer, state.input_cursor, prefix_len);
+        }
     }
 
-    let help = footer_help_text(area.width, state.input_mode, is_chat);
+    let help = footer_help_text(area.width, state.input_mode, is_chat, state.active_view, page_open);
     let notice = state.status_notice.as_deref().unwrap_or("");
     let status_line = format_status_line(area.width, notice, help);
     frame.render_widget(Paragraph::new(status_line), split[3]);
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
-    let width = 76u16.min(area.width.saturating_sub(4)).max(20);
-    let height = 24u16.min(area.height.saturating_sub(2)).max(8);
+    let width = 72u16.min(area.width.saturating_sub(4)).max(20);
+    let height = 22u16.min(area.height.saturating_sub(2)).max(8);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     let popup = Rect::new(x, y, width, height);
@@ -1202,7 +1847,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let row = |keys: &'static str, desc: &'static str| {
         Line::from(vec![
             Span::styled(
-                format!("   {keys:<20}"),
+                format!("   {keys:<18}"),
                 Style::default()
                     .fg(ACCENT_YELLOW)
                     .add_modifier(Modifier::BOLD),
@@ -1213,26 +1858,23 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
 
     let lines = vec![
         section("Navigation"),
-        row("g / m / s / i", "Spaces · Maintainer · Sessions · Issues"),
-        row("j/k / ↑/↓ / Enter", "Move selection · Open item"),
-        row("r / q", "Refresh · Quit"),
-        Line::from(""),
-        section("Session / Chat"),
-        row("t", "Toggle thinking & tool output"),
-        row("j/k / PgUp/PgDn", "Scroll history (Ctrl+U / Ctrl+D)"),
-        row("G / Esc", "Jump to bottom · Interrupt active turn"),
-        Line::from(""),
-        section("Composer"),
-        row("Enter / c / Tab", "Start or resume composing"),
-        row("Enter / Ctrl+J", "Send message · Insert newline"),
-        row("Tab / Esc", "Save draft to normal · Discard draft"),
-        Line::from(""),
+        row("g/m/s/i/p", "Spaces · Maint · Sess · Issues · Pages"),
+        row("j/k/↑/↓ Enter", "Select · Open · r refresh · q quit/back"),
+        section("Issues & Sessions"),
+        row("f Enter 1-4/m", "Filter · Detail · Move status / cycle"),
+        row("x / a / A", "Stop · Archive · Toggle archived"),
+        section("Pages Viewer"),
+        row("h/l / j/k", "Step sections · Scroll content"),
+        row("Tab/n/p 1-9/Spc", "Select choice · Pick / toggle option"),
+        row("y/n / i / N", "Confirm · Text input · Add note"),
+        row("u Ctrl+S/S R", "Use defaults · Submit · Reopen"),
+        section("Chat & Composer"),
+        row("t / j/k / G/Esc", "Thinking · Scroll · Bottom · Interrupt"),
+        row("Enter / c / Tab", "Compose (Ctrl+J nl · Tab draft)"),
         section("Approvals & Questions"),
-        row("y / s / n", "Allow once · Allow session · Deny"),
-        row("1-9 / Enter / a / d", "Select/toggle · Submit multi · Freeform · Decline"),
-        Line::from(""),
+        row("y/s/n | 1-9/a/d", "Approve/deny · Answer/decline"),
         section("Commands"),
-        row(":space :sessions", ":issues :new-session :new-issue :send :stop :help"),
+        row(":space :sessions", ":issues :pages :new-issue :stop :help"),
         Line::from(Span::styled(
             "   Press ? or Esc to close",
             Style::default().fg(FG_MUTED),
@@ -2235,5 +2877,148 @@ mod tests {
         let narrow = Rect::new(0, 0, 6, 4); // prefix 3 => inner_w = 3
         let pos_wrap = cursor_position_for(narrow, "你好", 2, 3);
         assert_eq!(pos_wrap, Position::new(3 + 2, 1));
+    }
+
+    #[test]
+    fn renders_issue_detail_with_markdown_labels_and_comments() {
+        let backend = TestBackend::new(80, 28);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.connection = ConnectionState::Connected;
+        state.active_view = ViewKind::IssueDetail;
+        state.active_issue_detail = Some(ti_api::issues::IssueDetail::new(
+            ti_api::issues::Issue::new(
+                "iss-91".into(),
+                "s1".into(),
+                91,
+                "Issue detail & Pages viewer".into(),
+                "## Plan\n\n- Render **markdown**\n- Show comments".into(),
+                IssueStatus::InProgress,
+                0,
+                None,
+                vec![],
+                "2026-12-29T00:00:00Z".into(),
+                "2026-12-29T00:00:00Z".into(),
+                Some(vec![ti_api::issues::IssueLabel::new(
+                    "l1".into(),
+                    "s1".into(),
+                    "tui".into(),
+                    "#5b6ee1".into(),
+                    "".into(),
+                    "2026-12-29T00:00:00Z".into(),
+                )]),
+            ),
+            vec![ti_api::issues::IssueComment::new(
+                "c1".into(),
+                "iss-91".into(),
+                "user".into(),
+                None,
+                "Alex".into(),
+                "Looks great, ship it!".into(),
+                "2026-12-29T01:00:00Z".into(),
+            )],
+            vec![],
+        ));
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let joined = buffer_rows(&terminal).join("\n");
+        assert!(joined.contains("#91"), "{joined}");
+        assert!(joined.contains("Issue detail & Pages viewer"), "{joined}");
+        assert!(joined.contains("[in progress]"), "{joined}");
+        assert!(joined.contains("[tui]"), "{joined}");
+        assert!(joined.contains("Plan"), "{joined}");
+        assert!(joined.contains("Comments (1)"), "{joined}");
+        assert!(joined.contains("Alex"), "{joined}");
+        assert!(joined.contains("Looks great, ship it!"), "{joined}");
+    }
+
+    #[test]
+    fn renders_page_viewer_with_all_block_types_and_unavailable_fallback() {
+        let backend = TestBackend::new(88, 32);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.connection = ConnectionState::Connected;
+        state.active_view = ViewKind::PageViewer;
+
+        // 404 fallback message
+        state.pages_unavailable = true;
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let unavail = buffer_rows(&terminal).join("\n");
+        assert!(unavail.contains("Pages not available on this server"), "{unavail}");
+
+        // Full page with markdown, callout, metrics, and choice blocks
+        state.pages_unavailable = false;
+        let page: ti_api::pages::Page = serde_json::from_value(serde_json::json!({
+            "id": "pg-1",
+            "spaceId": "s1",
+            "sessionId": "sess-1",
+            "title": "Audit Summary",
+            "summary": "",
+            "status": "Open",
+            "version": 1,
+            "sections": [
+                {
+                    "id": "sec-1",
+                    "title": "Decisions",
+                    "blocks": [
+                        { "type": "Markdown", "value": { "id": "b1", "content": "Review the **proposal** below." } },
+                        { "type": "Callout", "value": { "id": "b2", "tone": "Warning", "title": "Note", "content": "Verify server routes." } },
+                        { "type": "Metrics", "value": { "id": "b3", "items": [{ "label": "Coverage", "value": "95%" }] } },
+                        {
+                            "type": "Choice",
+                            "value": {
+                                "id": "b4",
+                                "title": "Ship mode",
+                                "kind": "Single",
+                                "options": [
+                                    { "id": "opt-1", "label": "PR first", "default": true },
+                                    { "id": "opt-2", "label": "Hotfix", "default": false }
+                                ],
+                                "allowNote": true,
+                                "required": true
+                            }
+                        }
+                    ]
+                }
+            ],
+            "responses": [],
+            "createdAt": "2026-12-29T00:00:00Z",
+            "updatedAt": "2026-12-29T00:00:00Z"
+        }))
+        .expect("page");
+        state.apply_active_page(page);
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let joined = buffer_rows(&terminal).join("\n");
+        assert!(joined.contains("Audit Summary"), "{joined}");
+        assert!(joined.contains("[OPEN]"), "{joined}");
+        assert!(joined.contains("1/1"), "{joined}");
+        assert!(joined.contains("Decisions"), "{joined}");
+        assert!(joined.contains("Verify server routes."), "{joined}");
+        assert!(joined.contains("Coverage: 95%"), "{joined}");
+        assert!(joined.contains("Ship mode"), "{joined}");
+        assert!(joined.contains("[Default]"), "{joined}");
+        assert!(joined.contains("PR first"), "{joined}");
+    }
+
+    #[test]
+    fn help_overlay_fits_cleanly_at_72x24_and_80x24() {
+        for (w, h) in [(72, 24), (80, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("terminal");
+            let mut state = AppState::new("http://127.0.0.1:7420".into());
+            state.show_help = true;
+
+            terminal.draw(|f| render(f, &state)).expect("render frame");
+            let joined = buffer_rows(&terminal).join("\n");
+            assert!(
+                joined.contains(":pages"),
+                "{w}x{h} help overlay missing :pages:\n{joined}"
+            );
+            assert!(
+                joined.contains("Press ? or Esc to close"),
+                "{w}x{h} help overlay clipped footer:\n{joined}"
+            );
+        }
     }
 }
