@@ -86,7 +86,8 @@ fn event_matches_filter(
             }
             if let Some(target_space) = space_filter {
                 return e.item.sender_space_id.as_deref() == Some(target_space)
-                    || e.item.recipient_space_id.as_deref() == Some(target_space);
+                    || e.item.recipient_space_id.as_deref() == Some(target_space)
+                    || e.item.recipient_alias == "@all";
             }
             return true;
         }

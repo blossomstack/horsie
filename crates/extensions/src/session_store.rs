@@ -214,6 +214,7 @@ const COMMS_FEED_ITEMS_SCHEMA: &str = "
         sender_space_name TEXT,
         recipient_alias TEXT NOT NULL,
         recipient_space_id TEXT,
+        recipient_space_ids TEXT,
         recipient_space_name TEXT,
         recipient_session_id TEXT,
         recipient_session_title TEXT,
@@ -1136,6 +1137,10 @@ impl SessionStore {
         // NULL = the default (`urgent`); `off` = no forwarding. Only read for the Ti bot.
         let _ = conn.execute(
             "ALTER TABLE bot_inbox_settings ADD COLUMN forward_min_severity TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE comms_feed_items ADD COLUMN recipient_space_ids TEXT",
             [],
         );
         // Upgrade existing bots still using the legacy 40-message default to the new 1000-message fallback default.
