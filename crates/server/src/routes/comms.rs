@@ -1,4 +1,7 @@
-use crate::convert::{to_api_comms_attachment, to_api_comms_feed_item, to_api_inter_space_message};
+use crate::convert::{
+    to_api_comms_attachment, to_api_comms_feed_item, to_api_comms_feed_item_with_avatar,
+    to_api_inter_space_message,
+};
 use crate::error::{ApiResult, ServerError};
 use crate::routes::sessions::sanitize_attachment_filename;
 use crate::runtime::ServerState;
@@ -320,7 +323,28 @@ pub async fn list_comms_feed(
     let records = state
         .store
         .list_comms_feed(space_filter, thread_filter, limit)?;
-    let items = records.iter().map(to_api_comms_feed_item).collect();
+    let space_avatar_urls: HashMap<String, String> = state
+        .store
+        .list_all_bots()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|bot| bot.avatar_url().map(|url| (bot.space_id, url)))
+        .collect();
+    let items = records
+        .iter()
+        .map(|record| {
+            let sender_avatar_url = if record.sender_type == "bot" {
+                record
+                    .sender_space_id
+                    .as_deref()
+                    .and_then(|sid| space_avatar_urls.get(sid))
+                    .cloned()
+            } else {
+                None
+            };
+            to_api_comms_feed_item_with_avatar(record, sender_avatar_url)
+        })
+        .collect();
     Ok(Json(CommsFeedResponse::new(items)))
 }
 

@@ -30,6 +30,15 @@ struct Bot {
     is_running: Option<bool>,
     #[skip_if_none]
     state: Option<String>,
+    /// Cache-busted relative URL (`/api/v1/bots/{id}/avatar?v={version}`) when a custom avatar is set.
+    #[skip_if_none]
+    avatar_url: Option<String>,
+    /// True when the bot has a custom illustrated avatar image stored.
+    #[skip_if_none]
+    has_avatar: Option<bool>,
+    /// Content hash prefix (16 hex chars of SHA-256) of the current avatar image, if set.
+    #[skip_if_none]
+    avatar_version: Option<String>,
 }
 
 struct BotListResponse {

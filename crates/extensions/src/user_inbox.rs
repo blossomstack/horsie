@@ -165,6 +165,8 @@ pub struct UserInboxItemRecord {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
 }
 
 /// Input parameters for [`SessionStore::upsert_user_inbox_item`].
@@ -212,7 +214,18 @@ const SELECT_ENRICHED_COLS: &str = "
     u.dedup_key,
     u.created_at,
     u.updated_at,
-    u.resolved_at
+    u.resolved_at,
+    COALESCE(
+        (SELECT '/api/v1/bots/' || b.id || '/avatar?v=' || ap.avatar_version
+         FROM bots b
+         JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
+         WHERE b.id = u.bot_id AND ap.avatar_version IS NOT NULL AND ap.avatar_version != ''),
+        (SELECT '/api/v1/bots/' || b.id || '/avatar?v=' || ap.avatar_version
+         FROM bots b
+         JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
+         WHERE b.space_id = u.space_id AND ap.avatar_version IS NOT NULL AND ap.avatar_version != ''
+         ORDER BY b.created_at ASC LIMIT 1)
+    ) AS avatar_url
 ";
 
 fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
@@ -237,6 +250,7 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         resolved_at: row.get(16)?,
+        avatar_url: row.get(17)?,
     })
 }
 

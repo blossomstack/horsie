@@ -959,6 +959,29 @@ mod tests {
                     dedup_key: Some("cutover-approval".to_string()),
                 })
                 .unwrap();
+            let work_bot = store
+                .ensure_space_bot(&work.id, ThinkingLevel::Medium)
+                .unwrap();
+            assert!(
+                store
+                    .set_bot_avatar(
+                        BUILTIN_HORSIE_BOT_ID,
+                        "image/png",
+                        b"\x89PNG\r\n\x1a\nroot-avatar",
+                        "0123456789abcdef",
+                    )
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .set_bot_avatar(
+                        &work_bot.id,
+                        "image/webp",
+                        b"RIFF\x10\x00\x00\x00WEBPVP8 work",
+                        "fedcba9876543210",
+                    )
+                    .unwrap()
+            );
             (work.id, issue.id, sess.id, page.id, user_inbox_item.id)
         };
 
@@ -1055,6 +1078,30 @@ mod tests {
         assert_eq!(root_bot.session_id, BUILTIN_HORSIE_SESSION_ID);
         assert_eq!(root_bot.name, ROOT_SPACE_NAME);
         assert!(root_bot.bot_dir.starts_with(&report.to_dir));
+        assert_eq!(root_bot.avatar_version.as_deref(), Some("0123456789abcdef"));
+        let root_avatar = migrated
+            .get_bot_avatar(BUILTIN_HORSIE_BOT_ID)
+            .unwrap()
+            .expect("root bot avatar preserved across migrate_from_ti");
+        assert_eq!(root_avatar.0, "image/png");
+        assert_eq!(root_avatar.1, b"\x89PNG\r\n\x1a\nroot-avatar");
+        assert_eq!(root_avatar.2, "0123456789abcdef");
+
+        let work_bot_migrated = migrated
+            .get_space_bot(&work_space_id)
+            .unwrap()
+            .expect("work space bot preserved");
+        assert_eq!(
+            work_bot_migrated.avatar_version.as_deref(),
+            Some("fedcba9876543210")
+        );
+        let work_avatar = migrated
+            .get_bot_avatar(&work_bot_migrated.id)
+            .unwrap()
+            .expect("work space bot avatar preserved across migrate_from_ti");
+        assert_eq!(work_avatar.0, "image/webp");
+        assert_eq!(work_avatar.1, b"RIFF\x10\x00\x00\x00WEBPVP8 work");
+        assert_eq!(work_avatar.2, "fedcba9876543210");
 
         // User space, issue, session, comms, page, and memory are all intact!
         let work_space = migrated.get_space(&work_space_id).unwrap().expect("work space");

@@ -726,7 +726,17 @@ impl ServerState {
     }
 
     pub fn emit_comms_feed_item_created(&self, record: &horsie_extensions::CommsFeedItemRecord) {
-        let item = crate::convert::to_api_comms_feed_item(record);
+        let sender_avatar_url = if record.sender_type == "bot" {
+            record
+                .sender_space_id
+                .as_deref()
+                .and_then(|sid| self.store.get_space_bot(sid).ok().flatten())
+                .and_then(|bot| bot.avatar_url())
+        } else {
+            None
+        };
+        let item =
+            crate::convert::to_api_comms_feed_item_with_avatar(record, sender_avatar_url);
         self.emit_state_change(ServerEvent::CommsFeedItemCreated(
             CommsFeedItemCreatedEvent::new(item),
         ));

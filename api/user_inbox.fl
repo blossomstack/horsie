@@ -47,6 +47,9 @@ struct UserInboxItem {
     updated_at: String,
     #[skip_if_none]
     resolved_at: Option<String>,
+    /// Cache-busted avatar URL of the source bot (or space maintainer) when a custom avatar is set.
+    #[skip_if_none]
+    avatar_url: Option<String>,
 }
 
 struct UserInboxListResponse {

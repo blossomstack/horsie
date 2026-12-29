@@ -1393,6 +1393,21 @@ pub struct BotMeta {
     pub working_hours: BotWorkingHours,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Content hash (first 16 hex chars of SHA-256) of the bot's custom avatar image, if set.
+    #[serde(default)]
+    pub avatar_version: Option<String>,
+}
+
+impl BotMeta {
+    /// Returns the cache-busted HTTP path for this bot's custom avatar when one is set.
+    pub fn avatar_url(&self) -> Option<String> {
+        let version = self
+            .avatar_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())?;
+        Some(format!("/api/v1/bots/{}/avatar?v={version}", self.id))
+    }
 }
 
 /// Kanban column status for space issues.

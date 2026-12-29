@@ -78,6 +78,9 @@ struct CommsFeedItem {
     hop_count: Option<i64>,
     #[skip_if_none]
     attachments: Option<Vec<CommsAttachment>>,
+    /// Cache-busted avatar URL of the sender bot when `sender_type == "bot"` and a custom avatar is set.
+    #[skip_if_none]
+    sender_avatar_url: Option<String>,
 }
 
 struct CommsFeedResponse {

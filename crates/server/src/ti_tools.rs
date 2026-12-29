@@ -1593,6 +1593,14 @@ impl Tool for TiBotsTool {
                         "type": "integer",
                         "minimum": 5,
                         "description": "Fallback message count threshold for auto-compaction when the model's context window is unknown (default 1000)."
+                    },
+                    "avatar_path": {
+                        "type": "string",
+                        "description": "For update: local file path to a PNG, JPEG, or WebP image (<= 2 MiB) to set as the bot's custom avatar. Cannot be combined with clear_avatar: true."
+                    },
+                    "clear_avatar": {
+                        "type": "boolean",
+                        "description": "For update: clear the bot's custom avatar image and revert to its emoji icon. Cannot be combined with avatar_path."
                     }
                 },
                 "required": ["action"]
@@ -1646,6 +1654,9 @@ impl Tool for TiBotsTool {
                                 "memory_index_path": memory_index_path.display().to_string(),
                                 "paused": b.paused,
                                 "auto_compact_threshold": b.auto_compact_threshold,
+                                "avatar_url": b.avatar_url(),
+                                "has_avatar": b.avatar_version.is_some(),
+                                "avatar_version": b.avatar_version,
                             }));
                         }
                     }
@@ -1936,12 +1947,80 @@ impl Tool for TiBotsTool {
                     }
                 }
 
+                let avatar_path = call
+                    .arguments
+                    .get("avatar_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let clear_avatar = call
+                    .arguments
+                    .get("clear_avatar")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                if avatar_path.is_some() && clear_avatar {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        "Cannot specify both 'avatar_path' and 'clear_avatar: true'.".to_string(),
+                    ));
+                }
+
+                let avatar_update = if let Some(raw_path) = avatar_path {
+                    match crate::avatar::load_and_validate_avatar_file(raw_path) {
+                        Ok(validated) => Some(validated),
+                        Err(e) => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                e.message().to_string(),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 if let Err(e) = self.admin.store.update_bot(&bot) {
                     return Ok(ToolResult::error(
                         &call.id,
                         &call.name,
                         format!("Failed to update bot: {e}"),
                     ));
+                }
+
+                if let Some((mime, bytes, version)) = avatar_update {
+                    if let Err(e) = self
+                        .admin
+                        .store
+                        .set_bot_avatar(&bot.id, mime, &bytes, &version)
+                    {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            format!("Failed to save bot avatar: {e}"),
+                        ));
+                    }
+                } else if clear_avatar {
+                    if let Err(e) = self.admin.store.clear_bot_avatar(&bot.id) {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            format!("Failed to clear bot avatar: {e}"),
+                        ));
+                    }
+                }
+
+                let updated = self
+                    .admin
+                    .store
+                    .get_bot(&bot.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(bot);
+                if let Some(state) = self.admin.server_state() {
+                    state.emit_bot_updated(&updated);
                 }
                 self.admin.emit(TiStateChange::BotsUpdated);
                 Ok(ToolResult::text(
@@ -1950,13 +2029,16 @@ impl Tool for TiBotsTool {
                     serde_json::to_string_pretty(&json!({
                         "ok": true,
                         "bot": {
-                            "id": bot.id,
-                            "space_id": bot.space_id,
-                            "name": bot.name,
-                            "icon": bot.icon,
-                            "target": bot.target,
-                            "effective_target": self.admin.effective_bot_target(&bot),
-                            "paused": bot.paused,
+                            "id": updated.id,
+                            "space_id": updated.space_id,
+                            "name": updated.name,
+                            "icon": updated.icon,
+                            "target": updated.target,
+                            "effective_target": self.admin.effective_bot_target(&updated),
+                            "paused": updated.paused,
+                            "avatar_url": updated.avatar_url(),
+                            "has_avatar": updated.avatar_version.is_some(),
+                            "avatar_version": updated.avatar_version,
                         }
                     }))
                     .unwrap_or_default(),
@@ -3921,5 +4003,140 @@ for raw in sys.stdin:
             classify_message_delivery(&waiting, &target),
             MessageDeliveryMode::Queued
         );
+    }
+
+    #[tokio::test]
+    async fn horsie_bots_update_avatar_path_and_clear_avatar() {
+        let (dir, admin, host) = make_test_ctx("bot-avatar");
+        admin
+            .store
+            .ensure_builtin_ti_bot(ThinkingLevel::Medium)
+            .expect("ensure root bot");
+        let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
+        let bots_tool = host.tools.get("horsie_bots").unwrap();
+
+        let sample_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+        let png_path = dir.join("avatar.png");
+        let svg_path = dir.join("evil.svg");
+        let big_path = dir.join("huge.png");
+        std::fs::write(&png_path, sample_png).unwrap();
+        std::fs::write(&svg_path, b"<svg xmlns='http://www.w3.org/2000/svg'></svg>").unwrap();
+        let mut oversized = vec![0u8; crate::avatar::MAX_BOT_AVATAR_BYTES + 1];
+        oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        std::fs::write(&big_path, &oversized).unwrap();
+
+        // 1. Both avatar_path and clear_avatar: true -> rejected.
+        let both_res = bots_tool
+            .execute(
+                &ti_call(
+                    "horsie_bots",
+                    json!({
+                        "action": "update",
+                        "bot_id": horsie_extensions::BUILTIN_HORSIE_BOT_ID,
+                        "avatar_path": png_path.to_string_lossy(),
+                        "clear_avatar": true
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(both_res.is_error, "expected mutual exclusion error");
+
+        // 2. SVG rejected.
+        let svg_res = bots_tool
+            .execute(
+                &ti_call(
+                    "horsie_bots",
+                    json!({
+                        "action": "update",
+                        "bot_id": horsie_extensions::BUILTIN_HORSIE_BOT_ID,
+                        "avatar_path": svg_path.to_string_lossy()
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(svg_res.is_error, "expected svg rejection");
+
+        // 3. Oversized (> 2 MiB) rejected.
+        let big_res = bots_tool
+            .execute(
+                &ti_call(
+                    "horsie_bots",
+                    json!({
+                        "action": "update",
+                        "bot_id": horsie_extensions::BUILTIN_HORSIE_BOT_ID,
+                        "avatar_path": big_path.to_string_lossy()
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(big_res.is_error, "expected oversized rejection");
+
+        // 4. Valid PNG persists avatar and exposes avatar_url/has_avatar/avatar_version.
+        let ok_res = bots_tool
+            .execute(
+                &ti_call(
+                    "horsie_bots",
+                    json!({
+                        "action": "update",
+                        "bot_id": horsie_extensions::BUILTIN_HORSIE_BOT_ID,
+                        "avatar_path": png_path.to_string_lossy()
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!ok_res.is_error, "{}", ok_res.text_summary());
+        let expected_ver = crate::avatar::compute_avatar_version(sample_png);
+        let parsed: Value = serde_json::from_str(&ok_res.text_summary()).unwrap();
+        assert_eq!(parsed["bot"]["has_avatar"], true);
+        assert_eq!(parsed["bot"]["avatar_version"], expected_ver);
+        assert_eq!(
+            parsed["bot"]["avatar_url"],
+            format!("/api/v1/bots/{}/avatar?v={expected_ver}", horsie_extensions::BUILTIN_HORSIE_BOT_ID)
+        );
+        let stored = admin
+            .store
+            .get_bot_avatar(horsie_extensions::BUILTIN_HORSIE_BOT_ID)
+            .unwrap()
+            .expect("avatar persisted");
+        assert_eq!(stored.0, "image/png");
+        assert_eq!(stored.1, sample_png);
+        assert_eq!(stored.2, expected_ver);
+
+        // 5. clear_avatar: true removes avatar.
+        let clear_res = bots_tool
+            .execute(
+                &ti_call(
+                    "horsie_bots",
+                    json!({
+                        "action": "update",
+                        "bot_id": horsie_extensions::BUILTIN_HORSIE_BOT_ID,
+                        "clear_avatar": true
+                    }),
+                ),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!clear_res.is_error, "{}", clear_res.text_summary());
+        let parsed_clear: Value = serde_json::from_str(&clear_res.text_summary()).unwrap();
+        assert_eq!(parsed_clear["bot"]["has_avatar"], false);
+        assert!(parsed_clear["bot"]["avatar_url"].is_null());
+        assert!(
+            admin
+                .store
+                .get_bot_avatar(horsie_extensions::BUILTIN_HORSIE_BOT_ID)
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

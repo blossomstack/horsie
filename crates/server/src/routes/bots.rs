@@ -1,3 +1,4 @@
+use crate::avatar::validate_avatar_bytes;
 use crate::convert::{
     from_api_agent_target, from_api_inbox_severity, from_api_thinking_level,
     from_api_working_hours, to_api_bot_inbox_settings, to_api_bot_with_status,
@@ -7,8 +8,10 @@ use crate::error::{ApiResult, ServerError};
 use crate::routes::spaces::{MemoryFileContentResponse, MemoryFileQuery, PutMemoryFileRequest};
 use crate::runtime::ServerState;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use horsie_api::bots::{
     AckInboxRequest, AckInboxResponse, AgentMdResponse, Bot, BotInboxSettings, BotListResponse,
@@ -198,6 +201,113 @@ pub async fn resume_bot(
     state.store.set_bot_paused(&bot_id, false, Utc::now())?;
     let updated = state.store.get_bot(&bot_id)?.unwrap_or(bot);
     state.emit_bot_updated(&updated);
+    let status = state.session_status(&updated.session_id, updated.updated_at);
+    Ok(Json(to_api_bot_with_status(&updated, &status)))
+}
+
+fn if_none_match_matches(headers: &HeaderMap, expected_etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|part| {
+        let trimmed = part.trim();
+        trimmed == "*"
+            || trimmed == expected_etag
+            || trimmed.strip_prefix("W/").map(str::trim) == Some(expected_etag)
+    })
+}
+
+/// Serves a bot's custom avatar image (`GET /api/v1/bots/{bot_id}/avatar`).
+pub async fn get_bot_avatar(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let Some((mime, bytes, version)) = state.store.get_bot_avatar(&bot_id)? else {
+        return Err(ServerError::not_found(format!(
+            "avatar not found for bot: {bot_id}"
+        )));
+    };
+    let etag = format!("\"{version}\"");
+    if if_none_match_matches(&headers, &etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "private, max-age=300".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            ],
+        )
+            .into_response());
+    }
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "private, max-age=300".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// Uploads or replaces a bot's custom avatar image (`PUT /api/v1/bots/{bot_id}/avatar`).
+/// Accepts raw PNG, JPEG, or WebP bytes (magic-byte sniffed, <= 2 MiB).
+pub async fn put_bot_avatar(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Bot>> {
+    if state.store.get_bot(&bot_id)?.is_none() {
+        return Err(ServerError::not_found(format!("bot not found: {bot_id}")));
+    }
+    let (mime, version) = validate_avatar_bytes(&body)?;
+    let updated_ok = state
+        .store
+        .set_bot_avatar(&bot_id, mime, &body, &version)?;
+    if !updated_ok {
+        return Err(ServerError::not_found(format!("bot not found: {bot_id}")));
+    }
+    let updated = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    state.emit_bot_updated(&updated);
+    state.emit_state_change(horsie_api::events::ServerEvent::BotsUpdated(
+        horsie_api::events::StateChangePayload::new(
+            Some(updated.space_id.clone()),
+            Some(updated.id.clone()),
+        ),
+    ));
+    let status = state.session_status(&updated.session_id, updated.updated_at);
+    Ok(Json(to_api_bot_with_status(&updated, &status)))
+}
+
+/// Clears a bot's custom avatar image (`DELETE /api/v1/bots/{bot_id}/avatar`), reverting to its emoji icon.
+pub async fn delete_bot_avatar(
+    State(state): State<Arc<ServerState>>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<Bot>> {
+    if state.store.get_bot(&bot_id)?.is_none() {
+        return Err(ServerError::not_found(format!("bot not found: {bot_id}")));
+    }
+    state.store.clear_bot_avatar(&bot_id)?;
+    let updated = state
+        .store
+        .get_bot(&bot_id)?
+        .ok_or_else(|| ServerError::not_found(format!("bot not found: {bot_id}")))?;
+    state.emit_bot_updated(&updated);
+    state.emit_state_change(horsie_api::events::ServerEvent::BotsUpdated(
+        horsie_api::events::StateChangePayload::new(
+            Some(updated.space_id.clone()),
+            Some(updated.id.clone()),
+        ),
+    ));
     let status = state.session_status(&updated.session_id, updated.updated_at);
     Ok(Json(to_api_bot_with_status(&updated, &status)))
 }

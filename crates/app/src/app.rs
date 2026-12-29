@@ -2968,6 +2968,7 @@ impl TiApp {
             working_hours: BotWorkingHours::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            avatar_version: None,
         });
         let ti_messages: Vec<Message> = initial_client
             .as_ref()

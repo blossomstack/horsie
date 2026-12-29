@@ -377,6 +377,27 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     assert!(client.list_bot_plugins(&bot.id).await.unwrap().is_empty());
     assert!(client.list_bot_mcp(&bot.id).await.unwrap().is_empty());
 
+    // Bot avatar upload / download / delete roundtrip via HorsieClient
+    let sample_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+    let uploaded_bot = client
+        .upload_bot_avatar(&bot.id, "image/png", sample_png.to_vec())
+        .await
+        .expect("upload bot avatar");
+    assert_eq!(uploaded_bot.has_avatar, Some(true));
+    let ver = uploaded_bot.avatar_version.clone().expect("avatar_version");
+    let (dl_bytes, dl_mime) = client
+        .download_bot_avatar(&bot.id, Some(&ver))
+        .await
+        .expect("download bot avatar");
+    assert_eq!(dl_bytes, sample_png);
+    assert_eq!(dl_mime, "image/png");
+    let cleared_bot = client
+        .delete_bot_avatar(&bot.id)
+        .await
+        .expect("delete bot avatar");
+    assert_eq!(cleared_bot.has_avatar, Some(false));
+    assert!(cleared_bot.avatar_url.is_none());
+
     // Cleanup CRUD
     client.archive_session(&sess.id).await.expect("archive session");
     client.delete_session(&sess.id).await.expect("delete session");

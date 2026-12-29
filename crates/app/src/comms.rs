@@ -745,6 +745,7 @@ mod tests {
             thread_id: thread_id.map(str::to_string),
             hop_count: Some(1),
             attachments: None,
+            sender_avatar_url: None,
         }
     }
 
