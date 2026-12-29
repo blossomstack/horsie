@@ -40,7 +40,7 @@ pub const COMMS_ROUTER_HISTORY_LIMIT: usize = 8;
 pub const COMMS_ROUTER_SNIPPET_MAX_CHARS: usize = 160;
 
 /// Maximum characters per target role/description snippet sent to the router.
-pub const COMMS_ROUTER_ROLE_MAX_CHARS: usize = 180;
+pub const COMMS_ROUTER_ROLE_MAX_CHARS: usize = 400;
 
 const ROUTER_SYSTEM_PROMPT: &str = "\
 You are a fast message router for a multi-agent workspace chat called Comms.\n\
@@ -51,11 +51,16 @@ Rules:\n\
 1. Return ONLY a single valid JSON object with no surrounding prose:\n\
    {\"targets\": [\"TargetName\"], \"confidence\": \"high\" | \"medium\" | \"low\", \"reason\": \"short explanation\"}\n\
 2. Every item in \"targets\" MUST be an exact target name from the Available Targets list (without leading '@').\n\
-3. Set \"confidence\" to \"high\" ONLY when you are clearly certain which agent(s) the message is for \
-   (e.g. strong domain match or obvious direct continuation of the immediately preceding exchange).\n\
-4. If the message is generic, ambiguous, could apply to multiple spaces, or you are not sure, \
-   set \"confidence\" to \"medium\" or \"low\" and list your best candidate(s) in \"targets\".\n\
-5. Keep \"reason\" concise (under 120 characters).";
+3. Specific Space Maintainers own their domains. If a message clearly belongs to one space's domain \
+   (e.g. app UI/UX, server, iOS, bugs, or features for Horsie itself -> HorsieDev; DNS/Cloudflare/servers/homelab -> Infra; \
+   website/copy/launch -> Marketing), return \"confidence\": \"high\" with that space — do NOT downgrade to \"medium\" \
+   just because Horsie is the root assistant.\n\
+4. Route to Horsie ONLY for cross-space coordination, fleet-wide policies/settings/avatars, or general tasks \
+   that do not belong to a specific space.\n\
+5. Return \"confidence\": \"medium\" or \"low\" ONLY when the message is genuinely ambiguous between two peer spaces \
+   or lacks domain/conversational context. Even when returning \"medium\" or \"low\", ALWAYS populate \"targets\" \
+   with the top 1–3 plausible candidates.\n\
+6. Keep \"reason\" concise (under 120 characters).";
 
 /// Confidence level returned by the Comms auto-router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +121,8 @@ pub struct CommsRoutingRequest {
 pub struct CommsRoutingDecision {
     /// Target names (without leading `@`) proposed by the router.
     pub targets: Vec<String>,
+    /// Optional suggested target names returned by the model (e.g. on ambiguous decisions).
+    pub suggested_targets: Vec<String>,
     pub confidence: RoutingConfidence,
     pub reason: Option<String>,
     /// Model identifier used for observability logging (e.g. `"vertex/gemini-2.5-flash-lite"`).
@@ -165,18 +172,52 @@ pub fn truncate_snippet(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Extracts a concise role/description snippet from a maintainer bot's `agent.md`.
+fn is_boilerplate_role_line(raw_trimmed: &str, cleaned: &str) -> bool {
+    if cleaned.is_empty() {
+        return true;
+    }
+    if cleaned.chars().all(|c| matches!(c, '-' | '*' | '_' | '=')) {
+        return true;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if raw_trimmed.starts_with('#')
+        && (lower.ends_with(" maintainer")
+            || lower == "maintainer"
+            || lower == "space maintainer"
+            || lower == "space maintainer bot")
+    {
+        return true;
+    }
+    lower.starts_with("you are the dedicated space maintainer bot for")
+        || lower.starts_with("you are the space maintainer bot for")
+        || lower.starts_with("you are a space maintainer bot for")
+        || lower.starts_with("your workspace is ")
+        || lower.starts_with("space id:")
+        || lower.starts_with("bot id:")
+}
+
+/// Extracts a concise role/description snippet from a maintainer bot's or space's `agent.md`,
+/// stripping boilerplate headers and intro lines so actual domain responsibilities fit within
+/// `max_chars`.
 pub fn extract_role_snippet(agent_md: &str, max_chars: usize) -> String {
-    let cleaned_lines: Vec<String> = agent_md
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim();
-            let without_heading = trimmed.trim_start_matches('#').trim();
-            without_heading.trim_start_matches(['-', '*', '>']).trim().to_string()
-        })
-        .filter(|line| !line.is_empty())
-        .take(6)
-        .collect();
+    let mut cleaned_lines = Vec::new();
+    let mut total_chars = 0usize;
+    for line in agent_md.lines() {
+        let trimmed = line.trim();
+        let without_heading = trimmed.trim_start_matches('#').trim();
+        let cleaned = without_heading
+            .trim_start_matches(['-', '*', '>'])
+            .trim()
+            .to_string();
+        if is_boilerplate_role_line(trimmed, &cleaned) {
+            continue;
+        }
+        total_chars += cleaned.len() + 3;
+        cleaned_lines.push(cleaned);
+        if cleaned_lines.len() >= 20 || total_chars >= max_chars.saturating_mul(2) {
+            break;
+        }
+    }
     truncate_snippet(&cleaned_lines.join(" — "), max_chars)
 }
 
@@ -214,19 +255,25 @@ pub fn build_routing_request(
             continue;
         };
         let bot_md = store.read_bot_agent_md(&bot);
-        let raw_desc = if !bot_md.trim().is_empty() {
-            bot_md
-        } else {
-            store.read_space_agent_md(&space.id)
-        };
-        let mut description = extract_role_snippet(&raw_desc, COMMS_ROUTER_ROLE_MAX_CHARS);
-        if description.is_empty() {
-            if space.id == ROOT_SPACE_ID {
-                description = "Root orchestrator across all spaces".to_string();
-            } else {
-                description = format!("Space Maintainer for {}", space.name);
+        let space_md = store.read_space_agent_md(&space.id);
+        let bot_snippet = extract_role_snippet(&bot_md, COMMS_ROUTER_ROLE_MAX_CHARS);
+        let space_snippet = extract_role_snippet(&space_md, COMMS_ROUTER_ROLE_MAX_CHARS);
+        let combined = match (bot_snippet.is_empty(), space_snippet.is_empty()) {
+            (false, true) => bot_snippet,
+            (true, false) => space_snippet,
+            (false, false) if bot_snippet == space_snippet => bot_snippet,
+            (false, false) => {
+                truncate_snippet(&format!("{bot_snippet} — {space_snippet}"), COMMS_ROUTER_ROLE_MAX_CHARS)
             }
-        }
+            (true, true) => String::new(),
+        };
+        let description = if !combined.is_empty() {
+            combined
+        } else if space.id == ROOT_SPACE_ID {
+            "Root assistant for cross-space coordination, fleet-wide settings/policies, and general tasks".to_string()
+        } else {
+            format!("Space Maintainer for {}", space.name)
+        };
         targets.push(CommsRouterTarget {
             space_id: space.id.clone(),
             name: space.name.clone(),
@@ -302,9 +349,18 @@ pub fn build_routing_prompt(req: &CommsRoutingRequest) -> String {
 struct RawRoutingResponse {
     #[serde(default)]
     targets: Vec<String>,
+    #[serde(default, alias = "suggestedTargets")]
+    suggested_targets: Vec<String>,
     confidence: String,
     #[serde(default)]
     reason: Option<String>,
+}
+
+fn normalize_target_list(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .map(|t| t.trim().trim_start_matches('@').trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 fn strip_markdown_fences(raw: &str) -> &str {
@@ -357,12 +413,8 @@ pub fn parse_routing_response(
         )
     })?;
 
-    let targets: Vec<String> = parsed
-        .targets
-        .into_iter()
-        .map(|t| t.trim().trim_start_matches('@').trim().to_string())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let targets = normalize_target_list(parsed.targets);
+    let suggested_targets = normalize_target_list(parsed.suggested_targets);
 
     let reason = parsed
         .reason
@@ -371,6 +423,7 @@ pub fn parse_routing_response(
 
     Ok(CommsRoutingDecision {
         targets,
+        suggested_targets,
         confidence,
         reason,
         model,
@@ -589,6 +642,12 @@ impl CommsAutoRouter for LlmCommsAutoRouter {
         let model_label = format!("{}/{model_id}", provider.id());
         let user_prompt = build_routing_prompt(req);
 
+        tracing::debug!(
+            model = %model_label,
+            targets = ?req.targets.iter().map(|t| format!("{}: {}", t.name, t.description)).collect::<Vec<_>>(),
+            "comms auto-router candidate summaries"
+        );
+
         let request = ModelRequest {
             model: model_id,
             system_prompt: Some(ROUTER_SYSTEM_PROMPT.to_string()),
@@ -702,10 +761,17 @@ mod tests {
         assert_eq!(dec2.targets, vec!["Infra", "Marketing"]);
         assert_eq!(dec2.confidence, RoutingConfidence::High);
 
-        let wrapped = "Sure! Here is the routing:\n{\"targets\": [\"Horsie\"], \"confidence\": \"medium\", \"reason\": \"General question\"}\nThanks!";
+        let wrapped = "Sure! Here is the routing:\n{\"targets\": [\"Horsie\"], \"suggested_targets\": [\"@HorsieDev\", \"Infra\"], \"confidence\": \"medium\", \"reason\": \"General question\"}\nThanks!";
         let dec3 = parse_routing_response(wrapped, None).expect("wrapped json");
         assert_eq!(dec3.targets, vec!["Horsie"]);
+        assert_eq!(dec3.suggested_targets, vec!["HorsieDev", "Infra"]);
         assert_eq!(dec3.confidence, RoutingConfidence::Medium);
+
+        let camel = r#"{"targets": [], "suggestedTargets": ["HorsieDev"], "confidence": "medium", "reason": "Likely app UI"}"#;
+        let dec4 = parse_routing_response(camel, None).expect("camelCase suggestedTargets");
+        assert!(dec4.targets.is_empty());
+        assert_eq!(dec4.suggested_targets, vec!["HorsieDev"]);
+        assert_eq!(dec4.confidence, RoutingConfidence::Medium);
 
         assert!(parse_routing_response("", None).is_err());
         assert!(parse_routing_response("not json", None).is_err());
@@ -734,9 +800,42 @@ mod tests {
         let truncated = truncate_snippet("abcdefghij", 6);
         assert_eq!(truncated, "abcde…");
 
-        let snippet = extract_role_snippet("# Infra Maintainer\n- Manages deployments\n- CI/CD", 100);
-        assert!(snippet.contains("Infra Maintainer"));
+        let snippet = extract_role_snippet(
+            "# Infra Maintainer\n\nYou are the dedicated Space Maintainer Bot for **Infra** (`abc`).\nYour workspace is `/tmp/infra`.\n- Manages deployments\n- CI/CD",
+            COMMS_ROUTER_ROLE_MAX_CHARS,
+        );
+        assert!(!snippet.contains("Infra Maintainer"), "boilerplate heading should be stripped: {snippet}");
+        assert!(!snippet.contains("dedicated Space Maintainer Bot"), "boilerplate intro should be stripped: {snippet}");
+        assert!(!snippet.contains("Your workspace is"), "workspace boilerplate should be stripped: {snippet}");
         assert!(snippet.contains("Manages deployments"));
+        assert!(snippet.contains("CI/CD"));
+
+        // Verify prompt builder keeps substantive domain text past boilerplate up to ~400 chars.
+        let long_domain = format!(
+            "# HorsieDev Maintainer\n\n\
+             You are the dedicated Space Maintainer Bot for **HorsieDev** (`6vvbj9vo`).\n\
+             Your workspace is `/Users/example/.horsie/workspaces/6vvbj9vo`.\n\n\
+             ## Responsibilities\n\
+             - Owns the Horsie desktop GPUI app, Rust server, iOS app, Comms UI/UX, auto-routing, Kanban issues, and bug fixes.\n\
+             - Maintains release tooling, build checks, local verification scripts, and pull request reviews for blossomstack/horsie.\n\
+             - Additional domain detail marker: COMMS_DRAFT_SAVE_DOMAIN."
+        );
+        let role_snippet = extract_role_snippet(&long_domain, COMMS_ROUTER_ROLE_MAX_CHARS);
+        assert!(role_snippet.chars().count() > 180, "snippet should exceed old 180-char cap: {role_snippet}");
+        assert!(role_snippet.chars().count() <= COMMS_ROUTER_ROLE_MAX_CHARS);
+        assert!(role_snippet.contains("COMMS_DRAFT_SAVE_DOMAIN"), "substantive domain text should survive: {role_snippet}");
+        let prompt = build_routing_prompt(&CommsRoutingRequest {
+            targets: vec![CommsRouterTarget {
+                space_id: "6vvbj9vo".into(),
+                name: "HorsieDev".into(),
+                description: role_snippet,
+            }],
+            recent_messages: Vec::new(),
+            message: "Let's save the comms draft locally".into(),
+            attachment_filenames: Vec::new(),
+        });
+        assert!(prompt.contains("HorsieDev: Responsibilities"));
+        assert!(prompt.contains("COMMS_DRAFT_SAVE_DOMAIN"));
 
         let now = Utc::now();
         assert_eq!(

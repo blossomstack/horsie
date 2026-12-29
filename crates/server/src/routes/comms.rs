@@ -733,8 +733,14 @@ pub async fn send_comms_message(
                     routing_confidence = Some(decision.confidence.as_str().to_string());
                     routing_reason = decision.reason;
                 } else {
-                    let suggested = if !resolved_names.is_empty() {
-                        resolved_names
+                    let mut candidate_targets =
+                        Vec::with_capacity(decision.targets.len() + decision.suggested_targets.len());
+                    candidate_targets.extend(decision.targets.iter().cloned());
+                    candidate_targets.extend(decision.suggested_targets.iter().cloned());
+                    let (_suggested_ids, suggested_names, _suggested_has_unknown) =
+                        resolve_routed_targets(&candidate_targets, &routing_req.targets);
+                    let suggested = if !suggested_names.is_empty() {
+                        suggested_names
                     } else {
                         fallback_suggested_targets(&routing_req.targets)
                     };
