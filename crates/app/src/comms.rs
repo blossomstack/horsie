@@ -1,88 +1,479 @@
 use chrono::{DateTime, Local, Utc};
-use ti_api::comms::{InterSpaceMessage, InterSpaceMessageKind};
+use std::collections::HashSet;
+use ti_api::comms::{CommsFeedItem, InterSpaceMessageKind};
 
-/// In-memory state for the read-only Inter-Space Comms Feed view.
+/// Maximum characters shown in a collapsed comms message preview.
+pub const COMMS_BODY_PREVIEW_MAX_CHARS: usize = 320;
+/// Maximum lines shown in a collapsed comms message preview.
+pub const COMMS_BODY_PREVIEW_MAX_LINES: usize = 5;
+/// Root space ID used by Ti orchestrator bot.
+pub const TI_ROOT_SPACE_ID: &str = "__ti_root__";
+
+/// A selectable `@mention` target shown in the Comms composer autocomplete popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsMentionCandidate {
+    pub alias: String,
+    pub icon: String,
+    pub label: String,
+    pub subtitle: String,
+    pub space_id: Option<String>,
+}
+
+/// Active `@` token detected at the cursor in the Comms composer input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsMentionTrigger {
+    pub start: usize,
+    pub end: usize,
+    pub query: String,
+}
+
+/// Autocomplete popover state for `@mention` selection in the Comms composer.
+#[derive(Debug, Clone, Default)]
+pub struct CommsMentionMenuState {
+    pub trigger: Option<CommsMentionTrigger>,
+    pub candidates: Vec<CommsMentionCandidate>,
+    pub selected_idx: usize,
+    pub dismissed_at: Option<usize>,
+}
+
+impl CommsMentionMenuState {
+    pub fn is_open(&self) -> bool {
+        self.trigger.is_some() && !self.candidates.is_empty()
+    }
+
+    pub fn close(&mut self, remember_dismiss: bool) {
+        if remember_dismiss {
+            self.dismissed_at = self.trigger.as_ref().map(|t| t.start);
+        } else {
+            self.dismissed_at = None;
+        }
+        self.trigger = None;
+        self.candidates.clear();
+        self.selected_idx = 0;
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = self.candidates.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.selected_idx as isize + delta).rem_euclid(len as isize);
+        self.selected_idx = next as usize;
+    }
+}
+
+/// In-memory state for the Group Chat Comms View.
 #[derive(Debug, Clone, Default)]
 pub struct CommsFeedState {
-    pub messages: Vec<InterSpaceMessage>,
+    /// Chronological items: oldest at index 0, newest at the end.
+    pub items: Vec<CommsFeedItem>,
     pub space_filter: Option<String>,
     pub thread_filter: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
+    /// Per-item expanded state for `Show more` / `Show less` toggling.
+    pub expanded_item_ids: HashSet<String>,
+    pub sending: bool,
+    pub send_error: Option<String>,
+    pub send_hint: Option<String>,
+    pub pending_scroll_to_bottom: bool,
+    pub mention_menu: CommsMentionMenuState,
 }
 
 impl CommsFeedState {
-    /// Replace the cached messages with a fresh server response, deduplicating by ID
-    /// while preserving the server's order (`DESC` for global feed, `ASC` for a thread).
-    pub fn replace_messages(&mut self, incoming: Vec<InterSpaceMessage>) {
-        let mut seen = std::collections::HashSet::with_capacity(incoming.len());
-        self.messages = incoming
+    /// Replace cached items with a fresh server response.
+    ///
+    /// The `/api/v1/comms/feed` endpoint returns items newest-first (`DESC`); this method
+    /// reverses them into chronological chat order (oldest at top, newest at bottom) and
+    /// deduplicates by `item.id`.
+    pub fn replace_items(&mut self, incoming: Vec<CommsFeedItem>) {
+        let mut seen = HashSet::with_capacity(incoming.len());
+        let mut chronological: Vec<CommsFeedItem> = incoming
             .into_iter()
-            .filter(|m| seen.insert(m.id.clone()))
+            .filter(|item| seen.insert(item.id.clone()))
             .collect();
+        chronological.reverse();
+        self.items = chronological;
         self.loading = false;
         self.error = None;
+        self.pending_scroll_to_bottom = true;
     }
 
-    /// Apply a live `InterSpaceMessageCreated` event.
+    /// Apply a live `CommsFeedItemCreated` event (or a freshly delivered send item).
     ///
-    /// Returns `true` when the message matched the active filters, was not a duplicate,
-    /// and was inserted into `self.messages`.
-    pub fn apply_live_message(&mut self, message: InterSpaceMessage) -> bool {
-        if !message_matches_filters(
-            &message,
+    /// Returns `true` when the item matched active filters, was not a duplicate, and was
+    /// appended to the chronological timeline.
+    pub fn apply_live_item(&mut self, item: CommsFeedItem) -> bool {
+        if !feed_item_matches_filters(
+            &item,
             self.space_filter.as_deref(),
             self.thread_filter.as_deref(),
         ) {
             return false;
         }
-        if self.messages.iter().any(|existing| existing.id == message.id) {
+        if self.items.iter().any(|existing| existing.id == item.id) {
             return false;
         }
-        if self.thread_filter.is_some() {
-            self.messages.push(message);
-        } else {
-            self.messages.insert(0, message);
-        }
+        self.items.push(item);
+        self.pending_scroll_to_bottom = true;
         true
     }
 
-    /// Return messages that match the currently active space and thread filters.
-    pub fn visible_messages(&self) -> Vec<&InterSpaceMessage> {
-        self.messages
+    /// Return items matching the currently active space and thread filters.
+    pub fn visible_items(&self) -> Vec<&CommsFeedItem> {
+        self.items
             .iter()
-            .filter(|m| {
-                message_matches_filters(
-                    m,
+            .filter(|item| {
+                feed_item_matches_filters(
+                    item,
                     self.space_filter.as_deref(),
                     self.thread_filter.as_deref(),
                 )
             })
             .collect()
     }
+
+    /// Check whether a long message body is currently expanded.
+    pub fn is_expanded(&self, item_id: &str) -> bool {
+        self.expanded_item_ids.contains(item_id)
+    }
+
+    /// Toggle `Show more` / `Show less` for the given item ID.
+    pub fn toggle_expanded(&mut self, item_id: &str) {
+        if !self.expanded_item_ids.remove(item_id) {
+            self.expanded_item_ids.insert(item_id.to_string());
+        }
+    }
+
+    /// Clear `space_filter` if it references a space ID that no longer exists.
+    ///
+    /// Returns `true` when a stale filter was cleared.
+    pub fn clear_space_filter_if_missing(&mut self, valid_space_ids: &[String]) -> bool {
+        let Some(current) = self.space_filter.as_deref() else {
+            return false;
+        };
+        if valid_space_ids.iter().any(|id| id == current) {
+            return false;
+        }
+        self.space_filter = None;
+        true
+    }
 }
 
-/// Check whether an inter-space message matches the optional space and thread filters.
-pub fn message_matches_filters(
-    message: &InterSpaceMessage,
+/// Check whether a unified comms feed item matches optional space and thread filters.
+pub fn feed_item_matches_filters(
+    item: &CommsFeedItem,
     space_filter: Option<&str>,
     thread_filter: Option<&str>,
 ) -> bool {
     if let Some(space_id) = space_filter.map(str::trim).filter(|s| !s.is_empty())
-        && message.from_space_id != space_id
-        && message.to_space_id != space_id
+        && item.sender_space_id.as_deref() != Some(space_id)
+        && item.recipient_space_id.as_deref() != Some(space_id)
     {
         return false;
     }
     if let Some(thread_id) = thread_filter.map(str::trim).filter(|s| !s.is_empty())
-        && message.thread_id != thread_id
+        && item.thread_id.as_deref() != Some(thread_id)
     {
         return false;
     }
     true
 }
 
+/// Resolve the avatar emoji for a feed item sender.
+pub fn sender_display_icon(item: &CommsFeedItem) -> String {
+    if let Some(icon) = item
+        .sender_icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return icon.to_string();
+    }
+    match item.sender_type.trim().to_ascii_lowercase().as_str() {
+        "ti" => "🤖".to_string(),
+        "user" => "👤".to_string(),
+        "space_bot" | "bot" | "agent" | "maintainer" => "🧭".to_string(),
+        _ => "💬".to_string(),
+    }
+}
+
+/// Resolve the display name for a feed item sender.
+pub fn sender_display_name(item: &CommsFeedItem) -> String {
+    let trimmed = item.sender_name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    match item.sender_type.trim().to_ascii_lowercase().as_str() {
+        "ti" => "Ti".to_string(),
+        "user" => "You".to_string(),
+        _ => "Agent".to_string(),
+    }
+}
+
+/// Build the clickable inline `@alias` recipient pill text.
+pub fn recipient_pill_label(item: &CommsFeedItem) -> String {
+    let raw_alias = item.recipient_alias.trim();
+    let base = if raw_alias.is_empty() {
+        "@unknown".to_string()
+    } else if raw_alias.starts_with('@') {
+        raw_alias.to_string()
+    } else {
+        format!("@{raw_alias}")
+    };
+    if let Some(title) = item
+        .recipient_session_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !base.contains(title)
+    {
+        format!("{base} · {title}")
+    } else {
+        base
+    }
+}
+
+/// Return `true` when a message body exceeds the collapsed line or char threshold.
+pub fn body_needs_clamp(body: &str) -> bool {
+    body.lines().count() > COMMS_BODY_PREVIEW_MAX_LINES
+        || body.chars().count() > COMMS_BODY_PREVIEW_MAX_CHARS
+}
+
+/// Return a UTF-8 safe collapsed preview of `body`, clamping to both max lines and max chars.
+pub fn clamp_body_preview(body: &str) -> String {
+    if !body_needs_clamp(body) {
+        return body.to_string();
+    }
+    let mut result = String::new();
+    let mut char_count = 0usize;
+    let mut line_count = 0usize;
+    let mut truncated = false;
+
+    for (idx, line) in body.lines().enumerate() {
+        if line_count >= COMMS_BODY_PREVIEW_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if idx > 0 {
+            if char_count + 1 > COMMS_BODY_PREVIEW_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            result.push('\n');
+            char_count += 1;
+        }
+        for ch in line.chars() {
+            if char_count >= COMMS_BODY_PREVIEW_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            result.push(ch);
+            char_count += 1;
+        }
+        line_count += 1;
+        if truncated {
+            break;
+        }
+    }
+
+    let trimmed = result.trim_end();
+    if truncated || trimmed.len() < body.trim_end().len() {
+        format!("{trimmed}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Build the `@mention` autocomplete pool: `@all`, `@Ti`, then all active spaces.
+pub fn build_mention_candidates(spaces: &[(String, String, String)]) -> Vec<CommsMentionCandidate> {
+    let mut candidates = Vec::with_capacity(spaces.len() + 2);
+    candidates.push(CommsMentionCandidate {
+        alias: "all".to_string(),
+        icon: "📢".to_string(),
+        label: "All Agents".to_string(),
+        subtitle: "Ti + all active Spaces".to_string(),
+        space_id: None,
+    });
+    candidates.push(CommsMentionCandidate {
+        alias: "Ti".to_string(),
+        icon: "🤖".to_string(),
+        label: "Ti".to_string(),
+        subtitle: "Root Orchestrator".to_string(),
+        space_id: Some(TI_ROOT_SPACE_ID.to_string()),
+    });
+
+    for (space_id, name, icon) in spaces {
+        let trimmed_name = name.trim();
+        if space_id == TI_ROOT_SPACE_ID
+            || trimmed_name.is_empty()
+            || trimmed_name.eq_ignore_ascii_case("ti")
+            || trimmed_name.eq_ignore_ascii_case("all")
+        {
+            continue;
+        }
+        let icon = if icon.trim().is_empty() {
+            "🧭".to_string()
+        } else {
+            icon.trim().to_string()
+        };
+        candidates.push(CommsMentionCandidate {
+            alias: trimmed_name.to_string(),
+            icon,
+            label: trimmed_name.to_string(),
+            subtitle: "Space Maintainer".to_string(),
+            space_id: Some(space_id.clone()),
+        });
+    }
+
+    candidates
+}
+
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Detect an active `@token` immediately before `cursor` (byte offset in `text`).
+///
+/// Triggers at the start of input or after whitespace, supporting chained mentions like
+/// `@Infra @M`. Returns `None` for mid-word `@` (e.g. email addresses).
+pub fn detect_mention_trigger(text: &str, cursor: usize) -> Option<CommsMentionTrigger> {
+    let cursor = floor_char_boundary(text, cursor);
+    let prefix = &text[..cursor];
+    let at_pos = prefix.rfind('@')?;
+    // Any whitespace between '@' and cursor means the user moved past that mention token.
+    if prefix[at_pos + 1..].chars().any(char::is_whitespace) {
+        return None;
+    }
+    // '@' must be at start of input or immediately preceded by whitespace.
+    if at_pos > 0 {
+        let prev_char = prefix[..at_pos].chars().next_back()?;
+        if !prev_char.is_whitespace() {
+            return None;
+        }
+    }
+    Some(CommsMentionTrigger {
+        start: at_pos,
+        end: cursor,
+        query: prefix[at_pos + 1..].to_string(),
+    })
+}
+
+/// Filter and rank `@mention` candidates by `query`.
+pub fn filter_mention_candidates(
+    pool: &[CommsMentionCandidate],
+    query: &str,
+) -> Vec<CommsMentionCandidate> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return pool.to_vec();
+    }
+
+    let mut scored: Vec<(u8, usize, CommsMentionCandidate)> = pool
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, candidate)| {
+            let alias_lower = candidate.alias.to_ascii_lowercase();
+            let label_lower = candidate.label.to_ascii_lowercase();
+            let rank = if alias_lower == needle {
+                0
+            } else if alias_lower.starts_with(&needle) {
+                1
+            } else if label_lower.starts_with(&needle) {
+                2
+            } else if alias_lower.contains(&needle) || label_lower.contains(&needle) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, idx, candidate.clone()))
+        })
+        .collect();
+
+    scored.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    scored.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// Replace `trigger.start..trigger.end` in `text` with `@{alias} ` and return `(new_text, new_cursor)`.
+pub fn insert_mention(text: &str, trigger: &CommsMentionTrigger, alias: &str) -> (String, usize) {
+    let start = floor_char_boundary(text, trigger.start);
+    let end = floor_char_boundary(text, trigger.end).max(start);
+    let insertion = format!("@{alias} ");
+    let mut out = String::with_capacity(text.len() + insertion.len());
+    out.push_str(&text[..start]);
+    out.push_str(&insertion);
+    out.push_str(&text[end..]);
+    (out, start + insertion.len())
+}
+
+fn is_alias_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ':' | ',' | ';' | '!' | '?' | '.' | ')' | ']')
+}
+
+fn skip_mention_separator(mut rest: &str) -> &str {
+    rest = rest.trim_start_matches(|c: char| matches!(c, ':' | ',' | ';'));
+    rest.trim_start()
+}
+
+/// Validate that a comms composer draft begins with at least one valid `@target` (or `@all`)
+/// and has a non-empty message body after stripping leading `@mention` tokens.
+pub fn validate_comms_draft(
+    draft: &str,
+    pool: &[CommsMentionCandidate],
+) -> Result<(Vec<String>, String), &'static str> {
+    let mut aliases: Vec<&str> = pool.iter().map(|c| c.alias.as_str()).collect();
+    // Match longest alias first so "@My Space" beats "@My".
+    aliases.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+
+    let mut rest = draft.trim_start();
+    let mut matched: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    while let Some(after_at) = rest.strip_prefix('@') {
+        let mut found: Option<(&str, &str)> = None;
+        for &alias in &aliases {
+            let alias_chars = alias.chars().count();
+            if alias_chars == 0 {
+                continue;
+            }
+            let prefix: String = after_at.chars().take(alias_chars).collect();
+            if prefix.chars().count() == alias_chars && prefix.eq_ignore_ascii_case(alias) {
+                let byte_len: usize = after_at.chars().take(alias_chars).map(char::len_utf8).sum();
+                let tail = &after_at[byte_len..];
+                if tail.is_empty() || tail.chars().next().is_some_and(is_alias_boundary) {
+                    found = Some((alias, tail));
+                    break;
+                }
+            }
+        }
+        if let Some((alias, tail)) = found {
+            if seen.insert(alias.to_ascii_lowercase()) {
+                matched.push(alias.to_string());
+            }
+            rest = skip_mention_separator(tail);
+        } else {
+            break;
+        }
+    }
+
+    if matched.is_empty() {
+        return Err("Start with @agent or @all to send a message");
+    }
+    let body = rest.trim().to_string();
+    if body.is_empty() {
+        return Err("Enter a message after @agent or @all");
+    }
+    Ok((matched, body))
+}
+
 /// Human-readable lowercase pill label for an inter-space message kind.
+#[allow(dead_code)]
 pub fn comms_kind_label(kind: &InterSpaceMessageKind) -> &'static str {
     match kind {
         InterSpaceMessageKind::Request => "request",
@@ -94,15 +485,17 @@ pub fn comms_kind_label(kind: &InterSpaceMessageKind) -> &'static str {
     }
 }
 
-/// Accent color (RGB hex) for each inter-space message kind pill.
-pub fn comms_kind_color(kind: &InterSpaceMessageKind) -> u32 {
-    match kind {
-        InterSpaceMessageKind::Request => 0x58a6ff,
-        InterSpaceMessageKind::Reply => 0x3fb950,
-        InterSpaceMessageKind::Info => 0x8b949e,
-        InterSpaceMessageKind::Delegation => 0xa371f7,
-        InterSpaceMessageKind::Escalation => 0xd29922,
-        InterSpaceMessageKind::Report => 0x39c5cf,
+/// Accent color (RGB hex) for a feed item kind pill string.
+pub fn comms_kind_color_str(kind: &str) -> u32 {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "request" => 0x58a6ff,
+        "reply" => 0x3fb950,
+        "info" => 0x8b949e,
+        "delegation" => 0xa371f7,
+        "escalation" => 0xd29922,
+        "report" => 0x39c5cf,
+        "direct" | "chat" => 0x58a6ff,
+        _ => 0x8b949e,
     }
 }
 
@@ -116,21 +509,6 @@ pub fn short_thread_id(thread_id: &str) -> String {
     }
 }
 
-/// Format a space badge label using its icon and name, falling back to `fallback_id`.
-pub fn space_badge_label(icon: &str, name: &str, fallback_id: &str) -> String {
-    let display_name = if name.trim().is_empty() {
-        fallback_id
-    } else {
-        name.trim()
-    };
-    let icon = icon.trim();
-    if icon.is_empty() {
-        display_name.to_string()
-    } else {
-        format!("{icon} {display_name}")
-    }
-}
-
 /// Format an RFC 3339 timestamp for the Comms Feed as a compact relative time when recent,
 /// or a local date/time string otherwise.
 pub fn format_comms_timestamp(created_at: &str) -> String {
@@ -138,7 +516,9 @@ pub fn format_comms_timestamp(created_at: &str) -> String {
         return created_at.to_string();
     };
     let now = Utc::now();
-    let elapsed_secs = now.signed_duration_since(parsed.with_timezone(&Utc)).num_seconds();
+    let elapsed_secs = now
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
     if elapsed_secs < 0 {
         return parsed.with_timezone(&Local).format("%b %d, %H:%M").to_string();
     }
@@ -159,138 +539,229 @@ pub fn format_comms_timestamp(created_at: &str) -> String {
 mod tests {
     use super::*;
 
-    fn sample_message(
+    fn sample_item(
         id: &str,
-        thread_id: &str,
-        from_space_id: &str,
-        to_space_id: &str,
-        kind: InterSpaceMessageKind,
-        hop_count: i64,
-    ) -> InterSpaceMessage {
-        InterSpaceMessage {
+        thread_id: Option<&str>,
+        sender_space_id: Option<&str>,
+        recipient_space_id: Option<&str>,
+        body: &str,
+    ) -> CommsFeedItem {
+        CommsFeedItem {
             id: id.to_string(),
-            thread_id: thread_id.to_string(),
-            from_space_id: from_space_id.to_string(),
-            from_space_name: format!("Space {from_space_id}"),
-            from_space_icon: "🚀".to_string(),
-            from_bot_id: Some(format!("bot-{from_space_id}")),
-            to_space_id: to_space_id.to_string(),
-            to_space_name: format!("Space {to_space_id}"),
-            to_space_icon: "🛠️".to_string(),
-            to_bot_id: Some(format!("bot-{to_space_id}")),
-            kind,
-            subject: format!("Subject {id}"),
-            body: format!("Body {id}"),
-            hop_count,
+            source_kind: "inter_space".to_string(),
             created_at: Utc::now().to_rfc3339(),
+            sender_type: "space_bot".to_string(),
+            sender_name: "TiAgent Maintainer".to_string(),
+            sender_icon: Some("🧭".to_string()),
+            sender_space_id: sender_space_id.map(str::to_string),
+            sender_space_name: Some("TiAgent".to_string()),
+            recipient_alias: "@Infra".to_string(),
+            recipient_space_id: recipient_space_id.map(str::to_string),
+            recipient_space_name: Some("Infra".to_string()),
+            recipient_session_id: None,
+            recipient_session_title: None,
+            subject: Some("Subject".to_string()),
+            body: body.to_string(),
+            kind: Some("request".to_string()),
+            thread_id: thread_id.map(str::to_string),
+            hop_count: Some(1),
         }
     }
 
     #[test]
-    fn space_filter_matches_either_endpoint() {
-        let msg = sample_message("m1", "t1", "alpha", "beta", InterSpaceMessageKind::Request, 1);
-        assert!(message_matches_filters(&msg, None, None));
-        assert!(message_matches_filters(&msg, Some(""), None));
-        assert!(message_matches_filters(&msg, Some("alpha"), None));
-        assert!(message_matches_filters(&msg, Some("beta"), None));
-        assert!(!message_matches_filters(&msg, Some("gamma"), None));
-    }
-
-    #[test]
-    fn thread_filter_and_combined_filter() {
-        let msg = sample_message(
-            "m1",
-            "thread-abc-123",
-            "alpha",
-            "beta",
-            InterSpaceMessageKind::Reply,
-            2,
-        );
-        assert!(message_matches_filters(&msg, None, Some("thread-abc-123")));
-        assert!(!message_matches_filters(&msg, None, Some("other-thread")));
-        assert!(message_matches_filters(
-            &msg,
-            Some("beta"),
-            Some("thread-abc-123")
-        ));
-        assert!(!message_matches_filters(
-            &msg,
-            Some("gamma"),
-            Some("thread-abc-123")
-        ));
-    }
-
-    #[test]
-    fn live_message_prepends_in_global_feed_and_dedups() {
-        let mut state = CommsFeedState::default();
-        let m1 = sample_message("m1", "t1", "a", "b", InterSpaceMessageKind::Request, 1);
-        let m2 = sample_message("m2", "t2", "b", "c", InterSpaceMessageKind::Delegation, 1);
-
-        assert!(state.apply_live_message(m1.clone()));
-        assert!(!state.apply_live_message(m1));
-        assert!(state.apply_live_message(m2));
-
-        let ids: Vec<&str> = state.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["m2", "m1"]);
-    }
-
-    #[test]
-    fn live_message_appends_in_thread_view_and_respects_filters() {
-        let mut state = CommsFeedState {
-            space_filter: Some("alpha".to_string()),
-            thread_filter: Some("t1".to_string()),
-            ..Default::default()
-        };
-        let m1 = sample_message("m1", "t1", "alpha", "beta", InterSpaceMessageKind::Request, 1);
-        let wrong_thread =
-            sample_message("m2", "t2", "alpha", "beta", InterSpaceMessageKind::Info, 1);
-        let wrong_space =
-            sample_message("m3", "t1", "beta", "gamma", InterSpaceMessageKind::Reply, 2);
-        let m4 = sample_message("m4", "t1", "beta", "alpha", InterSpaceMessageKind::Report, 2);
-
-        assert!(state.apply_live_message(m1));
-        assert!(!state.apply_live_message(wrong_thread));
-        assert!(!state.apply_live_message(wrong_space));
-        assert!(state.apply_live_message(m4));
-
-        let ids: Vec<&str> = state.visible_messages().into_iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["m1", "m4"]);
-    }
-
-    #[test]
-    fn replace_messages_dedups_and_preserves_order() {
+    fn replace_items_reverses_to_chronological_and_dedups() {
         let mut state = CommsFeedState {
             loading: true,
             error: Some("stale".to_string()),
             ..Default::default()
         };
-        let m1 = sample_message("m1", "t1", "a", "b", InterSpaceMessageKind::Request, 1);
-        let m2 = sample_message("m2", "t1", "b", "a", InterSpaceMessageKind::Reply, 2);
+        let oldest = sample_item("m1", Some("t1"), Some("a"), Some("b"), "first");
+        let middle = sample_item("m2", Some("t1"), Some("b"), Some("a"), "second");
+        let newest = sample_item("m3", Some("t1"), Some("a"), Some("b"), "third");
 
-        state.replace_messages(vec![m2.clone(), m1.clone(), m2]);
+        // Server returns newest-first (DESC).
+        state.replace_items(vec![newest.clone(), middle, newest, oldest]);
+
         assert!(!state.loading);
         assert!(state.error.is_none());
-        let ids: Vec<&str> = state.messages.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["m2", "m1"]);
+        assert!(state.pending_scroll_to_bottom);
+        let ids: Vec<&str> = state.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["m1", "m2", "m3"]);
     }
 
     #[test]
-    fn kind_labels_and_formatting_helpers() {
-        assert_eq!(comms_kind_label(&InterSpaceMessageKind::Request), "request");
-        assert_eq!(comms_kind_label(&InterSpaceMessageKind::Reply), "reply");
-        assert_eq!(comms_kind_label(&InterSpaceMessageKind::Info), "info");
-        assert_eq!(
-            comms_kind_label(&InterSpaceMessageKind::Delegation),
-            "delegation"
-        );
-        assert_eq!(
-            comms_kind_label(&InterSpaceMessageKind::Escalation),
-            "escalation"
-        );
-        assert_eq!(comms_kind_label(&InterSpaceMessageKind::Report), "report");
-        assert_eq!(short_thread_id("abcdef123456"), "abcdef12");
-        assert_eq!(short_thread_id("short"), "short");
-        assert_eq!(space_badge_label("🚀", "Launch", "sp1"), "🚀 Launch");
-        assert_eq!(space_badge_label("", "", "sp1"), "sp1");
+    fn live_item_appends_dedups_and_respects_filters() {
+        let mut state = CommsFeedState {
+            space_filter: Some("alpha".to_string()),
+            thread_filter: Some("t1".to_string()),
+            ..Default::default()
+        };
+        let m1 = sample_item("m1", Some("t1"), Some("alpha"), Some("beta"), "hello");
+        let wrong_thread = sample_item("m2", Some("t2"), Some("alpha"), Some("beta"), "other");
+        let wrong_space = sample_item("m3", Some("t1"), Some("beta"), Some("gamma"), "nope");
+        let m4 = sample_item("m4", Some("t1"), Some("beta"), Some("alpha"), "reply");
+
+        assert!(state.apply_live_item(m1.clone()));
+        assert!(!state.apply_live_item(m1));
+        assert!(!state.apply_live_item(wrong_thread));
+        assert!(!state.apply_live_item(wrong_space));
+        assert!(state.apply_live_item(m4));
+
+        let ids: Vec<&str> = state
+            .visible_items()
+            .into_iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["m1", "m4"]);
+    }
+
+    #[test]
+    fn clear_space_filter_if_missing_clears_deleted_space() {
+        let mut state = CommsFeedState {
+            space_filter: Some("deleted-space".to_string()),
+            ..Default::default()
+        };
+        let valid = vec!["alpha".to_string(), "beta".to_string()];
+        assert!(state.clear_space_filter_if_missing(&valid));
+        assert!(state.space_filter.is_none());
+
+        state.space_filter = Some("alpha".to_string());
+        assert!(!state.clear_space_filter_if_missing(&valid));
+        assert_eq!(state.space_filter.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn utf8_safe_body_clamping_and_toggle() {
+        let short = "Hello world";
+        assert!(!body_needs_clamp(short));
+        assert_eq!(clamp_body_preview(short), short);
+
+        let six_lines = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6";
+        assert!(body_needs_clamp(six_lines));
+        let preview_lines = clamp_body_preview(six_lines);
+        assert!(preview_lines.ends_with('…'));
+        assert_eq!(preview_lines.lines().count(), 5);
+
+        // Multi-byte UTF-8 emojis & CJK characters right across the 320-char boundary.
+        let utf8_long = "你好🚀".repeat(120);
+        assert!(body_needs_clamp(&utf8_long));
+        let preview_utf8 = clamp_body_preview(&utf8_long);
+        assert!(preview_utf8.ends_with('…'));
+        assert_eq!(preview_utf8.chars().count(), COMMS_BODY_PREVIEW_MAX_CHARS + 1);
+
+        let mut state = CommsFeedState::default();
+        assert!(!state.is_expanded("m1"));
+        state.toggle_expanded("m1");
+        assert!(state.is_expanded("m1"));
+        state.toggle_expanded("m1");
+        assert!(!state.is_expanded("m1"));
+    }
+
+    #[test]
+    fn mention_trigger_detection_and_chaining() {
+        let t1 = detect_mention_trigger("@", 1).unwrap();
+        assert_eq!((t1.start, t1.end, t1.query.as_str()), (0, 1, ""));
+
+        let t2 = detect_mention_trigger("@in", 3).unwrap();
+        assert_eq!((t2.start, t2.end, t2.query.as_str()), (0, 3, "in"));
+
+        // Chained mention after whitespace.
+        let chained = "@Infra @ma";
+        let t3 = detect_mention_trigger(chained, chained.len()).unwrap();
+        assert_eq!((t3.start, t3.end, t3.query.as_str()), (7, 10, "ma"));
+
+        // Email address should NOT trigger autocomplete.
+        assert!(detect_mention_trigger("user@example.com", 16).is_none());
+
+        // Space after token closes trigger.
+        assert!(detect_mention_trigger("@Infra hello", 12).is_none());
+
+        // UTF-8 safe cursor handling before trigger.
+        let emoji_prefix = "🚀 @ti";
+        let t4 = detect_mention_trigger(emoji_prefix, emoji_prefix.len()).unwrap();
+        assert_eq!(t4.query, "ti");
+        assert_eq!(&emoji_prefix[t4.start..t4.end], "@ti");
+    }
+
+    #[test]
+    fn mention_candidates_filter_and_insert() {
+        let spaces = vec![
+            (TI_ROOT_SPACE_ID.to_string(), "Ti".to_string(), "🤖".to_string()),
+            ("sp-infra".to_string(), "Infra".to_string(), "🏗️".to_string()),
+            (
+                "sp-mkt".to_string(),
+                "Marketing".to_string(),
+                "📣".to_string(),
+            ),
+        ];
+        let pool = build_mention_candidates(&spaces);
+        let aliases: Vec<&str> = pool.iter().map(|c| c.alias.as_str()).collect();
+        assert_eq!(aliases, vec!["all", "Ti", "Infra", "Marketing"]);
+
+        assert_eq!(filter_mention_candidates(&pool, "").len(), 4);
+        assert_eq!(filter_mention_candidates(&pool, "al")[0].alias, "all");
+        assert_eq!(filter_mention_candidates(&pool, "inf")[0].alias, "Infra");
+        assert!(filter_mention_candidates(&pool, "zzz").is_empty());
+
+        let text = "@Infra @ma status";
+        let trigger = detect_mention_trigger(text, 10).unwrap();
+        let (updated, cursor) = insert_mention(text, &trigger, "Marketing");
+        assert_eq!(updated, "@Infra @Marketing  status");
+        assert_eq!(cursor, "@Infra @Marketing ".len());
+    }
+
+    #[test]
+    fn validate_comms_draft_supports_all_ti_and_multi_mention() {
+        let pool = build_mention_candidates(&[
+            ("sp-infra".to_string(), "Infra".to_string(), "🏗️".to_string()),
+            (
+                "sp-mkt".to_string(),
+                "Marketing".to_string(),
+                "📣".to_string(),
+            ),
+            (
+                "sp-my".to_string(),
+                "My Space".to_string(),
+                "🧩".to_string(),
+            ),
+        ]);
+
+        assert!(validate_comms_draft("hello world", &pool).is_err());
+        assert!(validate_comms_draft("@unknown hi", &pool).is_err());
+        assert!(validate_comms_draft("@Infra   ", &pool).is_err());
+
+        let (targets, body) = validate_comms_draft("@all check status", &pool).unwrap();
+        assert_eq!(targets, vec!["all"]);
+        assert_eq!(body, "check status");
+
+        let (targets, body) =
+            validate_comms_draft("@Infra @Marketing: please sync", &pool).unwrap();
+        assert_eq!(targets, vec!["Infra", "Marketing"]);
+        assert_eq!(body, "please sync");
+
+        let (targets, body) = validate_comms_draft("@My Space @Ti deploy?", &pool).unwrap();
+        assert_eq!(targets, vec!["My Space", "Ti"]);
+        assert_eq!(body, "deploy?");
+    }
+
+    #[test]
+    fn sender_and_recipient_display_helpers() {
+        let mut item = sample_item("m1", None, Some("a"), Some("b"), "hi");
+        assert_eq!(sender_display_icon(&item), "🧭");
+        assert_eq!(sender_display_name(&item), "TiAgent Maintainer");
+        assert_eq!(recipient_pill_label(&item), "@Infra");
+
+        item.sender_icon = None;
+        item.sender_type = "ti".to_string();
+        item.sender_name = String::new();
+        item.recipient_alias = "TiAgent".to_string();
+        item.recipient_session_title = Some("Fix login".to_string());
+        assert_eq!(sender_display_icon(&item), "🤖");
+        assert_eq!(sender_display_name(&item), "Ti");
+        assert_eq!(recipient_pill_label(&item), "@TiAgent · Fix login");
+
+        item.sender_type = "user".to_string();
+        assert_eq!(sender_display_icon(&item), "👤");
+        assert_eq!(sender_display_name(&item), "You");
     }
 }

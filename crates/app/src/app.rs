@@ -1,6 +1,8 @@
 use crate::comms::{
-    CommsFeedState, comms_kind_color, comms_kind_label, format_comms_timestamp, short_thread_id,
-    space_badge_label,
+    CommsFeedState, CommsMentionCandidate, body_needs_clamp, build_mention_candidates,
+    clamp_body_preview, comms_kind_color_str, detect_mention_trigger, filter_mention_candidates,
+    format_comms_timestamp, insert_mention, recipient_pill_label, sender_display_icon,
+    sender_display_name, short_thread_id, validate_comms_draft,
 };
 use crate::drafts::DraftStore;
 use crate::issue_autocomplete::{
@@ -16,7 +18,7 @@ use crate::pages::{
     filter_unseen_page_ids_for_turn, format_qa_context_prefix, is_choice_answered,
     page_has_choices, parse_ti_page_uri, section_choice_progress,
 };
-use ti_api::comms::InterSpaceMessage;
+use ti_api::comms::{CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
 use ti_api::pages::{
     CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
 };
@@ -1555,10 +1557,11 @@ pub struct TiApp {
     spaces: Vec<SpaceMeta>,
     active_space_id: String,
     space_select: Entity<SelectState<Vec<SpaceOption>>>,
-    // Read-only Inter-Space Comms Feed
+    // Group Chat Comms View
     comms: CommsFeedState,
     comms_space_select: Entity<SelectState<Vec<SpaceOption>>>,
     comms_scroll_handle: ScrollHandle,
+    comms_composer_input: Entity<TextareaState>,
     sessions: Vec<SessionMeta>,
     active_session: Option<SessionMeta>,
     messages: Vec<Message>,
@@ -2036,6 +2039,11 @@ impl TiApp {
         let comms_space_opts = build_comms_space_options(&spaces);
         let comms_space_select = cx.new(|cx| {
             SelectState::new(comms_space_opts, Some(IndexPath::new(0)), window, cx)
+        });
+        let comms_composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 5)
+                .placeholder("Message @agent or @all ...")
         });
 
         let (issues, space_labels): (Vec<IssueMeta>, Vec<IssueLabel>) = initial_client
@@ -3031,6 +3039,23 @@ impl TiApp {
                 }
             },
         );
+        let sub_comms_composer = cx.subscribe_in(
+            &comms_composer_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.comms.send_hint = None;
+                    this.refresh_comms_mention_autocomplete(cx);
+                }
+                InputEvent::Blur => {
+                    if this.comms.mention_menu.is_open() {
+                        this.comms.mention_menu.close(false);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        );
 
         // Subscribe to live state-change notifications from Ti Agent admin tools
         let mut state_rx = state_changes_tx.subscribe();
@@ -3506,6 +3531,7 @@ impl TiApp {
             comms: CommsFeedState::default(),
             comms_space_select,
             comms_scroll_handle: ScrollHandle::new(),
+            comms_composer_input,
             sessions,
             active_session,
             messages,
@@ -3721,6 +3747,7 @@ impl TiApp {
                 sub_ti_model,
                 sub_ti_q,
                 sub_comms_space,
+                sub_comms_composer,
                 sub_cc_cand,
                 sub_cc_def_model,
                 sub_cc_def_thinking,
@@ -5098,6 +5125,8 @@ impl TiApp {
             state.set_items(opts, window, cx);
             state.set_selected_index(ix, window, cx);
         });
+        let valid_space_ids: Vec<String> = self.spaces.iter().map(|s| s.id.clone()).collect();
+        let cleared_comms_filter = self.comms.clear_space_filter_if_missing(&valid_space_ids);
         let comms_opts = build_comms_space_options(&self.spaces);
         let comms_ix = self
             .comms
@@ -5109,6 +5138,9 @@ impl TiApp {
             state.set_items(comms_opts, window, cx);
             state.set_selected_index(Some(IndexPath::new(comms_ix)), window, cx);
         });
+        if cleared_comms_filter && self.active_view == ActiveView::Comms {
+            self.refresh_comms_messages(cx);
+        }
     }
 
     fn persist_last_space(&self) {
@@ -8780,13 +8812,196 @@ impl TiApp {
         cx.notify();
     }
 
-    // ---- Inter-Space Comms Feed (Read-Only) Methods ----
+    // ---- Group Chat Comms View Methods ----
+
+    fn comms_mention_pool(&self) -> Vec<CommsMentionCandidate> {
+        let mut icon_by_space: HashMap<String, String> = HashMap::new();
+        for bot in &self.bots {
+            if !bot.icon.trim().is_empty() {
+                icon_by_space
+                    .entry(bot.space_id.clone())
+                    .or_insert_with(|| bot.icon.clone());
+            }
+        }
+        let spaces: Vec<(String, String, String)> = self
+            .spaces
+            .iter()
+            .map(|s| {
+                let icon = icon_by_space.get(&s.id).cloned().unwrap_or_default();
+                (s.id.clone(), s.name.clone(), icon)
+            })
+            .collect();
+        build_mention_candidates(&spaces)
+    }
+
+    fn refresh_comms_mention_autocomplete(&mut self, cx: &mut Context<Self>) {
+        let (text, cursor, has_selection) = {
+            let state = self.comms_composer_input.read(cx);
+            (
+                state.value().to_string(),
+                state.cursor(),
+                !state.selected_range().is_empty(),
+            )
+        };
+        if has_selection {
+            if self.comms.mention_menu.is_open() || self.comms.mention_menu.dismissed_at.is_some() {
+                self.comms.mention_menu.close(false);
+                cx.notify();
+            }
+            return;
+        }
+        let Some(trigger) = detect_mention_trigger(&text, cursor) else {
+            if self.comms.mention_menu.trigger.is_some()
+                || self.comms.mention_menu.dismissed_at.is_some()
+            {
+                self.comms.mention_menu.close(false);
+                cx.notify();
+            }
+            return;
+        };
+        if self.comms.mention_menu.dismissed_at == Some(trigger.start) {
+            return;
+        }
+        self.comms.mention_menu.dismissed_at = None;
+
+        let prev_alias = self
+            .comms
+            .mention_menu
+            .candidates
+            .get(self.comms.mention_menu.selected_idx)
+            .map(|c| c.alias.clone());
+        let pool = self.comms_mention_pool();
+        let candidates = filter_mention_candidates(&pool, &trigger.query);
+        let selected_idx = prev_alias
+            .and_then(|a| candidates.iter().position(|c| c.alias == a))
+            .unwrap_or(0);
+
+        self.comms.mention_menu.trigger = Some(trigger);
+        self.comms.mention_menu.candidates = candidates;
+        self.comms.mention_menu.selected_idx = selected_idx;
+        cx.notify();
+    }
+
+    fn accept_comms_mention_at(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(trigger) = self.comms.mention_menu.trigger.clone() else {
+            return false;
+        };
+        let Some(candidate) = self.comms.mention_menu.candidates.get(idx).cloned() else {
+            return false;
+        };
+        let text = self.comms_composer_input.read(cx).value().to_string();
+        let (new_text, new_cursor) = insert_mention(&text, &trigger, &candidate.alias);
+        let input = self.comms_composer_input.clone();
+        self.comms.mention_menu.close(false);
+        self.comms.send_hint = None;
+        input.update(cx, |state, cx| {
+            state.set_value(new_text, window, cx);
+            state.set_selections(vec![(new_cursor..new_cursor, false)], cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    fn handle_comms_mention_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.comms.mention_menu.is_open() {
+            return false;
+        }
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let m = &ks.modifiers;
+
+        if (key == "up" && !m.platform && !m.alt && !m.control)
+            || (key == "p" && m.control && !m.platform && !m.alt && !m.shift)
+        {
+            self.comms.mention_menu.move_selection(-1);
+            cx.notify();
+            return true;
+        }
+        if (key == "down" && !m.platform && !m.alt && !m.control)
+            || (key == "n" && m.control && !m.platform && !m.alt && !m.shift)
+        {
+            self.comms.mention_menu.move_selection(1);
+            cx.notify();
+            return true;
+        }
+        if (key == "enter" || key == "tab") && !m.shift && !m.platform && !m.control && !m.alt {
+            let idx = self.comms.mention_menu.selected_idx;
+            return self.accept_comms_mention_at(idx, window, cx);
+        }
+        if key == "escape" && !m.platform && !m.control && !m.alt {
+            self.comms.mention_menu.close(true);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn send_comms_composer_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comms.sending {
+            return;
+        }
+        let draft = self.comms_composer_input.read(cx).value().to_string();
+        let trimmed = draft.trim().to_string();
+        let pool = self.comms_mention_pool();
+        if let Err(hint) = validate_comms_draft(&trimmed, &pool) {
+            self.comms.send_hint = Some(hint.to_string());
+            self.comms.send_error = None;
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.server_client.clone() else {
+            self.comms.send_error = Some("Not connected to server.".to_string());
+            cx.notify();
+            return;
+        };
+
+        self.comms.sending = true;
+        self.comms.send_error = None;
+        self.comms.send_hint = None;
+        self.comms.mention_menu.close(false);
+        cx.notify();
+
+        let req = SendCommsMessageRequest::new(None, None, None, None, trimmed);
+        match self.runtime.block_on(client.send_comms_message(&req)) {
+            Ok(resp) => {
+                self.comms.sending = false;
+                for delivery in resp.deliveries {
+                    self.comms.apply_live_item(delivery.item);
+                }
+                self.comms_composer_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                if self.comms.pending_scroll_to_bottom {
+                    self.comms.pending_scroll_to_bottom = false;
+                    self.comms_scroll_handle.scroll_to_bottom();
+                }
+            }
+            Err(err) => {
+                self.comms.sending = false;
+                self.comms.send_error = Some(format!("Failed to send message: {err}"));
+                self.comms_composer_input
+                    .update(cx, |state, cx| state.set_value(draft, window, cx));
+            }
+        }
+        cx.notify();
+    }
 
     fn open_comms_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_space_select(window, cx);
         self.usage_dropdown_open = false;
         self.active_view = ActiveView::Comms;
         self.refresh_comms_messages(cx);
+        self.comms_scroll_handle.scroll_to_bottom();
         cx.notify();
     }
 
@@ -8801,17 +9016,21 @@ impl TiApp {
         let thread_filter = self.comms.thread_filter.clone();
         self.comms.loading = true;
         self.comms.error = None;
-        match self.runtime.block_on(client.list_comms_messages(
+        match self.runtime.block_on(client.get_comms_feed(
             space_filter.as_deref(),
             thread_filter.as_deref(),
-            Some(200),
+            Some(100),
         )) {
-            Ok(messages) => {
-                self.comms.replace_messages(messages);
+            Ok(items) => {
+                self.comms.replace_items(items);
+                if self.comms.pending_scroll_to_bottom {
+                    self.comms.pending_scroll_to_bottom = false;
+                    self.comms_scroll_handle.scroll_to_bottom();
+                }
             }
             Err(err) => {
                 self.comms.loading = false;
-                self.comms.error = Some(format!("Failed to load inter-space messages: {err}"));
+                self.comms.error = Some(format!("Failed to load comms feed: {err}"));
             }
         }
         cx.notify();
@@ -8827,12 +9046,45 @@ impl TiApp {
         }
     }
 
+    fn jump_to_comms_target(
+        &mut self,
+        recipient_session_id: Option<&str>,
+        recipient_space_id: Option<&str>,
+        recipient_alias: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sid) = recipient_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.jump_to_session_message(sid.to_string(), None, window, cx);
+            return;
+        }
+        if recipient_alias.trim().trim_start_matches('@').eq_ignore_ascii_case("ti")
+            || recipient_space_id == Some(crate::comms::TI_ROOT_SPACE_ID)
+        {
+            self.open_ti_panel(window, cx);
+            return;
+        }
+        if let Some(space_id) = recipient_space_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.jump_to_comms_space(space_id, window, cx);
+        }
+    }
+
     fn jump_to_comms_space(
         &mut self,
         space_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if space_id == crate::comms::TI_ROOT_SPACE_ID {
+            self.open_ti_panel(window, cx);
+            return;
+        }
         if !self.spaces.iter().any(|s| s.id == space_id) {
             self.refresh_spaces();
         }
@@ -8859,26 +9111,132 @@ impl TiApp {
 
     fn handle_inter_space_message_created(
         &mut self,
-        message: InterSpaceMessage,
+        _message: InterSpaceMessage,
+        _cx: &mut Context<Self>,
+    ) {
+        // Unified Group Chat Comms Feed updates arrive via `ServerEvent::CommsFeedItemCreated`.
+    }
+
+    fn handle_comms_feed_item_created(
+        &mut self,
+        item: CommsFeedItem,
         cx: &mut Context<Self>,
     ) {
-        if self.comms.apply_live_message(message) && self.active_view == ActiveView::Comms {
+        if self.comms.apply_live_item(item) && self.active_view == ActiveView::Comms {
+            if self.comms.pending_scroll_to_bottom {
+                self.comms.pending_scroll_to_bottom = false;
+                self.comms_scroll_handle.scroll_to_bottom();
+            }
             cx.notify();
         }
     }
 
-    fn render_comms_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let visible_messages: Vec<InterSpaceMessage> = self
+    fn render_comms_mention_popup(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.comms.mention_menu.is_open() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let selected_idx = self.comms.mention_menu.selected_idx;
+
+        let rows: Vec<AnyElement> = self
             .comms
-            .visible_messages()
+            .mention_menu
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, candidate)| {
+                let is_selected = idx == selected_idx;
+                let alias_label = format!("@{}", candidate.alias);
+                let icon = candidate.icon.clone();
+                let subtitle = candidate.subtitle.clone();
+                div()
+                    .id(SharedString::from(format!("comms-mention-item-{idx}")))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .bg(if is_selected {
+                        theme.secondary
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .hover(|s| s.bg(theme.secondary))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.accept_comms_mention_at(idx, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().text_sm().child(icon))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(alias_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(subtitle),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            div()
+                .id("comms-mention-popup")
+                .absolute()
+                .left_0()
+                .bottom_full()
+                .mb_2()
+                .w(px(360.0))
+                .max_w(px(460.0))
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded_lg()
+                .bg(theme.sidebar)
+                .border_1()
+                .border_color(theme.border)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn render_comms_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let visible_items: Vec<CommsFeedItem> = self
+            .comms
+            .visible_items()
             .into_iter()
             .cloned()
             .collect();
         let active_thread = self.comms.thread_filter.clone();
         let has_filter = self.comms.space_filter.is_some() || active_thread.is_some();
         let error_msg = self.comms.error.clone();
+        let send_error = self.comms.send_error.clone();
+        let send_hint = self.comms.send_hint.clone();
         let is_loading = self.comms.loading;
+        let is_sending = self.comms.sending;
 
         let header = div()
             .px_6()
@@ -8905,7 +9263,7 @@ impl TiApp {
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.foreground)
                             .child("💬")
-                            .child("Inter-Space Comms"),
+                            .child("Comms"),
                     )
                     .child(
                         div()
@@ -8915,7 +9273,7 @@ impl TiApp {
                             .bg(theme.secondary)
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!("{}", visible_messages.len())),
+                            .child(format!("{}", visible_items.len())),
                     )
                     .when_some(active_thread, |el, thread_id| {
                         el.child(
@@ -8967,7 +9325,7 @@ impl TiApp {
                             .ghost()
                             .small()
                             .icon(IconName::Redo2)
-                            .tooltip("Refresh inter-space messages")
+                            .tooltip("Refresh comms feed")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_comms_messages(cx);
                             })),
@@ -8994,7 +9352,7 @@ impl TiApp {
                         .child(err),
                 )
                 .into_any_element()
-        } else if visible_messages.is_empty() {
+        } else if visible_items.is_empty() {
             div()
                 .flex_1()
                 .flex()
@@ -9016,11 +9374,11 @@ impl TiApp {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .child(if is_loading {
-                                    "Loading inter-space messages..."
+                                    "Loading comms feed..."
                                 } else if has_filter {
                                     "No messages match the current filter"
                                 } else {
-                                    "No inter-space messages yet"
+                                    "No messages yet"
                                 }),
                         )
                         .child(
@@ -9028,204 +9386,272 @@ impl TiApp {
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(if has_filter {
-                                    "Try clearing the space or thread filter to see all inter-space communication."
+                                    "Try clearing the space or thread filter to see all messages."
                                 } else {
-                                    "No inter-space messages yet. When Space Maintainers or Ti exchange requests, delegations, or reports, they'll appear here."
+                                    "Send a message below with @Ti, @Space, or @all to start the group chat."
                                 }),
                         ),
                 )
                 .into_any_element()
         } else {
-            let cards: Vec<AnyElement> = visible_messages
+            let rows: Vec<AnyElement> = visible_items
                 .iter()
-                .map(|msg| {
-                    let msg_id = msg.id.clone();
-                    let from_space_id = msg.from_space_id.clone();
-                    let to_space_id = msg.to_space_id.clone();
-                    let thread_id = msg.thread_id.clone();
-                    let thread_label = format!("#{}", short_thread_id(&msg.thread_id));
-                    let from_label = space_badge_label(
-                        &msg.from_space_icon,
-                        &msg.from_space_name,
-                        &msg.from_space_id,
-                    );
-                    let to_label = space_badge_label(
-                        &msg.to_space_icon,
-                        &msg.to_space_name,
-                        &msg.to_space_id,
-                    );
-                    let kind_label = comms_kind_label(&msg.kind);
-                    let kind_rgb = comms_kind_color(&msg.kind);
-                    let kind_color = gpui::Hsla::from(rgb(kind_rgb));
-                    let timestamp = format_comms_timestamp(&msg.created_at);
-                    let subject = msg.subject.trim().to_string();
-                    let body = msg.body.clone();
-                    let hop_count = msg.hop_count;
+                .map(|item| {
+                    let item_id = item.id.clone();
+                    let toggle_id = item.id.clone();
+                    let sender_icon = sender_display_icon(item);
+                    let sender_name = sender_display_name(item);
+                    let sender_space_id = item.sender_space_id.clone();
+                    let recipient_label = recipient_pill_label(item);
+                    let recipient_session_id = item.recipient_session_id.clone();
+                    let recipient_space_id = item.recipient_space_id.clone();
+                    let recipient_alias = item.recipient_alias.clone();
+                    let kind_label = item
+                        .kind
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let thread_id = item
+                        .thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let subject = item
+                        .subject
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let hop_count = item.hop_count.unwrap_or(0);
+                    let timestamp = format_comms_timestamp(&item.created_at);
 
+                    let needs_clamp = body_needs_clamp(&item.body);
+                    let is_expanded = self.comms.is_expanded(&item.id);
+                    let display_body = if needs_clamp && !is_expanded {
+                        clamp_body_preview(&item.body)
+                    } else {
+                        item.body.clone()
+                    };
                     let rendered_body = self.markdown_view(
-                        SharedString::from(format!("comms-md-{msg_id}")),
-                        body,
+                        SharedString::from(format!("comms-md-{item_id}-{is_expanded}")),
+                        display_body,
                         cx,
                     );
                     let theme = cx.theme();
 
                     div()
-                        .id(SharedString::from(format!("comms-card-{msg_id}")))
-                        .p_4()
+                        .id(SharedString::from(format!("comms-row-{item_id}")))
+                        .p_3()
                         .rounded_lg()
                         .bg(theme.sidebar)
                         .border_1()
                         .border_color(theme.border)
                         .flex()
-                        .flex_col()
-                        .gap_2()
+                        .items_start()
+                        .gap_3()
                         .child(
-                            // Meta row: From -> To, kind pill, optional hop N, thread badge, timestamp
+                            // Sender avatar badge
                             div()
+                                .id(SharedString::from(format!("comms-avatar-{item_id}")))
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .flex_shrink_0()
+                                .rounded_lg()
+                                .bg(theme.secondary)
+                                .border_1()
+                                .border_color(theme.border)
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .flex_wrap()
+                                .justify_center()
+                                .text_base()
+                                .when(sender_space_id.is_some(), |el| {
+                                    let sid = sender_space_id.clone().unwrap_or_default();
+                                    el.cursor_pointer().on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.jump_to_comms_space(&sid, window, cx);
+                                        },
+                                    ))
+                                })
+                                .child(sender_icon),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
                                 .child(
+                                    // Top row: bold sender name, recipient @alias pill, pills, timestamp
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
+                                        .justify_between()
+                                        .gap_2()
                                         .flex_wrap()
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "comms-from-{msg_id}"
-                                                )))
-                                                .px_2()
-                                                .py(px(2.0))
-                                                .rounded_md()
-                                                .bg(theme.secondary)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .hover(|s| s.border_color(theme.accent))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.jump_to_comms_space(
-                                                            &from_space_id,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(from_label),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("→"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "comms-to-{msg_id}"
-                                                )))
-                                                .px_2()
-                                                .py(px(2.0))
-                                                .rounded_md()
-                                                .bg(theme.secondary)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .hover(|s| s.border_color(theme.accent))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.jump_to_comms_space(
-                                                            &to_space_id,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(to_label),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(kind_color)
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(kind_color)
-                                                .child(kind_label),
-                                        )
-                                        .when(hop_count > 1, |el| {
-                                            el.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_sm()
-                                                    .bg(theme.secondary)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(format!("hop {hop_count}")),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "comms-thread-{msg_id}"
-                                                )))
-                                                .px_1p5()
-                                                .py(px(1.0))
-                                                .rounded_sm()
-                                                .bg(theme.secondary)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .hover(|s| {
-                                                    s.text_color(theme.foreground)
-                                                        .border_color(theme.accent)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .flex_wrap()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(theme.foreground)
+                                                        .child(sender_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("→"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "comms-to-{item_id}"
+                                                        )))
+                                                        .px_2()
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(theme.secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.accent)
+                                                        .hover(|s| s.border_color(theme.accent))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.jump_to_comms_target(
+                                                                    recipient_session_id.as_deref(),
+                                                                    recipient_space_id.as_deref(),
+                                                                    &recipient_alias,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(recipient_label),
+                                                )
+                                                .when_some(kind_label, |el, kind| {
+                                                    let kind_color = gpui::Hsla::from(rgb(
+                                                        comms_kind_color_str(&kind),
+                                                    ));
+                                                    el.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .border_1()
+                                                            .border_color(kind_color)
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(kind_color)
+                                                            .child(kind),
+                                                    )
                                                 })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_comms_thread_filter(
-                                                        Some(thread_id.clone()),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(thread_label),
+                                                .when(hop_count > 1, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded_sm()
+                                                            .bg(theme.secondary)
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!("hop {hop_count}")),
+                                                    )
+                                                })
+                                                .when_some(thread_id, |el, tid| {
+                                                    let label =
+                                                        format!("#{}", short_thread_id(&tid));
+                                                    el.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "comms-thread-{item_id}"
+                                                            )))
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded_sm()
+                                                            .bg(theme.secondary)
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .hover(|s| {
+                                                                s.text_color(theme.foreground)
+                                                                    .border_color(theme.accent)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.set_comms_thread_filter(
+                                                                        Some(tid.clone()),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(label),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(timestamp),
                                         ),
                                 )
+                                .when_some(subject, |el, subj| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child(subj),
+                                    )
+                                })
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(timestamp),
-                                ),
-                        )
-                        .when(!subject.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme.foreground)
-                                    .child(subject),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.foreground)
-                                .child(rendered_body),
+                                        .text_sm()
+                                        .text_color(theme.foreground)
+                                        .child(rendered_body),
+                                )
+                                .when(needs_clamp, |el| {
+                                    el.child(
+                                        div()
+                                            .pt_1()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comms-toggle-{item_id}"
+                                                    )))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.accent)
+                                                    .hover(|s| s.opacity(0.85))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.comms.toggle_expanded(&toggle_id);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if is_expanded {
+                                                        "Show less"
+                                                    } else {
+                                                        "Show more"
+                                                    }),
+                                            ),
+                                    )
+                                }),
                         )
                         .into_any_element()
                 })
@@ -9247,10 +9673,128 @@ impl TiApp {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .children(cards),
+                        .children(rows),
                 )
                 .into_any_element()
         };
+
+        let mention_popup = self.render_comms_mention_popup(cx);
+
+        let composer_bar = div()
+            .px_6()
+            .py_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(900.0))
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when_some(send_error, |el, err| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(0xf85149))
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(err),
+                        )
+                    })
+                    .when_some(send_hint, |el, hint| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        )
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                                if this.comms.mention_menu.is_open() {
+                                    this.comms.mention_menu.move_selection(-1);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                if this.comms.mention_menu.is_open() {
+                                    this.comms.mention_menu.move_selection(1);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                if this.comms.mention_menu.is_open() {
+                                    let idx = this.comms.mention_menu.selected_idx;
+                                    this.accept_comms_mention_at(idx, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                                if this.comms.mention_menu.is_open() {
+                                    this.comms.mention_menu.close(true);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(
+                                |this, action: &Enter, window, cx| {
+                                    if action.shift {
+                                        return;
+                                    }
+                                    if this.comms.mention_menu.is_open() {
+                                        let idx = this.comms.mention_menu.selected_idx;
+                                        this.accept_comms_mention_at(idx, window, cx);
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    this.send_comms_composer_message(window, cx);
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .capture_key_down(cx.listener(
+                                |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if this.handle_comms_mention_key_down(event, window, cx) {
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .children(mention_popup)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Textarea::new(&self.comms_composer_input)),
+                            )
+                            .child(
+                                Button::new("comms-send-btn")
+                                    .primary()
+                                    .small()
+                                    .disabled(is_sending)
+                                    .label(if is_sending { "Sending..." } else { "Send" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_comms_composer_message(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
 
         div()
             .flex_1()
@@ -9262,6 +9806,7 @@ impl TiApp {
             .bg(theme.background)
             .child(header)
             .child(body_content)
+            .child(composer_bar)
     }
 
     // ---- Stats & Analytics Methods ----
@@ -12428,8 +12973,8 @@ impl TiApp {
                     ServerEvent::InterSpaceMessageCreated(e) => {
                         self.handle_inter_space_message_created(e.message, cx);
                     }
-                    ServerEvent::CommsFeedItemCreated(_) => {
-                        // Consumed by the Group Chat Comms View in Phase 2 (#TiAgent/100).
+                    ServerEvent::CommsFeedItemCreated(e) => {
+                        self.handle_comms_feed_item_created(e.item, cx);
                     }
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
