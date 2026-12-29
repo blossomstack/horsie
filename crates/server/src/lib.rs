@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod avatar;
 pub mod bot_inbox_tool;
+pub mod comms_router;
 pub mod convert;
 pub mod error;
 pub mod horsie_message_user_tool;

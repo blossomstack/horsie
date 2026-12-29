@@ -81,6 +81,9 @@ struct CommsFeedItem {
     /// Cache-busted avatar URL of the sender bot when `sender_type == "bot"` and a custom avatar is set.
     #[skip_if_none]
     sender_avatar_url: Option<String>,
+    /// Routing origin when auto-routed (e.g. `"auto"`).
+    #[skip_if_none]
+    routed_by: Option<String>,
 }
 
 struct CommsFeedResponse {
@@ -112,4 +115,22 @@ struct CommsSendDelivery {
 struct SendCommsMessageResponse {
     ok: bool,
     deliveries: Vec<CommsSendDelivery>,
+    /// Routing origin when auto-routed (e.g. `"auto"`).
+    #[skip_if_none]
+    routed_by: Option<String>,
+    /// Target space names selected by the auto-router when routed automatically.
+    #[skip_if_none]
+    routed_targets: Option<Vec<String>>,
+    /// Auto-router confidence (`"high"`, `"medium"`, or `"low"`).
+    #[skip_if_none]
+    confidence: Option<String>,
+    /// True when an untagged message could not be auto-routed with high confidence.
+    #[skip_if_none]
+    ambiguous: Option<bool>,
+    /// Suggested target names (without leading `@`) when `ambiguous == true`.
+    #[skip_if_none]
+    suggested_targets: Option<Vec<String>>,
+    /// Short human-readable explanation from the auto-router.
+    #[skip_if_none]
+    routing_reason: Option<String>,
 }

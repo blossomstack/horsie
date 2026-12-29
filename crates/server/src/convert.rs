@@ -1478,5 +1478,6 @@ pub fn to_api_comms_feed_item_with_avatar(
         record.hop_count,
         attachments,
         sender_avatar_url,
+        record.routed_by.clone(),
     )
 }

@@ -275,6 +275,7 @@ impl Tool for HorsieMessageUserTool {
             thread_id: None,
             hop_count: None,
             attachments: Vec::new(),
+            routed_by: None,
         };
 
         if let Err(err) = self.admin.store.insert_comms_feed_item(&record) {

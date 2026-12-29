@@ -746,6 +746,7 @@ mod tests {
             hop_count: Some(1),
             attachments: None,
             sender_avatar_url: None,
+            routed_by: None,
         }
     }
 

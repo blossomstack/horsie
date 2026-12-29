@@ -316,6 +316,7 @@ async fn bot_avatar_populates_comms_feed_and_user_inbox() {
             thread_id: None,
             hop_count: None,
             attachments: Vec::new(),
+            routed_by: None,
         })
         .unwrap();
     handle
@@ -341,6 +342,7 @@ async fn bot_avatar_populates_comms_feed_and_user_inbox() {
             thread_id: None,
             hop_count: None,
             attachments: Vec::new(),
+            routed_by: None,
         })
         .unwrap();
 
