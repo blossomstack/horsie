@@ -1,0 +1,61 @@
+package ti.user_inbox;
+
+enum UserInboxKind {
+    Decision,
+    Approval,
+    Credentials,
+    Review,
+    Action,
+}
+
+enum UserInboxUrgency {
+    Low,
+    Normal,
+    High,
+    Urgent,
+}
+
+enum UserInboxStatus {
+    Open,
+    Done,
+    Dismissed,
+}
+
+struct UserInboxItem {
+    id: String,
+    space_id: String,
+    #[skip_if_none]
+    space_name: Option<String>,
+    #[skip_if_none]
+    space_icon: Option<String>,
+    #[skip_if_none]
+    bot_id: Option<String>,
+    #[skip_if_none]
+    session_id: Option<String>,
+    title: String,
+    summary: String,
+    kind: UserInboxKind,
+    urgency: UserInboxUrgency,
+    status: UserInboxStatus,
+    #[skip_if_none]
+    link: Option<String>,
+    #[skip_if_none]
+    resolution_note: Option<String>,
+    #[skip_if_none]
+    dedup_key: Option<String>,
+    created_at: String,
+    updated_at: String,
+    #[skip_if_none]
+    resolved_at: Option<String>,
+}
+
+struct UserInboxListResponse {
+    items: Vec<UserInboxItem>,
+    open_count: u64,
+}
+
+struct ResolveUserInboxItemRequest {
+    status: String,
+    #[skip_if_none]
+    note: Option<String>,
+}

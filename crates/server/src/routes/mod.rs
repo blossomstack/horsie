@@ -10,6 +10,7 @@ pub mod secrets;
 pub mod sessions;
 pub mod settings;
 pub mod spaces;
+pub mod user_inbox;
 
 use crate::auth::{AuthConfig, bearer_auth_middleware};
 use crate::runtime::ServerState;
@@ -173,6 +174,16 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         .route(
             "/comms/attachments/{id}",
             get(comms::get_comms_attachment),
+        )
+        // 6d. User Inbox ("For Me")
+        .route("/user-inbox", get(user_inbox::list_user_inbox))
+        .route(
+            "/user-inbox/{id}/resolve",
+            post(user_inbox::resolve_user_inbox_item),
+        )
+        .route(
+            "/user-inbox/{id}/reopen",
+            post(user_inbox::reopen_user_inbox_item),
         )
         // 7. Space Maintainer Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))

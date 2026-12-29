@@ -34,6 +34,7 @@ use ti_api::pages::{
     SubmitPageRequest, SubmitPageResponse,
 };
 use ti_api::secrets::{SecretPolicy, SecretPolicyListResponse, UpsertSecretPolicyRequest};
+use ti_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
 use ti_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
@@ -714,6 +715,39 @@ impl TiClient {
 
     pub async fn delete_page(&self, page_id: &str) -> ClientResult<OkResponse> {
         self.delete_json(&["pages", page_id]).await
+    }
+
+    // -------------------------------------------------------------------------
+    // 6d. User Inbox ("For Me")
+    // -------------------------------------------------------------------------
+
+    pub async fn list_user_inbox(
+        &self,
+        status: Option<&str>,
+        space_id: Option<&str>,
+    ) -> ClientResult<UserInboxListResponse> {
+        let mut query = Vec::new();
+        if let Some(st) = status {
+            query.push(("status", st));
+        }
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        self.get_json(&["user-inbox"], &query).await
+    }
+
+    pub async fn resolve_user_inbox_item(
+        &self,
+        id: &str,
+        status: &str,
+        note: Option<&str>,
+    ) -> ClientResult<UserInboxItem> {
+        let req = ResolveUserInboxItemRequest::new(status.to_string(), note.map(str::to_string));
+        self.post_json(&["user-inbox", id, "resolve"], &req).await
+    }
+
+    pub async fn reopen_user_inbox_item(&self, id: &str) -> ClientResult<UserInboxItem> {
+        self.post_empty(&["user-inbox", id, "reopen"]).await
     }
 
     // -------------------------------------------------------------------------

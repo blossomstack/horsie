@@ -129,6 +129,31 @@ const PAGES_SCHEMA: &str = "
         ON pages(session_id, updated_at DESC);
 ";
 
+const USER_INBOX_MIGRATION: &str = "user_inbox_schema";
+const USER_INBOX_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS user_inbox_items (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        bot_id TEXT,
+        session_id TEXT,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'action',
+        urgency TEXT NOT NULL DEFAULT 'normal',
+        status TEXT NOT NULL DEFAULT 'open',
+        link TEXT,
+        resolution_note TEXT,
+        dedup_key TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_inbox_status_updated
+        ON user_inbox_items(status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_user_inbox_space_status
+        ON user_inbox_items(space_id, status);
+";
+
 const SECRET_POLICIES_MIGRATION: &str = "secret_policies_schema";
 const SECRET_POLICIES_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS secret_policies (
@@ -1002,6 +1027,7 @@ impl SessionStore {
             AGENT_PLUGIN_FILES_SCHEMA,
         )?;
         run_schema_migration(&mut conn, PAGES_MIGRATION, PAGES_SCHEMA)?;
+        run_schema_migration(&mut conn, USER_INBOX_MIGRATION, USER_INBOX_SCHEMA)?;
         run_schema_migration(&mut conn, SECRET_POLICIES_MIGRATION, SECRET_POLICIES_SCHEMA)?;
         run_schema_migration(
             &mut conn,

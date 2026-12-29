@@ -68,6 +68,7 @@ fn event_matches_filter(
         ServerEvent::BotUpdated(e) => (Some(e.bot.space_id.as_str()), None),
         ServerEvent::BotDeleted(e) => (Some(e.space_id.as_str()), None),
         ServerEvent::BotInboxUpdated(e) => (Some(e.space_id.as_str()), None),
+        ServerEvent::UserInboxUpdated(e) => (e.space_id.as_deref(), None),
         ServerEvent::InterSpaceMessageCreated(e) => {
             if let Some(target_session) = session_filter {
                 let _ = target_session;

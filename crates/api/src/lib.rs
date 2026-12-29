@@ -36,6 +36,9 @@ pub mod ti {
     pub mod secrets {
         include!(concat!(env!("OUT_DIR"), "/ti/secrets/mod.rs"));
     }
+    pub mod user_inbox {
+        include!(concat!(env!("OUT_DIR"), "/ti/user_inbox/mod.rs"));
+    }
 }
 
 pub use ti::bots;
@@ -49,6 +52,7 @@ pub use ti::secrets;
 pub use ti::sessions;
 pub use ti::settings;
 pub use ti::spaces;
+pub use ti::user_inbox;
 
 #[cfg(test)]
 mod tests {
@@ -360,6 +364,25 @@ mod tests {
                 .join("ti/secrets/UpsertSecretPolicyRequest.swift")
                 .exists()
         );
+        assert!(out_dir.join("ti/user_inbox/UserInboxKind.swift").exists());
+        assert!(out_dir.join("ti/user_inbox/UserInboxUrgency.swift").exists());
+        assert!(out_dir.join("ti/user_inbox/UserInboxStatus.swift").exists());
+        assert!(out_dir.join("ti/user_inbox/UserInboxItem.swift").exists());
+        assert!(
+            out_dir
+                .join("ti/user_inbox/UserInboxListResponse.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("ti/user_inbox/ResolveUserInboxItemRequest.swift")
+                .exists()
+        );
+        assert!(
+            out_dir
+                .join("ti/events/UserInboxUpdatedEvent.swift")
+                .exists()
+        );
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }
@@ -405,5 +428,53 @@ mod tests {
         let decoded_req: secrets::UpsertSecretPolicyRequest =
             serde_json::from_value(req_json).expect("deserialize UpsertSecretPolicyRequest");
         assert_eq!(decoded_req, req);
+    }
+
+    #[test]
+    fn camel_case_json_roundtrip_for_user_inbox_types() {
+        let item = user_inbox::UserInboxItem::new(
+            "item-1".to_string(),
+            "space-1".to_string(),
+            Some("TiAgent".to_string()),
+            Some("🧭".to_string()),
+            Some("space-bot-1".to_string()),
+            Some("sess-1".to_string()),
+            "Approve deploy".to_string(),
+            "Ready to ship".to_string(),
+            user_inbox::UserInboxKind::Approval,
+            user_inbox::UserInboxUrgency::High,
+            user_inbox::UserInboxStatus::Open,
+            Some("ti://page/p1".to_string()),
+            None,
+            Some("deploy-1".to_string()),
+            "2026-12-29T00:00:00Z".to_string(),
+            "2026-12-29T00:00:00Z".to_string(),
+            None,
+        );
+        let list = user_inbox::UserInboxListResponse::new(vec![item], 1);
+        let json = serde_json::to_value(&list).expect("serialize UserInboxListResponse");
+        assert_eq!(json["openCount"], 1);
+        assert_eq!(json["items"][0]["spaceId"], "space-1");
+        assert_eq!(json["items"][0]["spaceName"], "TiAgent");
+        assert_eq!(json["items"][0]["spaceIcon"], "🧭");
+        assert_eq!(json["items"][0]["dedupKey"], "deploy-1");
+        assert!(json["items"][0].get("resolutionNote").is_none());
+        let decoded: user_inbox::UserInboxListResponse =
+            serde_json::from_value(json).expect("deserialize UserInboxListResponse");
+        assert_eq!(decoded, list);
+
+        let ev = events::ServerEvent::UserInboxUpdated(events::UserInboxUpdatedEvent::new(
+            Some("item-1".to_string()),
+            Some("space-1".to_string()),
+            1,
+        ));
+        let ev_json = serde_json::to_value(&ev).expect("serialize UserInboxUpdated");
+        assert_eq!(ev_json["type"], "UserInboxUpdated");
+        assert_eq!(ev_json["value"]["itemId"], "item-1");
+        assert_eq!(ev_json["value"]["spaceId"], "space-1");
+        assert_eq!(ev_json["value"]["openCount"], 1);
+        let decoded_ev: events::ServerEvent =
+            serde_json::from_value(ev_json).expect("deserialize UserInboxUpdated");
+        assert_eq!(decoded_ev, ev);
     }
 }

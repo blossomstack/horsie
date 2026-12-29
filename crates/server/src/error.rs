@@ -124,6 +124,17 @@ impl From<ti_extensions::PageError> for ServerError {
     }
 }
 
+impl From<ti_extensions::UserInboxError> for ServerError {
+    fn from(err: ti_extensions::UserInboxError) -> Self {
+        use ti_extensions::UserInboxError as E;
+        match err {
+            E::Invalid(msg) => Self::bad_request(msg),
+            E::NotFound(msg) => Self::not_found(msg),
+            E::Storage(e) => Self::from(e),
+        }
+    }
+}
+
 impl From<ti_extensions::SecretError> for ServerError {
     fn from(err: ti_extensions::SecretError) -> Self {
         use ti_extensions::SecretError as E;

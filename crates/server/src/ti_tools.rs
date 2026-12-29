@@ -37,6 +37,7 @@ pub enum TiStateChange {
     IssuesUpdated,
     PagesUpdated { space_id: String, page_id: Option<String> },
     BotInboxUpdated { bot_id: String },
+    UserInboxUpdated { item_id: Option<String>, space_id: Option<String> },
     InterSpaceMessageCreated { message: ti_extensions::InterSpaceMessageRecord },
 }
 
@@ -463,6 +464,7 @@ fn is_ti_admin_tool(name: &str) -> bool {
         && name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
         && name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
         && name != crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME
+        && name != crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME
 }
 
 struct TiAdminToolGateHook;

@@ -220,6 +220,9 @@ pub fn register_engine_extensions(
         admin_ctx.clone(),
     )))?;
     extensions.register_extension(Arc::new(
+        crate::ti_user_inbox_tool::TiUserInboxExtension::new(admin_ctx.clone()),
+    ))?;
+    extensions.register_extension(Arc::new(
         crate::inter_space_tool::InterSpaceExtension::new(admin_ctx.clone()),
     ))?;
     extensions.register_extension(Arc::new(crate::ti_secrets_tool::TiSecretsExtension::new(
@@ -448,6 +451,9 @@ impl ServerState {
                             }
                             Ok(TiStateChange::PagesUpdated { space_id, page_id }) => {
                                 bridge_state.emit_pages_updated(Some(space_id), page_id);
+                            }
+                            Ok(TiStateChange::UserInboxUpdated { item_id, space_id }) => {
+                                bridge_state.emit_user_inbox_updated(item_id, space_id);
                             }
                             Ok(TiStateChange::InterSpaceMessageCreated { message }) => {
                                 bridge_state.emit_inter_space_message_created(&message);
@@ -935,6 +941,16 @@ impl ServerState {
             bot_id,
             unread_count,
         )));
+    }
+
+    pub fn emit_user_inbox_updated(&self, item_id: Option<String>, space_id: Option<String>) {
+        let open_count = self
+            .store
+            .count_open_user_inbox_items(None)
+            .unwrap_or(0);
+        self.emit_state_change(ServerEvent::UserInboxUpdated(
+            ti_api::events::UserInboxUpdatedEvent::new(item_id, space_id, open_count),
+        ));
     }
 
     pub fn emit_settings_updated(&self) {
