@@ -31880,7 +31880,7 @@ fn main() {
 
         // Below immediate threshold with digest interval > 0
         let digest_msg =
-            make_test_inbox_message("session_finished", InboxSeverity::Info, false, false);
+            make_test_inbox_message("issue_created", InboxSeverity::Info, false, false);
         assert_eq!(
             classify_inbox_waiting_reason(&digest_msg, &settings, false, false),
             InboxWaitingReason::QueuedForDigest
@@ -31888,6 +31888,14 @@ fn main() {
         assert_eq!(
             InboxWaitingReason::QueuedForDigest.label(),
             "Queued for next digest"
+        );
+
+        // Un-muted session_finished (Info) wakes immediately by default
+        let finished_msg =
+            make_test_inbox_message("session_finished", InboxSeverity::Info, false, false);
+        assert_eq!(
+            classify_inbox_waiting_reason(&finished_msg, &settings, false, false),
+            InboxWaitingReason::ReadyImmediate
         );
 
         // Below immediate threshold with digest_interval_secs == 0 (pull-only)
