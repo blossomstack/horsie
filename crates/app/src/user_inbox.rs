@@ -177,6 +177,10 @@ pub fn urgency_label(urgency: &UserInboxUrgency) -> &'static str {
     }
 }
 
+pub fn should_show_urgency_pill(urgency: &UserInboxUrgency) -> bool {
+    matches!(urgency, UserInboxUrgency::Urgent | UserInboxUrgency::High)
+}
+
 pub fn urgency_tone(urgency: &UserInboxUrgency) -> UrgencyTone {
     match urgency {
         UserInboxUrgency::Urgent => UrgencyTone::Red,
@@ -439,5 +443,13 @@ mod tests {
             "2026-12-29T10:02:00Z",
         ));
         assert!(state.has_open_urgent());
+    }
+
+    #[test]
+    fn should_show_urgency_pill_only_for_urgent_and_high() {
+        assert!(should_show_urgency_pill(&UserInboxUrgency::Urgent));
+        assert!(should_show_urgency_pill(&UserInboxUrgency::High));
+        assert!(!should_show_urgency_pill(&UserInboxUrgency::Normal));
+        assert!(!should_show_urgency_pill(&UserInboxUrgency::Low));
     }
 }

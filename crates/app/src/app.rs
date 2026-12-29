@@ -5,6 +5,7 @@ use crate::bot_avatar::{
 use crate::comms::{
     CommsFeedState, CommsMentionCandidate, PendingCommsAttachment, body_needs_clamp,
     build_mention_candidates, clamp_body_preview, comms_kind_color_str, detect_mention_trigger,
+    is_elevated_comms_kind,
     filter_mention_candidates, format_attachment_size, format_comms_timestamp, insert_mention,
     is_auto_routed_item, is_safe_image_attachment, is_safe_raster_image_mime,
     is_system_notice_item, prepend_comms_target, recipient_pill_label,
@@ -27,7 +28,7 @@ use crate::pages::{
 };
 use crate::user_inbox::{
     UrgencyTone, UserInboxState, UserInboxStatusFilter, kind_label, link_button_label,
-    status_label, urgency_label, urgency_tone,
+    should_show_urgency_pill, status_label, urgency_label, urgency_tone,
 };
 use horsie_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
 use horsie_api::pages::{
@@ -9827,8 +9828,12 @@ impl TiApp {
                             .text_base()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.foreground)
-                            .child("📥")
-                            .child("Inbox (\"For Me\")"),
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::Inbox)
+                                    .small()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child("Inbox"),
                     )
                     .when(open_count > 0, |el| {
                         el.child(
@@ -10021,11 +10026,12 @@ impl TiApp {
                         .as_deref()
                         .and_then(|u| self.bot_avatar_cache.resolve_path_from_url(u))
                         .or_else(|| self.bot_avatar_cache.resolve_path_for_space(&item.space_id));
+                    let show_urgency = should_show_urgency_pill(&item.urgency);
                     let avatar_el = render_bot_avatar(
                         SharedString::from(format!("user-inbox-avatar-{item_id}")),
                         avatar_path,
                         &space_icon,
-                        24.0,
+                        20.0,
                         theme.border.into(),
                         theme.secondary.into(),
                         theme.foreground.into(),
@@ -10043,6 +10049,7 @@ impl TiApp {
                                 .unwrap_or_else(|| item.space_id.clone())
                         });
                     let ts_label = format_comms_timestamp(&item.created_at);
+                    let meta_line = format!("{space_label} · {} · {ts_label}", kind_label(&item.kind));
                     let summary_md = item.summary.clone();
                     let link_opt = item.link.clone().filter(|l| !l.trim().is_empty());
                     let resolution_note =
@@ -10064,56 +10071,51 @@ impl TiApp {
                         .border_color(theme.border)
                         .flex()
                         .flex_col()
-                        .gap_2p5()
+                        .gap_2()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(avatar_el)
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(meta_line),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
-                                        .flex_wrap()
-                                        .child(avatar_el)
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(urg_bg)
-                                                .border_1()
-                                                .border_color(urg_border)
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(urg_fg)
-                                                .child(urgency_label(&item.urgency)),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(theme.secondary)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .text_xs()
-                                                .text_color(theme.foreground)
-                                                .child(kind_label(&item.kind)),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(theme.secondary)
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!("{space_icon} {space_label}")),
-                                        )
+                                        .flex_shrink_0()
+                                        .when(show_urgency, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(urg_bg)
+                                                    .border_1()
+                                                    .border_color(urg_border)
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(urg_fg)
+                                                    .child(urgency_label(&item.urgency)),
+                                            )
+                                        })
                                         .when(!is_open, |el| {
                                             el.child(
                                                 div()
@@ -10128,12 +10130,6 @@ impl TiApp {
                                                     .child(status_text),
                                             )
                                         }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(ts_label),
                                 ),
                         )
                         .child(
@@ -10250,43 +10246,6 @@ impl TiApp {
                                         .when(is_open, |el| {
                                             el.child(
                                                 Button::new(SharedString::from(format!(
-                                                    "user-inbox-done-{id_done}"
-                                                )))
-                                                .primary()
-                                                .small()
-                                                .label("Done")
-                                                .disabled(is_busy)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let note =
-                                                        this.user_inbox.take_note_draft(&id_done);
-                                                    this.resolve_user_inbox_item(
-                                                        id_done.clone(),
-                                                        "done",
-                                                        note,
-                                                        cx,
-                                                    );
-                                                })),
-                                            )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "user-inbox-add-note-{id_note_toggle}"
-                                                )))
-                                                .ghost()
-                                                .small()
-                                                .label("Add note & Done")
-                                                .disabled(is_busy)
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.open_user_inbox_note_editor(
-                                                            id_note_toggle.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                            )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
                                                     "user-inbox-dismiss-{id_dismiss}"
                                                 )))
                                                 .ghost()
@@ -10300,6 +10259,44 @@ impl TiApp {
                                                     this.resolve_user_inbox_item(
                                                         id_dismiss.clone(),
                                                         "dismissed",
+                                                        note,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "user-inbox-add-note-{id_note_toggle}"
+                                                )))
+                                                .ghost()
+                                                .small()
+                                                .icon(gpui_kit::assets::IconName::Pencil)
+                                                .tooltip("Add note & Done")
+                                                .disabled(is_busy)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_user_inbox_note_editor(
+                                                            id_note_toggle.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "user-inbox-done-{id_done}"
+                                                )))
+                                                .primary()
+                                                .small()
+                                                .label("Done")
+                                                .disabled(is_busy)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let note =
+                                                        this.user_inbox.take_note_draft(&id_done);
+                                                    this.resolve_user_inbox_item(
+                                                        id_done.clone(),
+                                                        "done",
                                                         note,
                                                         cx,
                                                     );
@@ -10663,18 +10660,12 @@ impl TiApp {
                             .text_base()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.foreground)
-                            .child("💬")
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::MessageSquare)
+                                    .small()
+                                    .text_color(theme.muted_foreground),
+                            )
                             .child("Comms"),
-                    )
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{}", visible_items.len())),
                     )
                     .when_some(active_thread, |el, thread_id| {
                         el.child(
@@ -10899,7 +10890,7 @@ impl TiApp {
                         .kind
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && is_elevated_comms_kind(s))
                         .map(str::to_string);
                     let thread_id = item
                         .thread_id
@@ -10913,7 +10904,6 @@ impl TiApp {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let hop_count = item.hop_count.unwrap_or(0);
                     let timestamp = format_comms_timestamp(&item.created_at);
 
                     let needs_clamp = body_needs_clamp(&item.body);
@@ -10968,40 +10958,53 @@ impl TiApp {
                         })
                         .child(avatar_el);
 
+                    let bubble_bg = if is_user {
+                        theme.primary.opacity(0.08)
+                    } else {
+                        theme.sidebar
+                    };
+                    let bubble_border = if is_user {
+                        theme.primary.opacity(0.24)
+                    } else {
+                        theme.border
+                    };
+
                     let bubble_card = div()
                         .min_w_0()
                         .when(!is_user, |el| el.flex_1())
                         .p_3()
                         .rounded_lg()
-                        .bg(theme.sidebar)
+                        .bg(bubble_bg)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(bubble_border)
                         .flex()
                         .flex_col()
                         .gap_1p5()
                         .child(
-                            // Top row: bold sender name, recipient @alias pill, pills, timestamp
+                            // Single calm header row: Sender → @target [· auto] [elevated pill] timestamp
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .flex_wrap()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
-                                        .flex_wrap()
+                                        .min_w_0()
+                                        .flex_1()
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_sm()
-                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme.foreground)
                                                 .child(sender_name),
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
                                                 .child("→"),
@@ -11011,17 +11014,13 @@ impl TiApp {
                                                 .id(SharedString::from(format!(
                                                     "comms-to-{item_id}"
                                                 )))
-                                                .px_2()
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(theme.secondary)
-                                                .border_1()
-                                                .border_color(theme.border)
+                                                .min_w_0()
+                                                .truncate()
                                                 .cursor_pointer()
                                                 .text_xs()
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.accent)
-                                                .hover(|s| s.border_color(theme.accent))
+                                                .hover(|s| s.opacity(0.85))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.jump_to_comms_target(
@@ -11041,17 +11040,19 @@ impl TiApp {
                                                     .id(SharedString::from(format!(
                                                         "comms-auto-{item_id}"
                                                     )))
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_full()
-                                                    .bg(theme.secondary)
-                                                    .border_1()
-                                                    .border_color(theme.border)
+                                                    .flex_shrink_0()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("auto"),
+                                                    .child("· auto"),
                                             )
-                                        })
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
                                         .when_some(kind_label, |el, kind| {
                                             let kind_color = gpui::Hsla::from(rgb(
                                                 comms_kind_color_str(&kind),
@@ -11069,57 +11070,12 @@ impl TiApp {
                                                     .child(kind),
                                             )
                                         })
-                                        .when(hop_count > 1, |el| {
-                                            el.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_sm()
-                                                    .bg(theme.secondary)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(format!("hop {hop_count}")),
-                                            )
-                                        })
-                                        .when_some(thread_id, |el, tid| {
-                                            let label =
-                                                format!("#{}", short_thread_id(&tid));
-                                            el.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "comms-thread-{item_id}"
-                                                    )))
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_sm()
-                                                    .bg(theme.secondary)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .hover(|s| {
-                                                        s.text_color(theme.foreground)
-                                                            .border_color(theme.accent)
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.set_comms_thread_filter(
-                                                                Some(tid.clone()),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(label),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(timestamp),
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(timestamp),
+                                        ),
                                 ),
                         )
                         .when_some(subject, |el, subj| {
@@ -11260,32 +11216,55 @@ impl TiApp {
                                     .children(att_elements),
                             )
                         })
-                        .when(needs_clamp, |el| {
+                        .when(needs_clamp || thread_id.is_some(), |el| {
                             el.child(
                                 div()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "comms-toggle-{item_id}"
-                                            )))
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.accent)
-                                            .hover(|s| s.opacity(0.85))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.comms.toggle_expanded(&toggle_id);
-                                                cx.notify();
-                                            }))
-                                            .child(if is_expanded {
-                                                "Show less"
-                                            } else {
-                                                "Show more"
-                                            }),
-                                    ),
+                                    .pt_0p5()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(needs_clamp, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "comms-toggle-{item_id}"
+                                                )))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.accent)
+                                                .hover(|s| s.opacity(0.85))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.comms.toggle_expanded(&toggle_id);
+                                                    cx.notify();
+                                                }))
+                                                .child(if is_expanded {
+                                                    "Show less"
+                                                } else {
+                                                    "Show more"
+                                                }),
+                                        )
+                                    })
+                                    .when_some(thread_id, |el, tid| {
+                                        let label = format!("#{}", short_thread_id(&tid));
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "comms-thread-{item_id}"
+                                                )))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .hover(|s| s.text_color(theme.foreground))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_comms_thread_filter(
+                                                        Some(tid.clone()),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(label),
+                                        )
+                                    }),
                             )
                         });
 

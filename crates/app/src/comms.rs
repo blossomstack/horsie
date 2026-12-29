@@ -742,9 +742,23 @@ pub fn comms_kind_label(kind: &InterSpaceMessageKind) -> &'static str {
     }
 }
 
+/// Returns `true` when a message kind pill should be shown on everyday Comms bubbles.
+///
+/// Routine kinds (`info`, `reply`, `request`, `report`, `direct`, `chat`) stay hidden so
+/// bubble headers remain calm; elevated kinds (`warning`, `urgent`, `escalation`, `delegation`)
+/// stay visible.
+pub fn is_elevated_comms_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "warning" | "urgent" | "escalation" | "delegation"
+    )
+}
+
 /// Accent color (RGB hex) for a feed item kind pill string.
 pub fn comms_kind_color_str(kind: &str) -> u32 {
     match kind.trim().to_ascii_lowercase().as_str() {
+        "urgent" => 0xf85149,
+        "warning" => 0xd29922,
         "request" => 0x58a6ff,
         "reply" => 0x3fb950,
         "info" => 0x8b949e,
@@ -1259,5 +1273,23 @@ mod tests {
 
         item.routed_by = Some(" AUTO ".to_string());
         assert!(is_auto_routed_item(&item));
+    }
+
+    #[test]
+    fn is_elevated_comms_kind_hides_routine_kinds() {
+        assert!(!is_elevated_comms_kind("info"));
+        assert!(!is_elevated_comms_kind("reply"));
+        assert!(!is_elevated_comms_kind("request"));
+        assert!(!is_elevated_comms_kind("report"));
+        assert!(!is_elevated_comms_kind("direct"));
+        assert!(!is_elevated_comms_kind("chat"));
+
+        assert!(is_elevated_comms_kind("warning"));
+        assert!(is_elevated_comms_kind("urgent"));
+        assert!(is_elevated_comms_kind("escalation"));
+        assert!(is_elevated_comms_kind("delegation"));
+        assert!(is_elevated_comms_kind(" URGENT "));
+        assert_eq!(comms_kind_color_str("urgent"), 0xf85149);
+        assert_eq!(comms_kind_color_str("warning"), 0xd29922);
     }
 }
