@@ -1,4 +1,4 @@
-use crate::markdown::render_markdown;
+use crate::markdown::render_markdown_with_width;
 use crate::notifications::{EventNotificationKind, parse_event_notification};
 use crate::protocol::ViewKind;
 use crate::state::{AppState, InputMode};
@@ -434,8 +434,7 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                             }
                             lines.push(Line::from(item_spans));
                         }
-                    }
-                    if !notif.body.is_empty() {
+                    } else if !notif.body.is_empty() {
                         for raw in notif.body.lines() {
                             for wrapped in wrap_to_width(raw, content_width) {
                                 lines.push(Line::from(Span::styled(
@@ -569,10 +568,7 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 ContentBlock::ToolCall(tc) => {
                     ensure_gap(&mut lines, last_kind, BlockKind::Activity);
                     let matched_result = if !tc.id.is_empty() {
-                        tool_results_by_id
-                            .get(tc.id.as_str())
-                            .copied()
-                            .or_else(|| tool_results_by_name.get(tc.name.as_str()).copied())
+                        tool_results_by_id.get(tc.id.as_str()).copied()
                     } else {
                         tool_results_by_name.get(tc.name.as_str()).copied()
                     };
@@ -649,7 +645,10 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 }
                 ContentBlock::Text(t) if !t.text.trim().is_empty() => {
                     ensure_gap(&mut lines, last_kind, BlockKind::Prose);
-                    lines.extend(render_markdown(&t.text));
+                    lines.extend(render_markdown_with_width(
+                        &t.text,
+                        padded_chat.width as usize,
+                    ));
                     last_kind = BlockKind::Prose;
                 }
                 ContentBlock::Question(q) => {
@@ -759,7 +758,10 @@ fn render_session_view(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         }
         if !state.streaming_text.is_empty() {
             ensure_gap(&mut lines, last_kind, BlockKind::Prose);
-            lines.extend(render_markdown(&state.streaming_text));
+            lines.extend(render_markdown_with_width(
+                &state.streaming_text,
+                padded_chat.width as usize,
+            ));
         } else if state.streaming_thinking.is_empty() && state.active_tool_calls.is_empty() {
             ensure_gap(&mut lines, last_kind, BlockKind::Activity);
             lines.push(Line::from(vec![
@@ -1433,10 +1435,144 @@ mod tests {
         assert!(joined.contains("Updated ui.rs"));
         assert!(joined.contains("└ run_command error"));
         assert!(joined.contains("test result: ok"));
-        // Expanded notification reveals full body & parsed items.
+        // Expanded notification reveals parsed items without duplicating the raw body,
+        // and reveals full body for notifications without parsed items (e.g. ScheduledWakeup).
         assert!(joined.contains("Check active issues and PRs."));
         assert!(joined.contains("session_finished"));
         assert!(joined.contains("app_started"));
         assert!(joined.contains("Ti Agent v0.2.0"));
+        assert!(
+            !joined.contains("1. [INFO][session_finished]"),
+            "expanded Bot Inbox should not duplicate raw numbered body alongside parsed items"
+        );
+    }
+
+    #[test]
+    fn running_tool_call_with_same_name_and_new_id_stays_running() {
+        let backend = TestBackend::new(80, 16);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.show_thinking = true;
+        state.messages = vec![
+            Message {
+                id: "a1".into(),
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "tc_done".into(),
+                        name: "run_command".into(),
+                        arguments: serde_json::json!({"command": "echo first"}),
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "tc_running".into(),
+                        name: "run_command".into(),
+                        arguments: serde_json::json!({"command": "echo second"}),
+                    }),
+                ],
+                created_at: "2026-12-29T07:00:00Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+            Message {
+                id: "t1".into(),
+                role: Role::Tool,
+                content: vec![ContentBlock::ToolResult(ToolResult {
+                    tool_call_id: "tc_done".into(),
+                    tool_name: "run_command".into(),
+                    content: vec![ContentBlock::Text(TextBlock {
+                        text: "first output".into(),
+                    })],
+                    is_error: false,
+                })],
+                created_at: "2026-12-29T07:00:01Z".into(),
+                usage: None,
+                stop_reason: None,
+            },
+        ];
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        let buf = terminal.backend().buffer();
+
+        let first_idx = rows
+            .iter()
+            .position(|r| r.contains("echo first"))
+            .expect("first tool call");
+        let second_idx = rows
+            .iter()
+            .position(|r| r.contains("echo second"))
+            .expect("second tool call");
+
+        assert_eq!(buf[(1, first_idx as u16)].fg, ACCENT_GREEN);
+        assert_eq!(buf[(1, second_idx as u16)].fg, ACCENT_YELLOW);
+        assert_eq!(
+            rows.iter().filter(|r| r.contains("first output")).count(),
+            1,
+            "second in-flight call must not inherit first call's expanded output"
+        );
+    }
+
+    #[test]
+    fn wrapped_markdown_prose_and_bullets_keep_indent_and_rule_clamps() {
+        let backend = TestBackend::new(50, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = AppState::new("http://127.0.0.1:7420".into());
+        state.active_view = ViewKind::MaintainerSession;
+        state.messages = vec![Message {
+            id: "a1".into(),
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text(TextBlock {
+                text: "This is a long assistant paragraph that definitely wraps across multiple lines inside a fifty column terminal viewport.\n\n- A bullet item that is also long enough to wrap onto a second line cleanly\n  - A nested bullet item that wraps onto a continuation line as well\n\n---".into(),
+            })],
+            created_at: "2026-12-29T07:00:00Z".into(),
+            usage: None,
+            stop_reason: None,
+        }];
+
+        terminal.draw(|f| render(f, &state)).expect("render frame");
+        let rows = buffer_rows(&terminal);
+        let chat_rows = &rows[2..rows.len() - 4];
+
+        // Non-empty prose lines start at screen col 3 (1 pad + 2 gutter).
+        let para_lines: Vec<&String> = chat_rows
+            .iter()
+            .take_while(|r| !r.is_empty())
+            .collect();
+        assert!(para_lines.len() >= 2, "paragraph should wrap: {para_lines:?}");
+        for line in para_lines {
+            assert!(
+                line.starts_with("   ") && !line.starts_with("    "),
+                "paragraph line must stay aligned at col 2 (screen col 3): {line:?}"
+            );
+        }
+
+        // Level-1 bullet starts with "   • " and its wrapped continuation starts with "     " (col 4).
+        let b1_idx = chat_rows
+            .iter()
+            .position(|r| r.contains("• A bullet item"))
+            .expect("level 1 bullet");
+        assert!(chat_rows[b1_idx].starts_with("   • "));
+        assert!(
+            chat_rows[b1_idx + 1].starts_with("     "),
+            "level 1 bullet continuation should align under text: {:?}",
+            chat_rows[b1_idx + 1]
+        );
+
+        // Level-2 nested bullet starts with "     • " and its continuation starts with "       " (col 6).
+        let b2_idx = chat_rows
+            .iter()
+            .position(|r| r.contains("• A nested bullet"))
+            .expect("level 2 bullet");
+        assert!(chat_rows[b2_idx].starts_with("     • "));
+        assert!(
+            chat_rows[b2_idx + 1].starts_with("       "),
+            "level 2 bullet continuation should align under text: {:?}",
+            chat_rows[b2_idx + 1]
+        );
+
+        // Horizontal rule fits on a single line (no wrap).
+        let rule_rows: Vec<&String> = chat_rows.iter().filter(|r| r.contains('─')).collect();
+        assert_eq!(rule_rows.len(), 1, "rule should not wrap: {rule_rows:?}");
     }
 }

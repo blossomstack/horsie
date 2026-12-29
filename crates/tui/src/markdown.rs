@@ -14,13 +14,19 @@ const CODE_BLOCK_BG: Color = Color::Rgb(26, 28, 40);
 
 /// Renders a Markdown string into clean, borderless `ratatui` lines styled like `agy` CLI.
 pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
+    render_markdown_with_width(input, 0)
+}
+
+/// Renders Markdown wrapped to `max_width` terminal columns (when `max_width > 0`),
+/// preserving the 2-space base indent (and list marker hanging indent) on wrapped lines.
+pub fn render_markdown_with_width(input: &str, max_width: usize) -> Vec<Line<'static>> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
 
     let parser = Parser::new_ext(input, opts);
-    let mut renderer = MdRenderer::new();
+    let mut renderer = MdRenderer::new(max_width);
     for event in parser {
         renderer.handle_event(event);
     }
@@ -28,6 +34,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
 }
 
 struct MdRenderer {
+    max_width: usize,
     lines: Vec<Line<'static>>,
     current_spans: Vec<Span<'static>>,
     style_stack: Vec<Style>,
@@ -50,8 +57,9 @@ struct MdRenderer {
 const BASE_INDENT: &str = "  ";
 
 impl MdRenderer {
-    fn new() -> Self {
+    fn new(max_width: usize) -> Self {
         Self {
+            max_width,
             lines: Vec::new(),
             current_spans: Vec::new(),
             style_stack: vec![Style::default().fg(FG_PRIMARY)],
@@ -88,7 +96,42 @@ impl MdRenderer {
             return;
         }
         let spans = std::mem::take(&mut self.current_spans);
-        self.push_line(Line::from(spans));
+        if self.max_width > 0 {
+            let cont_prefix = self.continuation_prefix_spans(&spans);
+            for line in wrap_styled_spans(spans, cont_prefix, self.max_width) {
+                self.push_line(line);
+            }
+        } else {
+            self.push_line(Line::from(spans));
+        }
+    }
+
+    fn continuation_prefix_spans(&self, spans: &[Span<'static>]) -> Vec<Span<'static>> {
+        if self.blockquote_depth > 0 {
+            return self.prefix_spans();
+        }
+        // Detect list item marker prefix (e.g. "  • ", "    • ", "  1. ") so wrapped
+        // continuation lines align cleanly under the item text.
+        if spans.len() >= 2
+            && spans[0].content.as_ref() == BASE_INDENT
+            && spans[1]
+                .content
+                .trim_start()
+                .starts_with("• ")
+        {
+            let width = BASE_INDENT.chars().count() + spans[1].content.chars().count();
+            return vec![Span::raw(" ".repeat(width))];
+        }
+        if spans.len() >= 2
+            && spans[0].content.as_ref() == BASE_INDENT
+            && let Some((num_part, _)) = spans[1].content.trim_start().split_once(". ")
+            && !num_part.is_empty()
+            && num_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            let width = BASE_INDENT.chars().count() + spans[1].content.chars().count();
+            return vec![Span::raw(" ".repeat(width))];
+        }
+        vec![Span::raw(BASE_INDENT)]
     }
 
     fn push_blank_line_if_needed(&mut self) {
@@ -309,8 +352,15 @@ impl MdRenderer {
 
             Event::Rule => {
                 self.flush_current_line();
+                let rule_w = if self.max_width > 0 {
+                    self.max_width
+                        .saturating_sub(BASE_INDENT.len())
+                        .clamp(4, 40)
+                } else {
+                    40
+                };
                 self.push_line(Line::from(Span::styled(
-                    format!("{BASE_INDENT}────────────────────────────────────────"),
+                    format!("{BASE_INDENT}{}", "─".repeat(rule_w)),
                     Style::default().fg(FG_SUBTLE),
                 )));
                 self.push_blank_line_if_needed();
@@ -476,6 +526,141 @@ impl MdRenderer {
         }
         self.lines
     }
+}
+
+/// Word-wraps styled spans to `max_width`, placing `continuation_prefix` at the start
+/// of every wrapped continuation line so leading indentation is preserved.
+fn wrap_styled_spans(
+    spans: Vec<Span<'static>>,
+    continuation_prefix: Vec<Span<'static>>,
+    max_width: usize,
+) -> Vec<Line<'static>> {
+    if max_width == 0 {
+        return vec![Line::from(spans)];
+    }
+
+    let mut total_len = 0usize;
+    for s in &spans {
+        total_len += s.content.chars().count();
+    }
+    if total_len <= max_width {
+        return vec![Line::from(spans)];
+    }
+
+    let mut tokens: Vec<(String, Style, bool)> = Vec::new(); // (text, style, is_space)
+    for s in spans {
+        let style = s.style;
+        let mut buf = String::new();
+        let mut in_space: Option<bool> = None;
+        for ch in s.content.chars() {
+            let sp = ch.is_whitespace();
+            match in_space {
+                Some(prev) if prev == sp => buf.push(ch),
+                Some(prev) => {
+                    tokens.push((std::mem::take(&mut buf), style, prev));
+                    buf.push(ch);
+                    in_space = Some(sp);
+                }
+                None => {
+                    buf.push(ch);
+                    in_space = Some(sp);
+                }
+            }
+        }
+        if !buf.is_empty() {
+            tokens.push((buf, style, in_space.unwrap_or(false)));
+        }
+    }
+
+    let cont_width: usize = continuation_prefix
+        .iter()
+        .map(|s| s.content.chars().count())
+        .sum();
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut current_len = 0usize;
+    let mut prefix_len = 0usize;
+    let mut at_line_start = true;
+    let mut is_first_line = true;
+
+    for (text, style, is_space) in tokens {
+        let tlen = text.chars().count();
+        if is_space {
+            if is_first_line && at_line_start {
+                prefix_len += tlen;
+                current.push(Span::styled(text, style));
+                current_len += tlen;
+                continue;
+            }
+            if at_line_start {
+                continue;
+            }
+            if current_len + tlen <= max_width {
+                current.push(Span::styled(text, style));
+                current_len += tlen;
+            } else {
+                out.push(Line::from(std::mem::take(&mut current)));
+                current = continuation_prefix.clone();
+                current_len = cont_width;
+                is_first_line = false;
+                at_line_start = true;
+            }
+            continue;
+        }
+
+        let min_prefix = if is_first_line { prefix_len } else { cont_width };
+        if current_len > min_prefix && current_len + tlen > max_width {
+            while let Some(last) = current.last() {
+                if last.content.chars().all(char::is_whitespace) && current_len > min_prefix {
+                    current_len -= last.content.chars().count();
+                    current.pop();
+                } else {
+                    break;
+                }
+            }
+            out.push(Line::from(std::mem::take(&mut current)));
+            current = continuation_prefix.clone();
+            current_len = cont_width;
+            is_first_line = false;
+        }
+
+        let avail = max_width
+            .saturating_sub(if is_first_line { prefix_len } else { cont_width })
+            .max(1);
+        if tlen <= avail || current_len + tlen <= max_width {
+            current.push(Span::styled(text, style));
+            current_len += tlen;
+            at_line_start = false;
+        } else {
+            let mut chunk = String::new();
+            let mut clen = 0usize;
+            for ch in text.chars() {
+                if current_len + clen >= max_width && current_len + clen > min_prefix {
+                    if !chunk.is_empty() {
+                        current.push(Span::styled(std::mem::take(&mut chunk), style));
+                        clen = 0;
+                    }
+                    out.push(Line::from(std::mem::take(&mut current)));
+                    current = continuation_prefix.clone();
+                    current_len = cont_width;
+                    is_first_line = false;
+                }
+                chunk.push(ch);
+                clen += 1;
+            }
+            if !chunk.is_empty() {
+                current_len += clen;
+                current.push(Span::styled(chunk, style));
+            }
+            at_line_start = false;
+        }
+    }
+
+    if !current.is_empty() {
+        out.push(Line::from(current));
+    }
+    out
 }
 
 #[cfg(test)]
