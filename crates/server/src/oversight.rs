@@ -20,7 +20,10 @@ use ti_core::{
     InboxSeverity, IssueStatus, ModelRequest, ROOT_SPACE_ID, Result, SpaceMeta, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
-use ti_extensions::{InterSpaceMessageKind, NewInterSpaceMessage, SessionStore};
+use ti_extensions::{
+    CheckedInsertOptions, InsertInterSpaceMessageError, InterSpaceMessageKind,
+    NewInterSpaceMessage, SessionStore,
+};
 
 pub const TI_SPACES_OVERVIEW_TOOL_NAME: &str = "ti_spaces_overview";
 pub const TI_DELEGATE_TOOL_NAME: &str = "ti_delegate";
@@ -780,6 +783,49 @@ impl Tool for EscalateToTiTool {
         let summary_str = str_arg(call, "summary").unwrap_or_default();
         let details_str = str_arg(call, "details");
         let delegation_id_str = str_arg(call, "delegation_id");
+        let msg_kind = match kind {
+            EscalationKind::Report => InterSpaceMessageKind::Report,
+            EscalationKind::NeedsUserDecision | EscalationKind::Blocked => {
+                InterSpaceMessageKind::Escalation
+            }
+        };
+        let log_body = match details_str {
+            Some(d) => format!("{summary_str}\n\n{d}"),
+            None => summary_str.to_string(),
+        };
+        // Validate ownership of any supplied `delegation_id` atomically BEFORE sending the
+        // inbox message to the Ti bot, so a forged delegation_id from another space cannot
+        // inject into or spoof another space's delegation thread.
+        let logged_record = if !summary_str.trim().is_empty() {
+            match self.admin.store.insert_inter_space_message_checked(
+                NewInterSpaceMessage {
+                    id: None,
+                    thread_id: delegation_id_str.map(ToString::to_string),
+                    from_space_id: maintainer.space_id.clone(),
+                    from_bot_id: Some(maintainer.id.clone()),
+                    to_space_id: ROOT_SPACE_ID.to_string(),
+                    to_bot_id: ti_bot(&self.admin.store).map(|b| b.id),
+                    kind: msg_kind,
+                    subject: truncate_chars(summary_str, 120),
+                    body: log_body,
+                    hop_count: 1,
+                },
+                CheckedInsertOptions {
+                    enforce_participants: true,
+                    enforce_hop_limits: false,
+                },
+            ) {
+                Ok(r) => Some(r),
+                Err(InsertInterSpaceMessageError::NotParticipant { thread_id, .. }) => {
+                    return error(format!(
+                        "Access denied: your space is not a participant in delegation/thread '{thread_id}'."
+                    ));
+                }
+                Err(e) => return error(e.to_string()),
+            }
+        } else {
+            None
+        };
         match escalate(
             &self.admin.store,
             &maintainer,
@@ -790,42 +836,7 @@ impl Tool for EscalateToTiTool {
             severity,
         ) {
             Ok(msg) => {
-                let msg_kind = match kind {
-                    EscalationKind::Report => InterSpaceMessageKind::Report,
-                    EscalationKind::NeedsUserDecision | EscalationKind::Blocked => {
-                        InterSpaceMessageKind::Escalation
-                    }
-                };
-                let body = match details_str {
-                    Some(d) => format!("{summary_str}\n\n{d}"),
-                    None => summary_str.to_string(),
-                };
-                let thread_id = delegation_id_str.map(ToString::to_string);
-                let hop_count = thread_id
-                    .as_deref()
-                    .and_then(|tid| {
-                        self.admin
-                            .store
-                            .count_recent_thread_hops(
-                                tid,
-                                ti_extensions::INTER_SPACE_HOP_WINDOW_SECS,
-                            )
-                            .ok()
-                    })
-                    .map(|c| (c + 1) as i64)
-                    .unwrap_or(1);
-                if let Ok(record) = self.admin.store.insert_inter_space_message(NewInterSpaceMessage {
-                    id: None,
-                    thread_id,
-                    from_space_id: maintainer.space_id.clone(),
-                    from_bot_id: Some(maintainer.id.clone()),
-                    to_space_id: ROOT_SPACE_ID.to_string(),
-                    to_bot_id: ti_bot(&self.admin.store).map(|b| b.id),
-                    kind: msg_kind,
-                    subject: truncate_chars(summary_str, 120),
-                    body,
-                    hop_count,
-                }) {
+                if let Some(record) = logged_record {
                     self.admin
                         .emit(TiStateChange::InterSpaceMessageCreated { message: record });
                 }
@@ -842,7 +853,12 @@ impl Tool for EscalateToTiTool {
                     }),
                 ))
             }
-            Err(e) => error(e),
+            Err(e) => {
+                if let Some(record) = logged_record {
+                    let _ = self.admin.store.delete_inter_space_message(&record.id);
+                }
+                error(e)
+            }
         }
     }
 }

@@ -5,7 +5,8 @@ use std::time::Duration;
 use ti_api::events::ServerEvent;
 use ti_core::{HookAction, InboxSeverity, ModelRequest, QuestionBroker, ThinkingLevel, ToolCall, ToolContext};
 use ti_extensions::{
-    BUILTIN_TI_SESSION_ID, MAX_INTER_SPACE_HOPS, ROOT_SPACE_ID, prepare_bridge_context,
+    BUILTIN_TI_SESSION_ID, MAX_INTER_SPACE_HOPS, MAX_INTER_SPACE_PAIR_HOPS, ROOT_SPACE_ID,
+    prepare_bridge_context,
 };
 use ti_server::inter_space_tool::{
     SPACE_MESSAGE_EVENT_TYPE, SPACE_MESSAGE_LOOP_ALERT_EVENT_TYPE, SPACE_MESSAGE_TOOL_NAME,
@@ -294,6 +295,28 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
         "expected space_message event in Space B maintainer inbox"
     );
 
+    // Unrelated Space C cannot inject itself into A<->B's thread via send.
+    let c_inject = space_msg_tool
+        .execute(
+            &call_tool(
+                SPACE_MESSAGE_TOOL_NAME,
+                json!({
+                    "action": "send",
+                    "to_space_id": space_a.id,
+                    "thread_id": thread_id,
+                    "kind": "reply",
+                    "body": "Trying to hijack A<->B thread"
+                }),
+            ),
+            &tool_ctx(&_bot_c.session_id),
+        )
+        .await
+        .expect("C inject send");
+    assert!(
+        c_inject.is_error,
+        "unrelated Space C must be denied sending into A<->B thread"
+    );
+
     // Unrelated Space C cannot read thread A<->B.
     let c_read = space_msg_tool
         .execute(
@@ -515,6 +538,138 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
     assert_eq!(del_thread[0]["kind"], "Delegation");
     assert_eq!(del_thread[1]["threadId"], delegation_id);
     assert_eq!(del_thread[1]["kind"], "Report");
+
+    // ------------------------------------------------------------------------
+    // 5. Space C cannot forge Space A's delegation_id via escalate_to_ti
+    // ------------------------------------------------------------------------
+    let c_forge_delegation = escalate_tool
+        .execute(
+            &call_tool(
+                ESCALATE_TOOL_NAME,
+                json!({
+                    "kind": "report",
+                    "summary": "Forged report on Alpha delegation",
+                    "delegation_id": delegation_id,
+                }),
+            ),
+            &tool_ctx(&_bot_c.session_id),
+        )
+        .await
+        .expect("C forge delegation");
+    assert!(
+        c_forge_delegation.is_error,
+        "unrelated Space C must be rejected when forging Space A's delegation_id"
+    );
+    let del_thread_after = store
+        .list_inter_space_messages(None, Some(&delegation_id), 20)
+        .expect("list delegation thread");
+    assert_eq!(
+        del_thread_after.len(),
+        2,
+        "forged delegation report must not be persisted"
+    );
+
+    // ------------------------------------------------------------------------
+    // 6. Omitting thread_id hits MAX_INTER_SPACE_PAIR_HOPS (12) for A<->B
+    // ------------------------------------------------------------------------
+    let existing_ab_count = store
+        .list_inter_space_messages(Some(&space_a.id), None, 100)
+        .expect("list A msgs")
+        .into_iter()
+        .filter(|m| {
+            (m.from_space_id == space_a.id && m.to_space_id == space_b.id)
+                || (m.from_space_id == space_b.id && m.to_space_id == space_a.id)
+        })
+        .count();
+    for i in existing_ab_count..MAX_INTER_SPACE_PAIR_HOPS {
+        let sender = if i % 2 == 0 {
+            &bot_a.session_id
+        } else {
+            &bot_b.session_id
+        };
+        let to_id = if i % 2 == 0 {
+            &space_b.id
+        } else {
+            &space_a.id
+        };
+        let res = space_msg_tool
+            .execute(
+                &call_tool(
+                    SPACE_MESSAGE_TOOL_NAME,
+                    json!({
+                        "action": "send",
+                        "to_space_id": to_id,
+                        "kind": "info",
+                        "body": format!("Fresh thread ping {i}")
+                    }),
+                ),
+                &tool_ctx(sender),
+            )
+            .await
+            .expect("pair cap send");
+        assert!(
+            !res.is_error,
+            "pair message {i} should succeed: {}",
+            result_text(&res)
+        );
+    }
+    let over_pair_cap = space_msg_tool
+        .execute(
+            &call_tool(
+                SPACE_MESSAGE_TOOL_NAME,
+                json!({
+                    "action": "send",
+                    "to_space_id": space_b.id,
+                    "kind": "info",
+                    "body": "Over pair cap with fresh thread"
+                }),
+            ),
+            &tool_ctx(&bot_a.session_id),
+        )
+        .await
+        .expect("over pair cap send");
+    assert!(
+        over_pair_cap.is_error,
+        "omitting thread_id must still hit the per-space-pair cap"
+    );
+
+    // ------------------------------------------------------------------------
+    // 7. Sending to a paused maintainer leaves NO phantom row in inter_space_messages
+    // ------------------------------------------------------------------------
+    store
+        .set_bot_paused(&_bot_c.id, true, chrono::Utc::now())
+        .expect("pause C");
+    let before_paused_count = store
+        .list_inter_space_messages(Some(&_bot_c.space_id), None, 100)
+        .expect("list C msgs before")
+        .len();
+    let paused_send = space_msg_tool
+        .execute(
+            &call_tool(
+                SPACE_MESSAGE_TOOL_NAME,
+                json!({
+                    "action": "send",
+                    "to_space_id": space_c.id,
+                    "kind": "request",
+                    "body": "Should not leave phantom row"
+                }),
+            ),
+            &tool_ctx(&bot_a.session_id),
+        )
+        .await
+        .expect("send to paused C");
+    assert!(
+        paused_send.is_error,
+        "sending to a paused maintainer must return an error"
+    );
+    let after_paused_count = store
+        .list_inter_space_messages(Some(&_bot_c.space_id), None, 100)
+        .expect("list C msgs after")
+        .len();
+    assert_eq!(
+        after_paused_count, before_paused_count,
+        "paused maintainer send must not leave a phantom row or burn a hop"
+    );
 
     handle.shutdown().await.expect("shutdown");
 }

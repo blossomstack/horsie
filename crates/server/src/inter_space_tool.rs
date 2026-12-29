@@ -10,9 +10,9 @@ use ti_core::{
     SpaceMeta, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult, ToolRisk, new_id,
 };
 use ti_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, DEFAULT_COMMS_LIST_LIMIT,
-    INTER_SPACE_HOP_WINDOW_SECS, InterSpaceMessageKind, MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS,
-    NewInterSpaceMessage, SessionStore,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CheckedInsertOptions, DEFAULT_COMMS_LIST_LIMIT,
+    INTER_SPACE_HOP_WINDOW_SECS, InsertInterSpaceMessageError, InterSpaceMessageKind,
+    MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS, NewInterSpaceMessage, SessionStore,
 };
 
 pub const SPACE_MESSAGE_TOOL_NAME: &str = "space_message";
@@ -236,6 +236,13 @@ impl SpaceMessageTool {
             Err(e) => return err(e.to_string()),
         };
 
+        if target_maintainer.paused {
+            return err(format!(
+                "Target maintainer '{}' ({}) is paused. Message was not sent or logged.",
+                target_maintainer.name, target.name
+            ));
+        }
+
         let kind_raw = str_arg(call, "kind").unwrap_or("info");
         let kind = match parse_send_kind(kind_raw) {
             Ok(k) => k,
@@ -258,79 +265,81 @@ impl SpaceMessageTool {
             .map(ToString::to_string)
             .unwrap_or_else(|| message_id.clone());
 
-        // Loop protection: count recent messages in this thread within the rolling window.
-        let existing_hops = match self
-            .admin
-            .store
-            .count_recent_thread_hops(&thread_id, INTER_SPACE_HOP_WINDOW_SECS)
-        {
-            Ok(c) => c,
-            Err(e) => return err(e.to_string()),
-        };
-
-        if existing_hops >= MAX_INTER_SPACE_HOPS {
-            if let Ok(Some(ti_bot)) = self.admin.store.get_space_bot(ROOT_SPACE_ID) {
-                let alert_title = format!(
-                    "Inter-space loop guard blocked thread ({} ↔ {})",
-                    caller.space_name, target.name
-                );
-                let alert_body = format!(
-                    "Refused to deliver a `{}` message from '{}' ({}) to '{}' ({}) on thread `{thread_id}`: \
-                     thread already has {existing_hops} hops within the last {} minutes (max {MAX_INTER_SPACE_HOPS}).",
-                    kind.as_str(),
-                    caller.space_name,
-                    caller.space_id,
-                    target.name,
-                    target.id,
-                    INTER_SPACE_HOP_WINDOW_SECS / 60,
-                );
-                let alert_meta = json!({
-                    "thread_id": thread_id,
-                    "from_space_id": caller.space_id,
-                    "from_space_name": caller.space_name,
-                    "to_space_id": target.id,
-                    "to_space_name": target.name,
-                    "existing_hops": existing_hops,
-                    "max_hops": MAX_INTER_SPACE_HOPS,
-                });
-                if let Ok(Some(_)) = self.admin.store.enqueue_bot_inbox_message(
-                    &ti_bot.id,
-                    SPACE_MESSAGE_SOURCE,
-                    SPACE_MESSAGE_LOOP_ALERT_EVENT_TYPE,
-                    InboxSeverity::Warning,
-                    &alert_title,
-                    &alert_body,
-                    &alert_meta.to_string(),
-                ) {
-                    self.admin.emit(TiStateChange::BotInboxUpdated {
-                        bot_id: ti_bot.id,
-                    });
-                }
-            }
-            return err(format!(
-                "Loop guard blocked delivery: thread '{thread_id}' already has {existing_hops} hops \
-                 within the last {} minutes (limit: {MAX_INTER_SPACE_HOPS}). \
-                 The Ti bot has been alerted with a warning notification.",
-                INTER_SPACE_HOP_WINDOW_SECS / 60
-            ));
-        }
-
-        let hop_count = (existing_hops + 1) as i64;
-        let record = match self.admin.store.insert_inter_space_message(NewInterSpaceMessage {
-            id: Some(message_id.clone()),
-            thread_id: Some(thread_id.clone()),
-            from_space_id: caller.space_id.clone(),
-            from_bot_id: Some(caller.bot_id.clone()),
-            to_space_id: target.id.clone(),
-            to_bot_id: Some(target_maintainer.id.clone()),
-            kind,
-            subject: subject.clone(),
-            body: body.to_string(),
-            hop_count,
-        }) {
+        // Atomically verify thread participation, rolling-window thread hop cap, and
+        // unordered space-pair hop cap, then insert inside a single `IMMEDIATE` write_tx.
+        let record = match self.admin.store.insert_inter_space_message_checked(
+            NewInterSpaceMessage {
+                id: Some(message_id.clone()),
+                thread_id: Some(thread_id.clone()),
+                from_space_id: caller.space_id.clone(),
+                from_bot_id: Some(caller.bot_id.clone()),
+                to_space_id: target.id.clone(),
+                to_bot_id: Some(target_maintainer.id.clone()),
+                kind,
+                subject: subject.clone(),
+                body: body.to_string(),
+                hop_count: 1,
+            },
+            CheckedInsertOptions {
+                enforce_participants: !caller.is_ti_bot,
+                enforce_hop_limits: true,
+            },
+        ) {
             Ok(r) => r,
-            Err(e) => return err(e.to_string()),
+            Err(InsertInterSpaceMessageError::NotParticipant { thread_id, .. }) => {
+                return err(format!(
+                    "Access denied: cannot send into existing thread '{thread_id}' because both '{}' and '{}' must already be participants.",
+                    caller.space_name, target.name
+                ));
+            }
+            Err(InsertInterSpaceMessageError::ThreadHopLimitExceeded {
+                thread_id,
+                existing_hops,
+                max_hops,
+            }) => {
+                self.notify_ti_loop_guard(
+                    caller,
+                    &target,
+                    kind,
+                    &thread_id,
+                    existing_hops,
+                    max_hops,
+                    "thread",
+                );
+                return err(format!(
+                    "Loop guard blocked delivery: thread '{thread_id}' already has {existing_hops} hops \
+                     within the last {} minutes (limit: {max_hops}). \
+                     The Ti bot has been alerted with a warning notification.",
+                    INTER_SPACE_HOP_WINDOW_SECS / 60
+                ));
+            }
+            Err(InsertInterSpaceMessageError::PairHopLimitExceeded {
+                existing_hops,
+                max_hops,
+                ..
+            }) => {
+                self.notify_ti_loop_guard(
+                    caller,
+                    &target,
+                    kind,
+                    &thread_id,
+                    existing_hops,
+                    max_hops,
+                    "space_pair",
+                );
+                return err(format!(
+                    "Loop guard blocked delivery: space pair '{}' ↔ '{}' already has {existing_hops} messages \
+                     within the last {} minutes (limit: {max_hops}). \
+                     The Ti bot has been alerted with a warning notification.",
+                    caller.space_name,
+                    target.name,
+                    INTER_SPACE_HOP_WINDOW_SECS / 60
+                ));
+            }
+            Err(InsertInterSpaceMessageError::Storage(e)) => return err(e.to_string()),
         };
+
+        let hop_count = record.hop_count;
 
         let title = if subject.is_empty() {
             format!("[{}] {}", caller.space_name, kind.as_str())
@@ -377,12 +386,18 @@ impl SpaceMessageTool {
         ) {
             Ok(Some(m)) => m,
             Ok(None) => {
+                // Concurrent pause/delete race: roll back the inserted message so no phantom row
+                // remains or burns a hop.
+                let _ = self.admin.store.delete_inter_space_message(&record.id);
                 return err(format!(
                     "Target maintainer '{}' ({}) could not receive the message (paused or removed).",
                     target_maintainer.name, target.name
                 ));
             }
-            Err(e) => return err(e.to_string()),
+            Err(e) => {
+                let _ = self.admin.store.delete_inter_space_message(&record.id);
+                return err(e.to_string());
+            }
         };
 
         self.admin.emit(TiStateChange::InterSpaceMessageCreated {
@@ -407,6 +422,58 @@ impl SpaceMessageTool {
                 "inbox_message_id": inbox_msg.id,
             }),
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn notify_ti_loop_guard(
+        &self,
+        caller: &SpaceMessageCaller,
+        target: &SpaceMeta,
+        kind: InterSpaceMessageKind,
+        thread_id: &str,
+        existing_hops: usize,
+        max_hops: usize,
+        scope: &str,
+    ) {
+        if let Ok(Some(ti_bot)) = self.admin.store.get_space_bot(ROOT_SPACE_ID) {
+            let alert_title = format!(
+                "Inter-space loop guard blocked {scope} ({} ↔ {})",
+                caller.space_name, target.name
+            );
+            let alert_body = format!(
+                "Refused to deliver a `{}` message from '{}' ({}) to '{}' ({}) on thread `{thread_id}`: \
+                 {scope} already has {existing_hops} messages within the last {} minutes (max {max_hops}).",
+                kind.as_str(),
+                caller.space_name,
+                caller.space_id,
+                target.name,
+                target.id,
+                INTER_SPACE_HOP_WINDOW_SECS / 60,
+            );
+            let alert_meta = json!({
+                "scope": scope,
+                "thread_id": thread_id,
+                "from_space_id": caller.space_id,
+                "from_space_name": caller.space_name,
+                "to_space_id": target.id,
+                "to_space_name": target.name,
+                "existing_hops": existing_hops,
+                "max_hops": max_hops,
+            });
+            if let Ok(Some(_)) = self.admin.store.enqueue_bot_inbox_message(
+                &ti_bot.id,
+                SPACE_MESSAGE_SOURCE,
+                SPACE_MESSAGE_LOOP_ALERT_EVENT_TYPE,
+                InboxSeverity::Warning,
+                &alert_title,
+                &alert_body,
+                &alert_meta.to_string(),
+            ) {
+                self.admin.emit(TiStateChange::BotInboxUpdated {
+                    bot_id: ti_bot.id,
+                });
+            }
+        }
     }
 
     fn handle_list_thread(&self, call: &ToolCall, caller: &SpaceMessageCaller) -> ToolResult {

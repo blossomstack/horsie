@@ -11,7 +11,12 @@ use ti_core::{AgentError, Result, new_id};
 /// [`INTER_SPACE_HOP_WINDOW_SECS`] before the loop guard blocks further delivery.
 pub const MAX_INTER_SPACE_HOPS: usize = 6;
 
-/// Rolling time window (in seconds) for [`MAX_INTER_SPACE_HOPS`] loop protection (30 minutes).
+/// Secondary cap: maximum number of inter-space messages allowed between any unordered pair
+/// of spaces within [`INTER_SPACE_HOP_WINDOW_SECS`] (prevents omitting `thread_id` to
+/// ping-pong indefinitely).
+pub const MAX_INTER_SPACE_PAIR_HOPS: usize = 12;
+
+/// Rolling time window (in seconds) for loop protection (30 minutes).
 pub const INTER_SPACE_HOP_WINDOW_SECS: i64 = 30 * 60;
 
 /// Default maximum number of messages returned by [`SessionStore::list_inter_space_messages`].
@@ -88,6 +93,51 @@ pub struct NewInterSpaceMessage {
     pub hop_count: i64,
 }
 
+/// Guard options evaluated atomically inside [`SessionStore::insert_inter_space_message_checked`].
+#[derive(Debug, Clone, Copy)]
+pub struct CheckedInsertOptions {
+    /// If true and `thread_id` already exists in `inter_space_messages`, require both
+    /// `from_space_id` and `to_space_id` to already be participants in that thread.
+    pub enforce_participants: bool,
+    /// If true, enforce both [`MAX_INTER_SPACE_HOPS`] on the thread and
+    /// [`MAX_INTER_SPACE_PAIR_HOPS`] across the unordered `{from_space_id, to_space_id}` pair.
+    pub enforce_hop_limits: bool,
+}
+
+/// Errors returned by [`SessionStore::insert_inter_space_message_checked`].
+#[derive(Debug, thiserror::Error)]
+pub enum InsertInterSpaceMessageError {
+    #[error(
+        "Access denied: cannot post into existing thread '{thread_id}' because both '{from_space_id}' and '{to_space_id}' must already be participants."
+    )]
+    NotParticipant {
+        thread_id: String,
+        from_space_id: String,
+        to_space_id: String,
+    },
+    #[error(
+        "Loop guard blocked delivery: thread '{thread_id}' already has {existing_hops} hops within the last {} minutes (limit: {max_hops}).",
+        INTER_SPACE_HOP_WINDOW_SECS / 60
+    )]
+    ThreadHopLimitExceeded {
+        thread_id: String,
+        existing_hops: usize,
+        max_hops: usize,
+    },
+    #[error(
+        "Loop guard blocked delivery: space pair '{from_space_id}' ↔ '{to_space_id}' already has {existing_hops} messages within the last {} minutes (limit: {max_hops}).",
+        INTER_SPACE_HOP_WINDOW_SECS / 60
+    )]
+    PairHopLimitExceeded {
+        from_space_id: String,
+        to_space_id: String,
+        existing_hops: usize,
+        max_hops: usize,
+    },
+    #[error(transparent)]
+    Storage(#[from] AgentError),
+}
+
 fn row_to_record(row: &Row<'_>) -> rusqlite::Result<InterSpaceMessageRecord> {
     let kind_raw: String = row.get(6)?;
     let kind = InterSpaceMessageKind::parse(&kind_raw).unwrap_or(InterSpaceMessageKind::Info);
@@ -112,6 +162,27 @@ impl SessionStore {
         &self,
         msg: NewInterSpaceMessage,
     ) -> Result<InterSpaceMessageRecord> {
+        self.insert_inter_space_message_checked(
+            msg,
+            CheckedInsertOptions {
+                enforce_participants: false,
+                enforce_hop_limits: false,
+            },
+        )
+        .map_err(|e| match e {
+            InsertInterSpaceMessageError::Storage(err) => err,
+            other => AgentError::Storage(other.to_string()),
+        })
+    }
+
+    /// Atomically validates thread participation, rolling-window thread hop limit, and
+    /// unordered space-pair hop limit before inserting into `inter_space_messages` inside a
+    /// single `IMMEDIATE` SQLite write transaction.
+    pub fn insert_inter_space_message_checked(
+        &self,
+        msg: NewInterSpaceMessage,
+        opts: CheckedInsertOptions,
+    ) -> std::result::Result<InterSpaceMessageRecord, InsertInterSpaceMessageError> {
         let id = msg
             .id
             .map(|s| s.trim().to_string())
@@ -123,8 +194,118 @@ impl SessionStore {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| id.clone());
         let created_at = Utc::now().to_rfc3339();
-        let hop_count = msg.hop_count.max(1);
+        let cutoff = Utc::now() - Duration::seconds(INTER_SPACE_HOP_WINDOW_SECS);
         let subject = msg.subject.trim().to_string();
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start write tx: {e}")))?;
+
+        let mut existing_thread_hops = 0usize;
+        let mut participants = BTreeSet::new();
+        let mut thread_exists = false;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT from_space_id, to_space_id, created_at
+                     FROM inter_space_messages
+                     WHERE thread_id = ?1",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!("failed to prepare thread check query: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![thread_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| {
+                    AgentError::Storage(format!("failed to query existing thread rows: {e}"))
+                })?;
+            for row in rows {
+                let (from_s, to_s, ts) = row.map_err(|e| {
+                    AgentError::Storage(format!("failed to read existing thread row: {e}"))
+                })?;
+                thread_exists = true;
+                participants.insert(from_s);
+                participants.insert(to_s);
+                if let Ok(parsed) = DateTime::parse_from_rfc3339(&ts) {
+                    if parsed.with_timezone(&Utc) >= cutoff {
+                        existing_thread_hops += 1;
+                    }
+                }
+            }
+        }
+
+        if opts.enforce_participants
+            && thread_exists
+            && (!participants.contains(&msg.from_space_id)
+                || !participants.contains(&msg.to_space_id))
+        {
+            return Err(InsertInterSpaceMessageError::NotParticipant {
+                thread_id,
+                from_space_id: msg.from_space_id,
+                to_space_id: msg.to_space_id,
+            });
+        }
+
+        if opts.enforce_hop_limits {
+            if existing_thread_hops >= MAX_INTER_SPACE_HOPS {
+                return Err(InsertInterSpaceMessageError::ThreadHopLimitExceeded {
+                    thread_id,
+                    existing_hops: existing_thread_hops,
+                    max_hops: MAX_INTER_SPACE_HOPS,
+                });
+            }
+
+            let mut existing_pair_hops = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT created_at FROM inter_space_messages
+                         WHERE (from_space_id = ?1 AND to_space_id = ?2)
+                            OR (from_space_id = ?2 AND to_space_id = ?1)",
+                    )
+                    .map_err(|e| {
+                        AgentError::Storage(format!("failed to prepare pair hop query: {e}"))
+                    })?;
+                let rows = stmt
+                    .query_map(params![msg.from_space_id, msg.to_space_id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(|e| {
+                        AgentError::Storage(format!("failed to query pair hops: {e}"))
+                    })?;
+                for row in rows {
+                    let ts = row.map_err(|e| {
+                        AgentError::Storage(format!("failed to read pair hop timestamp: {e}"))
+                    })?;
+                    if let Ok(parsed) = DateTime::parse_from_rfc3339(&ts) {
+                        if parsed.with_timezone(&Utc) >= cutoff {
+                            existing_pair_hops += 1;
+                        }
+                    }
+                }
+            }
+
+            if existing_pair_hops >= MAX_INTER_SPACE_PAIR_HOPS {
+                return Err(InsertInterSpaceMessageError::PairHopLimitExceeded {
+                    from_space_id: msg.from_space_id,
+                    to_space_id: msg.to_space_id,
+                    existing_hops: existing_pair_hops,
+                    max_hops: MAX_INTER_SPACE_PAIR_HOPS,
+                });
+            }
+        }
+
+        let hop_count = if opts.enforce_hop_limits || thread_exists {
+            (existing_thread_hops + 1) as i64
+        } else {
+            msg.hop_count.max(1)
+        };
 
         let record = InterSpaceMessageRecord {
             id,
@@ -140,9 +321,6 @@ impl SessionStore {
             created_at,
         };
 
-        let mut conn = self.lock_db();
-        let tx = write_tx(&mut conn)
-            .map_err(|e| AgentError::Storage(format!("failed to start write tx: {e}")))?;
         tx.execute(
             "INSERT INTO inter_space_messages (
                 id, thread_id, from_space_id, from_bot_id, to_space_id, to_bot_id,
@@ -163,9 +341,27 @@ impl SessionStore {
             ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to insert inter_space_message: {e}")))?;
-        tx.commit()
-            .map_err(|e| AgentError::Storage(format!("failed to commit inter_space_message: {e}")))?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit inter_space_message: {e}"))
+        })?;
         Ok(record)
+    }
+
+    /// Removes a persisted row from `inter_space_messages` (used to roll back if inbox
+    /// delivery fails concurrently after a checked insert).
+    pub fn delete_inter_space_message(&self, id: &str) -> Result<bool> {
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start write tx: {e}")))?;
+        let deleted = tx
+            .execute("DELETE FROM inter_space_messages WHERE id = ?1", params![id])
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to delete inter_space_message: {e}"))
+            })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("failed to commit inter_space_message delete: {e}"))
+        })?;
+        Ok(deleted > 0)
     }
 
     /// Lists inter-space messages with optional `space_id` (matching sender or recipient) and
@@ -227,15 +423,15 @@ impl SessionStore {
             .map_err(|e| AgentError::Storage(format!("failed to prepare comms query: {e}")))?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(owned_params.iter()), row_to_record)
-            .map_err(|e| AgentError::Storage(format!("failed to query inter_space_messages: {e}")))?;
+            .map_err(|e| {
+                AgentError::Storage(format!("failed to query inter_space_messages: {e}"))
+            })?;
 
         let mut out = Vec::new();
         for row in rows {
-            out.push(
-                row.map_err(|e| {
-                    AgentError::Storage(format!("failed to read inter_space_message row: {e}"))
-                })?,
-            );
+            out.push(row.map_err(|e| {
+                AgentError::Storage(format!("failed to read inter_space_message row: {e}"))
+            })?);
         }
         Ok(out)
     }
@@ -412,12 +608,115 @@ mod tests {
         let participants = store
             .get_inter_space_thread_participants(&m1.thread_id)
             .expect("participants");
-        assert_eq!(participants, vec!["space-a".to_string(), "space-b".to_string()]);
+        assert_eq!(
+            participants,
+            vec!["space-a".to_string(), "space-b".to_string()]
+        );
         assert_eq!(
             store
                 .count_recent_thread_hops(&m1.thread_id, INTER_SPACE_HOP_WINDOW_SECS)
                 .expect("hops"),
             2
         );
+    }
+
+    #[test]
+    fn checked_insert_blocks_non_participants_and_enforces_pair_cap() {
+        let dir = TempDir::new("ti-comms-checked");
+        let store = SessionStore::open(&dir.0).expect("open store");
+        let opts = CheckedInsertOptions {
+            enforce_participants: true,
+            enforce_hop_limits: true,
+        };
+
+        let first = store
+            .insert_inter_space_message_checked(
+                NewInterSpaceMessage {
+                    id: None,
+                    thread_id: None,
+                    from_space_id: "space-a".into(),
+                    from_bot_id: Some("bot-a".into()),
+                    to_space_id: "space-b".into(),
+                    to_bot_id: Some("bot-b".into()),
+                    kind: InterSpaceMessageKind::Request,
+                    subject: "Private".into(),
+                    body: "Secret thread".into(),
+                    hop_count: 1,
+                },
+                opts,
+            )
+            .expect("insert first");
+
+        // Space C cannot inject itself into A<->B's thread.
+        let err = store
+            .insert_inter_space_message_checked(
+                NewInterSpaceMessage {
+                    id: None,
+                    thread_id: Some(first.thread_id.clone()),
+                    from_space_id: "space-c".into(),
+                    from_bot_id: Some("bot-c".into()),
+                    to_space_id: "space-a".into(),
+                    to_bot_id: Some("bot-a".into()),
+                    kind: InterSpaceMessageKind::Reply,
+                    subject: "Spoof".into(),
+                    body: "Let me in".into(),
+                    hop_count: 1,
+                },
+                opts,
+            )
+            .expect_err("must reject non-participant");
+        assert!(matches!(
+            err,
+            InsertInterSpaceMessageError::NotParticipant { .. }
+        ));
+
+        // Fill remaining pair quota with fresh threads (omitting thread_id).
+        for i in 2..=MAX_INTER_SPACE_PAIR_HOPS {
+            let (from, to) = if i % 2 == 0 {
+                ("space-b", "space-a")
+            } else {
+                ("space-a", "space-b")
+            };
+            store
+                .insert_inter_space_message_checked(
+                    NewInterSpaceMessage {
+                        id: None,
+                        thread_id: None,
+                        from_space_id: from.into(),
+                        from_bot_id: None,
+                        to_space_id: to.into(),
+                        to_bot_id: None,
+                        kind: InterSpaceMessageKind::Info,
+                        subject: format!("Ping {i}"),
+                        body: "fresh thread".into(),
+                        hop_count: 1,
+                    },
+                    opts,
+                )
+                .expect("pair message within cap");
+        }
+
+        // Next fresh thread between A and B must hit PairHopLimitExceeded.
+        let pair_err = store
+            .insert_inter_space_message_checked(
+                NewInterSpaceMessage {
+                    id: None,
+                    thread_id: None,
+                    from_space_id: "space-a".into(),
+                    from_bot_id: None,
+                    to_space_id: "space-b".into(),
+                    to_bot_id: None,
+                    kind: InterSpaceMessageKind::Info,
+                    subject: "Too many".into(),
+                    body: "over pair cap".into(),
+                    hop_count: 1,
+                },
+                opts,
+            )
+            .expect_err("must hit pair cap");
+        assert!(matches!(
+            pair_err,
+            InsertInterSpaceMessageError::PairHopLimitExceeded { .. }
+        ));
     }
 }

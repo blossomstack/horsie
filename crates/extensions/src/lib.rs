@@ -50,8 +50,9 @@ pub use cli_probe::{
     resolve_cli_binary, resolve_cli_binary_with, run_cli_capture,
 };
 pub use comms::{
-    DEFAULT_COMMS_LIST_LIMIT, INTER_SPACE_HOP_WINDOW_SECS, InterSpaceMessageKind,
-    InterSpaceMessageRecord, MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS, NewInterSpaceMessage,
+    CheckedInsertOptions, DEFAULT_COMMS_LIST_LIMIT, INTER_SPACE_HOP_WINDOW_SECS,
+    InsertInterSpaceMessageError, InterSpaceMessageKind, InterSpaceMessageRecord,
+    MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS, MAX_INTER_SPACE_PAIR_HOPS, NewInterSpaceMessage,
 };
 pub use core_tools::CoreToolsExtension;
 pub use mcp::{
