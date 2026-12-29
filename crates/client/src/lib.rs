@@ -14,6 +14,7 @@ use ti_api::bots::{
     UpdateBotRequest,
 };
 use ti_api::common::{HealthResponse, MemoryFilesResponse, OkResponse};
+use ti_api::comms::{InterSpaceMessage, InterSpaceMessageListResponse};
 use ti_api::events::{
     BrokerSubmitResponse, SubmitApprovalDecisionRequest, SubmitQuestionAnswerRequest,
 };
@@ -1091,5 +1092,27 @@ impl TiClient {
             .post_empty(&["bots", bot_id, "mcp", "reload"])
             .await?;
         Ok(resp.servers)
+    }
+
+    pub async fn list_comms_messages(
+        &self,
+        space_id: Option<&str>,
+        thread_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> ClientResult<Vec<InterSpaceMessage>> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("space_id", s.to_string()));
+        }
+        if let Some(t) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("thread_id", t.to_string()));
+        }
+        if let Some(l) = limit {
+            query.push(("limit", l.to_string()));
+        }
+        let borrowed: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp: InterSpaceMessageListResponse =
+            self.get_json(&["comms", "messages"], &borrowed).await?;
+        Ok(resp.messages)
     }
 }

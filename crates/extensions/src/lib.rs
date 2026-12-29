@@ -6,6 +6,7 @@ pub mod claude_code;
 pub mod claude_code_auth;
 pub mod claude_code_gate;
 pub mod cli_probe;
+pub mod comms;
 pub mod core_tools;
 pub mod mcp;
 pub mod mcp_bridge;
@@ -47,6 +48,11 @@ pub use cli_probe::{
     discover_claude_models_from_settings, discover_local_claude_models, parse_agy_models,
     parse_agy_version, parse_claude_version, parse_pi_list_models, parse_pi_version,
     resolve_cli_binary, resolve_cli_binary_with, run_cli_capture,
+};
+pub use comms::{
+    CheckedInsertOptions, DEFAULT_COMMS_LIST_LIMIT, INTER_SPACE_HOP_WINDOW_SECS,
+    InsertInterSpaceMessageError, InterSpaceMessageKind, InterSpaceMessageRecord,
+    MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS, MAX_INTER_SPACE_PAIR_HOPS, NewInterSpaceMessage,
 };
 pub use core_tools::CoreToolsExtension;
 pub use mcp::{

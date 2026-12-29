@@ -1,4 +1,5 @@
 pub mod bots;
+pub mod comms;
 pub mod events;
 pub mod health;
 pub mod issues;
@@ -157,6 +158,8 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         )
         .route("/pages/{page_id}/submit", post(pages::submit_page))
         .route("/pages/{page_id}/reopen", post(pages::reopen_page))
+        // 6c. Inter-Space Comms Feed (read-only)
+        .route("/comms/messages", get(comms::list_comms_messages))
         // 7. Space Maintainer Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))
         .route(

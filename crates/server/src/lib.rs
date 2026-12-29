@@ -2,6 +2,7 @@ pub mod auth;
 pub mod bot_inbox_tool;
 pub mod convert;
 pub mod error;
+pub mod inter_space_tool;
 pub mod notifications;
 pub mod oversight;
 pub mod pricing;

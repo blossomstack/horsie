@@ -37,6 +37,7 @@ pub enum TiStateChange {
     IssuesUpdated,
     PagesUpdated { space_id: String, page_id: Option<String> },
     BotInboxUpdated { bot_id: String },
+    InterSpaceMessageCreated { message: ti_extensions::InterSpaceMessageRecord },
 }
 
 /// Async hook registered by `ServerState` so admin/bot tools can cancel and await active
