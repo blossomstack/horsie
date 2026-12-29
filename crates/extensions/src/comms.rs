@@ -1977,16 +1977,26 @@ mod tests {
         assert_eq!(indicator.recipient_alias, "@Infra");
         assert_eq!(indicator.body, "Compacted 4 earlier messages");
 
-        // Verify compacted JSONL summary carries explicit MESSAGE_ORIGIN_COMPACTION.
-        let remaining_jsonl = store
+        // Verify UI transcript (`load_messages`) preserves all earlier messages intact,
+        // while LLM active context (`load_active_context`) starts with the compaction summary
+        // carrying explicit MESSAGE_ORIGIN_COMPACTION and omits the compacted messages.
+        let full_transcript = store
             .load_messages(&infra_bot.session_id)
-            .expect("load compacted jsonl");
+            .expect("load full transcript after compaction");
+        assert_eq!(full_transcript.len(), 6);
+        assert!(full_transcript.iter().any(|m| m.id == first_human_id));
+        assert!(full_transcript.iter().any(|m| m.id == first_reply_id));
+
+        let active_context = store
+            .load_active_context(&infra_bot.session_id)
+            .expect("load active context after compaction");
+        assert_eq!(active_context.len(), 3, "1 summary + 2 recent messages");
         assert_eq!(
-            remaining_jsonl[0].origin.as_deref(),
+            active_context[0].origin.as_deref(),
             Some(MESSAGE_ORIGIN_COMPACTION)
         );
-        assert!(remaining_jsonl.iter().all(|m| m.id != first_human_id));
-        assert!(remaining_jsonl.iter().all(|m| m.id != first_reply_id));
+        assert!(active_context.iter().all(|m| m.id != first_human_id));
+        assert!(active_context.iter().all(|m| m.id != first_reply_id));
 
         // Verify SQLite comms_feed_items STILL has the earlier human message & maintainer reply,
         // PLUS the compaction system indicator (and never a "You" bubble for the summary).

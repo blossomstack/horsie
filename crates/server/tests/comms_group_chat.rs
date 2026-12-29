@@ -947,6 +947,42 @@ async fn comms_feed_survives_compaction_and_emits_compaction_indicator_sse() {
         "system_inbox message must never appear in comms feed"
     );
 
+    // 5. Verify GET /api/v1/sessions/{id}/messages still returns ALL pre-compaction messages
+    //    intact (append-only JSONL), while load_active_context returns only the compacted window.
+    let msgs_resp: ti_api::sessions::MessageListResponse = http
+        .get(format!(
+            "{base_url}/api/v1/sessions/{}/messages",
+            infra_bot.session_id
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get session messages after compaction")
+        .error_for_status()
+        .expect("get session messages 2xx")
+        .json()
+        .await
+        .expect("parse session messages");
+    assert_eq!(
+        msgs_resp.messages.len(),
+        5,
+        "all 5 pre-compaction JSONL messages must remain in GET /sessions/{{id}}/messages"
+    );
+    assert!(
+        msgs_resp.messages.iter().any(|m| m.id == reply_id),
+        "earlier maintainer reply must remain in GET /sessions/{{id}}/messages after compaction"
+    );
+    let active_ctx = state
+        .store
+        .load_active_context(&infra_bot.session_id)
+        .expect("load active context");
+    assert_eq!(active_ctx.len(), 3, "1 compaction summary + 2 keep_recent");
+    assert_eq!(
+        active_ctx[0].origin.as_deref(),
+        Some(ti_core::MESSAGE_ORIGIN_COMPACTION)
+    );
+    assert!(active_ctx.iter().all(|m| m.id != reply_id));
+
     let _ = handle.shutdown().await;
 }
 

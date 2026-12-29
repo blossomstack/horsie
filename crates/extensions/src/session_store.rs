@@ -4114,6 +4114,124 @@ impl SessionStore {
         Ok(messages)
     }
 
+    /// Loads the active LLM context window for a session.
+    ///
+    /// When the session's JSONL log contains one or more append-only [`SessionEntry::Compaction`]
+    /// boundaries, returns:
+    /// `[synthetic compaction summary message (origin = "compaction")]`
+    /// + the kept pre-compaction messages (starting immediately after `cutoff_message_id`, or the
+    ///   last `keep_recent` messages prior to that compaction entry if `cutoff_message_id` is absent
+    ///   or not found)
+    /// + all messages appended after the latest compaction entry.
+    ///
+    /// When no `SessionEntry::Compaction` entry exists (including uncompacted sessions and legacy
+    /// rewritten JSONL files that contain a `<compacted_history>` `SessionEntry::Message`), falls
+    /// back seamlessly to returning all `SessionEntry::Message` entries.
+    pub fn load_active_context(&self, session_id: &str) -> Result<Vec<Message>> {
+        let Some(meta) = self.get_session(session_id)? else {
+            return Ok(Vec::new());
+        };
+        if !meta.jsonl_path.exists() {
+            return Ok(Vec::new());
+        }
+        let file = File::open(&meta.jsonl_path)?;
+        let reader = BufReader::new(file);
+
+        struct CompactionBoundary {
+            id: String,
+            created_at: DateTime<Utc>,
+            summary: String,
+            compacted_count: usize,
+            keep_recent: usize,
+            cutoff_message_id: Option<String>,
+            messages_before: usize,
+        }
+
+        let mut all_messages = Vec::new();
+        let mut latest_compaction: Option<CompactionBoundary> = None;
+
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<SessionEntry>(trimmed) {
+                match entry {
+                    SessionEntry::Message { message } => {
+                        all_messages.push(message);
+                    }
+                    SessionEntry::Compaction {
+                        id,
+                        created_at,
+                        summary,
+                        compacted_count,
+                        keep_recent,
+                        cutoff_message_id,
+                    } => {
+                        latest_compaction = Some(CompactionBoundary {
+                            id,
+                            created_at,
+                            summary,
+                            compacted_count,
+                            keep_recent,
+                            cutoff_message_id,
+                            messages_before: all_messages.len(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let Some(boundary) = latest_compaction else {
+            return Ok(all_messages);
+        };
+
+        let pre_compaction = &all_messages[..boundary.messages_before];
+        let post_compaction = &all_messages[boundary.messages_before..];
+
+        let kept_before: &[Message] = if let Some(cutoff_id) = boundary.cutoff_message_id.as_deref()
+        {
+            if let Some(idx) = pre_compaction.iter().rposition(|m| m.id == cutoff_id) {
+                &pre_compaction[idx + 1..]
+            } else {
+                let start = pre_compaction.len().saturating_sub(boundary.keep_recent);
+                &pre_compaction[start..]
+            }
+        } else {
+            let start = pre_compaction.len().saturating_sub(boundary.keep_recent);
+            &pre_compaction[start..]
+        };
+
+        let mut summary_msg = Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: format!(
+                    "<compacted_history count=\"{}\">\n{}\n</compacted_history>",
+                    boundary.compacted_count, boundary.summary
+                ),
+            }],
+        );
+        if !boundary.id.is_empty() {
+            summary_msg.id = boundary.id;
+        }
+        summary_msg.created_at = boundary.created_at;
+        summary_msg.origin = Some(ti_core::MESSAGE_ORIGIN_COMPACTION.to_string());
+
+        let mut active = Vec::with_capacity(1 + kept_before.len() + post_compaction.len());
+        active.push(summary_msg);
+        active.extend_from_slice(kept_before);
+        active.extend_from_slice(post_compaction);
+        Ok(active)
+    }
+
+    /// Alias for [`Self::load_active_context`]: returns the compacted LLM context window for a
+    /// session while leaving the full UI transcript in [`Self::load_messages`] intact.
+    pub fn load_messages_for_model(&self, session_id: &str) -> Result<Vec<Message>> {
+        self.load_active_context(session_id)
+    }
+
     /// Appends a message to a session's JSONL log with an explicit origin tag
     /// (e.g. `MESSAGE_ORIGIN_HUMAN` or `MESSAGE_ORIGIN_BOT_DELEGATED`).
     pub fn append_message_with_origin(
@@ -4317,7 +4435,9 @@ impl SessionStore {
             }
             if let Ok(entry) = serde_json::from_str::<SessionEntry>(trimmed) {
                 match entry {
-                    SessionEntry::Message { .. } | SessionEntry::Compacted { .. } => {
+                    SessionEntry::Message { .. }
+                    | SessionEntry::Compacted { .. }
+                    | SessionEntry::Compaction { .. } => {
                         notices.clear();
                     }
                     SessionEntry::Interrupted { .. } => {
@@ -6816,7 +6936,7 @@ impl SessionStore {
         let Some(meta) = self.get_session(session_id)? else {
             return Ok((0, None));
         };
-        let messages = self.load_messages(session_id)?;
+        let messages = self.load_active_context(session_id)?;
         if messages.len() <= keep_recent.max(2) {
             return Ok((0, None));
         }
@@ -6831,7 +6951,6 @@ impl SessionStore {
         {
             return Ok((0, None));
         }
-        let recent = &messages[split_at..];
 
         let summary = summary_text
             .filter(|s| !s.trim().is_empty())
@@ -6858,51 +6977,21 @@ impl SessionStore {
                 lines.join("\n")
             });
 
-        let mut summary_msg = Message::new(
-            Role::User,
-            vec![ContentBlock::Text {
-                text: format!(
-                    "<compacted_history count=\"{}\">\n{}\n</compacted_history>",
-                    older.len(),
-                    summary
-                ),
-            }],
-        );
-        summary_msg.origin = Some(ti_core::MESSAGE_ORIGIN_COMPACTION.to_string());
-
         let now = Utc::now();
-        summary_msg.created_at = now;
-        let summary_msg_id = summary_msg.id.clone();
-        let mut new_entries = Vec::with_capacity(recent.len() + 3);
-        new_entries.push(SessionEntry::SessionCreated {
-            id: meta.id.clone(),
-            title: meta.title.clone(),
-            provider_id: meta.provider_id.clone(),
-            model_id: meta.model_id.clone(),
-            created_at: meta.created_at,
-        });
-        new_entries.push(SessionEntry::Compacted {
-            summary: summary.clone(),
-            compacted_messages: older.len(),
-            at: now,
-        });
-        new_entries.push(SessionEntry::Message {
-            message: summary_msg,
-        });
-        for msg in recent {
-            new_entries.push(SessionEntry::Message {
-                message: msg.clone(),
-            });
-        }
+        let compaction_id = new_id();
+        let cutoff_message_id = older.last().map(|m| m.id.clone());
 
-        if let Some(parent) = meta.jsonl_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = File::create(&meta.jsonl_path)?;
-        for entry in &new_entries {
-            let line = serde_json::to_string(entry)?;
-            writeln!(file, "{line}")?;
-        }
+        self.append_entry(
+            &meta.jsonl_path,
+            &SessionEntry::Compaction {
+                id: compaction_id.clone(),
+                created_at: now,
+                summary,
+                compacted_count: older.len(),
+                keep_recent,
+                cutoff_message_id,
+            },
+        )?;
 
         let feed_item = if meta.parent_session_id.is_none() {
             let space_name = self
@@ -6919,7 +7008,7 @@ impl SessionStore {
                 });
             let is_maintainer = crate::is_maintainer_bot_session_id(&meta.id);
             Some(crate::CommsFeedItemRecord {
-                id: summary_msg_id,
+                id: compaction_id,
                 source_kind: "compaction".to_string(),
                 created_at: now.to_rfc3339(),
                 sender_type: "system".to_string(),
@@ -6947,14 +7036,13 @@ impl SessionStore {
             None
         };
 
-        let new_count = (recent.len() + 1) as i64;
         {
             let mut conn = self.db.lock().expect("sqlite mutex poisoned");
             let tx = write_tx(&mut conn)
                 .map_err(|e| AgentError::Storage(format!("failed to start write tx: {e}")))?;
             tx.execute(
-                "UPDATE sessions SET message_count = ?1, updated_at = ?2 WHERE id = ?3",
-                params![new_count, now.to_rfc3339(), session_id],
+                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+                params![now.to_rfc3339(), session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
             if let Some(ref item) = feed_item {
