@@ -469,6 +469,17 @@ impl SessionStore {
     }
 }
 
+/// Attachment metadata attached to a [`CommsFeedItemRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommsAttachmentRecord {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub url: String,
+    pub is_image: bool,
+}
+
 /// Unified feed item returned by `GET /api/v1/comms/feed` and emitted over SSE.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommsFeedItemRecord {
@@ -492,6 +503,8 @@ pub struct CommsFeedItemRecord {
     pub kind: Option<String>,
     pub thread_id: Option<String>,
     pub hop_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<CommsAttachmentRecord>,
 }
 
 /// Enrichment metadata for a space and its optional Space Maintainer bot.
@@ -578,6 +591,59 @@ pub fn extract_visible_text(msg: &Message) -> String {
     parts.join("\n")
 }
 
+fn estimated_base64_decoded_len(encoded: &str) -> i64 {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let padding = trimmed
+        .bytes()
+        .rev()
+        .take(2)
+        .filter(|&b| b == b'=')
+        .count();
+    let len = trimmed.len();
+    ((len * 3) / 4).saturating_sub(padding) as i64
+}
+
+/// Extracts image and file attachment metadata from a message's content blocks
+/// for display in the unified comms feed and live SSE events.
+pub fn extract_comms_attachments(msg: &Message) -> Vec<CommsAttachmentRecord> {
+    let mut out = Vec::new();
+    for block in &msg.content {
+        match block {
+            ContentBlock::Image(img) => {
+                let size_bytes = img
+                    .source_path
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len() as i64)
+                    .unwrap_or_else(|| estimated_base64_decoded_len(&img.data_base64));
+                out.push(CommsAttachmentRecord {
+                    id: img.id.clone(),
+                    filename: img.filename.clone().unwrap_or_else(|| "image".to_string()),
+                    mime_type: img.media_type.clone(),
+                    size_bytes,
+                    url: format!("/api/v1/comms/attachments/{}", img.id),
+                    is_image: true,
+                });
+            }
+            ContentBlock::File(file) => {
+                out.push(CommsAttachmentRecord {
+                    id: file.id.clone(),
+                    filename: file.filename.clone(),
+                    mime_type: file.media_type.clone(),
+                    size_bytes: file.size_bytes as i64,
+                    url: format!("/api/v1/comms/attachments/{}", file.id),
+                    is_image: file.media_type.to_ascii_lowercase().starts_with("image/"),
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Builds a [`CommsFeedItemRecord`] from an [`InterSpaceMessageRecord`] using space/bot metadata.
 pub fn inter_space_record_to_feed_item(
     record: &InterSpaceMessageRecord,
@@ -631,6 +697,7 @@ pub fn inter_space_record_to_feed_item(
         kind: Some(record.kind.as_str().to_string()),
         thread_id: Some(record.thread_id.clone()),
         hop_count: Some(record.hop_count),
+        attachments: Vec::new(),
     }
 }
 
@@ -737,7 +804,10 @@ impl SessionStore {
                     match msg.role {
                         Role::User => {
                             let body = extract_visible_text(msg);
-                            if body.is_empty() || is_synthetic_bot_user_message(&body) {
+                            let attachments = extract_comms_attachments(msg);
+                            if (body.is_empty() && attachments.is_empty())
+                                || is_synthetic_bot_user_message(&body)
+                            {
                                 last_user_was_human = false;
                                 continue;
                             }
@@ -761,6 +831,7 @@ impl SessionStore {
                                 kind: None,
                                 thread_id: None,
                                 hop_count: None,
+                                attachments,
                             });
                         }
                         Role::Assistant => {
@@ -768,7 +839,8 @@ impl SessionStore {
                                 continue;
                             }
                             let body = extract_visible_text(msg);
-                            if is_silent_assistant_reply(&body) {
+                            let attachments = extract_comms_attachments(msg);
+                            if is_silent_assistant_reply(&body) && attachments.is_empty() {
                                 continue;
                             }
                             items.push(CommsFeedItemRecord {
@@ -790,6 +862,7 @@ impl SessionStore {
                                 kind: None,
                                 thread_id: None,
                                 hop_count: None,
+                                attachments,
                             });
                         }
                         _ => {}
@@ -821,7 +894,10 @@ impl SessionStore {
                         continue;
                     }
                     let body = extract_visible_text(msg);
-                    if body.is_empty() || is_synthetic_bot_user_message(&body) {
+                    let attachments = extract_comms_attachments(msg);
+                    if (body.is_empty() && attachments.is_empty())
+                        || is_synthetic_bot_user_message(&body)
+                    {
                         continue;
                     }
                     items.push(CommsFeedItemRecord {
@@ -843,6 +919,7 @@ impl SessionStore {
                         kind: None,
                         thread_id: None,
                         hop_count: None,
+                        attachments,
                     });
                 }
             }

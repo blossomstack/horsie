@@ -1,18 +1,253 @@
-use crate::convert::{to_api_comms_feed_item, to_api_inter_space_message};
+use crate::convert::{to_api_comms_attachment, to_api_comms_feed_item, to_api_inter_space_message};
 use crate::error::{ApiResult, ServerError};
+use crate::routes::sessions::sanitize_attachment_filename;
 use crate::runtime::ServerState;
 use axum::Json;
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use serde::Deserialize;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::Path as StdPath;
 use std::sync::Arc;
 use ti_api::comms::{
     CommsFeedResponse, CommsSendDelivery, InterSpaceMessageListResponse, SendCommsMessageRequest,
-    SendCommsMessageResponse,
+    SendCommsMessageResponse, UploadCommsAttachmentResponse,
 };
-use ti_core::{ContentBlock, SpaceMeta};
-use ti_extensions::{CommsFeedItemRecord, DEFAULT_COMMS_LIST_LIMIT, ROOT_SPACE_ID};
+use ti_core::{ContentBlock, FileAttachment, ImageAttachment, SpaceMeta, guess_media_type};
+use ti_extensions::{
+    CommsAttachmentRecord, CommsFeedItemRecord, DEFAULT_COMMS_LIST_LIMIT, ROOT_SPACE_ID,
+};
+
+const DEFAULT_COMMS_MEDIA_TYPE: &str = "application/octet-stream";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CommsAttachmentMeta {
+    id: String,
+    filename: String,
+    stored_name: String,
+    mime_type: String,
+    size_bytes: i64,
+    is_image: bool,
+}
+
+fn is_valid_attachment_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn parse_comms_media_type(headers: &HeaderMap, filename: &str) -> String {
+    let raw = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match raw {
+        Some(ref mt) if mt != DEFAULT_COMMS_MEDIA_TYPE => mt.clone(),
+        _ => {
+            let guessed = guess_media_type(StdPath::new(filename));
+            if guessed.is_empty() {
+                DEFAULT_COMMS_MEDIA_TYPE.to_string()
+            } else {
+                guessed.to_ascii_lowercase()
+            }
+        }
+    }
+}
+
+fn is_safe_raster_image_mime(mime_type: &str) -> bool {
+    matches!(
+        mime_type,
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/heic"
+            | "image/heif"
+    )
+}
+
+fn content_disposition_value(filename: &str, mime_type: &str) -> String {
+    let safe: String = filename
+        .chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            _ => c,
+        })
+        .collect();
+    let disp = if is_safe_raster_image_mime(mime_type) {
+        "inline"
+    } else {
+        "attachment"
+    };
+    format!("{disp}; filename=\"{safe}\"")
+}
+
+/// Uploads a raw attachment for Comms group chat (`POST /api/v1/comms/attachments`).
+pub async fn upload_comms_attachment(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<UploadCommsAttachmentResponse>)> {
+    if body.is_empty() {
+        return Err(ServerError::bad_request("attachment body cannot be empty"));
+    }
+
+    let raw_filename = headers.get("x-filename").and_then(|v| v.to_str().ok());
+    let filename = sanitize_attachment_filename(raw_filename);
+    let mime_type = parse_comms_media_type(&headers, &filename);
+    let is_image = is_safe_raster_image_mime(&mime_type);
+
+    let comms_dir = state.store.comms_attachments_dir();
+    tokio::fs::create_dir_all(&comms_dir)
+        .await
+        .map_err(|e| ServerError::internal(format!("failed to create comms attachments dir: {e}")))?;
+    let canonical_dir = tokio::fs::canonicalize(&comms_dir).await.map_err(|e| {
+        ServerError::internal(format!("failed to canonicalize comms attachments dir: {e}"))
+    })?;
+
+    let id = ti_core::new_id();
+    let stored_name = format!("{id}-{filename}");
+    let target_path = canonical_dir.join(&stored_name);
+    let meta_path = canonical_dir.join(format!("{id}.meta.json"));
+
+    if target_path.parent() != Some(canonical_dir.as_path())
+        || !target_path.starts_with(&canonical_dir)
+        || meta_path.parent() != Some(canonical_dir.as_path())
+        || !meta_path.starts_with(&canonical_dir)
+    {
+        return Err(ServerError::bad_request("invalid attachment filename"));
+    }
+
+    tokio::fs::write(&target_path, &body)
+        .await
+        .map_err(|e| ServerError::internal(format!("failed to write attachment: {e}")))?;
+
+    let size_bytes = body.len() as i64;
+    let meta = CommsAttachmentMeta {
+        id: id.clone(),
+        filename: filename.clone(),
+        stored_name,
+        mime_type: mime_type.clone(),
+        size_bytes,
+        is_image,
+    };
+    let meta_bytes = serde_json::to_vec(&meta).map_err(|e| {
+        ServerError::internal(format!("failed to serialize attachment metadata: {e}"))
+    })?;
+    if let Err(e) = tokio::fs::write(&meta_path, &meta_bytes).await {
+        let _ = tokio::fs::remove_file(&target_path).await;
+        return Err(ServerError::internal(format!(
+            "failed to write attachment metadata: {e}"
+        )));
+    }
+
+    let record = CommsAttachmentRecord {
+        id: id.clone(),
+        filename,
+        mime_type,
+        size_bytes,
+        url: format!("/api/v1/comms/attachments/{id}"),
+        is_image,
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(UploadCommsAttachmentResponse::new(to_api_comms_attachment(
+            &record,
+        ))),
+    ))
+}
+
+async fn load_comms_attachment_from_disk(
+    state: &ServerState,
+    id: &str,
+) -> ApiResult<(CommsAttachmentMeta, std::path::PathBuf, Vec<u8>)> {
+    if !is_valid_attachment_id(id) {
+        return Err(ServerError::bad_request("invalid attachment id"));
+    }
+
+    let comms_dir = state.store.comms_attachments_dir();
+    let canonical_dir = tokio::fs::canonicalize(&comms_dir).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ServerError::not_found(format!("attachment not found: {id}"))
+        } else {
+            ServerError::internal(format!("failed to access comms attachments dir: {e}"))
+        }
+    })?;
+
+    let meta_path = canonical_dir.join(format!("{id}.meta.json"));
+    if meta_path.parent() != Some(canonical_dir.as_path()) || !meta_path.starts_with(&canonical_dir) {
+        return Err(ServerError::bad_request("invalid attachment id"));
+    }
+
+    let meta_bytes = tokio::fs::read(&meta_path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ServerError::not_found(format!("attachment not found: {id}"))
+        } else {
+            ServerError::internal(format!("failed to read attachment metadata: {e}"))
+        }
+    })?;
+    let meta: CommsAttachmentMeta = serde_json::from_slice(&meta_bytes)
+        .map_err(|e| ServerError::internal(format!("corrupt attachment metadata: {e}")))?;
+
+    let file_path = canonical_dir.join(&meta.stored_name);
+    if file_path.parent() != Some(canonical_dir.as_path()) || !file_path.starts_with(&canonical_dir) {
+        return Err(ServerError::bad_request("invalid attachment path"));
+    }
+    let canonical_file_path = tokio::fs::canonicalize(&file_path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ServerError::not_found(format!("attachment file not found: {id}"))
+        } else {
+            ServerError::internal(format!("failed to canonicalize attachment file: {e}"))
+        }
+    })?;
+    if canonical_file_path.parent() != Some(canonical_dir.as_path())
+        || !canonical_file_path.starts_with(&canonical_dir)
+    {
+        return Err(ServerError::bad_request("invalid attachment path"));
+    }
+
+    let bytes = tokio::fs::read(&canonical_file_path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ServerError::not_found(format!("attachment file not found: {id}"))
+        } else {
+            ServerError::internal(format!("failed to read attachment file: {e}"))
+        }
+    })?;
+
+    Ok((meta, canonical_file_path, bytes))
+}
+
+/// Serves an uploaded Comms attachment (`GET /api/v1/comms/attachments/{id}`).
+pub async fn get_comms_attachment(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let (meta, _file_path, bytes) = load_comms_attachment_from_disk(&state, &id).await?;
+    let disposition = content_disposition_value(&meta.filename, &meta.mime_type);
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, meta.mime_type),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListCommsMessagesQuery {
@@ -351,8 +586,74 @@ pub async fn send_comms_message(
     }
 
     let body = parsed.stripped_body;
-    if body.is_empty() {
-        return Err(ServerError::bad_request("message body cannot be empty"));
+    let attachment_ids: Vec<String> = req
+        .attachment_ids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    if body.is_empty() && attachment_ids.is_empty() {
+        return Err(ServerError::bad_request(
+            "message body cannot be empty without attachments",
+        ));
+    }
+
+    let mut content_blocks: Vec<ContentBlock> = Vec::new();
+    if !body.is_empty() {
+        content_blocks.push(ContentBlock::Text { text: body.clone() });
+    }
+    let mut attachment_records: Vec<CommsAttachmentRecord> = Vec::with_capacity(attachment_ids.len());
+    let mut seen_att = HashSet::new();
+    for att_id in attachment_ids {
+        if !seen_att.insert(att_id.clone()) {
+            continue;
+        }
+        let (meta, file_path, bytes) = load_comms_attachment_from_disk(&state, &att_id)
+            .await
+            .map_err(|err| {
+                if err.status == StatusCode::NOT_FOUND {
+                    ServerError::bad_request(format!("unknown attachment id '{att_id}'"))
+                } else {
+                    err
+                }
+            })?;
+        let record = CommsAttachmentRecord {
+            id: meta.id.clone(),
+            filename: meta.filename.clone(),
+            mime_type: meta.mime_type.clone(),
+            size_bytes: meta.size_bytes,
+            url: format!("/api/v1/comms/attachments/{}", meta.id),
+            is_image: meta.is_image,
+        };
+        if meta.is_image {
+            content_blocks.push(ContentBlock::Image(ImageAttachment {
+                id: meta.id,
+                media_type: meta.mime_type,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                filename: Some(meta.filename),
+                source_path: Some(file_path),
+            }));
+        } else {
+            let (text_content, data_base64) = match String::from_utf8(bytes.clone()) {
+                Ok(text) => (Some(text), None),
+                Err(_) => (
+                    None,
+                    Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                ),
+            };
+            content_blocks.push(ContentBlock::File(FileAttachment {
+                id: meta.id,
+                filename: meta.filename,
+                media_type: meta.mime_type,
+                size_bytes: meta.size_bytes.max(0) as u64,
+                source_path: Some(file_path),
+                text_content,
+                data_base64,
+            }));
+        }
+        attachment_records.push(record);
     }
 
     let mut deliveries = Vec::with_capacity(target_space_ids.len());
@@ -375,7 +676,7 @@ pub async fn send_comms_message(
         let (message_id, _queued, delivery_mode, created_at) = state
             .send_or_queue_content_message_with_origin(
                 &bot.session_id,
-                vec![ContentBlock::Text { text: body.clone() }],
+                content_blocks.clone(),
                 None,
                 false,
                 None,
@@ -402,6 +703,7 @@ pub async fn send_comms_message(
             kind: None,
             thread_id: None,
             hop_count: None,
+            attachments: attachment_records.clone(),
         };
 
         deliveries.push(CommsSendDelivery::new(

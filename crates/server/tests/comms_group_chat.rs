@@ -79,6 +79,7 @@ async fn comms_send_single_multi_all_and_live_sse() {
             None,
             None,
             "hello nobody".to_string(),
+            None,
         ))
         .send()
         .await
@@ -95,6 +96,7 @@ async fn comms_send_single_multi_all_and_live_sse() {
             None,
             None,
             "@Infra".to_string(),
+            None,
         ))
         .send()
         .await
@@ -111,6 +113,7 @@ async fn comms_send_single_multi_all_and_live_sse() {
             None,
             None,
             "@Infra check deploys".to_string(),
+            None,
         ))
         .send()
         .await
@@ -146,6 +149,7 @@ async fn comms_send_single_multi_all_and_live_sse() {
             None,
             None,
             "@infra @Marketing @INFRA sync up".to_string(),
+            None,
         ))
         .send()
         .await
@@ -172,6 +176,7 @@ async fn comms_send_single_multi_all_and_live_sse() {
             None,
             None,
             "@all status check".to_string(),
+            None,
         ))
         .send()
         .await
@@ -200,6 +205,7 @@ async fn comms_send_single_multi_all_and_live_sse() {
             None,
             None,
             "Direct ping to Ti".to_string(),
+            None,
         ))
         .send()
         .await
@@ -355,6 +361,401 @@ async fn comms_feed_excludes_bot_delegated_and_legacy_session_prompts() {
     assert!(
         feed_resp.items.iter().all(|i| i.id != legacy_msg.id),
         "legacy untagged coding-session message must be excluded from comms feed"
+    );
+
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn comms_attachments_upload_serve_send_and_feed() {
+    use reqwest::header;
+    use ti_api::comms::UploadCommsAttachmentResponse;
+
+    let dir = TempDir::new("ti-comms-attachments");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let _ti_bot = store
+        .ensure_builtin_ti_bot(ThinkingLevel::Medium)
+        .expect("ensure ti bot");
+    let infra = store.create_space("Infra").expect("create infra");
+    let infra_bot = store
+        .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+        .expect("ensure infra bot");
+    let mkt = store.create_space("Marketing").expect("create mkt");
+    let mkt_bot = store
+        .ensure_space_bot(&mkt.id, ThinkingLevel::Medium)
+        .expect("ensure mkt bot");
+
+    // Configure demo target so bot turns execute and persist user messages with attachments.
+    let demo_target = ti_core::AgentTarget::native("demo", "demo-default");
+    for sess_id in [&_ti_bot.session_id, &infra_bot.session_id, &mkt_bot.session_id] {
+        store
+            .set_session_target(sess_id, &demo_target)
+            .expect("set demo target on bot session");
+    }
+    state
+        .settings
+        .update(|s| {
+            s.default_target = Some(demo_target.clone());
+        })
+        .expect("set global default target");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+
+    // 1. Empty upload -> 400
+    let empty_resp = http
+        .post(format!("{base_url}/api/v1/comms/attachments"))
+        .bearer_auth("test-token")
+        .header(header::CONTENT_TYPE, "image/png")
+        .header("x-filename", "empty.png")
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .expect("upload empty");
+    assert_eq!(empty_resp.status().as_u16(), 400);
+
+    // 2. Upload an image attachment with traversal filename -> sanitized inside attachments/comms
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02];
+    let img_resp = http
+        .post(format!("{base_url}/api/v1/comms/attachments"))
+        .bearer_auth("test-token")
+        .header(header::CONTENT_TYPE, "image/png; charset=binary")
+        .header("x-filename", "../../etc/screenshot.png")
+        .body(png_bytes.clone())
+        .send()
+        .await
+        .expect("upload png");
+    assert_eq!(img_resp.status().as_u16(), 201);
+    let img_uploaded: UploadCommsAttachmentResponse = img_resp.json().await.expect("parse upload");
+    let img = img_uploaded.attachment;
+    assert_eq!(img.filename, "screenshot.png");
+    assert_eq!(img.mime_type, "image/png");
+    assert_eq!(img.size_bytes, png_bytes.len() as i64);
+    assert!(img.is_image);
+    assert_eq!(img.url, format!("/api/v1/comms/attachments/{}", img.id));
+
+    // 3. Unauthenticated GET -> 401
+    let unauth_resp = http
+        .get(format!("{base_url}{}", img.url))
+        .send()
+        .await
+        .expect("unauth get");
+    assert_eq!(unauth_resp.status().as_u16(), 401);
+
+    // 4. Path-traversal ID rejection -> 400
+    let trav_resp = http
+        .get(format!("{base_url}/api/v1/comms/attachments/..%2F..%2Fetc%2Fpasswd"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("traversal get");
+    assert!(
+        trav_resp.status().as_u16() == 400 || trav_resp.status().as_u16() == 404,
+        "unexpected status for traversal id: {}",
+        trav_resp.status()
+    );
+    let dot_id_resp = http
+        .get(format!("{base_url}/api/v1/comms/attachments/bad.id"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("dot id get");
+    assert_eq!(dot_id_resp.status().as_u16(), 400);
+
+    // 5. Authenticated GET serves image with nosniff and inline Content-Disposition
+    let get_img = http
+        .get(format!("{base_url}{}", img.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get uploaded png");
+    assert_eq!(get_img.status().as_u16(), 200);
+    assert_eq!(
+        get_img.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        get_img
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    let disp = get_img
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(disp.starts_with("inline;"), "unexpected disposition: {disp}");
+    let fetched_bytes = get_img.bytes().await.expect("read png bytes");
+    assert_eq!(fetched_bytes.as_ref(), png_bytes.as_slice());
+
+    // 6. Upload a non-image file and verify attachment Content-Disposition
+    let txt_bytes = b"deploy log line 1\ndeploy log line 2\n".to_vec();
+    let txt_uploaded: UploadCommsAttachmentResponse = http
+        .post(format!("{base_url}/api/v1/comms/attachments"))
+        .bearer_auth("test-token")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header("x-filename", "deploy.txt")
+        .body(txt_bytes.clone())
+        .send()
+        .await
+        .expect("upload txt")
+        .error_for_status()
+        .expect("upload txt 2xx")
+        .json()
+        .await
+        .expect("parse txt upload");
+    let txt = txt_uploaded.attachment;
+    assert!(!txt.is_image);
+    assert_eq!(txt.mime_type, "text/plain");
+    let get_txt = http
+        .get(format!("{base_url}{}", txt.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get txt");
+    assert_eq!(get_txt.status().as_u16(), 200);
+    assert!(
+        get_txt
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;"),
+        "non-image should use attachment Content-Disposition"
+    );
+
+    // 6b. SVG image must NEVER be served inline (XSS prevention) and must have nosniff
+    let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec();
+    let svg_uploaded: UploadCommsAttachmentResponse = http
+        .post(format!("{base_url}/api/v1/comms/attachments"))
+        .bearer_auth("test-token")
+        .header(header::CONTENT_TYPE, "image/svg+xml")
+        .header("x-filename", "icon.svg")
+        .body(svg_bytes)
+        .send()
+        .await
+        .expect("upload svg")
+        .error_for_status()
+        .expect("upload svg 2xx")
+        .json()
+        .await
+        .expect("parse svg upload");
+    let svg = svg_uploaded.attachment;
+    assert!(!svg.is_image, "image/svg+xml must not be marked as safe raster image");
+    let get_svg = http
+        .get(format!("{base_url}{}", svg.url))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get svg");
+    assert_eq!(get_svg.status().as_u16(), 200);
+    assert_eq!(
+        get_svg
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    let svg_disp = get_svg
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        svg_disp.starts_with("attachment;"),
+        "image/svg+xml must use attachment Content-Disposition, got: {svg_disp}"
+    );
+
+    // 6c. Unknown attachment_ids on POST /api/v1/comms/send must return 400 Bad Request
+    let bad_att_resp = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            "@Infra check".to_string(),
+            Some(vec!["nonexistent-attachment-id".to_string()]),
+        ))
+        .send()
+        .await
+        .expect("send with unknown attachment id");
+    assert_eq!(bad_att_resp.status().as_u16(), 400);
+
+    // 7. Send @Infra + image attachment with EMPTY caption text -> 202 + SSE + persisted Image block + feed
+    let send_resp: SendCommsMessageResponse = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            "@Infra".to_string(),
+            Some(vec![img.id.clone()]),
+        ))
+        .send()
+        .await
+        .expect("send image-only @Infra")
+        .error_for_status()
+        .expect("send image-only 2xx")
+        .json()
+        .await
+        .expect("parse send response");
+    assert_eq!(send_resp.deliveries.len(), 1);
+    let d0 = &send_resp.deliveries[0];
+    assert_eq!(d0.item.body, "");
+    let d0_atts = d0.item.attachments.as_ref().expect("delivery attachments");
+    assert_eq!(d0_atts.len(), 1);
+    assert_eq!(d0_atts[0].id, img.id);
+    assert_eq!(d0_atts[0].url, img.url);
+    assert!(d0_atts[0].is_image);
+
+    let sse = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e) if e.item.id == d0.item.id)
+    })
+    .await;
+    match sse {
+        ServerEvent::CommsFeedItemCreated(e) => {
+            assert_eq!(e.item.body, "");
+            let sse_atts = e.item.attachments.as_ref().expect("SSE attachments");
+            assert_eq!(sse_atts.len(), 1);
+            assert_eq!(sse_atts[0].id, img.id);
+            assert_eq!(sse_atts[0].url, img.url);
+        }
+        _ => panic!("expected CommsFeedItemCreated"),
+    }
+
+    // Verify persisted message in Infra bot session contains ContentBlock::Image
+    // (message persistence runs asynchronously in the spawned turn task after SSE emit).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let found_img_msg = loop {
+        let infra_msgs = store
+            .load_messages(&infra_bot.session_id)
+            .expect("load infra bot messages");
+        if let Some(msg) = infra_msgs.into_iter().find(|m| m.id == d0.item.id) {
+            break msg;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for image-only message to persist"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(found_img_msg.content.iter().any(|b| matches!(
+        b,
+        ti_core::ContentBlock::Image(i) if i.id == img.id && i.media_type == "image/png"
+    )));
+
+    // 8. Send @all + file attachment with caption text -> delivered to all 3 bots
+    let all_resp: SendCommsMessageResponse = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            "@all check logs".to_string(),
+            Some(vec![txt.id.clone()]),
+        ))
+        .send()
+        .await
+        .expect("send @all with file")
+        .error_for_status()
+        .expect("send @all 2xx")
+        .json()
+        .await
+        .expect("parse @all response");
+    assert_eq!(all_resp.deliveries.len(), 3);
+    assert!(all_resp.deliveries.iter().all(|d| {
+        d.item
+            .attachments
+            .as_ref()
+            .is_some_and(|a| a.len() == 1 && a[0].id == txt.id)
+    }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mkt_msgs = store
+            .load_messages(&mkt_bot.session_id)
+            .expect("load mkt bot messages");
+        if mkt_msgs.iter().any(|m| {
+            m.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ti_core::ContentBlock::File(f) if f.id == txt.id && f.filename == "deploy.txt"
+                )
+            })
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for file message to persist in Marketing bot session"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 9. GET /api/v1/comms/feed includes image-only and file messages with attachments
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let feed_resp: CommsFeedResponse = loop {
+        let resp: CommsFeedResponse = http
+            .get(format!("{base_url}/api/v1/comms/feed?space_id={}&limit=50", infra.id))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("get feed")
+            .error_for_status()
+            .expect("get feed 2xx")
+            .json()
+            .await
+            .expect("parse feed");
+        if resp.items.iter().any(|i| i.id == d0.item.id)
+            && resp.items.iter().any(|i| i.body == "check logs")
+        {
+            break resp;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for attachment messages in comms feed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let feed_img = feed_resp
+        .items
+        .iter()
+        .find(|i| i.id == d0.item.id)
+        .expect("image-only item present in feed");
+    assert_eq!(
+        feed_img.attachments.as_ref().map(|a| a[0].id.as_str()),
+        Some(img.id.as_str())
+    );
+    let feed_txt = feed_resp
+        .items
+        .iter()
+        .find(|i| i.body == "check logs")
+        .expect("file item present in feed");
+    assert_eq!(
+        feed_txt.attachments.as_ref().map(|a| a[0].id.as_str()),
+        Some(txt.id.as_str())
     );
 
     let _ = handle.shutdown().await;
