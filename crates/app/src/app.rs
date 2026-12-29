@@ -6,9 +6,10 @@ use crate::comms::{
     CommsFeedState, CommsMentionCandidate, PendingCommsAttachment, body_needs_clamp,
     build_mention_candidates, clamp_body_preview, comms_kind_color_str, detect_mention_trigger,
     filter_mention_candidates, format_attachment_size, format_comms_timestamp, insert_mention,
-    is_safe_image_attachment, is_safe_raster_image_mime, is_system_notice_item,
-    recipient_pill_label, safe_attachment_cache_filename, sender_display_icon,
-    sender_display_name, short_thread_id, validate_comms_draft,
+    is_auto_routed_item, is_safe_image_attachment, is_safe_raster_image_mime,
+    is_system_notice_item, prepend_comms_target, recipient_pill_label,
+    safe_attachment_cache_filename, sender_display_icon, sender_display_name, short_thread_id,
+    validate_comms_draft,
 };
 use crate::drafts::DraftStore;
 use crate::issue_autocomplete::{
@@ -2066,7 +2067,7 @@ impl TiApp {
         let comms_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 5)
-                .placeholder("Message @agent or @all ...")
+                .placeholder("Message @agent, @all, or type naturally (auto-route)...")
         });
         let user_inbox_space_opts = build_comms_space_options(&spaces);
         let user_inbox_space_select = cx.new(|cx| {
@@ -9495,6 +9496,7 @@ impl TiApp {
         self.comms.sending = true;
         self.comms.send_error = None;
         self.comms.send_hint = None;
+        self.comms.clear_ambiguity();
         self.comms.mention_menu.close(false);
         if self.issue_autocomplete.target == Some(IssueAutocompleteTarget::CommsComposer) {
             self.close_issue_autocomplete(false, cx);
@@ -9551,17 +9553,26 @@ impl TiApp {
         match self.runtime.block_on(client.send_comms_message(&req)) {
             Ok(resp) => {
                 self.comms.sending = false;
-                let mut delivered_items = Vec::with_capacity(resp.deliveries.len());
-                for delivery in resp.deliveries {
-                    delivered_items.push(delivery.item.clone());
-                    self.comms.apply_live_item(delivery.item);
-                }
-                self.prefetch_comms_feed_images(&delivered_items, cx);
-                self.comms_composer_input
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                if self.comms.pending_scroll_to_bottom {
-                    self.comms.pending_scroll_to_bottom = false;
-                    self.comms_scroll_handle.scroll_to_bottom();
+                if resp.ambiguous == Some(true) {
+                    self.comms.restore_pending_attachments(pending);
+                    self.comms.set_ambiguity(
+                        resp.routing_reason,
+                        resp.suggested_targets.unwrap_or_default(),
+                    );
+                } else {
+                    self.comms.clear_ambiguity();
+                    let mut delivered_items = Vec::with_capacity(resp.deliveries.len());
+                    for delivery in resp.deliveries {
+                        delivered_items.push(delivery.item.clone());
+                        self.comms.apply_live_item(delivery.item);
+                    }
+                    self.prefetch_comms_feed_images(&delivered_items, cx);
+                    self.comms_composer_input
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    if self.comms.pending_scroll_to_bottom {
+                        self.comms.pending_scroll_to_bottom = false;
+                        self.comms_scroll_handle.scroll_to_bottom();
+                    }
                 }
             }
             Err(err) => {
@@ -9573,6 +9584,20 @@ impl TiApp {
             }
         }
         cx.notify();
+    }
+
+    fn apply_comms_ambiguity_target(
+        &mut self,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.comms_composer_input.read(cx).value().to_string();
+        let updated = prepend_comms_target(&draft, &alias);
+        self.comms_composer_input
+            .update(cx, |state, cx| state.set_value(updated, window, cx));
+        self.comms.clear_ambiguity();
+        self.send_comms_composer_message(window, cx);
     }
 
     fn open_ti_space_chat(
@@ -10565,6 +10590,7 @@ impl TiApp {
         let error_msg = self.comms.error.clone();
         let send_error = self.comms.send_error.clone();
         let send_hint = self.comms.send_hint.clone();
+        let ambiguity = self.comms.ambiguity.clone();
         let is_loading = self.comms.loading;
         let is_sending = self.comms.sending;
 
@@ -10820,6 +10846,7 @@ impl TiApp {
                     let sender_name = sender_display_name(item);
                     let sender_space_id = item.sender_space_id.clone();
                     let recipient_label = recipient_pill_label(item);
+                    let is_auto_routed = is_auto_routed_item(item);
                     let recipient_session_id = item.recipient_session_id.clone();
                     let recipient_space_id = item.recipient_space_id.clone();
                     let recipient_alias = item.recipient_alias.clone();
@@ -10963,6 +10990,23 @@ impl TiApp {
                                                 ))
                                                 .child(recipient_label),
                                         )
+                                        .when(is_auto_routed, |el| {
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comms-auto-{item_id}"
+                                                    )))
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(theme.secondary)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("auto"),
+                                            )
+                                        })
                                         .when_some(kind_label, |el, kind| {
                                             let kind_color = gpui::Hsla::from(rgb(
                                                 comms_kind_color_str(&kind),
@@ -11385,6 +11429,86 @@ impl TiApp {
                                             .into_any_element()
                                     }
                                 })),
+                        )
+                    })
+                    .when_some(ambiguity, |el, amb| {
+                        el.child(
+                            div()
+                                .id("comms-ambiguity-banner")
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(0xd29922))
+                                .bg(theme.secondary)
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(amb.reason),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("comms-ambiguity-dismiss")
+                                                .cursor_pointer()
+                                                .text_color(theme.muted_foreground)
+                                                .hover(|s| s.text_color(theme.foreground))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.comms.clear_ambiguity();
+                                                    cx.notify();
+                                                }))
+                                                .child(Icon::new(IconName::Close).xsmall()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .children(amb.suggested_targets.into_iter().map(
+                                            |alias| {
+                                                let alias_id = alias.clone();
+                                                let alias_click = alias.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comms-amb-chip-{alias_id}"
+                                                    )))
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(theme.background)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.accent)
+                                                    .hover(|s| s.border_color(theme.accent))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.apply_comms_ambiguity_target(
+                                                                alias_click.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(format!("@{alias}"))
+                                            },
+                                        )),
+                                ),
                         )
                     })
                     .when_some(send_error, |el, err| {
