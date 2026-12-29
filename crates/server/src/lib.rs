@@ -16,6 +16,7 @@ pub mod ti_page_tool;
 pub mod ti_plugins_tool;
 pub mod ti_secrets_tool;
 pub mod ti_tools;
+pub mod ti_user_inbox_tool;
 pub mod titles;
 
 use crate::auth::AuthConfig;

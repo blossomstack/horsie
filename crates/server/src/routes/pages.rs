@@ -93,6 +93,15 @@ pub async fn submit_page(
     let page = state.store.submit_page_responses(&page_id, responses)?;
     state.emit_pages_updated(Some(page.space_id.clone()), Some(page.id.clone()));
 
+    if let Ok(resolved_items) = state.store.auto_resolve_user_inbox_items_by_link(
+        &format!("ti://page/{}", page.id),
+        Some("Page submitted"),
+    ) {
+        for item in resolved_items {
+            state.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+        }
+    }
+
     let mut notified_session = false;
     let mut message_id = None;
     let mut delivery = None;

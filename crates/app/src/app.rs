@@ -13695,6 +13695,7 @@ impl TiApp {
                     ServerEvent::CommsFeedItemCreated(e) => {
                         self.handle_comms_feed_item_created(e.item, cx);
                     }
+                    ServerEvent::UserInboxUpdated(_) => {}
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
                         if issue.space_id == self.active_space_id {
@@ -27112,6 +27113,7 @@ impl TiApp {
                 let _ = self.refresh_bot_inbox_if_active(&bot_id);
                 cx.notify();
             }
+            TiStateChange::UserInboxUpdated { .. } => {}
             TiStateChange::InterSpaceMessageCreated { message } => {
                 let space_map: HashMap<String, (String, String)> = self
                     .spaces

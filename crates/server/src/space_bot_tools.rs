@@ -386,6 +386,7 @@ impl Hook for SpaceBotGateHook {
             request.tools.retain(|t| {
                 !is_space_tool_name(&t.name)
                     && t.name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
+                    && t.name != crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME
                     && (is_any_bot
                         || (t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
                             && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
@@ -440,6 +441,15 @@ impl Hook for SpaceBotGateHook {
 
         if call.name == crate::ti_page_tool::TI_PAGE_TOOL_NAME {
             if let Err(reason) = crate::ti_page_tool::resolve_ti_page_space(&self.store, session_id)
+            {
+                return Ok(HookAction::Block(reason));
+            }
+            return Ok(HookAction::Continue);
+        }
+
+        if call.name == crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME {
+            if let Err(reason) =
+                crate::ti_user_inbox_tool::resolve_ti_user_inbox_caller(&self.store, session_id)
             {
                 return Ok(HookAction::Block(reason));
             }

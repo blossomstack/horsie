@@ -1,6 +1,6 @@
 use crate::settings::ServerSettings;
 use crate::ti_tools::SessionStatusSnapshot;
-use ti_api::{bots, common, events, issues, pages, sessions, settings, spaces};
+use ti_api::{bots, common, events, issues, pages, sessions, settings, spaces, user_inbox};
 use ti_core::{
     AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig,
@@ -13,7 +13,8 @@ use ti_core::{
 use ti_extensions::{
     CalloutTone, ChoiceKind, ChoiceOption, DiscoveredPlugin, McpServerSnapshot, McpServerStatus,
     MetricItem, PageBlock, PageBlockResponse, PageRecord, PageSection, PageStatus, PageSummary,
-    ScheduleKind, ScheduledTask,
+    ScheduleKind, ScheduledTask, UserInboxItemRecord, UserInboxKind, UserInboxStatus,
+    UserInboxUrgency,
 };
 
 pub fn to_api_thinking_level(v: ThinkingLevel) -> common::ThinkingLevel {
@@ -40,6 +41,55 @@ pub fn to_api_page_status(v: PageStatus) -> pages::PageStatus {
         PageStatus::Submitted => pages::PageStatus::Submitted,
         PageStatus::Archived => pages::PageStatus::Archived,
     }
+}
+
+pub fn to_api_user_inbox_kind(v: UserInboxKind) -> user_inbox::UserInboxKind {
+    match v {
+        UserInboxKind::Decision => user_inbox::UserInboxKind::Decision,
+        UserInboxKind::Approval => user_inbox::UserInboxKind::Approval,
+        UserInboxKind::Credentials => user_inbox::UserInboxKind::Credentials,
+        UserInboxKind::Review => user_inbox::UserInboxKind::Review,
+        UserInboxKind::Action => user_inbox::UserInboxKind::Action,
+    }
+}
+
+pub fn to_api_user_inbox_urgency(v: UserInboxUrgency) -> user_inbox::UserInboxUrgency {
+    match v {
+        UserInboxUrgency::Low => user_inbox::UserInboxUrgency::Low,
+        UserInboxUrgency::Normal => user_inbox::UserInboxUrgency::Normal,
+        UserInboxUrgency::High => user_inbox::UserInboxUrgency::High,
+        UserInboxUrgency::Urgent => user_inbox::UserInboxUrgency::Urgent,
+    }
+}
+
+pub fn to_api_user_inbox_status(v: UserInboxStatus) -> user_inbox::UserInboxStatus {
+    match v {
+        UserInboxStatus::Open => user_inbox::UserInboxStatus::Open,
+        UserInboxStatus::Done => user_inbox::UserInboxStatus::Done,
+        UserInboxStatus::Dismissed => user_inbox::UserInboxStatus::Dismissed,
+    }
+}
+
+pub fn to_api_user_inbox_item(v: &UserInboxItemRecord) -> user_inbox::UserInboxItem {
+    user_inbox::UserInboxItem::new(
+        v.id.clone(),
+        v.space_id.clone(),
+        v.space_name.clone(),
+        v.space_icon.clone(),
+        v.bot_id.clone(),
+        v.session_id.clone(),
+        v.title.clone(),
+        v.summary.clone(),
+        to_api_user_inbox_kind(v.kind),
+        to_api_user_inbox_urgency(v.urgency),
+        to_api_user_inbox_status(v.status),
+        v.link.clone(),
+        v.resolution_note.clone(),
+        v.dedup_key.clone(),
+        v.created_at.clone(),
+        v.updated_at.clone(),
+        v.resolved_at.clone(),
+    )
 }
 
 pub fn to_api_callout_tone(v: CalloutTone) -> pages::CalloutTone {

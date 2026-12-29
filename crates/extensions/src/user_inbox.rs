@@ -1,0 +1,828 @@
+//! SQLite-backed **User Inbox ("For Me")** cross-space action backlog.
+
+use crate::session_store::{SessionStore, write_tx};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use ti_core::{AgentError, new_id};
+
+/// Default maximum rows returned by [`SessionStore::list_user_inbox_items`].
+pub const DEFAULT_USER_INBOX_LIST_LIMIT: usize = 200;
+/// Hard ceiling for `limit` in [`SessionStore::list_user_inbox_items`].
+pub const MAX_USER_INBOX_LIST_LIMIT: usize = 500;
+
+/// Errors returned by user inbox validation and storage operations.
+#[derive(Debug, thiserror::Error)]
+pub enum UserInboxError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error(transparent)]
+    Storage(#[from] AgentError),
+}
+
+/// Category of a user inbox action item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserInboxKind {
+    Decision,
+    Approval,
+    Credentials,
+    Review,
+    Action,
+}
+
+impl Default for UserInboxKind {
+    fn default() -> Self {
+        Self::Action
+    }
+}
+
+impl UserInboxKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Approval => "approval",
+            Self::Credentials => "credentials",
+            Self::Review => "review",
+            Self::Action => "action",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "decision" => Some(Self::Decision),
+            "approval" => Some(Self::Approval),
+            "credentials" => Some(Self::Credentials),
+            "review" => Some(Self::Review),
+            "action" => Some(Self::Action),
+            _ => None,
+        }
+    }
+}
+
+/// Priority/urgency level of a user inbox action item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserInboxUrgency {
+    Low,
+    Normal,
+    High,
+    Urgent,
+}
+
+impl Default for UserInboxUrgency {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl UserInboxUrgency {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Urgent => "urgent",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "normal" => Some(Self::Normal),
+            "high" => Some(Self::High),
+            "urgent" => Some(Self::Urgent),
+            _ => None,
+        }
+    }
+
+    pub fn is_high_priority(&self) -> bool {
+        matches!(self, Self::High | Self::Urgent)
+    }
+}
+
+/// Lifecycle status of a user inbox action item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserInboxStatus {
+    Open,
+    Done,
+    Dismissed,
+}
+
+impl Default for UserInboxStatus {
+    fn default() -> Self {
+        Self::Open
+    }
+}
+
+impl UserInboxStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Done => "done",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "done" => Some(Self::Done),
+            "dismissed" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted user inbox item enriched with space name and icon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInboxItemRecord {
+    pub id: String,
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub kind: UserInboxKind,
+    pub urgency: UserInboxUrgency,
+    pub status: UserInboxStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+}
+
+/// Input parameters for [`SessionStore::upsert_user_inbox_item`].
+#[derive(Debug, Clone)]
+pub struct UpsertUserInboxItem {
+    pub space_id: String,
+    pub bot_id: Option<String>,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub kind: UserInboxKind,
+    pub urgency: UserInboxUrgency,
+    pub link: Option<String>,
+    pub dedup_key: Option<String>,
+}
+
+/// Patch parameters for [`SessionStore::update_user_inbox_item`].
+#[derive(Debug, Clone, Default)]
+pub struct UpdateUserInboxItem {
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub kind: Option<UserInboxKind>,
+    pub urgency: Option<UserInboxUrgency>,
+    /// `None` leaves `link` unchanged; `Some(None)` clears it; `Some(Some(v))` replaces it.
+    pub link: Option<Option<String>>,
+}
+
+const SELECT_ENRICHED_COLS: &str = "
+    u.id,
+    u.space_id,
+    s.name AS space_name,
+    COALESCE(
+        (SELECT b.icon FROM bots b WHERE b.id = u.bot_id),
+        (SELECT b.icon FROM bots b WHERE b.space_id = u.space_id ORDER BY b.created_at ASC LIMIT 1)
+    ) AS space_icon,
+    u.bot_id,
+    u.session_id,
+    u.title,
+    u.summary,
+    u.kind,
+    u.urgency,
+    u.status,
+    u.link,
+    u.resolution_note,
+    u.dedup_key,
+    u.created_at,
+    u.updated_at,
+    u.resolved_at
+";
+
+fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
+    let kind_raw: String = row.get(8)?;
+    let urgency_raw: String = row.get(9)?;
+    let status_raw: String = row.get(10)?;
+    Ok(UserInboxItemRecord {
+        id: row.get(0)?,
+        space_id: row.get(1)?,
+        space_name: row.get(2)?,
+        space_icon: row.get(3)?,
+        bot_id: row.get(4)?,
+        session_id: row.get(5)?,
+        title: row.get(6)?,
+        summary: row.get(7)?,
+        kind: UserInboxKind::parse(&kind_raw).unwrap_or_default(),
+        urgency: UserInboxUrgency::parse(&urgency_raw).unwrap_or_default(),
+        status: UserInboxStatus::parse(&status_raw).unwrap_or_default(),
+        link: row.get(11)?,
+        resolution_note: row.get(12)?,
+        dedup_key: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+        resolved_at: row.get(16)?,
+    })
+}
+
+fn normalize_opt(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn get_by_id_conn(conn: &Connection, id: &str) -> Result<Option<UserInboxItemRecord>, UserInboxError> {
+    let sql = format!(
+        "SELECT {SELECT_ENRICHED_COLS}
+         FROM user_inbox_items u
+         LEFT JOIN spaces s ON s.id = u.space_id
+         WHERE u.id = ?1"
+    );
+    conn.query_row(&sql, params![id], row_to_record)
+        .optional()
+        .map_err(|e| UserInboxError::Storage(AgentError::Storage(format!("get user inbox item: {e}"))))
+}
+
+impl SessionStore {
+    /// Creates a new open user inbox item, or updates an existing open item in the same space
+    /// when `dedup_key` is provided and matches an open item.
+    pub fn upsert_user_inbox_item(
+        &self,
+        input: UpsertUserInboxItem,
+    ) -> Result<UserInboxItemRecord, UserInboxError> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(UserInboxError::Invalid("title must not be empty".to_string()));
+        }
+        let summary = input.summary.trim().to_string();
+        let bot_id = normalize_opt(input.bot_id.as_deref());
+        let session_id = normalize_opt(input.session_id.as_deref());
+        let link = normalize_opt(input.link.as_deref());
+        let dedup_key = normalize_opt(input.dedup_key.as_deref());
+        let now = Utc::now().to_rfc3339();
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox upsert tx: {e}")))?;
+
+        let space_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM spaces WHERE id = ?1",
+                params![&input.space_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("check space exists: {e}")))?
+            .unwrap_or(false);
+        if !space_exists {
+            return Err(UserInboxError::NotFound(format!(
+                "space not found: {}",
+                input.space_id
+            )));
+        }
+
+        let existing_id: Option<String> = if let Some(ref key) = dedup_key {
+            tx.query_row(
+                "SELECT id FROM user_inbox_items
+                 WHERE space_id = ?1 AND dedup_key = ?2 AND status = 'open'
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                params![&input.space_id, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(format!("lookup user_inbox dedup_key: {e}")))?
+        } else {
+            None
+        };
+
+        let item_id = if let Some(id) = existing_id {
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET title = ?1,
+                     summary = ?2,
+                     kind = ?3,
+                     urgency = ?4,
+                     link = COALESCE(?5, link),
+                     bot_id = COALESCE(?6, bot_id),
+                     session_id = COALESCE(?7, session_id),
+                     updated_at = ?8
+                 WHERE id = ?9",
+                params![
+                    title,
+                    summary,
+                    input.kind.as_str(),
+                    input.urgency.as_str(),
+                    link,
+                    bot_id,
+                    session_id,
+                    now,
+                    id,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("update dedup user_inbox item: {e}")))?;
+            id
+        } else {
+            let id = new_id();
+            tx.execute(
+                "INSERT INTO user_inbox_items
+                 (id, space_id, bot_id, session_id, title, summary, kind, urgency, status, link, resolution_note, dedup_key, created_at, updated_at, resolved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, NULL, ?10, ?11, ?12, NULL)",
+                params![
+                    id,
+                    input.space_id,
+                    bot_id,
+                    session_id,
+                    title,
+                    summary,
+                    input.kind.as_str(),
+                    input.urgency.as_str(),
+                    link,
+                    dedup_key,
+                    now,
+                    now,
+                ],
+            )
+            .map_err(|e| AgentError::Storage(format!("insert user_inbox item: {e}")))?;
+            id
+        };
+
+        let record = get_by_id_conn(&tx, &item_id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {item_id}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox upsert: {e}")))?;
+        Ok(record)
+    }
+
+    /// Updates mutable fields of an existing user inbox item.
+    /// When `expected_space_id` is `Some`, returns `NotFound` if the item belongs to another space.
+    pub fn update_user_inbox_item(
+        &self,
+        id: &str,
+        expected_space_id: Option<&str>,
+        patch: UpdateUserInboxItem,
+    ) -> Result<UserInboxItemRecord, UserInboxError> {
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox update tx: {e}")))?;
+
+        let existing = get_by_id_conn(&tx, id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
+        if let Some(space_id) = expected_space_id {
+            if existing.space_id != space_id {
+                return Err(UserInboxError::NotFound(format!(
+                    "user inbox item not found: {id}"
+                )));
+            }
+        }
+
+        let title = match patch.title {
+            Some(t) => {
+                let trimmed = t.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(UserInboxError::Invalid("title must not be empty".to_string()));
+                }
+                trimmed
+            }
+            None => existing.title,
+        };
+        let summary = match patch.summary {
+            Some(s) => s.trim().to_string(),
+            None => existing.summary,
+        };
+        let kind = patch.kind.unwrap_or(existing.kind);
+        let urgency = patch.urgency.unwrap_or(existing.urgency);
+        let link = match patch.link {
+            Some(opt) => normalize_opt(opt.as_deref()),
+            None => existing.link,
+        };
+        let now = Utc::now().to_rfc3339();
+
+        tx.execute(
+            "UPDATE user_inbox_items
+             SET title = ?1,
+                 summary = ?2,
+                 kind = ?3,
+                 urgency = ?4,
+                 link = ?5,
+                 updated_at = ?6
+             WHERE id = ?7",
+            params![
+                title,
+                summary,
+                kind.as_str(),
+                urgency.as_str(),
+                link,
+                now,
+                id,
+            ],
+        )
+        .map_err(|e| AgentError::Storage(format!("update user_inbox item: {e}")))?;
+
+        let record = get_by_id_conn(&tx, id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox update: {e}")))?;
+        Ok(record)
+    }
+
+    /// Fetches a single user inbox item by ID, enriched with space name and icon.
+    pub fn get_user_inbox_item(&self, id: &str) -> Result<Option<UserInboxItemRecord>, UserInboxError> {
+        let conn = self.lock_db();
+        get_by_id_conn(&conn, id)
+    }
+
+    /// Lists user inbox items matching optional filters, ordered by urgency DESC then `updated_at DESC`.
+    pub fn list_user_inbox_items(
+        &self,
+        status: Option<UserInboxStatus>,
+        space_id: Option<&str>,
+        urgency: Option<UserInboxUrgency>,
+        limit: Option<usize>,
+    ) -> Result<Vec<UserInboxItemRecord>, UserInboxError> {
+        let limit = limit
+            .unwrap_or(DEFAULT_USER_INBOX_LIST_LIMIT)
+            .clamp(1, MAX_USER_INBOX_LIST_LIMIT) as i64;
+        let status_str = status.map(|s| s.as_str().to_string());
+        let space_str = space_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let urgency_str = urgency.map(|u| u.as_str().to_string());
+
+        let sql = format!(
+            "SELECT {SELECT_ENRICHED_COLS}
+             FROM user_inbox_items u
+             LEFT JOIN spaces s ON s.id = u.space_id
+             WHERE (?1 IS NULL OR u.status = ?1)
+               AND (?2 IS NULL OR u.space_id = ?2)
+               AND (?3 IS NULL OR u.urgency = ?3)
+             ORDER BY
+               CASE u.urgency
+                   WHEN 'urgent' THEN 4
+                   WHEN 'high' THEN 3
+                   WHEN 'normal' THEN 2
+                   WHEN 'low' THEN 1
+                   ELSE 0
+               END DESC,
+               u.updated_at DESC,
+               u.created_at DESC
+             LIMIT ?4"
+        );
+
+        let conn = self.lock_db();
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| AgentError::Storage(format!("prepare list_user_inbox_items: {e}")))?;
+        let rows = stmt
+            .query_map(params![status_str, space_str, urgency_str, limit], row_to_record)
+            .map_err(|e| AgentError::Storage(format!("query list_user_inbox_items: {e}")))?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(
+                row.map_err(|e| AgentError::Storage(format!("read user_inbox row: {e}")))?,
+            );
+        }
+        Ok(items)
+    }
+
+    /// Counts open user inbox items (globally or within a single space).
+    pub fn count_open_user_inbox_items(&self, space_id: Option<&str>) -> Result<u64, UserInboxError> {
+        let space_str = space_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let conn = self.lock_db();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM user_inbox_items
+                 WHERE status = 'open' AND (?1 IS NULL OR space_id = ?1)",
+                params![space_str],
+                |row| row.get(0),
+            )
+            .map_err(|e| AgentError::Storage(format!("count open user_inbox items: {e}")))?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Marks an item `done` or `dismissed` with an optional resolution note.
+    pub fn resolve_user_inbox_item(
+        &self,
+        id: &str,
+        expected_space_id: Option<&str>,
+        status: UserInboxStatus,
+        note: Option<&str>,
+    ) -> Result<UserInboxItemRecord, UserInboxError> {
+        if !matches!(status, UserInboxStatus::Done | UserInboxStatus::Dismissed) {
+            return Err(UserInboxError::Invalid(
+                "resolve status must be 'done' or 'dismissed'".to_string(),
+            ));
+        }
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox resolve tx: {e}")))?;
+
+        let existing = get_by_id_conn(&tx, id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
+        if let Some(space_id) = expected_space_id {
+            if existing.space_id != space_id {
+                return Err(UserInboxError::NotFound(format!(
+                    "user inbox item not found: {id}"
+                )));
+            }
+        }
+
+        let note = normalize_opt(note);
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE user_inbox_items
+             SET status = ?1,
+                 resolution_note = ?2,
+                 resolved_at = ?3,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![status.as_str(), note, now, now, id],
+        )
+        .map_err(|e| AgentError::Storage(format!("resolve user_inbox item: {e}")))?;
+
+        let record = get_by_id_conn(&tx, id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox resolve: {e}")))?;
+        Ok(record)
+    }
+
+    /// Reopens a resolved or dismissed item back to `open`.
+    pub fn reopen_user_inbox_item(
+        &self,
+        id: &str,
+        expected_space_id: Option<&str>,
+    ) -> Result<UserInboxItemRecord, UserInboxError> {
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox reopen tx: {e}")))?;
+
+        let existing = get_by_id_conn(&tx, id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
+        if let Some(space_id) = expected_space_id {
+            if existing.space_id != space_id {
+                return Err(UserInboxError::NotFound(format!(
+                    "user inbox item not found: {id}"
+                )));
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE user_inbox_items
+             SET status = 'open',
+                 resolution_note = NULL,
+                 resolved_at = NULL,
+                 updated_at = ?1
+             WHERE id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| AgentError::Storage(format!("reopen user_inbox item: {e}")))?;
+
+        let record = get_by_id_conn(&tx, id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox reopen: {e}")))?;
+        Ok(record)
+    }
+
+    /// Auto-resolves any `open` user inbox items whose `link` matches `link` (or `link#...`).
+    /// Returns the newly resolved records.
+    pub fn auto_resolve_user_inbox_items_by_link(
+        &self,
+        link: &str,
+        note: Option<&str>,
+    ) -> Result<Vec<UserInboxItemRecord>, UserInboxError> {
+        let trimmed = link.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefix_pattern = format!("{trimmed}#%");
+        let note = normalize_opt(note);
+        let now = Utc::now().to_rfc3339();
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox auto_resolve tx: {e}")))?;
+
+        let ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM user_inbox_items
+                     WHERE status = 'open'
+                       AND (link = ?1 OR link LIKE ?2)",
+                )
+                .map_err(|e| AgentError::Storage(format!("prepare auto_resolve lookup: {e}")))?;
+            let rows = stmt
+                .query_map(params![trimmed, prefix_pattern], |row| row.get::<_, String>(0))
+                .map_err(|e| AgentError::Storage(format!("query auto_resolve lookup: {e}")))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| AgentError::Storage(format!("read auto_resolve id: {e}")))?);
+            }
+            out
+        };
+
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut resolved = Vec::with_capacity(ids.len());
+        for id in &ids {
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET status = 'done',
+                     resolution_note = COALESCE(resolution_note, ?1),
+                     resolved_at = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![note, now, now, id],
+            )
+            .map_err(|e| AgentError::Storage(format!("auto_resolve user_inbox item: {e}")))?;
+            if let Some(rec) = get_by_id_conn(&tx, id)? {
+                resolved.push(rec);
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox auto_resolve: {e}")))?;
+        Ok(resolved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use ti_core::ThinkingLevel;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_store(name: &str) -> (TempDir, Arc<SessionStore>) {
+        let dir = std::env::temp_dir().join(format!("ti-user-inbox-{name}-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        (TempDir(dir), store)
+    }
+
+    #[test]
+    fn upsert_dedup_sorting_resolve_reopen_and_auto_resolve() {
+        let (_dir, store) = temp_store("crud");
+        let space_a = store.create_space("Alpha").unwrap();
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
+            .unwrap();
+        let space_b = store.create_space("Beta").unwrap();
+
+        // Upsert with dedup_key creates an open item enriched with space name & icon
+        let first = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space_a.id.clone(),
+                bot_id: Some(bot_a.id.clone()),
+                session_id: Some(bot_a.session_id.clone()),
+                title: "Approve release".to_string(),
+                summary: "v1.0 ready".to_string(),
+                kind: UserInboxKind::Approval,
+                urgency: UserInboxUrgency::Normal,
+                link: Some("ti://page/page-1".to_string()),
+                dedup_key: Some("release-v1".to_string()),
+            })
+            .unwrap();
+        assert_eq!(first.status, UserInboxStatus::Open);
+        assert_eq!(first.space_name.as_deref(), Some("Alpha"));
+        assert_eq!(first.space_icon.as_deref(), Some(bot_a.icon.as_str()));
+
+        // Re-upserting with same (space_id, dedup_key) while open updates in place
+        let updated = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space_a.id.clone(),
+                bot_id: None,
+                session_id: None,
+                title: "Approve release v1.0.1".to_string(),
+                summary: "Updated checklist".to_string(),
+                kind: UserInboxKind::Approval,
+                urgency: UserInboxUrgency::High,
+                link: None,
+                dedup_key: Some("release-v1".to_string()),
+            })
+            .unwrap();
+        assert_eq!(updated.id, first.id);
+        assert_eq!(updated.title, "Approve release v1.0.1");
+        assert_eq!(updated.urgency, UserInboxUrgency::High);
+        assert_eq!(updated.link.as_deref(), Some("ti://page/page-1"));
+        assert_eq!(updated.bot_id.as_deref(), Some(bot_a.id.as_str()));
+
+        // Same dedup_key in another space creates a separate item
+        let urgent_b = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space_b.id.clone(),
+                bot_id: None,
+                session_id: None,
+                title: "Rotate API key".to_string(),
+                summary: "Expired".to_string(),
+                kind: UserInboxKind::Credentials,
+                urgency: UserInboxUrgency::Urgent,
+                link: None,
+                dedup_key: Some("release-v1".to_string()),
+            })
+            .unwrap();
+        assert_ne!(urgent_b.id, first.id);
+
+        let low_a = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space_a.id.clone(),
+                bot_id: Some(bot_a.id.clone()),
+                session_id: None,
+                title: "Low priority review".to_string(),
+                summary: "".to_string(),
+                kind: UserInboxKind::Review,
+                urgency: UserInboxUrgency::Low,
+                link: None,
+                dedup_key: None,
+            })
+            .unwrap();
+
+        // Urgency DESC ordering: Urgent -> High -> Low
+        let open = store
+            .list_user_inbox_items(Some(UserInboxStatus::Open), None, None, None)
+            .unwrap();
+        assert_eq!(open.len(), 3);
+        assert_eq!(open[0].id, urgent_b.id);
+        assert_eq!(open[1].id, first.id);
+        assert_eq!(open[2].id, low_a.id);
+        assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 3);
+        assert_eq!(
+            store.count_open_user_inbox_items(Some(&space_a.id)).unwrap(),
+            2
+        );
+
+        // Auto-resolve by link
+        let auto = store
+            .auto_resolve_user_inbox_items_by_link("ti://page/page-1", Some("Page submitted"))
+            .unwrap();
+        assert_eq!(auto.len(), 1);
+        assert_eq!(auto[0].id, first.id);
+        assert_eq!(auto[0].status, UserInboxStatus::Done);
+        assert_eq!(auto[0].resolution_note.as_deref(), Some("Page submitted"));
+        assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 2);
+
+        // Reopen restores open status and clears resolution_note/resolved_at
+        let reopened = store.reopen_user_inbox_item(&first.id, None).unwrap();
+        assert_eq!(reopened.status, UserInboxStatus::Open);
+        assert!(reopened.resolution_note.is_none());
+        assert!(reopened.resolved_at.is_none());
+        assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 3);
+
+        // Resolve as dismissed with note
+        let dismissed = store
+            .resolve_user_inbox_item(
+                &low_a.id,
+                Some(&space_a.id),
+                UserInboxStatus::Dismissed,
+                Some("Not needed"),
+            )
+            .unwrap();
+        assert_eq!(dismissed.status, UserInboxStatus::Dismissed);
+        assert_eq!(dismissed.resolution_note.as_deref(), Some("Not needed"));
+        assert!(dismissed.resolved_at.is_some());
+
+        // Cross-space update/resolve rejected
+        assert!(matches!(
+            store.resolve_user_inbox_item(
+                &urgent_b.id,
+                Some(&space_a.id),
+                UserInboxStatus::Done,
+                None,
+            ),
+            Err(UserInboxError::NotFound(_))
+        ));
+    }
+}

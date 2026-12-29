@@ -19,6 +19,7 @@ pub mod secrets;
 pub mod session_context;
 pub mod session_store;
 pub mod skills;
+pub mod user_inbox;
 
 pub use agy::{
     AgyRuntime, PermissionRoute, build_acp_mcp_servers, is_ti_bridge_tool, map_agy_mode,
@@ -128,4 +129,9 @@ pub use skills::{
     discover_coding_session_skills, discover_coding_session_skills_from_store,
     discover_skills_from_store, discover_skills_in_plugins_dir, discover_workspace_skills,
     parse_skill_frontmatter,
+};
+pub use user_inbox::{
+    DEFAULT_USER_INBOX_LIST_LIMIT, MAX_USER_INBOX_LIST_LIMIT, UpdateUserInboxItem,
+    UpsertUserInboxItem, UserInboxError, UserInboxItemRecord, UserInboxKind, UserInboxStatus,
+    UserInboxUrgency,
 };

@@ -210,6 +210,14 @@ struct BotInboxUpdatedEvent {
     unread_count: u64,
 }
 
+struct UserInboxUpdatedEvent {
+    #[skip_if_none]
+    item_id: Option<String>,
+    #[skip_if_none]
+    space_id: Option<String>,
+    open_count: u64,
+}
+
 struct InterSpaceMessageCreatedEvent {
     message: InterSpaceMessage,
 }
@@ -251,6 +259,7 @@ union ServerEvent {
     BotUpdated(BotUpdatedEvent),
     BotDeleted(BotDeletedEvent),
     BotInboxUpdated(BotInboxUpdatedEvent),
+    UserInboxUpdated(UserInboxUpdatedEvent),
     InterSpaceMessageCreated(InterSpaceMessageCreatedEvent),
     CommsFeedItemCreated(CommsFeedItemCreatedEvent),
     SettingsUpdated(StateChangePayload),
