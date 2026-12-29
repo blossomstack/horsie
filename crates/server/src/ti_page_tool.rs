@@ -1,16 +1,29 @@
+use crate::horsie_message_user_tool::resolve_space_comms_sender;
 use crate::space_bot_tools::resolve_space_caller;
 use crate::ti_tools::{TiAdminContext, TiStateChange};
 use async_trait::async_trait;
+use chrono::Utc;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use horsie_core::policy::RuleOutcome;
 use horsie_core::{
-    Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
-    ToolDefinition, ToolResult, ToolRisk,
+    Extension, ExtensionContext, InboxSeverity, PermissionMode, Result, Tool, ToolCall,
+    ToolContext, ToolDefinition, ToolResult, ToolRisk, new_id,
 };
-use horsie_extensions::{PageRecord, PageSection, PageStatus, SessionStore};
+use horsie_extensions::{CommsFeedItemRecord, PageRecord, PageSection, PageStatus, SessionStore};
 
 pub const TI_PAGE_TOOL_NAME: &str = "horsie_page";
+pub const PAGE_PUBLISHED_SOURCE_KIND: &str = "page_published";
+
+fn format_page_published_comms_body(summary: &str, page_id: &str) -> String {
+    let lead = summary.trim();
+    let lead = if lead.is_empty() {
+        "Published a new Page."
+    } else {
+        lead
+    };
+    format!("{lead}\n\n[Open Page](horsie://page/{page_id})")
+}
 
 const SECTIONS_SCHEMA_HINT: &str = "Expected array of PageSection: \
 { id: string, title: string, blocks: PageBlock[] }. \
@@ -318,6 +331,42 @@ impl Tool for TiPageTool {
                     space_id: page.space_id.clone(),
                     page_id: Some(page.id.clone()),
                 });
+                let (space_name, sender_icon) =
+                    resolve_space_comms_sender(&self.admin.store, &page.space_id);
+                let comms_record = CommsFeedItemRecord {
+                    id: new_id(),
+                    source_kind: PAGE_PUBLISHED_SOURCE_KIND.to_string(),
+                    created_at: Utc::now().to_rfc3339(),
+                    sender_type: "bot".to_string(),
+                    sender_name: space_name.clone(),
+                    sender_icon,
+                    sender_space_id: Some(page.space_id.clone()),
+                    sender_space_name: Some(space_name),
+                    recipient_alias: "@You".to_string(),
+                    recipient_space_id: None,
+                    recipient_space_name: None,
+                    recipient_session_id: Some(page.session_id.clone()),
+                    recipient_session_title: None,
+                    subject: Some(page.title.clone()),
+                    body: format_page_published_comms_body(&page.summary, &page.id),
+                    kind: None,
+                    thread_id: None,
+                    hop_count: None,
+                    attachments: Vec::new(),
+                };
+                if let Err(err) = self.admin.store.insert_comms_feed_item(&comms_record) {
+                    tracing::warn!(
+                        page_id = %page.id,
+                        space_id = %page.space_id,
+                        error = %err,
+                        "failed to persist published page comms feed item"
+                    );
+                } else {
+                    self.admin.emit(TiStateChange::BotMessageUserCreated {
+                        item: comms_record,
+                        severity: InboxSeverity::Info,
+                    });
+                }
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,

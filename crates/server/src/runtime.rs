@@ -2256,6 +2256,72 @@ impl ServerState {
             .delivery_target()
     }
 
+    /// Forwards an `ask_user` question (`AgentEvent::QuestionAsked`) into Comms Group Chat
+    /// (`comms_feed_items` + `ServerEvent::CommsFeedItemCreated`) for any non-archived session
+    /// belonging to a space or the built-in Horsie root bot. Non-fatal on persistence error.
+    fn record_question_comms_feed_item(&self, request: &horsie_core::QuestionRequest) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let (space_id, recipient_session_title) = match self.store.get_session(&request.session_id)
+        {
+            Ok(Some(sess)) => {
+                if sess.archived_at.is_some() {
+                    return;
+                }
+                let title = if horsie_extensions::is_maintainer_bot_session_id(&sess.id) {
+                    None
+                } else {
+                    Some(sess.title)
+                };
+                (sess.space_id, title)
+            }
+            _ if request.session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
+                || request.session_id == horsie_extensions::LEGACY_TI_SESSION_ID =>
+            {
+                (horsie_core::ROOT_SPACE_ID.to_string(), None)
+            }
+            _ => return,
+        };
+        let (space_name, sender_icon) =
+            crate::horsie_message_user_tool::resolve_space_comms_sender(&self.store, &space_id);
+        let record = horsie_extensions::CommsFeedItemRecord {
+            id: horsie_core::new_id(),
+            source_kind: QUESTION_SOURCE_KIND.to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            sender_type: "bot".to_string(),
+            sender_name: space_name.clone(),
+            sender_icon,
+            sender_space_id: Some(space_id),
+            sender_space_name: Some(space_name),
+            recipient_alias: "@You".to_string(),
+            recipient_space_id: None,
+            recipient_space_name: None,
+            recipient_session_id: Some(request.session_id.clone()),
+            recipient_session_title,
+            subject: Some("Question".to_string()),
+            body: format_question_comms_body(
+                &request.prompt,
+                &request.options,
+                &request.session_id,
+            ),
+            kind: None,
+            thread_id: None,
+            hop_count: None,
+            attachments: Vec::new(),
+        };
+        if let Err(err) = self.store.insert_comms_feed_item(&record) {
+            tracing::warn!(
+                session_id = %request.session_id,
+                question_id = %request.id,
+                error = %err,
+                "failed to persist question comms feed item"
+            );
+            return;
+        }
+        self.emit_comms_feed_item_created(&record);
+    }
+
     /// Publishes a freshly enqueued inbox event to SSE clients and wakes its bot right away if
     /// the bot's inbox settings call for an immediate wake-up.
     pub fn deliver_bot_inbox_event(self: &Arc<Self>, msg: Option<horsie_core::InboxMessage>) {
@@ -2306,6 +2372,9 @@ impl ServerState {
                                     .map(|s| s.space_id);
                                 let api_ev = to_api_server_event(&ev, space_id);
                                 let _ = event_tx.send(api_ev);
+                                if let AgentEvent::QuestionAsked { ref request } = ev {
+                                    state.record_question_comms_feed_item(request);
+                                }
                                 if let Some(kind) = waiting_for_input_kind(&ev) {
                                     let msg = state.record_session_waiting_for_input(sid, kind);
                                     state.deliver_bot_inbox_event(msg);
@@ -3235,6 +3304,44 @@ fn agent_event_session_id(ev: &AgentEvent) -> &str {
         AgentEvent::QuestionAsked { request } => request.session_id.as_str(),
         AgentEvent::ApprovalRequested { request } => request.session_id.as_str(),
     }
+}
+
+pub const QUESTION_SOURCE_KIND: &str = "question";
+const MAX_COMMS_QUESTION_OPTIONS: usize = 6;
+
+fn format_question_comms_body(
+    prompt: &str,
+    options: &[horsie_core::QuestionOption],
+    session_id: &str,
+) -> String {
+    let mut parts = Vec::new();
+    let trimmed_prompt = prompt.trim();
+    if !trimmed_prompt.is_empty() {
+        parts.push(trimmed_prompt.to_string());
+    }
+    let labels: Vec<&str> = options
+        .iter()
+        .map(|o| o.label.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !labels.is_empty() {
+        let mut bullets: Vec<String> = labels
+            .iter()
+            .take(MAX_COMMS_QUESTION_OPTIONS)
+            .map(|l| format!("- {l}"))
+            .collect();
+        if labels.len() > MAX_COMMS_QUESTION_OPTIONS {
+            bullets.push(format!(
+                "- …and {} more",
+                labels.len() - MAX_COMMS_QUESTION_OPTIONS
+            ));
+        }
+        parts.push(bullets.join("\n"));
+    }
+    parts.push(format!(
+        "[Answer in session](horsie://session/{session_id})"
+    ));
+    parts.join("\n\n")
 }
 
 fn waiting_for_input_kind(ev: &AgentEvent) -> Option<WaitingForInputKind> {
