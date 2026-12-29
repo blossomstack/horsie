@@ -10,11 +10,14 @@ pub enum ViewKind {
     RegularSession,
     SessionsList,
     IssuesList,
+    IssueDetail,
+    PagesList,
+    PageViewer,
 }
 
 /// Commands accepted identically from in-TUI shortcuts, the `:` command bar,
 /// and external launchers over the Unix IPC socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum AppCommand {
     /// Open the list of all spaces.
@@ -45,6 +48,13 @@ pub enum AppCommand {
         #[serde(default)]
         space: Option<String>,
     },
+    /// Open the detail view for a specific issue.
+    OpenIssue { issue_id: String },
+    /// Move an issue to a new Kanban status.
+    MoveIssueStatus {
+        issue_id: String,
+        status: IssueStatus,
+    },
     /// Create a new issue in the given (or active) space.
     CreateIssue {
         #[serde(default)]
@@ -53,6 +63,21 @@ pub enum AppCommand {
         #[serde(default)]
         description: Option<String>,
     },
+    /// Stop/interrupt a specific session.
+    StopSession { session_id: String },
+    /// Archive a specific session.
+    ArchiveSession { session_id: String },
+    /// Open the pages list for the given (or active) space.
+    ShowPages {
+        #[serde(default)]
+        space: Option<String>,
+    },
+    /// Open a specific structured page by ID.
+    OpenPage { page_id: String },
+    /// Submit draft responses for the given page.
+    SubmitPage { page_id: String },
+    /// Reopen a submitted page for editing.
+    ReopenPage { page_id: String },
     /// Send a chat message to the currently open session.
     SendMessage { text: String },
     /// Interrupt the currently running turn in the active session.
