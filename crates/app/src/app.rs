@@ -1548,6 +1548,8 @@ pub struct TiApp {
     pub(crate) onboarding_model_input: Entity<InputState>,
     archive_retention_days: u32,
     max_subagents_per_session: usize,
+    root_bot_autonomy: String,
+    root_bot_autonomy_error: Option<String>,
 
     // Spaces & Session state
     spaces: Vec<SpaceMeta>,
@@ -1934,6 +1936,11 @@ impl TiApp {
             .as_ref()
             .map(|s| s.max_subagents_per_session as usize)
             .unwrap_or(horsie_core::DEFAULT_MAX_SUBAGENTS_PER_SESSION);
+        let initial_root_bot_autonomy = normalize_root_bot_autonomy(
+            initial_server_settings
+                .as_ref()
+                .and_then(|s| s.root_bot_autonomy.as_deref()),
+        );
         let initial_title_model = initial_server_settings
             .as_ref()
             .and_then(|s| s.title_model.as_ref())
@@ -3553,6 +3560,8 @@ impl TiApp {
             onboarding_model_input,
             archive_retention_days: initial_archive_retention_days,
             max_subagents_per_session: initial_max_subagents_per_session,
+            root_bot_autonomy: initial_root_bot_autonomy,
+            root_bot_autonomy_error: None,
             spaces,
             active_space_id,
             space_select,
@@ -21603,6 +21612,285 @@ impl TiApp {
         cx.notify();
     }
 
+    fn set_root_bot_autonomy(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+        if self.root_bot_autonomy == mode && self.root_bot_autonomy_error.is_none() {
+            return;
+        }
+        let Some(client) = self.server_client.clone() else {
+            self.root_bot_autonomy_error = Some("Not connected to a server.".to_string());
+            cx.notify();
+            return;
+        };
+        let previous = self.root_bot_autonomy.clone();
+        let req = UpdateSettingsRequest::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(mode.to_string()),
+        );
+        match self.runtime.block_on(client.update_settings(&req)) {
+            Ok(updated) => {
+                self.root_bot_autonomy = normalize_root_bot_autonomy(
+                    updated.root_bot_autonomy.as_deref().or(Some(mode)),
+                );
+                self.root_bot_autonomy_error = None;
+                self.settings_feedback = Some(if self.root_bot_autonomy == "full" {
+                    "Root bot autonomy set to Full Control".to_string()
+                } else {
+                    "Root bot autonomy set to Confirm (Default)".to_string()
+                });
+            }
+            Err(err) => {
+                self.root_bot_autonomy = previous;
+                self.root_bot_autonomy_error =
+                    Some(format!("Failed to update root bot autonomy: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_root_bot_autonomy_card(
+        &self,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_full = self.root_bot_autonomy == "full";
+        let warning_base = gpui::Hsla::from(rgb(0xf59e0b));
+        let warning_text = gpui::Hsla::from(rgb(0xd29922));
+        let error_text = gpui::Hsla::from(rgb(0xf85149));
+
+        let status_badge = if is_full {
+            settings_status_badge("Full Control", StatusBadgeTone::Warning, theme)
+        } else {
+            settings_status_badge("Confirm (Default)", StatusBadgeTone::Success, theme)
+        };
+
+        let confirm_selected = !is_full;
+        let full_selected = is_full;
+
+        let toggle = div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_lg()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("root-autonomy-confirm-btn")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .border_1()
+                    .border_color(if confirm_selected {
+                        theme.border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .bg(if confirm_selected {
+                        theme.secondary
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .font_weight(if confirm_selected {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if confirm_selected {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .when(!confirm_selected, |el| {
+                        let hover_bg = theme.secondary.opacity(0.6);
+                        el.hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_root_bot_autonomy("confirm", cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .xsmall()
+                            .text_color(if confirm_selected {
+                                gpui::Hsla::from(rgb(0x3fb950))
+                            } else {
+                                theme.muted_foreground
+                            }),
+                    )
+                    .child("Confirm (Default)"),
+            )
+            .child(
+                div()
+                    .id("root-autonomy-full-btn")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .border_1()
+                    .border_color(if full_selected {
+                        warning_base.opacity(0.45)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .bg(if full_selected {
+                        warning_base.opacity(0.16)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .font_weight(if full_selected {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if full_selected {
+                        warning_text
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .when(!full_selected, |el| {
+                        let hover_bg = theme.secondary.opacity(0.6);
+                        el.hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_root_bot_autonomy("full", cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::Bot)
+                            .xsmall()
+                            .text_color(if full_selected {
+                                warning_text
+                            } else {
+                                theme.muted_foreground
+                            }),
+                    )
+                    .child("Full Control"),
+            );
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(settings_row(
+                "Autonomy Mode",
+                Some(
+                    "Applies only to the built-in Horsie root bot. Changes take effect immediately."
+                        .into(),
+                ),
+                toggle.into_any_element(),
+                theme,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_md()
+                    .bg(if is_full {
+                        warning_base.opacity(0.08)
+                    } else {
+                        theme.background.opacity(0.6)
+                    })
+                    .border_1()
+                    .border_color(if is_full {
+                        warning_base.opacity(0.3)
+                    } else {
+                        theme.border.opacity(0.7)
+                    })
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(px(1.0))
+                            .child(Icon::new(IconName::Info).xsmall().text_color(if is_full {
+                                warning_text
+                            } else {
+                                theme.muted_foreground
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Full Control lets the Horsie root bot execute routine admin changes \
+                                 (horsie_secrets, horsie_bots updates, horsie_mcp_servers, \
+                                 non-autonomy settings, and hooks) without blocking for confirmation, \
+                                 with an audit entry logged to Comms.",
+                            )
+                            .child(
+                                "Always hard-stop gated even in Full Control: deleting spaces or bots, \
+                                 server control, and changing this autonomy setting itself. Space \
+                                 maintainers always keep their gates.",
+                            ),
+                    ),
+            )
+            .when_some(self.root_bot_autonomy_error.clone(), |el, err_msg| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(error_text.opacity(0.1))
+                        .border_1()
+                        .border_color(error_text.opacity(0.5))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(error_text)
+                        .child(
+                            Icon::new(IconName::CircleX)
+                                .xsmall()
+                                .text_color(error_text),
+                        )
+                        .child(err_msg),
+                )
+            })
+            .into_any_element();
+
+        settings_section_card(
+            "Root Bot Autonomy",
+            Some(
+                "Control whether the Horsie root bot asks for confirmation on routine admin changes."
+                    .into(),
+            ),
+            Some(status_badge),
+            body,
+            theme,
+        )
+    }
+
     fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let archived_count = self
             .server_client
@@ -21645,6 +21933,7 @@ impl TiApp {
                 ),
                 &theme,
             ))
+            .child(self.render_root_bot_autonomy_card(&theme, cx))
             .child(settings_section_card(
                 "Appearance",
                 None,
@@ -30060,6 +30349,10 @@ impl TiApp {
                     inp.set_value(max_subagents.to_string(), window, cx);
                 });
             }
+            let root_bot_autonomy = normalize_root_bot_autonomy(s.root_bot_autonomy.as_deref());
+            if root_bot_autonomy != self.root_bot_autonomy {
+                self.root_bot_autonomy = root_bot_autonomy;
+            }
         }
         if let Some(configs) = snapshot.provider_configs {
             self.apply_provider_configs(configs, window, cx);
@@ -33517,6 +33810,14 @@ fn active_left_rail_width(active_view: ActiveView, active_is_root: bool) -> f32 
     }
 }
 
+/// Normalizes server-supplied `root_bot_autonomy` values, failing closed to `"confirm"`.
+fn normalize_root_bot_autonomy(raw: Option<&str>) -> String {
+    match raw {
+        Some("full") => "full".to_string(),
+        _ => "confirm".to_string(),
+    }
+}
+
 /// Top drag inset height for macOS chromeless traffic-light embedding.
 fn macos_top_drag_inset(is_macos: bool, is_fullscreen: bool) -> f32 {
     if is_macos && !is_fullscreen {
@@ -33530,8 +33831,19 @@ fn macos_top_drag_inset(is_macos: bool, is_fullscreen: bool) -> f32 {
 mod shell_layout_tests {
     use super::{
         ActiveView, GLOBAL_RAIL_WIDTH, MACOS_TRAFFIC_LIGHT_INSET, SETTINGS_SIDEBAR_WIDTH,
-        SPACE_RAIL_WIDTH, active_left_rail_width, macos_top_drag_inset, should_show_space_rail,
+        SPACE_RAIL_WIDTH, active_left_rail_width, macos_top_drag_inset,
+        normalize_root_bot_autonomy, should_show_space_rail,
     };
+
+    #[test]
+    fn root_bot_autonomy_normalizes_and_fails_closed() {
+        assert_eq!(normalize_root_bot_autonomy(Some("full")), "full");
+        assert_eq!(normalize_root_bot_autonomy(Some("confirm")), "confirm");
+        assert_eq!(normalize_root_bot_autonomy(None), "confirm");
+        assert_eq!(normalize_root_bot_autonomy(Some("")), "confirm");
+        assert_eq!(normalize_root_bot_autonomy(Some("invalid")), "confirm");
+        assert_eq!(normalize_root_bot_autonomy(Some("FULL")), "confirm");
+    }
 
     #[test]
     fn space_rail_visibility_hides_on_root_and_global_views() {
