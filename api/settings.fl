@@ -116,6 +116,9 @@ struct Settings {
     /// Shared base instructions Markdown injected into every Space Maintainer bot.
     #[skip_if_none]
     fleet_maintainer_instructions_md: Option<String>,
+    /// Root bot autonomy mode: "confirm" (default) or "full".
+    #[skip_if_none]
+    root_bot_autonomy: Option<String>,
 }
 
 struct UpdateSettingsRequest {
@@ -147,6 +150,9 @@ struct UpdateSettingsRequest {
     /// Replaces the shared base instructions Markdown injected into every Space Maintainer bot.
     #[skip_if_none]
     fleet_maintainer_instructions_md: Option<String>,
+    /// Root bot autonomy mode: "confirm" or "full".
+    #[skip_if_none]
+    root_bot_autonomy: Option<String>,
 }
 
 struct ModelInfo {

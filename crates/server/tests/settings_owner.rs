@@ -119,6 +119,7 @@ async fn tool_change_is_visible_over_http_and_survives_a_later_patch() {
         None,
         None,
         None,
+        None,
     );
     let patched: Settings = reqwest::Client::new()
         .patch(format!("{}/api/v1/settings", handle.base_url()))
@@ -248,6 +249,7 @@ async fn fresh_db_defaults_and_round_trip_across_restart_without_settings_json()
         None,
         None,
         None,
+        None,
     );
     let updated: Settings = reqwest::Client::new()
         .patch(format!("{}/api/v1/settings", handle.base_url()))
@@ -311,6 +313,7 @@ async fn migrates_legacy_settings_json_once_and_does_not_overwrite_db_on_restart
         None,
         None,
         Some(45),
+        None,
         None,
         None,
         None,
@@ -399,6 +402,7 @@ async fn fleet_maintainer_instructions_http_put_tool_gate_and_size_cap() {
         None,
         None,
         Some(fleet_md.to_string()),
+        None,
     );
     let put_resp = client
         .put(format!("{}/api/v1/settings", handle.base_url()))
@@ -437,6 +441,7 @@ async fn fleet_maintainer_instructions_http_put_tool_gate_and_size_cap() {
         None,
         None,
         Some(too_big),
+        None,
     );
     let bad_resp = client
         .put(format!("{}/api/v1/settings", handle.base_url()))

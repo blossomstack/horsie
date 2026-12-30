@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use horsie_extensions::{SERVER_SETTINGS_KEY, SessionStore};
+use horsie_extensions::{ROOT_BOT_AUTONOMY_KEY, RootBotAutonomy, SERVER_SETTINGS_KEY, SessionStore};
 use tokio::sync::broadcast;
 
 pub const DEFAULT_ARCHIVE_RETENTION_DAYS: u32 = 30;
@@ -77,6 +77,9 @@ pub struct ServerSettings {
     /// Shared base instructions Markdown injected into every Space Maintainer bot.
     #[serde(default)]
     pub fleet_maintainer_instructions_md: String,
+    /// Revocable autonomy mode for the built-in Horsie root bot (`confirm` | `full`).
+    #[serde(default)]
+    pub root_bot_autonomy: RootBotAutonomy,
 }
 
 impl Default for ServerSettings {
@@ -98,6 +101,7 @@ impl Default for ServerSettings {
             anthropic: AnthropicConfig::default(),
             notifications: crate::notifications::NotificationsConfig::default(),
             fleet_maintainer_instructions_md: String::new(),
+            root_bot_autonomy: RootBotAutonomy::Confirm,
         }
     }
 }
@@ -129,12 +133,20 @@ impl ServerSettings {
                 settings.fleet_maintainer_instructions_md = fleet_md;
             }
         }
+        if let Ok(Some(_)) = store.get_server_setting(ROOT_BOT_AUTONOMY_KEY) {
+            if let Ok(mode) = store.get_root_bot_autonomy() {
+                settings.root_bot_autonomy = mode;
+            }
+        }
         settings
     }
 
     pub fn save(&self, store: &SessionStore) -> std::io::Result<()> {
         store
             .set_fleet_maintainer_instructions(&self.fleet_maintainer_instructions_md)
+            .map_err(std::io::Error::other)?;
+        store
+            .set_root_bot_autonomy(self.root_bot_autonomy)
             .map_err(std::io::Error::other)?;
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         store

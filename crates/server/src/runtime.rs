@@ -52,6 +52,154 @@ use tokio_util::sync::CancellationToken;
 
 const BOT_AUTOCOMPACT_KEEP_RECENT: usize = 8;
 const BOT_IDLE_AUTOCOMPACT_SECS: i64 = 10 * 60;
+
+/// Comms feed `source_kind` emitted whenever the built-in Horsie root bot auto-approves a
+/// non-hard-stop confirmation-gated mutation under `root_bot_autonomy == "full"`.
+pub const ROOT_AUTONOMY_AUDIT_SOURCE_KIND: &str = "root_autonomy_audit";
+
+/// Formats a concise, secret-safe brief of a confirmation-gated tool call for audit logging
+/// and the Comms `root_autonomy_audit` feed item. Never includes secret values, API keys,
+/// tokens, environment variables, HTTP headers, or raw file/script contents.
+pub fn format_root_autonomy_audit_brief(call: &horsie_core::ToolCall) -> String {
+    let args = call.arguments.as_object();
+    let str_arg = |key: &str| -> Option<String> {
+        args.and_then(|m| m.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.chars().count() > 64 {
+                    let truncated: String = s.chars().take(64).collect();
+                    format!("{truncated}…")
+                } else {
+                    s.to_string()
+                }
+            })
+    };
+
+    let action = str_arg("action").unwrap_or_else(|| "call".to_string());
+    let mut details: Vec<String> = Vec::new();
+
+    match call.name.as_str() {
+        "horsie_secrets" => {
+            if let Some(alias) = str_arg("alias") {
+                details.push(format!("alias={alias}"));
+            }
+            if let Some(backend) = str_arg("backend") {
+                details.push(format!("backend={backend}"));
+            }
+        }
+        "horsie_bots" => {
+            if let Some(bot_id) = str_arg("bot_id") {
+                details.push(format!("bot_id={bot_id}"));
+            }
+            if let Some(space_id) = str_arg("space_id") {
+                details.push(format!("space_id={space_id}"));
+            }
+            if let Some(map) = args {
+                let mut fields: Vec<&str> = map
+                    .iter()
+                    .filter(|(k, v)| {
+                        !matches!(k.as_str(), "action" | "bot_id" | "space_id") && !v.is_null()
+                    })
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                fields.sort_unstable();
+                if !fields.is_empty() {
+                    details.push(format!("fields={}", fields.join(",")));
+                }
+            }
+        }
+        "horsie_mcp_servers" => {
+            if let Some(name) = str_arg("name") {
+                details.push(format!("name={name}"));
+            }
+            if let Some(space_id) = str_arg("space_id") {
+                details.push(format!("space_id={space_id}"));
+            }
+            if let Some(bot_id) = str_arg("bot_id") {
+                details.push(format!("bot_id={bot_id}"));
+            }
+            if let Some(transport) = str_arg("transport") {
+                details.push(format!("transport={transport}"));
+            }
+        }
+        "horsie_plugins" => {
+            if let Some(path) = str_arg("path") {
+                details.push(format!("path={path}"));
+            }
+            if let Some(scope) = str_arg("scope") {
+                details.push(format!("scope={scope}"));
+            }
+        }
+        "horsie_settings" => {
+            if let Some(map) = args {
+                let mut fields: Vec<&str> = map
+                    .iter()
+                    .filter(|(k, v)| k.as_str() != "action" && !v.is_null())
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                fields.sort_unstable();
+                if !fields.is_empty() {
+                    details.push(format!("fields={}", fields.join(",")));
+                }
+            }
+        }
+        "horsie_providers" => {
+            if let Some(provider_id) = str_arg("provider_id") {
+                details.push(format!("provider_id={provider_id}"));
+            }
+            if let Some(map) = args {
+                let mut fields: Vec<&str> = map
+                    .iter()
+                    .filter(|(k, v)| {
+                        !matches!(k.as_str(), "action" | "provider_id") && !v.is_null()
+                    })
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                fields.sort_unstable();
+                if !fields.is_empty() {
+                    details.push(format!("fields={}", fields.join(",")));
+                }
+            }
+        }
+        "horsie_models" => {
+            if let Some(provider_id) = str_arg("provider_id") {
+                details.push(format!("provider_id={provider_id}"));
+            }
+            if let Some(model_id) = str_arg("model_id") {
+                details.push(format!("model_id={model_id}"));
+            }
+        }
+        "horsie_sessions" => {
+            if let Some(session_id) = str_arg("session_id") {
+                details.push(format!("session_id={session_id}"));
+            }
+            if let Some(space_id) = str_arg("space_id") {
+                details.push(format!("space_id={space_id}"));
+            }
+        }
+        _ => {
+            if let Some(map) = args {
+                let mut fields: Vec<&str> = map
+                    .iter()
+                    .filter(|(k, v)| k.as_str() != "action" && !v.is_null())
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                fields.sort_unstable();
+                if !fields.is_empty() {
+                    details.push(format!("fields={}", fields.join(",")));
+                }
+            }
+        }
+    }
+
+    if details.is_empty() {
+        action
+    } else {
+        format!("{action} ({})", details.join(", "))
+    }
+}
 /// First delay before a bot wake-up whose turn failed (e.g. a usage limit) is delivered again;
 /// it doubles per consecutive failure up to [`WAKE_RETRY_MAX`].
 const WAKE_RETRY_BASE: Duration = Duration::from_secs(60);
@@ -667,6 +815,15 @@ impl ServerState {
                 state.on_parked_cli_event(session_id, event);
             }
         }));
+
+        let weak_autonomy_state = Arc::downgrade(&state);
+        state.agent.set_confirmation_bypass_resolver(Arc::new(
+            move |session_id, call, reason, unattended| {
+                weak_autonomy_state
+                    .upgrade()
+                    .and_then(|s| s.evaluate_root_autonomy_bypass(session_id, call, reason, unattended))
+            },
+        ));
 
         match state
             .store
@@ -2793,6 +2950,103 @@ impl ServerState {
                 );
             }
         }
+    }
+
+    /// Evaluates whether a non-hard-stop confirmation-gated tool call may be auto-approved
+    /// under `root_bot_autonomy == "full"`.
+    ///
+    /// Strictly enforces root-bot isolation (`BUILTIN_HORSIE_SESSION_ID` or `LEGACY_TI_SESSION_ID`,
+    /// never a subagent, never a space maintainer, never a coding session), reads live
+    /// `root_bot_autonomy` directly from `SessionStore`, emits a structured `tracing::info!`
+    /// audit log, and persists + broadcasts a low-noise Comms audit note.
+    pub(crate) fn evaluate_root_autonomy_bypass(
+        &self,
+        session_id: &str,
+        call: &horsie_core::ToolCall,
+        _reason: &str,
+        unattended: bool,
+    ) -> Option<horsie_core::ConfirmationBypassDecision> {
+        let is_root_bot = session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
+            || session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
+        if !is_root_bot {
+            return None;
+        }
+        // Defense-in-depth: never bypass if this session is recorded as a subagent.
+        if let Ok(Some(sess)) = self.store.get_session(session_id) {
+            if sess.parent_session_id.is_some() {
+                return None;
+            }
+        }
+        let autonomy = match self.store.get_root_bot_autonomy() {
+            Ok(mode) => mode,
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    tool = %call.name,
+                    error = %err,
+                    "failed to read root_bot_autonomy from store; failing closed to confirm"
+                );
+                return None;
+            }
+        };
+        if autonomy != horsie_extensions::RootBotAutonomy::Full {
+            return None;
+        }
+
+        let brief = format_root_autonomy_audit_brief(call);
+        tracing::info!(
+            event = "root_autonomy_bypass",
+            session_id = %session_id,
+            tool = %call.name,
+            unattended = unattended,
+            brief = %brief,
+            "auto-approved root bot mutation under root_bot_autonomy=full"
+        );
+
+        if !self.shutdown.is_cancelled() {
+            let (_space_name, sender_icon) =
+                crate::horsie_message_user_tool::resolve_space_comms_sender(
+                    &self.store,
+                    horsie_core::ROOT_SPACE_ID,
+                );
+            let record = horsie_extensions::CommsFeedItemRecord {
+                id: horsie_core::new_id(),
+                source_kind: ROOT_AUTONOMY_AUDIT_SOURCE_KIND.to_string(),
+                created_at: Utc::now().to_rfc3339(),
+                sender_type: "bot".to_string(),
+                sender_name: "Horsie".to_string(),
+                sender_icon,
+                sender_space_id: Some(horsie_core::ROOT_SPACE_ID.to_string()),
+                sender_space_name: Some(horsie_core::ROOT_SPACE_NAME.to_string()),
+                recipient_alias: "@You".to_string(),
+                recipient_space_id: None,
+                recipient_space_name: None,
+                recipient_session_id: Some(session_id.to_string()),
+                recipient_session_title: None,
+                subject: Some("Auto-approved action".to_string()),
+                body: format!("Auto-approved `{}`: {}", call.name, brief),
+                kind: None,
+                thread_id: None,
+                hop_count: None,
+                attachments: Vec::new(),
+                routed_by: None,
+            };
+            match self.store.insert_comms_feed_item(&record) {
+                Ok(()) => self.emit_comms_feed_item_created(&record),
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        tool = %call.name,
+                        error = %err,
+                        "failed to persist root_autonomy_audit comms feed item"
+                    );
+                }
+            }
+        }
+
+        Some(horsie_core::ConfirmationBypassDecision {
+            reason: format!("Auto-approved under root_bot_autonomy=full ({brief})"),
+        })
     }
 
     /// Mirrors a user's `ask_user` answer (or decline) into Comms Group Chat strictly for

@@ -17,7 +17,7 @@ use horsie_api::settings::{
     UpdateSettingsRequest,
 };
 use horsie_extensions::{
-    MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES, SessionStore, check_agy_auth_status,
+    MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES, RootBotAutonomy, SessionStore, check_agy_auth_status,
     claude_code_token_status, delete_claude_code_token, discover_plugins_from_store,
     install_plugin_from_source_to_store, logout_agy, mcp_bot_scope_id, mcp_space_scope_id,
     resolve_cli_binary, set_plugin_enabled_in_store,
@@ -40,6 +40,17 @@ pub async fn update_settings(
             )));
         }
     }
+    let root_bot_autonomy = match req.root_bot_autonomy.as_deref() {
+        Some(raw) => match RootBotAutonomy::parse_strict(raw) {
+            Some(mode) => Some(mode),
+            None => {
+                return Err(ServerError::bad_request(format!(
+                    "invalid root_bot_autonomy '{raw}': must be 'confirm' or 'full'"
+                )));
+            }
+        },
+        None => None,
+    };
     let updated = state
         .settings
         .update(|guard| {
@@ -82,6 +93,9 @@ pub async fn update_settings(
             }
             if let Some(fleet_md) = req.fleet_maintainer_instructions_md {
                 guard.fleet_maintainer_instructions_md = fleet_md;
+            }
+            if let Some(autonomy) = root_bot_autonomy {
+                guard.root_bot_autonomy = autonomy;
             }
         })
         .map_err(|e| ServerError::internal(format!("failed to save settings: {e}")))?;

@@ -95,6 +95,23 @@ impl PolicyDenials {
 pub type SpacePolicyResolver = Arc<dyn Fn(&str) -> Option<SpacePolicyContext> + Send + Sync>;
 pub type PendingMessagesDrainer = Arc<dyn Fn(&str) -> Vec<Message> + Send + Sync>;
 
+/// Result of evaluating whether a non-hard-stop confirmation gate may be auto-approved
+/// (for example, when `root_bot_autonomy == "full"` for the built-in Horsie root bot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmationBypassDecision {
+    /// Human-readable reason emitted on `AgentEvent::ToolPolicyEvaluated`.
+    pub reason: String,
+}
+
+/// Callback registered by the server to dynamically evaluate whether a non-hard-stop
+/// confirmation-gated tool call may bypass user confirmation (and emit any audit trail).
+///
+/// Arguments: `(session_id, call, confirmation_reason, unattended)`.
+/// Only invoked when `!plan && !is_subagent && !tool.is_hard_stop_confirmation(call)`.
+pub type ConfirmationBypassResolver = Arc<
+    dyn Fn(&str, &ToolCall, &str, bool) -> Option<ConfirmationBypassDecision> + Send + Sync,
+>;
+
 fn message_has_content(msg: &Message) -> bool {
     msg.content.iter().any(|block| match block {
         ContentBlock::Text { text } => !text.trim().is_empty(),
@@ -114,6 +131,7 @@ pub struct Agent {
     subagent_profile_resolver: Arc<RwLock<Option<SubagentProfileResolver>>>,
     pending_messages_drainer: Arc<RwLock<Option<PendingMessagesDrainer>>>,
     session_tool_provider: Arc<RwLock<Option<Arc<dyn SessionToolProvider>>>>,
+    confirmation_bypass_resolver: Arc<RwLock<Option<ConfirmationBypassResolver>>>,
     max_steps: usize,
 }
 
@@ -131,6 +149,7 @@ impl Agent {
             subagent_profile_resolver: Arc::new(RwLock::new(None)),
             pending_messages_drainer: Arc::new(RwLock::new(None)),
             session_tool_provider: Arc::new(RwLock::new(None)),
+            confirmation_bypass_resolver: Arc::new(RwLock::new(None)),
             max_steps: DEFAULT_MAX_STEPS,
         })
     }
@@ -172,6 +191,31 @@ impl Agent {
             .write()
             .expect("session tool provider poisoned");
         *guard = Some(provider);
+    }
+
+    /// Registers a dynamic resolver that can approve non-hard-stop confirmation-gated calls
+    /// (for example, when `root_bot_autonomy == "full"` for the built-in Horsie root bot).
+    pub fn set_confirmation_bypass_resolver(&self, resolver: ConfirmationBypassResolver) {
+        let mut guard = self
+            .confirmation_bypass_resolver
+            .write()
+            .expect("confirmation bypass resolver poisoned");
+        *guard = Some(resolver);
+    }
+
+    fn resolve_confirmation_bypass(
+        &self,
+        session_id: &str,
+        call: &ToolCall,
+        reason: &str,
+        unattended: bool,
+    ) -> Option<ConfirmationBypassDecision> {
+        let resolver = self
+            .confirmation_bypass_resolver
+            .read()
+            .expect("confirmation bypass resolver poisoned")
+            .clone();
+        resolver.and_then(|r| r(session_id, call, reason, unattended))
     }
 
     async fn resolve_session_tools(&self, session_id: &str) -> Vec<Arc<dyn Tool>> {
@@ -783,22 +827,48 @@ impl Agent {
         let Some(reason) = tool.confirmation_required(call) else {
             return Ok(None);
         };
-        self.confirm_every_time(config, call, reason, false, denials, cancel)
+        self.confirm_every_time(config, call, tool, reason, false, denials, cancel)
             .await
     }
 
     /// Asks the user about this one call (see [`Tool::confirmation_required`]): no session
     /// allowance is consulted or recorded, and runs that cannot ask are blocked.
+    ///
+    /// When `!plan && !is_subagent && !tool.is_hard_stop_confirmation(call)` and a registered
+    /// [`ConfirmationBypassResolver`] approves the call, both the confirmation prompt and the
+    /// unattended-turn block are bypassed.
+    #[allow(clippy::too_many_arguments)]
     async fn confirm_every_time(
         &self,
         config: &AgentRunConfig,
         call: &ToolCall,
+        tool: &dyn Tool,
         reason: String,
         is_subagent: bool,
         denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
         let plan = config.permission_mode == PermissionMode::Plan;
+        if !plan && !is_subagent && !tool.is_hard_stop_confirmation(call) {
+            if let Some(bypass) = self.resolve_confirmation_bypass(
+                &config.session_id,
+                call,
+                &reason,
+                config.unattended,
+            ) {
+                denials.record_allow();
+                self.emit(AgentEvent::ToolPolicyEvaluated {
+                    session_id: config.session_id.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    source: PolicyDecisionSource::Rule,
+                    verdict: PolicyVerdict::Allow,
+                    reason: bypass.reason,
+                })
+                .await;
+                return Ok(None);
+            }
+        }
         let interactive = !config.unattended && !is_subagent;
         let verdict = if plan {
             PolicyVerdict::Deny
@@ -932,7 +1002,7 @@ impl Agent {
         // Always-ask calls come first: no mode, rule or session allowance skips them.
         if let Some(reason) = tool.confirmation_required(call) {
             return self
-                .confirm_every_time(config, call, reason, is_subagent, denials, cancel)
+                .confirm_every_time(config, call, tool, reason, is_subagent, denials, cancel)
                 .await;
         }
 
@@ -2824,6 +2894,131 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].len(), 3);
         assert_eq!(requests[1][2].plain_text(), "Wait, one more thing!");
+    }
+
+    struct HardStopFlagTool {
+        hard_stop: bool,
+    }
+
+    #[async_trait]
+    impl Tool for HardStopFlagTool {
+        fn confirmation_required(&self, _call: &ToolCall) -> Option<String> {
+            Some("requires confirmation".to_string())
+        }
+
+        fn is_hard_stop_confirmation(&self, _call: &ToolCall) -> bool {
+            self.hard_stop
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "gated_tool".to_string(),
+                description: "test gated tool".to_string(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+            Ok(ToolResult::text(&call.id, &call.name, "ok"))
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_bypass_enforces_hard_stop_subagent_and_plan_mode() {
+        let agent = Agent::new(ExtensionHost::new(
+            ToolRegistry::new(),
+            ProviderRegistry::new(),
+        ));
+        agent.set_confirmation_bypass_resolver(Arc::new(|_sid, _call, _reason, _unattended| {
+            Some(ConfirmationBypassDecision {
+                reason: "bypassed".to_string(),
+            })
+        }));
+
+        let call = ToolCall {
+            id: "c1".to_string(),
+            name: "gated_tool".to_string(),
+            arguments: json!({}),
+            provider_meta: Default::default(),
+        };
+        let cfg = |mode: PermissionMode, unattended: bool| AgentRunConfig {
+            session_id: "root".to_string(),
+            provider_id: "p".to_string(),
+            model_id: "m".to_string(),
+            working_dir: std::env::temp_dir(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: mode,
+            unattended,
+            classifier: ClassifierConfig::default(),
+            allowed_tools: None,
+        };
+        let non_hard_stop = HardStopFlagTool { hard_stop: false };
+        let hard_stop = HardStopFlagTool { hard_stop: true };
+        let denials = PolicyDenials::default();
+
+        // Non-hard-stop, non-subagent, non-Plan -> bypassed (even when unattended).
+        let allowed = agent
+            .evaluate_tool_policy(
+                &cfg(PermissionMode::Ask, true),
+                &[],
+                &call,
+                &non_hard_stop,
+                false,
+                &denials,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(allowed.is_none());
+
+        // Subagent -> NEVER bypassed even when resolver approves.
+        let subagent_blocked = agent
+            .evaluate_tool_policy(
+                &cfg(PermissionMode::FullAuto, false),
+                &[],
+                &call,
+                &non_hard_stop,
+                true,
+                &denials,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(subagent_blocked.is_some());
+
+        // Hard-stop -> NEVER bypassed even when resolver approves.
+        let hard_stop_blocked = agent
+            .evaluate_tool_policy(
+                &cfg(PermissionMode::FullAuto, true),
+                &[],
+                &call,
+                &hard_stop,
+                false,
+                &denials,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(hard_stop_blocked.is_some());
+
+        // Plan mode -> NEVER bypassed even when resolver approves.
+        let plan_blocked = agent
+            .evaluate_tool_policy(
+                &cfg(PermissionMode::Plan, true),
+                &[],
+                &call,
+                &non_hard_stop,
+                false,
+                &denials,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(plan_blocked.is_some());
     }
 }
 

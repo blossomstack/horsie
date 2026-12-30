@@ -257,6 +257,42 @@ pub const SERVER_SETTINGS_KEY: &str = "app_settings";
 /// Key in `server_settings` holding the shared fleet maintainer base instructions Markdown.
 pub const FLEET_MAINTAINER_INSTRUCTIONS_KEY: &str = "fleet_maintainer_instructions_md";
 
+/// Key in `server_settings` holding the revocable root bot autonomy mode (`"confirm"` | `"full"`).
+pub const ROOT_BOT_AUTONOMY_KEY: &str = "root_bot_autonomy";
+
+/// Revocable autonomy level for the built-in Horsie root bot.
+///
+/// - `Confirm` (default): all confirmation-gated mutations require explicit user confirmation
+///   in an attended turn.
+/// - `Full`: non-hard-stop confirmation-gated mutations by the built-in Horsie root bot bypass
+///   both the confirmation prompt and the unattended-turn block, emitting a structured audit log
+///   and a low-noise Comms audit note. Hard-stop actions and all non-root sessions remain gated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootBotAutonomy {
+    #[default]
+    Confirm,
+    Full,
+}
+
+impl RootBotAutonomy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parses strictly `"confirm"` or `"full"`; returns `None` for any other string.
+    pub fn parse_strict(s: &str) -> Option<Self> {
+        match s {
+            "confirm" => Some(Self::Confirm),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 /// Maximum size in bytes for the shared fleet maintainer base instructions Markdown (64 KiB).
 pub const MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES: usize = 64 * 1024;
 
@@ -927,6 +963,37 @@ impl SessionStore {
         }
         let value_json = serde_json::to_string(md)?;
         self.set_server_setting(FLEET_MAINTAINER_INSTRUCTIONS_KEY, &value_json)
+    }
+
+    /// Reads the revocable root bot autonomy setting from `server_settings`.
+    /// Defaults to [`RootBotAutonomy::Confirm`] when unset or invalid (fail-closed).
+    pub fn get_root_bot_autonomy(&self) -> Result<RootBotAutonomy> {
+        match self.get_server_setting(ROOT_BOT_AUTONOMY_KEY)? {
+            Some(raw) => {
+                let parsed = serde_json::from_str::<String>(&raw)
+                    .ok()
+                    .and_then(|s| RootBotAutonomy::parse_strict(&s))
+                    .or_else(|| RootBotAutonomy::parse_strict(raw.trim()));
+                match parsed {
+                    Some(mode) => Ok(mode),
+                    None => {
+                        tracing::warn!(
+                            raw = %raw,
+                            "invalid root_bot_autonomy value in server_settings; failing closed to confirm"
+                        );
+                        Ok(RootBotAutonomy::Confirm)
+                    }
+                }
+            }
+            None => Ok(RootBotAutonomy::Confirm),
+        }
+    }
+
+    /// Persists the revocable root bot autonomy setting to `server_settings`
+    /// using an immediate write transaction (`write_tx(&mut conn)`).
+    pub fn set_root_bot_autonomy(&self, mode: RootBotAutonomy) -> Result<()> {
+        let value_json = serde_json::to_string(mode.as_str())?;
+        self.set_server_setting(ROOT_BOT_AUTONOMY_KEY, &value_json)
     }
 }
 
@@ -11846,6 +11913,52 @@ mod tests {
         let too_large = "x".repeat(MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES + 1);
         assert!(reopened.set_fleet_maintainer_instructions(&too_large).is_err());
         assert_eq!(reopened.get_fleet_maintainer_instructions().unwrap(), updated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_bot_autonomy_store_crud_reopen_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "horsie-root-autonomy-store-{}",
+            horsie_core::new_id()
+        ));
+        let store = SessionStore::open(&dir).unwrap();
+        assert_eq!(store.get_root_bot_autonomy().unwrap(), RootBotAutonomy::Confirm);
+
+        store.set_root_bot_autonomy(RootBotAutonomy::Full).unwrap();
+        assert_eq!(store.get_root_bot_autonomy().unwrap(), RootBotAutonomy::Full);
+        assert_eq!(
+            store
+                .get_server_setting(ROOT_BOT_AUTONOMY_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("\"full\"")
+        );
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_root_bot_autonomy().unwrap(),
+            RootBotAutonomy::Full
+        );
+
+        // Fail-closed to Confirm if the stored row is corrupted/unknown.
+        reopened
+            .set_server_setting(ROOT_BOT_AUTONOMY_KEY, "\"invalid_value\"")
+            .unwrap();
+        assert_eq!(
+            reopened.get_root_bot_autonomy().unwrap(),
+            RootBotAutonomy::Confirm
+        );
+
+        reopened
+            .set_root_bot_autonomy(RootBotAutonomy::Confirm)
+            .unwrap();
+        assert_eq!(
+            reopened.get_root_bot_autonomy().unwrap(),
+            RootBotAutonomy::Confirm
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
