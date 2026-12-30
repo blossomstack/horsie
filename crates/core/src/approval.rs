@@ -12,6 +12,38 @@ use tokio_util::sync::CancellationToken;
 pub struct ApprovalBroker {
     pending: Mutex<HashMap<String, (ApprovalRequest, oneshot::Sender<ApprovalDecision>)>>,
     session_allowances: Mutex<HashMap<SessionId, HashSet<String>>>,
+    /// Per-session interactive prompt lock so concurrent confirmation-gated calls on the same
+    /// session queue cleanly one at a time for the single-slot UI without blocking read-only
+    /// calls or other sessions, and without blocking cancellation while queued.
+    session_gates: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Ensures a pending approval entry is always removed (and the UI notified) if the awaiting
+/// future is cancelled or dropped before a decision is submitted.
+struct PendingApprovalGuard<'a> {
+    broker: &'a ApprovalBroker,
+    events: &'a broadcast::Sender<AgentEvent>,
+    session_id: String,
+    approval_id: String,
+    armed: bool,
+}
+
+impl<'a> PendingApprovalGuard<'a> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingApprovalGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.broker.remove(&self.approval_id) {
+            let _ = self.events.send(AgentEvent::ApprovalResolved {
+                session_id: self.session_id.clone(),
+                approval_id: self.approval_id.clone(),
+                decision: ApprovalDecision::Deny("Cancelled".to_string()),
+            });
+        }
+    }
 }
 
 impl ApprovalBroker {
@@ -69,12 +101,29 @@ impl ApprovalBroker {
             .insert(key);
     }
 
+    fn session_gate(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .session_gates
+            .lock()
+            .expect("approval broker session gates mutex poisoned");
+        gates.retain(|id, gate| id == session_id || Arc::strong_count(gate) > 1);
+        gates
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     pub fn clear_session_allowances(&self, session_id: &str) {
         let mut guard = self
             .session_allowances
             .lock()
             .expect("approval broker allowances mutex poisoned");
         guard.remove(session_id);
+        let mut gates = self
+            .session_gates
+            .lock()
+            .expect("approval broker session gates mutex poisoned");
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
     }
 
     pub async fn request(
@@ -83,8 +132,23 @@ impl ApprovalBroker {
         events: &broadcast::Sender<AgentEvent>,
         cancel: CancellationToken,
     ) -> Result<ApprovalDecision> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+
         let approval_id = request.id.clone();
         let session_id = request.session_id.clone();
+        let gate = self.session_gate(&session_id);
+        let _gate_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AgentError::Interrupted),
+            guard = gate.lock_owned() => guard,
+        };
+
+        if cancel.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
+
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self
@@ -94,18 +158,25 @@ impl ApprovalBroker {
             guard.insert(approval_id.clone(), (request.clone(), tx));
         }
 
+        let mut cleanup = PendingApprovalGuard {
+            broker: self,
+            events,
+            session_id: session_id.clone(),
+            approval_id: approval_id.clone(),
+            armed: true,
+        };
+
         let _ = events.send(AgentEvent::ApprovalRequested {
             request: request.clone(),
         });
 
         tokio::select! {
-            _ = cancel.cancelled() => {
-                self.remove(&approval_id);
-                Err(AgentError::Interrupted)
-            }
+            biased;
+            _ = cancel.cancelled() => Err(AgentError::Interrupted),
             res = rx => {
                 match res {
                     Ok(decision) => {
+                        cleanup.disarm();
                         let _ = events.send(AgentEvent::ApprovalResolved {
                             session_id,
                             approval_id,
@@ -113,7 +184,10 @@ impl ApprovalBroker {
                         });
                         Ok(decision)
                     }
-                    Err(_) => Err(AgentError::Interrupted),
+                    Err(_) => {
+                        cleanup.disarm();
+                        Err(AgentError::Interrupted)
+                    }
                 }
             }
         }
@@ -151,6 +225,11 @@ impl ApprovalBroker {
             .lock()
             .expect("approval broker pending mutex poisoned");
         guard.retain(|_, (req, _)| req.session_id != session_id);
+        let mut gates = self
+            .session_gates
+            .lock()
+            .expect("approval broker session gates mutex poisoned");
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
     }
 
     pub fn cancel_all(&self) {
@@ -159,14 +238,19 @@ impl ApprovalBroker {
             .lock()
             .expect("approval broker pending mutex poisoned");
         guard.clear();
+        let mut gates = self
+            .session_gates
+            .lock()
+            .expect("approval broker session gates mutex poisoned");
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
     }
 
-    fn remove(&self, approval_id: &str) {
+    fn remove(&self, approval_id: &str) -> bool {
         let mut guard = self
             .pending
             .lock()
             .expect("approval broker pending mutex poisoned");
-        guard.remove(approval_id);
+        guard.remove(approval_id).is_some()
     }
 }
 
@@ -227,5 +311,96 @@ mod tests {
         assert!(broker.submit("appr-b", ApprovalDecision::AllowOnce));
         let res_b = task_b.await.unwrap();
         assert!(matches!(res_b, Ok(ApprovalDecision::AllowOnce)));
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_session_approvals_queue_and_clean_up_on_cancel_or_drop() {
+        let broker = ApprovalBroker::new();
+        let (events, mut rx) = broadcast::channel(32);
+
+        let make_req = |id: &str| ApprovalRequest {
+            id: id.into(),
+            session_id: "sess-q".into(),
+            tool_call_id: format!("call-{id}"),
+            tool_name: "horsie_secrets".into(),
+            arguments: serde_json::json!({"action": "upsert_policy", "alias": id}),
+            reason: "needs confirmation".into(),
+            source: PolicyDecisionSource::Rule,
+        };
+
+        // Start #1 and wait for it to become active.
+        let b1 = broker.clone();
+        let e1 = events.clone();
+        let task_1 = tokio::spawn(async move {
+            b1.request(make_req("appr-1"), &e1, CancellationToken::new())
+                .await
+        });
+        let ev1 = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev1 {
+            AgentEvent::ApprovalRequested { request } => assert_eq!(request.id, "appr-1"),
+            other => panic!("expected ApprovalRequested for appr-1, got {other:?}"),
+        }
+
+        // Queue #2 (with its own cancel token) and #3 behind #1.
+        let cancel_2 = CancellationToken::new();
+        let b2 = broker.clone();
+        let e2 = events.clone();
+        let c2 = cancel_2.clone();
+        let task_2 = tokio::spawn(async move { b2.request(make_req("appr-2"), &e2, c2).await });
+
+        let b3 = broker.clone();
+        let e3 = events.clone();
+        let task_3 = tokio::spawn(async move {
+            b3.request(make_req("appr-3"), &e3, CancellationToken::new())
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            broker.pending_for_session("sess-q").map(|r| r.id),
+            Some("appr-1".to_string())
+        );
+
+        // Cancel #2 while it is queued: it must exit immediately without ever prompting.
+        cancel_2.cancel();
+        let res_2 = tokio::time::timeout(std::time::Duration::from_secs(2), task_2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(res_2, Err(AgentError::Interrupted)));
+
+        // Abort (drop) #1 directly without signalling its cancel token:
+        // its drop guard must clean up pending state, emit ApprovalResolved, and unblock #3.
+        task_1.abort();
+        let _ = task_1.await;
+
+        let mut saw_resolved_1 = false;
+        let mut saw_requested_3 = false;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !(saw_resolved_1 && saw_requested_3) {
+                match rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalResolved { approval_id, .. } if approval_id == "appr-1" => {
+                        saw_resolved_1 = true;
+                    }
+                    AgentEvent::ApprovalRequested { request } if request.id == "appr-3" => {
+                        saw_requested_3 = true;
+                    }
+                    AgentEvent::ApprovalRequested { request } if request.id == "appr-2" => {
+                        panic!("cancelled queued request appr-2 must never be prompted");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for appr-1 cleanup and appr-3 promotion");
+
+        assert!(broker.submit("appr-3", ApprovalDecision::AllowOnce));
+        let res_3 = task_3.await.unwrap();
+        assert!(matches!(res_3, Ok(ApprovalDecision::AllowOnce)));
+        assert!(broker.pending_for_session("sess-q").is_none());
     }
 }

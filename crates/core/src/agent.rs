@@ -58,10 +58,38 @@ pub struct AgentRunConfig {
 }
 
 /// Per-turn policy denial counters that drive the safety circuit breaker.
+///
+/// Uses interior mutability with a short-lived synchronous lock so concurrent external tool
+/// authorizations never hold a lock across `.await`.
 #[derive(Debug, Default)]
 pub struct PolicyDenials {
+    inner: Mutex<PolicyDenialsState>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PolicyDenialsState {
     consecutive: usize,
     total: usize,
+}
+
+impl PolicyDenials {
+    pub(crate) fn record_allow(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("policy denials mutex poisoned");
+        guard.consecutive = 0;
+    }
+
+    pub(crate) fn record_denial(&self) -> (usize, usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("policy denials mutex poisoned");
+        guard.consecutive += 1;
+        guard.total += 1;
+        (guard.consecutive, guard.total)
+    }
 }
 
 pub type SpacePolicyResolver = Arc<dyn Fn(&str) -> Option<SpacePolicyContext> + Send + Sync>;
@@ -344,8 +372,7 @@ impl Agent {
             PermissionMode::Ask | PermissionMode::FullAuto => {}
         }
         let max_steps = max_steps_override.unwrap_or(self.max_steps);
-        let mut consecutive_denials: usize = 0;
-        let mut total_denials: usize = 0;
+        let denials = PolicyDenials::default();
 
         for _step in 0..max_steps {
             if cancel.is_cancelled() {
@@ -635,8 +662,7 @@ impl Agent {
                                     &call,
                                     tool.as_ref(),
                                     is_subagent,
-                                    &mut consecutive_denials,
-                                    &mut total_denials,
+                                    &denials,
                                     cancel.clone(),
                                 )
                                 .await
@@ -751,35 +777,25 @@ impl Agent {
         config: &AgentRunConfig,
         call: &ToolCall,
         tool: &dyn Tool,
-        denials: &mut PolicyDenials,
+        denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
         let Some(reason) = tool.confirmation_required(call) else {
             return Ok(None);
         };
-        self.confirm_every_time(
-            config,
-            call,
-            reason,
-            false,
-            &mut denials.consecutive,
-            &mut denials.total,
-            cancel,
-        )
-        .await
+        self.confirm_every_time(config, call, reason, false, denials, cancel)
+            .await
     }
 
     /// Asks the user about this one call (see [`Tool::confirmation_required`]): no session
     /// allowance is consulted or recorded, and runs that cannot ask are blocked.
-    #[allow(clippy::too_many_arguments)]
     async fn confirm_every_time(
         &self,
         config: &AgentRunConfig,
         call: &ToolCall,
         reason: String,
         is_subagent: bool,
-        consecutive_denials: &mut usize,
-        total_denials: &mut usize,
+        denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
         let plan = config.permission_mode == PermissionMode::Plan;
@@ -799,8 +815,7 @@ impl Agent {
         })
         .await;
         if plan || !interactive {
-            *consecutive_denials += 1;
-            *total_denials += 1;
+            let (consecutive, total) = denials.record_denial();
             let msg = if plan {
                 format!(
                     "Tool '{}' is blocked in Plan (read-only) mode: {reason}",
@@ -813,12 +828,12 @@ impl Agent {
                      confirm it; tell the user what you want to do and let them ask for it."
                 )
             };
-            if *consecutive_denials >= MAX_CONSECUTIVE_POLICY_DENIALS
-                || *total_denials >= MAX_TOTAL_POLICY_DENIALS
+            if consecutive >= MAX_CONSECUTIVE_POLICY_DENIALS
+                || total >= MAX_TOTAL_POLICY_DENIALS
             {
                 let cb_reason = format!(
                     "Safety circuit breaker triggered after {} consecutive / {} total denials. Last block: {msg}",
-                    *consecutive_denials, *total_denials
+                    consecutive, total
                 );
                 self.emit(AgentEvent::ToolPolicyEvaluated {
                     session_id: config.session_id.clone(),
@@ -839,8 +854,7 @@ impl Agent {
             format!("{reason} (asked for every call; \"Allow for this session\" approves this one only)"),
             PolicyDecisionSource::Rule,
             false,
-            consecutive_denials,
-            total_denials,
+            denials,
             cancel,
         )
         .await
@@ -856,23 +870,14 @@ impl Agent {
         history: &[Message],
         call: &mut ToolCall,
         tool: &dyn Tool,
-        denials: &mut PolicyDenials,
+        denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
         if let Some(msg) = self.before_tool_call_block(&config.session_id, call).await? {
             return Ok(Some(msg));
         }
-        self.evaluate_tool_policy(
-            config,
-            history,
-            call,
-            tool,
-            false,
-            &mut denials.consecutive,
-            &mut denials.total,
-            cancel,
-        )
-        .await
+        self.evaluate_tool_policy(config, history, call, tool, false, denials, cancel)
+            .await
     }
 
     fn policy_cache_key(call: &ToolCall) -> String {
@@ -915,8 +920,7 @@ impl Agent {
         call: &ToolCall,
         tool: &dyn Tool,
         is_subagent: bool,
-        consecutive_denials: &mut usize,
-        total_denials: &mut usize,
+        denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
         // Meta-tools (`ask_user`, `subagent`) are not gated directly; subagents enforce
@@ -928,15 +932,7 @@ impl Agent {
         // Always-ask calls come first: no mode, rule or session allowance skips them.
         if let Some(reason) = tool.confirmation_required(call) {
             return self
-                .confirm_every_time(
-                    config,
-                    call,
-                    reason,
-                    is_subagent,
-                    consecutive_denials,
-                    total_denials,
-                    cancel,
-                )
+                .confirm_every_time(config, call, reason, is_subagent, denials, cancel)
                 .await;
         }
 
@@ -947,7 +943,7 @@ impl Agent {
             .approval_broker
             .is_allowed_for_session(&config.session_id, call)
         {
-            *consecutive_denials = 0;
+            denials.record_allow();
             self.emit(AgentEvent::ToolPolicyEvaluated {
                 session_id: config.session_id.clone(),
                 tool_call_id: call.id.clone(),
@@ -1020,29 +1016,27 @@ impl Agent {
 
         match verdict {
             PolicyVerdict::Allow => {
-                *consecutive_denials = 0;
+                denials.record_allow();
                 Ok(None)
             }
             PolicyVerdict::AskUser => {
                 if !interactive {
-                    *consecutive_denials += 1;
-                    *total_denials += 1;
+                    denials.record_denial();
                     return Ok(Some(format!(
                         "Blocked in unattended/subagent mode (requires user approval): {reason}"
                     )));
                 }
-                self.prompt_user_approval(config, call, reason, source, consecutive_denials, total_denials, cancel)
+                self.prompt_user_approval(config, call, reason, source, denials, cancel)
                     .await
             }
             PolicyVerdict::Deny => {
-                *consecutive_denials += 1;
-                *total_denials += 1;
-                let tripped = *consecutive_denials >= MAX_CONSECUTIVE_POLICY_DENIALS
-                    || *total_denials >= MAX_TOTAL_POLICY_DENIALS;
+                let (consecutive, total) = denials.record_denial();
+                let tripped = consecutive >= MAX_CONSECUTIVE_POLICY_DENIALS
+                    || total >= MAX_TOTAL_POLICY_DENIALS;
                 if tripped {
                     let cb_reason = format!(
                         "Safety circuit breaker triggered after {} consecutive / {} total denials. Last block: {}",
-                        *consecutive_denials, *total_denials, reason
+                        consecutive, total, reason
                     );
                     self.emit(AgentEvent::ToolPolicyEvaluated {
                         session_id: config.session_id.clone(),
@@ -1064,8 +1058,7 @@ impl Agent {
                                 call,
                                 cb_reason,
                                 PolicyDecisionSource::CircuitBreaker,
-                                consecutive_denials,
-                                total_denials,
+                                denials,
                                 cancel,
                             )
                             .await;
@@ -1077,28 +1070,17 @@ impl Agent {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn prompt_user_approval(
         &self,
         config: &AgentRunConfig,
         call: &ToolCall,
         reason: String,
         source: PolicyDecisionSource,
-        consecutive_denials: &mut usize,
-        total_denials: &mut usize,
+        denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
-        self.request_user_approval(
-            config,
-            call,
-            reason,
-            source,
-            true,
-            consecutive_denials,
-            total_denials,
-            cancel,
-        )
-        .await
+        self.request_user_approval(config, call, reason, source, true, denials, cancel)
+            .await
     }
 
     /// Asks the user to approve `call`. With `allow_session_allowance` false, an "Allow for
@@ -1111,8 +1093,7 @@ impl Agent {
         reason: String,
         source: PolicyDecisionSource,
         allow_session_allowance: bool,
-        consecutive_denials: &mut usize,
-        total_denials: &mut usize,
+        denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
         let req = ApprovalRequest {
@@ -1130,11 +1111,11 @@ impl Agent {
             .await?;
         match decision {
             ApprovalDecision::AllowOnce => {
-                *consecutive_denials = 0;
+                denials.record_allow();
                 Ok(None)
             }
             ApprovalDecision::AllowForSession => {
-                *consecutive_denials = 0;
+                denials.record_allow();
                 if allow_session_allowance {
                     self.approval_broker
                         .record_session_allowance(&config.session_id, call);
@@ -1142,8 +1123,7 @@ impl Agent {
                 Ok(None)
             }
             ApprovalDecision::Deny(user_reason) => {
-                *consecutive_denials += 1;
-                *total_denials += 1;
+                denials.record_denial();
                 let msg = if user_reason.trim().is_empty() {
                     "Denied by user".to_string()
                 } else {
