@@ -1002,6 +1002,189 @@ pub fn is_root_space_id(space_id: &str) -> bool {
     space_id == ROOT_SPACE_ID || space_id == LEGACY_ROOT_SPACE_ID
 }
 
+/// Returns [`ROOT_SPACE_ID`] if `space_id` is either [`ROOT_SPACE_ID`] or [`LEGACY_ROOT_SPACE_ID`],
+/// otherwise returns `space_id` unchanged.
+pub fn canonical_space_id(space_id: &str) -> &str {
+    if is_root_space_id(space_id) {
+        ROOT_SPACE_ID
+    } else {
+        space_id
+    }
+}
+
+/// The built-in Horsie bot: the maintainer of the root space ([`ROOT_SPACE_ID`]).
+pub const BUILTIN_HORSIE_BOT_ID: &str = "horsie-root-bot";
+/// Session ID of the built-in Horsie bot.
+pub const BUILTIN_HORSIE_SESSION_ID: &str = "bot-horsie-root-bot";
+/// Legacy pre-rebrand root bot ID (`ti-root-bot`).
+pub const LEGACY_TI_BOT_ID: &str = "ti-root-bot";
+/// Legacy pre-rebrand root bot session ID (`bot-ti-root-bot`).
+pub const LEGACY_TI_SESSION_ID: &str = "bot-ti-root-bot";
+/// Backwards-compatible alias for [`BUILTIN_HORSIE_BOT_ID`].
+pub const BUILTIN_TI_BOT_ID: &str = BUILTIN_HORSIE_BOT_ID;
+/// Backwards-compatible alias for [`BUILTIN_HORSIE_SESSION_ID`].
+pub const BUILTIN_TI_SESSION_ID: &str = BUILTIN_HORSIE_SESSION_ID;
+
+/// Returns `true` if `bot_id` is either [`BUILTIN_HORSIE_BOT_ID`] or [`LEGACY_TI_BOT_ID`].
+pub fn is_builtin_root_bot_id(bot_id: &str) -> bool {
+    bot_id == BUILTIN_HORSIE_BOT_ID || bot_id == LEGACY_TI_BOT_ID
+}
+
+/// Returns `true` if `session_id` is either [`BUILTIN_HORSIE_SESSION_ID`] or
+/// [`LEGACY_TI_SESSION_ID`].
+pub fn is_builtin_root_session_id(session_id: &str) -> bool {
+    session_id == BUILTIN_HORSIE_SESSION_ID || session_id == LEGACY_TI_SESSION_ID
+}
+
+/// Returns [`BUILTIN_HORSIE_SESSION_ID`] if `session_id` is either [`BUILTIN_HORSIE_SESSION_ID`]
+/// or [`LEGACY_TI_SESSION_ID`], otherwise returns `session_id` unchanged.
+pub fn canonical_session_id(session_id: &str) -> &str {
+    if is_builtin_root_session_id(session_id) {
+        BUILTIN_HORSIE_SESSION_ID
+    } else {
+        session_id
+    }
+}
+
+/// Top-level role of a parent session that spawned a subagent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParentSessionRole {
+    /// The built-in Horsie root bot (`BUILTIN_HORSIE_SESSION_ID` / `LEGACY_TI_SESSION_ID`).
+    BuiltinRootBot { bot_id: String },
+    /// A non-root space's designated maintainer bot (DB-backed).
+    SpaceMaintainer { space_id: String, bot_id: String },
+    /// A legacy or extra non-maintainer bot (including extra bots in `ROOT_SPACE_ID`).
+    LegacyBot { space_id: String, bot_id: String },
+    /// A regular coding session in `space_id`.
+    CodingSession { space_id: String },
+}
+
+/// Exact DB-backed role of a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRole {
+    /// The built-in Horsie root bot (maintainer of `ROOT_SPACE_ID`).
+    BuiltinRootBot { bot_id: String },
+    /// A non-root space's designated maintainer bot (DB-backed).
+    SpaceMaintainer { space_id: String, bot_id: String },
+    /// A legacy or extra non-maintainer bot (including extra bots in `ROOT_SPACE_ID`).
+    LegacyBot { space_id: String, bot_id: String },
+    /// A regular top-level coding session in `space_id`.
+    CodingSession { space_id: String },
+    /// A subagent session spawned by `parent_session_id`, carrying the resolved top-level
+    /// ancestor role `parent_role`.
+    Subagent {
+        parent_session_id: SessionId,
+        parent_role: ParentSessionRole,
+    },
+}
+
+/// Exhaustive authorization scope derived from [`SessionIdentity`].
+///
+/// Tools, hooks, and routes match exhaustively on `CallerScope` rather than inspecting
+/// session ID prefixes or raw `is_bot` / `space_id` fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerScope {
+    /// The built-in Horsie root bot ONLY (never extra bots in `ROOT_SPACE_ID`, never subagents).
+    RootAdmin { bot_id: String },
+    /// A non-root space's designated maintainer bot (never subagents).
+    SpaceMaintainer { space_id: String, bot_id: String },
+    /// A coding session (or subagent of a coding session / maintainer / root bot) scoped to
+    /// `space_id`. Subagents of a `LegacyBot` NEVER map here.
+    SpaceCoding { space_id: String },
+    /// A legacy non-maintainer bot (or a subagent spawned by one): strictly isolated to its own
+    /// `bot:<bot_id>` profile, with no space tools, no root-admin privileges, and no space-scoped
+    /// issues/pages/inbox/secrets access.
+    LegacyBotOnly { space_id: String, bot_id: String },
+}
+
+/// Single DB-backed session identity resolved from `SessionStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIdentity {
+    /// Canonical session ID (`LEGACY_TI_SESSION_ID` is canonicalized to
+    /// [`BUILTIN_HORSIE_SESSION_ID`]).
+    pub session_id: SessionId,
+    /// Canonical space ID (`LEGACY_ROOT_SPACE_ID` is canonicalized to [`ROOT_SPACE_ID`]).
+    pub space_id: String,
+    /// Exact resolved role of this session.
+    pub role: SessionRole,
+}
+
+impl SessionIdentity {
+    /// Exhaustively maps this session's role to its authorization [`CallerScope`].
+    pub fn caller_scope(&self) -> CallerScope {
+        match &self.role {
+            SessionRole::BuiltinRootBot { bot_id } => CallerScope::RootAdmin {
+                bot_id: bot_id.clone(),
+            },
+            SessionRole::SpaceMaintainer { space_id, bot_id } => CallerScope::SpaceMaintainer {
+                space_id: space_id.clone(),
+                bot_id: bot_id.clone(),
+            },
+            SessionRole::LegacyBot { space_id, bot_id } => CallerScope::LegacyBotOnly {
+                space_id: space_id.clone(),
+                bot_id: bot_id.clone(),
+            },
+            SessionRole::CodingSession { space_id } => CallerScope::SpaceCoding {
+                space_id: space_id.clone(),
+            },
+            SessionRole::Subagent { parent_role, .. } => match parent_role {
+                ParentSessionRole::BuiltinRootBot { .. } => CallerScope::SpaceCoding {
+                    space_id: ROOT_SPACE_ID.to_string(),
+                },
+                ParentSessionRole::SpaceMaintainer { space_id, .. }
+                | ParentSessionRole::CodingSession { space_id } => CallerScope::SpaceCoding {
+                    space_id: space_id.clone(),
+                },
+                ParentSessionRole::LegacyBot { space_id, bot_id } => CallerScope::LegacyBotOnly {
+                    space_id: space_id.clone(),
+                    bot_id: bot_id.clone(),
+                },
+            },
+        }
+    }
+
+    /// True ONLY for the built-in Horsie root bot (never extra bots in `ROOT_SPACE_ID`,
+    /// never subagents).
+    pub fn is_root_admin(&self) -> bool {
+        matches!(self.role, SessionRole::BuiltinRootBot { .. })
+    }
+
+    /// True for any space maintainer bot, including the built-in Horsie root bot (which
+    /// maintains `ROOT_SPACE_ID`). False for legacy/extra bots, coding sessions, and subagents.
+    pub fn is_maintainer(&self) -> bool {
+        matches!(
+            self.role,
+            SessionRole::BuiltinRootBot { .. } | SessionRole::SpaceMaintainer { .. }
+        )
+    }
+
+    /// True for ANY bot's backing session (built-in root bot, space maintainer, or legacy bot).
+    /// False for coding sessions and subagents.
+    pub fn is_any_bot(&self) -> bool {
+        matches!(
+            self.role,
+            SessionRole::BuiltinRootBot { .. }
+                | SessionRole::SpaceMaintainer { .. }
+                | SessionRole::LegacyBot { .. }
+        )
+    }
+
+    /// True if this session is a subagent (`parent_session_id.is_some()`).
+    pub fn is_subagent(&self) -> bool {
+        matches!(self.role, SessionRole::Subagent { .. })
+    }
+
+    /// Returns the bot ID if this session IS a bot's backing session.
+    pub fn bot_id(&self) -> Option<&str> {
+        match &self.role {
+            SessionRole::BuiltinRootBot { bot_id }
+            | SessionRole::SpaceMaintainer { bot_id, .. }
+            | SessionRole::LegacyBot { bot_id, .. } => Some(bot_id.as_str()),
+            SessionRole::CodingSession { .. } | SessionRole::Subagent { .. } => None,
+        }
+    }
+}
+
 /// Maximum length (in Unicode characters) of a single space tag.
 pub const MAX_SPACE_TAG_CHARS: usize = 32;
 
@@ -1072,9 +1255,9 @@ pub struct SpaceMeta {
 }
 
 impl SpaceMeta {
-    /// True for the root space (see [`ROOT_SPACE_ID`]).
+    /// True for the root space (see [`ROOT_SPACE_ID`] and [`LEGACY_ROOT_SPACE_ID`]).
     pub fn is_root(&self) -> bool {
-        self.id == ROOT_SPACE_ID
+        is_root_space_id(&self.id)
     }
 }
 

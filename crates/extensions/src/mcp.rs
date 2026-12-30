@@ -1860,37 +1860,31 @@ impl McpManager {
 
     /// Resolves `(scope_id, plugins_dir)` for `session_id` with strict space vs. bot isolation.
     pub fn resolve_session_scope(&self, session_id: &str) -> Option<(String, PathBuf)> {
-        // 1. Direct bot session
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            return Some((
-                mcp_bot_scope_id(&bot.id),
-                self.store.bot_plugins_dir(&bot.id),
-            ));
+        let identity = self.store.resolve_session_identity(session_id).ok().flatten()?;
+        match identity.role {
+            horsie_core::SessionRole::BuiltinRootBot { bot_id }
+            | horsie_core::SessionRole::SpaceMaintainer { bot_id, .. }
+            | horsie_core::SessionRole::LegacyBot { bot_id, .. } => Some((
+                mcp_bot_scope_id(&bot_id),
+                self.store.bot_plugins_dir(&bot_id),
+            )),
+            horsie_core::SessionRole::CodingSession { space_id } => Some((
+                mcp_space_scope_id(&space_id),
+                self.store.space_plugins_dir(&space_id),
+            )),
+            horsie_core::SessionRole::Subagent { parent_role, .. } => match parent_role {
+                horsie_core::ParentSessionRole::BuiltinRootBot { bot_id }
+                | horsie_core::ParentSessionRole::SpaceMaintainer { bot_id, .. }
+                | horsie_core::ParentSessionRole::LegacyBot { bot_id, .. } => Some((
+                    mcp_bot_scope_id(&bot_id),
+                    self.store.bot_plugins_dir(&bot_id),
+                )),
+                horsie_core::ParentSessionRole::CodingSession { space_id } => Some((
+                    mcp_space_scope_id(&space_id),
+                    self.store.space_plugins_dir(&space_id),
+                )),
+            },
         }
-
-        // 2. Session metadata (coding session or subagent session)
-        let meta = self.store.get_session(session_id).ok().flatten()?;
-
-        // Subagents inherit their parent session's strict scope.
-        if let Some(ref parent_id) = meta.parent_session_id {
-            if let Ok(Some(bot)) = self.store.get_bot_by_session_id(parent_id) {
-                return Some((
-                    mcp_bot_scope_id(&bot.id),
-                    self.store.bot_plugins_dir(&bot.id),
-                ));
-            }
-            if let Ok(Some(parent_meta)) = self.store.get_session(parent_id) {
-                return Some((
-                    mcp_space_scope_id(&parent_meta.space_id),
-                    self.store.space_plugins_dir(&parent_meta.space_id),
-                ));
-            }
-        }
-
-        Some((
-            mcp_space_scope_id(&meta.space_id),
-            self.store.space_plugins_dir(&meta.space_id),
-        ))
     }
 
     /// Ensures all enabled `.mcp.json` servers in `plugins_dir` are connected and cached,

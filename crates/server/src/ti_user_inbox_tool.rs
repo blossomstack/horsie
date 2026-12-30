@@ -1,17 +1,15 @@
-use crate::space_bot_tools::{SpaceIssueCaller, resolve_space_caller};
 use crate::ti_tools::{TiAdminContext, TiStateChange};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use horsie_core::policy::RuleOutcome;
 use horsie_core::{
-    Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
-    ToolDefinition, ToolResult, ToolRisk,
+    CallerScope, Extension, ExtensionContext, PermissionMode, ROOT_SPACE_ID, Result, Tool,
+    ToolCall, ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
 use horsie_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, SessionStore, UpdateUserInboxItem,
-    UpsertUserInboxItem, UserInboxItemRecord, UserInboxKind, UserInboxStatus, UserInboxUrgency,
-    is_reserved_transient_dedup_key,
+    SessionStore, UpdateUserInboxItem, UpsertUserInboxItem, UserInboxItemRecord, UserInboxKind,
+    UserInboxStatus, UserInboxUrgency, is_reserved_transient_dedup_key,
 };
 
 pub const TI_USER_INBOX_TOOL_NAME: &str = "horsie_user_inbox";
@@ -32,34 +30,39 @@ pub(crate) fn resolve_ti_user_inbox_caller(
     store: &SessionStore,
     session_id: &str,
 ) -> std::result::Result<UserInboxCaller, String> {
-    let Some(caller) = resolve_space_caller(store, session_id) else {
+    let Some(identity) = store.resolve_session_identity(session_id).ok().flatten() else {
         return Err(
             "Tool `ti_user_inbox` is only available to Space Maintainers, the built-in Ti bot, and coding sessions belonging to a space."
                 .to_string(),
         );
     };
-    match caller {
-        SpaceIssueCaller::Bot(bot) => {
-            let is_ti_bot =
-                session_id == BUILTIN_TI_SESSION_ID || bot.id == BUILTIN_TI_BOT_ID;
-            Ok(UserInboxCaller {
-                space_id: bot.space_id,
-                bot_id: Some(bot.id),
-                is_ti_bot,
-            })
-        }
-        SpaceIssueCaller::Session(session) => {
+    match identity.caller_scope() {
+        CallerScope::RootAdmin { bot_id } => Ok(UserInboxCaller {
+            space_id: ROOT_SPACE_ID.to_string(),
+            bot_id: Some(bot_id),
+            is_ti_bot: true,
+        }),
+        CallerScope::SpaceMaintainer { space_id, bot_id } => Ok(UserInboxCaller {
+            space_id,
+            bot_id: Some(bot_id),
+            is_ti_bot: false,
+        }),
+        CallerScope::SpaceCoding { space_id } => {
             let fallback_bot_id = store
-                .get_space_bot(&session.space_id)
+                .get_space_bot(&space_id)
                 .ok()
                 .flatten()
                 .map(|b| b.id);
             Ok(UserInboxCaller {
-                space_id: session.space_id,
+                space_id,
                 bot_id: fallback_bot_id,
                 is_ti_bot: false,
             })
         }
+        CallerScope::LegacyBotOnly { .. } => Err(
+            "Tool `ti_user_inbox` is only available to Space Maintainers, the built-in Ti bot, and coding sessions belonging to a space."
+                .to_string(),
+        ),
     }
 }
 
@@ -596,7 +599,7 @@ mod tests {
     use horsie_core::{
         ExtensionHost, HookAction, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
-    use horsie_extensions::prepare_bridge_context;
+    use horsie_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 

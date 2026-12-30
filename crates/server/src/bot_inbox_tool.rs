@@ -1143,10 +1143,10 @@ impl Hook for BotInboxGateHook {
     ) -> Result<HookAction> {
         let is_bot_session = self
             .store
-            .get_bot_by_session_id(session_id)
+            .resolve_session_identity(session_id)
             .ok()
             .flatten()
-            .is_some();
+            .is_some_and(|id| id.is_any_bot());
         if !is_bot_session {
             request.tools.retain(|t| t.name != BOT_INBOX_TOOL_NAME);
         }
@@ -1161,10 +1161,10 @@ impl Hook for BotInboxGateHook {
         if call.name == BOT_INBOX_TOOL_NAME {
             let is_bot_session = self
                 .store
-                .get_bot_by_session_id(session_id)
+                .resolve_session_identity(session_id)
                 .ok()
                 .flatten()
-                .is_some();
+                .is_some_and(|id| id.is_any_bot());
             if !is_bot_session {
                 return Ok(HookAction::Block(
                     "The `bot_inbox` tool is only available to bot sessions.".to_string(),
@@ -1184,10 +1184,15 @@ struct BotInboxTool {
 }
 
 impl BotInboxTool {
-    /// The bot's settings as JSON; the Ti bot's include `forward_min_severity`.
-    fn settings_payload(&self, bot: &BotMeta, settings: &BotInboxSettings) -> Result<Value> {
+    /// The bot's settings as JSON; the built-in Horsie root bot's include `forward_min_severity`.
+    fn settings_payload(
+        &self,
+        bot: &BotMeta,
+        is_root_admin: bool,
+        settings: &BotInboxSettings,
+    ) -> Result<Value> {
         let mut payload = serde_json::to_value(settings).unwrap_or(Value::Null);
-        if bot.space_id == ROOT_SPACE_ID {
+        if is_root_admin {
             let forward = self.store.get_bot_inbox_forward_min_severity(&bot.id)?;
             if let Value::Object(map) = &mut payload {
                 map.insert(
@@ -1263,7 +1268,22 @@ impl Tool for BotInboxTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
-        let Some(bot) = self.store.get_bot_by_session_id(&ctx.session_id)? else {
+        let Some(identity) = self.store.resolve_session_identity(&ctx.session_id)? else {
+            return Ok(ToolResult::error(
+                &call.id,
+                &call.name,
+                "The `bot_inbox` tool is only available to bot sessions.",
+            ));
+        };
+        let is_root_admin = identity.is_root_admin();
+        let Some(bot_id) = identity.bot_id() else {
+            return Ok(ToolResult::error(
+                &call.id,
+                &call.name,
+                "The `bot_inbox` tool is only available to bot sessions.",
+            ));
+        };
+        let Some(bot) = self.store.get_bot(bot_id)? else {
             return Ok(ToolResult::error(
                 &call.id,
                 &call.name,
@@ -1356,7 +1376,7 @@ impl Tool for BotInboxTool {
             }
             "get_settings" => {
                 let settings = self.store.get_bot_inbox_settings(&bot.id)?;
-                let payload = self.settings_payload(&bot, &settings)?;
+                let payload = self.settings_payload(&bot, is_root_admin, &settings)?;
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
@@ -1435,7 +1455,7 @@ impl Tool for BotInboxTool {
 
                 let forward_min_severity = match args.get("forward_min_severity") {
                     None => None,
-                    Some(_) if bot.space_id != ROOT_SPACE_ID => {
+                    Some(_) if !is_root_admin => {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
@@ -1467,7 +1487,7 @@ impl Tool for BotInboxTool {
                 if let Some(min) = forward_min_severity {
                     self.store.set_bot_inbox_forward_min_severity(&bot.id, min)?;
                 }
-                let payload = self.settings_payload(&bot, &updated)?;
+                let payload = self.settings_payload(&bot, is_root_admin, &updated)?;
                 Ok(ToolResult::text(
                     &call.id,
                     &call.name,
@@ -2892,7 +2912,19 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        store.archive_session(&bot.session_id).unwrap();
+        // Bot backing sessions can no longer be archived (#HorsieDev/181 I-2), but legacy DBs may
+        // still contain archived ones; simulate that state directly.
+        assert!(store.archive_session(&bot.session_id).is_err());
+        let status = std::process::Command::new("sqlite3")
+            .arg(horsie_core::resolve_db_path(&dir))
+            .arg(format!(
+                "UPDATE sessions SET archived_at = '{}' WHERE id = '{}';",
+                Utc::now().to_rfc3339(),
+                bot.session_id
+            ))
+            .status()
+            .expect("run sqlite3");
+        assert!(status.success(), "sqlite3 update failed");
         assert!(
             claim_bot_inbox_wakeup(
                 &store,

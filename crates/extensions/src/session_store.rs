@@ -4,9 +4,11 @@ use chrono::{DateTime, Duration, Utc};
 use horsie_core::{
     ActivityEvent, ActivityKind, AgentError, AgentEvent, AgentTarget, BotInboxSettings, BotMeta,
     BotWorkingHours, ContentBlock, Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity,
-    IssueComment, IssueLabel, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, TiLink, Message,
-    MetricsStore, Result, Role, SessionEntry, SessionId, SessionMeta, SpaceMeta,
-    SpacePolicyContext, StopReason, ThinkingLevel, new_id,
+    IssueComment, IssueLabel, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, Message,
+    MetricsStore, ParentSessionRole, Result, Role, SessionEntry, SessionId, SessionIdentity,
+    SessionMeta, SessionRole, SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel, TiLink,
+    canonical_session_id, canonical_space_id, is_builtin_root_bot_id, is_builtin_root_session_id,
+    is_root_space_id, new_id,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
@@ -15,19 +17,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub use horsie_core::{LEGACY_ROOT_SPACE_ID, LEGACY_ROOT_SPACE_NAME, ROOT_SPACE_ID, ROOT_SPACE_NAME};
-/// The built-in Horsie bot: the maintainer of the root space ([`ROOT_SPACE_ID`]).
-pub const BUILTIN_HORSIE_BOT_ID: &str = "horsie-root-bot";
-/// Session id of the built-in Horsie bot.
-pub const BUILTIN_HORSIE_SESSION_ID: &str = "bot-horsie-root-bot";
-/// Legacy pre-rebrand root bot ID (`ti-root-bot`).
-pub const LEGACY_TI_BOT_ID: &str = "ti-root-bot";
-/// Legacy pre-rebrand root bot session ID (`bot-ti-root-bot`).
-pub const LEGACY_TI_SESSION_ID: &str = "bot-ti-root-bot";
-/// Backwards-compatible alias for [`BUILTIN_HORSIE_BOT_ID`].
-pub const BUILTIN_TI_BOT_ID: &str = BUILTIN_HORSIE_BOT_ID;
-/// Backwards-compatible alias for [`BUILTIN_HORSIE_SESSION_ID`].
-pub const BUILTIN_TI_SESSION_ID: &str = BUILTIN_HORSIE_SESSION_ID;
+pub use horsie_core::{
+    BUILTIN_HORSIE_BOT_ID, BUILTIN_HORSIE_SESSION_ID, BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID,
+    LEGACY_ROOT_SPACE_ID, LEGACY_ROOT_SPACE_NAME, LEGACY_TI_BOT_ID, LEGACY_TI_SESSION_ID,
+    ROOT_SPACE_ID, ROOT_SPACE_NAME,
+};
 pub const SPACE_MEMORY_INDEX_FILENAME: &str = "index.md";
 pub const BOT_MEMORY_INDEX_FILENAME: &str = "index.md";
 
@@ -5012,20 +5006,37 @@ impl SessionStore {
 
     /// Soft-delete a session with an explicit timestamp (useful for deterministic testing).
     pub fn archive_session_at(&self, session_id: &SessionId, at: DateTime<Utc>) -> Result<()> {
+        if self
+            .resolve_session_identity(session_id)?
+            .is_some_and(|id| id.is_any_bot())
+        {
+            return Err(AgentError::Storage(format!(
+                "Cannot archive bot backing session '{session_id}'; pause or delete the bot instead."
+            )));
+        }
         let completed_space: Option<String> = {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            let info: Option<(String, bool, Option<String>)> = conn
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to start archive session tx: {e}")))?;
+            let info: Option<(String, bool, Option<String>)> = tx
                 .query_row(
                     "SELECT space_id, is_bot, parent_session_id FROM sessions WHERE id = ?1",
                     params![session_id],
                     |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
                 )
                 .ok();
-            conn.execute(
+            if info.as_ref().is_some_and(|(_, is_bot, _)| *is_bot) {
+                return Err(AgentError::Storage(format!(
+                    "Cannot archive bot backing session '{session_id}'; pause or delete the bot instead."
+                )));
+            }
+            tx.execute(
                 "UPDATE sessions SET archived_at = ?1 WHERE id = ?2",
                 params![at.to_rfc3339(), session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit archive session: {e}")))?;
             info.and_then(|(space_id, is_bot, parent)| {
                 if !is_bot && parent.is_none() {
                     Some(space_id)
@@ -5094,6 +5105,23 @@ impl SessionStore {
     }
 
     pub fn delete_session(&self, session_id: &SessionId) -> Result<()> {
+        if self
+            .resolve_session_identity(session_id)?
+            .is_some_and(|id| id.is_any_bot())
+        {
+            return Err(AgentError::Storage(format!(
+                "Cannot delete bot backing session '{session_id}'; delete the bot instead."
+            )));
+        }
+        if self
+            .get_session_with_is_bot(session_id)?
+            .is_some_and(|(_, is_bot)| is_bot)
+        {
+            return Err(AgentError::Storage(format!(
+                "Cannot delete bot backing session '{session_id}'; delete the bot instead."
+            )));
+        }
+
         let children = self.list_subagent_sessions(session_id).unwrap_or_default();
         for child in children {
             let _ = self.delete_session(&child.id);
@@ -5101,24 +5129,28 @@ impl SessionStore {
 
         let meta = self.get_session(session_id)?;
         {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            conn.execute(
+            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+            let tx = write_tx(&mut conn)
+                .map_err(|e| AgentError::Storage(format!("failed to start delete session tx: {e}")))?;
+            tx.execute(
                 "DELETE FROM pending_messages WHERE session_id = ?1",
                 params![session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM schedules WHERE session_id = ?1",
                 params![session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM issue_session_links WHERE session_id = ?1",
                 params![session_id],
             )
             .map_err(|e| AgentError::Storage(e.to_string()))?;
-            conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
+            tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| AgentError::Storage(format!("failed to commit delete session: {e}")))?;
         }
         if let Some(m) = meta {
             if m.jsonl_path.exists() {
@@ -5889,10 +5921,157 @@ impl SessionStore {
             .query_map(params![session_id], Self::row_to_bot_meta)
             .map_err(|e| AgentError::Storage(e.to_string()))?;
         if let Some(row) = rows.next() {
-            Ok(Some(row.map_err(|e| AgentError::Storage(e.to_string()))?))
-        } else {
-            Ok(None)
+            return Ok(Some(row.map_err(|e| AgentError::Storage(e.to_string()))?));
         }
+        drop(rows);
+        if is_builtin_root_session_id(session_id) {
+            let alt = if session_id == BUILTIN_HORSIE_SESSION_ID {
+                LEGACY_TI_SESSION_ID
+            } else {
+                BUILTIN_HORSIE_SESSION_ID
+            };
+            let mut alt_rows = stmt
+                .query_map(params![alt], Self::row_to_bot_meta)
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            if let Some(row) = alt_rows.next() {
+                return Ok(Some(row.map_err(|e| AgentError::Storage(e.to_string()))?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves the single DB-backed [`SessionIdentity`] for `session_id`, canonicalizing
+    /// `ROOT_SPACE_ID`/`LEGACY_ROOT_SPACE_ID` and `BUILTIN_HORSIE_SESSION_ID`/`LEGACY_TI_SESSION_ID`.
+    ///
+    /// Returns `Ok(None)` for unknown/orphan sessions, dangling `is_bot = 1` sessions without a
+    /// `bots` row, or subagents whose parent session cannot be resolved (fail-closed).
+    pub fn resolve_session_identity(&self, session_id: &str) -> Result<Option<SessionIdentity>> {
+        self.resolve_session_identity_depth(session_id, 0)
+    }
+
+    fn resolve_session_identity_depth(
+        &self,
+        session_id: &str,
+        depth: usize,
+    ) -> Result<Option<SessionIdentity>> {
+        const MAX_SUBAGENT_DEPTH: usize = 16;
+        if depth > MAX_SUBAGENT_DEPTH {
+            return Ok(None);
+        }
+
+        // 1. Built-in Horsie root bot (canonical + legacy session IDs).
+        // Defense-in-depth: if a DB row exists with parent_session_id set, fall through to the
+        // subagent path so a corrupted row can never escalate to RootAdmin.
+        if is_builtin_root_session_id(session_id) {
+            let canonical_sid = BUILTIN_HORSIE_SESSION_ID;
+            let is_recorded_subagent = self
+                .get_session(session_id)?
+                .or_else(|| {
+                    if session_id != canonical_sid {
+                        self.get_session(canonical_sid).ok().flatten()
+                    } else {
+                        None
+                    }
+                })
+                .is_some_and(|s| s.parent_session_id.is_some());
+            if !is_recorded_subagent {
+                let bot_id = self
+                    .get_space_bot(ROOT_SPACE_ID)?
+                    .map(|b| b.id)
+                    .unwrap_or_else(|| BUILTIN_HORSIE_BOT_ID.to_string());
+                return Ok(Some(SessionIdentity {
+                    session_id: canonical_sid.to_string(),
+                    space_id: ROOT_SPACE_ID.to_string(),
+                    role: SessionRole::BuiltinRootBot { bot_id },
+                }));
+            }
+        }
+
+        // 2. Any bot backing session registered in `bots`.
+        if let Some(bot) = self.get_bot_by_session_id(session_id)? {
+            let space_id = canonical_space_id(&bot.space_id).to_string();
+            let role = if is_builtin_root_bot_id(&bot.id)
+                || is_builtin_root_session_id(&bot.session_id)
+            {
+                SessionRole::BuiltinRootBot { bot_id: bot.id }
+            } else if space_id == ROOT_SPACE_ID {
+                // Extra non-builtin bots in ROOT_SPACE_ID are strictly LegacyBot (I-4).
+                SessionRole::LegacyBot {
+                    space_id: space_id.clone(),
+                    bot_id: bot.id,
+                }
+            } else {
+                let is_maintainer = self
+                    .get_space_bot(&space_id)?
+                    .is_some_and(|m| m.id == bot.id);
+                if is_maintainer {
+                    SessionRole::SpaceMaintainer {
+                        space_id: space_id.clone(),
+                        bot_id: bot.id,
+                    }
+                } else {
+                    SessionRole::LegacyBot {
+                        space_id: space_id.clone(),
+                        bot_id: bot.id,
+                    }
+                }
+            };
+            let canonical_sid = canonical_session_id(&bot.session_id).to_string();
+            return Ok(Some(SessionIdentity {
+                session_id: canonical_sid,
+                space_id,
+                role,
+            }));
+        }
+
+        // 3. Session row in `sessions` (coding session or subagent).
+        let Some((sess, is_bot_flag)) = self.get_session_with_is_bot(session_id)? else {
+            return Ok(None);
+        };
+        let space_id = canonical_space_id(&sess.space_id).to_string();
+
+        if let Some(parent_session_id) = sess.parent_session_id {
+            // Resolve nearest non-subagent ancestor (fail-closed if parent is missing/cyclic).
+            let Some(parent_identity) =
+                self.resolve_session_identity_depth(&parent_session_id, depth + 1)?
+            else {
+                return Ok(None);
+            };
+            let parent_role = match parent_identity.role {
+                SessionRole::BuiltinRootBot { bot_id } => {
+                    ParentSessionRole::BuiltinRootBot { bot_id }
+                }
+                SessionRole::SpaceMaintainer { space_id, bot_id } => {
+                    ParentSessionRole::SpaceMaintainer { space_id, bot_id }
+                }
+                SessionRole::LegacyBot { space_id, bot_id } => {
+                    ParentSessionRole::LegacyBot { space_id, bot_id }
+                }
+                SessionRole::CodingSession { space_id } => {
+                    ParentSessionRole::CodingSession { space_id }
+                }
+                SessionRole::Subagent { parent_role, .. } => parent_role,
+            };
+            return Ok(Some(SessionIdentity {
+                session_id: sess.id,
+                space_id,
+                role: SessionRole::Subagent {
+                    parent_session_id,
+                    parent_role,
+                },
+            }));
+        }
+
+        // Fail closed if a dangling `is_bot = 1` row has no corresponding `bots` row.
+        if is_bot_flag {
+            return Ok(None);
+        }
+
+        Ok(Some(SessionIdentity {
+            session_id: sess.id,
+            space_id: space_id.clone(),
+            role: SessionRole::CodingSession { space_id },
+        }))
     }
 
     /// Persists a validated custom avatar image on the bot's `agent_profiles` row.
@@ -6371,10 +6550,13 @@ impl SessionStore {
          modifying MCP servers) always ask the user for confirmation first.\n"
     }
 
-    /// The maintainer bot of `space_id`: the built-in Ti bot for the root space.
+    /// The maintainer bot of `space_id`: the built-in Horsie bot for the root space.
     pub fn get_space_bot(&self, space_id: &str) -> Result<Option<BotMeta>> {
-        if space_id == ROOT_SPACE_ID {
-            return self.get_bot(BUILTIN_TI_BOT_ID);
+        if is_root_space_id(space_id) {
+            return match self.get_bot(BUILTIN_HORSIE_BOT_ID)? {
+                Some(bot) => Ok(Some(bot)),
+                None => self.get_bot(LEGACY_TI_BOT_ID),
+            };
         }
         Ok(self.list_bots_in_space(space_id)?.into_iter().next())
     }
@@ -7594,7 +7776,11 @@ impl SessionStore {
                         meta.space_id.clone()
                     }
                 });
-            let is_maintainer = crate::is_maintainer_bot_session_id(&meta.id);
+            let is_maintainer = self
+                .resolve_session_identity(&meta.id)
+                .ok()
+                .flatten()
+                .is_some_and(|id| id.is_maintainer());
             Some(crate::CommsFeedItemRecord {
                 id: compaction_id,
                 source_kind: "compaction".to_string(),
@@ -12881,6 +13067,243 @@ mod tests {
         };
         assert_eq!(acked_rows, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- #HorsieDev/181: SessionIdentity / CallerScope regression tests ----
+
+    fn identity_test_store(prefix: &str) -> (PathBuf, Arc<SessionStore>) {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    /// Inserts a pre-single-maintainer "extra" bot directly into SQLite.
+    fn insert_legacy_bot(store: &SessionStore, dir: &Path, bot_id: &str, space_id: &str) -> String {
+        let session_id = format!("bot-{bot_id}");
+        let now = Utc::now().to_rfc3339();
+        let mut conn = store.db.lock().unwrap();
+        let tx = write_tx(&mut conn).unwrap();
+        tx.execute(
+            "INSERT INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, is_bot)
+             VALUES (?1, ?2, 'Legacy', ?3, ?3, '', '', '', 0, 1)",
+            params![session_id, space_id, now],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO bots (id, space_id, session_id, name, icon, thinking_level, bot_dir, auto_compact_threshold, paused, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'Legacy', '🤖', 'medium', ?4, 1000, 0, ?5, ?5)",
+            params![
+                bot_id,
+                space_id,
+                session_id,
+                dir.join("bots").join(bot_id).to_string_lossy().as_ref(),
+                now,
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        session_id
+    }
+
+    fn spawn_subagent(store: &SessionStore, parent_sid: &str, space_id: &str) -> SessionMeta {
+        let now = Utc::now();
+        store
+            .create_subagent_session(&SessionMeta {
+                id: new_id(),
+                space_id: space_id.to_string(),
+                parent_session_id: Some(parent_sid.to_string()),
+                parent_tool_call_id: None,
+                title: "sub".into(),
+                created_at: now,
+                updated_at: now,
+                provider_id: "demo".into(),
+                model_id: "demo-1".into(),
+                target: AgentTarget::native("demo", "demo-1"),
+                external_session_id: None,
+                jsonl_path: PathBuf::new(),
+                message_count: 0,
+                archived_at: None,
+            })
+            .unwrap()
+    }
+
+    fn scope_of(store: &SessionStore, sid: &str) -> Option<horsie_core::CallerScope> {
+        store
+            .resolve_session_identity(sid)
+            .unwrap()
+            .map(|id| id.caller_scope())
+    }
+
+    #[test]
+    fn session_identity_caller_scope_matrix() {
+        use horsie_core::CallerScope;
+        let (dir, store) = identity_test_store("ti-identity-matrix");
+        let root_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+        let space = store.create_space("Alpha").unwrap();
+        let maintainer = store.ensure_space_bot(&space.id, ThinkingLevel::Medium).unwrap();
+        let coding = store
+            .create_session_in_space(&space.id, None, "demo", "demo-1")
+            .unwrap();
+        let legacy_sid = insert_legacy_bot(&store, &dir, "legacy-extra", ROOT_SPACE_ID);
+
+        // Root bot (canonical + legacy session ID canonicalize to the same identity).
+        for sid in [BUILTIN_HORSIE_SESSION_ID, LEGACY_TI_SESSION_ID] {
+            let id = store.resolve_session_identity(sid).unwrap().unwrap();
+            assert_eq!(id.session_id, BUILTIN_HORSIE_SESSION_ID);
+            assert_eq!(id.space_id, ROOT_SPACE_ID);
+            assert!(id.is_root_admin() && id.is_maintainer() && id.is_any_bot());
+            assert_eq!(
+                id.caller_scope(),
+                CallerScope::RootAdmin { bot_id: root_bot.id.clone() }
+            );
+        }
+
+        // Space maintainer.
+        assert_eq!(
+            scope_of(&store, &maintainer.session_id),
+            Some(CallerScope::SpaceMaintainer {
+                space_id: space.id.clone(),
+                bot_id: maintainer.id.clone()
+            })
+        );
+
+        // Coding session.
+        assert_eq!(
+            scope_of(&store, &coding.id),
+            Some(CallerScope::SpaceCoding { space_id: space.id.clone() })
+        );
+
+        // I-4: extra bot in ROOT_SPACE_ID is never RootAdmin / maintainer.
+        let legacy = store.resolve_session_identity(&legacy_sid).unwrap().unwrap();
+        assert!(!legacy.is_root_admin() && !legacy.is_maintainer() && legacy.is_any_bot());
+        assert_eq!(
+            legacy.caller_scope(),
+            CallerScope::LegacyBotOnly {
+                space_id: ROOT_SPACE_ID.to_string(),
+                bot_id: "legacy-extra".to_string()
+            }
+        );
+
+        // Subagents.
+        let root_sub = spawn_subagent(&store, BUILTIN_HORSIE_SESSION_ID, ROOT_SPACE_ID);
+        let root_sub_id = store.resolve_session_identity(&root_sub.id).unwrap().unwrap();
+        assert!(root_sub_id.is_subagent() && !root_sub_id.is_root_admin());
+        assert_eq!(
+            root_sub_id.caller_scope(),
+            CallerScope::SpaceCoding { space_id: ROOT_SPACE_ID.to_string() }
+        );
+        let maint_sub = spawn_subagent(&store, &maintainer.session_id, &space.id);
+        assert_eq!(
+            scope_of(&store, &maint_sub.id),
+            Some(CallerScope::SpaceCoding { space_id: space.id.clone() })
+        );
+        let coding_sub = spawn_subagent(&store, &coding.id, &space.id);
+        let nested_sub = spawn_subagent(&store, &coding_sub.id, &space.id);
+        assert_eq!(
+            scope_of(&store, &nested_sub.id),
+            Some(CallerScope::SpaceCoding { space_id: space.id.clone() })
+        );
+
+        // I-3: a legacy root-space bot's subagent (`is_bot = 0`) stays bot-only.
+        let legacy_sub = spawn_subagent(&store, &legacy_sid, ROOT_SPACE_ID);
+        let legacy_sub_nested = spawn_subagent(&store, &legacy_sub.id, ROOT_SPACE_ID);
+        for sid in [&legacy_sub.id, &legacy_sub_nested.id] {
+            assert_eq!(
+                scope_of(&store, sid),
+                Some(CallerScope::LegacyBotOnly {
+                    space_id: ROOT_SPACE_ID.to_string(),
+                    bot_id: "legacy-extra".to_string()
+                }),
+                "legacy bot subagent {sid} must not escalate to SpaceCoding"
+            );
+        }
+
+        // Orphans fail closed: unknown IDs, subagents of a missing parent.
+        assert_eq!(scope_of(&store, "orphan-session-xyz"), None);
+        let orphan_sub = spawn_subagent(&store, "missing-parent", &space.id);
+        assert_eq!(scope_of(&store, &orphan_sub.id), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_bot_maintainer_resolves_as_space_maintainer() {
+        // I-1: bots created via `create_bot` (`POST /api/v1/bots`) get `bot-<uuid>` session IDs
+        // and must still be recognized as their space's maintainer.
+        let (dir, store) = identity_test_store("ti-identity-create-bot");
+        let space = store.create_space("Beta").unwrap();
+        let bot = store
+            .create_bot(&space.id, "Beta Bot", "🤖", "", None, ThinkingLevel::Medium)
+            .unwrap();
+        assert!(!bot.session_id.starts_with("bot-space-bot-"));
+        let id = store.resolve_session_identity(&bot.session_id).unwrap().unwrap();
+        assert!(id.is_maintainer());
+        assert_eq!(
+            id.caller_scope(),
+            horsie_core::CallerScope::SpaceMaintainer {
+                space_id: space.id.clone(),
+                bot_id: bot.id.clone()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_backing_sessions_cannot_be_deleted_or_archived() {
+        // I-2: deleting/archiving a bot's backing session would leave a dangling `bots` row.
+        let (dir, store) = identity_test_store("ti-identity-delete-bot-session");
+        let root_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+        let space = store.create_space("Gamma").unwrap();
+        let maintainer = store.ensure_space_bot(&space.id, ThinkingLevel::Medium).unwrap();
+        let other = store.create_space("Delta").unwrap();
+        let api_bot = store
+            .create_bot(&other.id, "Delta Bot", "🤖", "", None, ThinkingLevel::Medium)
+            .unwrap();
+        let legacy_sid = insert_legacy_bot(&store, &dir, "legacy-del", ROOT_SPACE_ID);
+
+        for (bot_id, sid) in [
+            (root_bot.id.as_str(), root_bot.session_id.as_str()),
+            (root_bot.id.as_str(), LEGACY_TI_SESSION_ID),
+            (maintainer.id.as_str(), maintainer.session_id.as_str()),
+            (api_bot.id.as_str(), api_bot.session_id.as_str()),
+            ("legacy-del", legacy_sid.as_str()),
+        ] {
+            let sid = sid.to_string();
+            assert!(store.delete_session(&sid).is_err(), "delete {sid} must fail");
+            assert!(store.archive_session(&sid).is_err(), "archive {sid} must fail");
+            let bot = store.get_bot(bot_id).unwrap().expect("bot row must survive");
+            assert!(store.get_bot_by_session_id(&bot.session_id).unwrap().is_some());
+        }
+
+        // Ordinary sessions (and their subagents) are still deletable.
+        let coding = store
+            .create_session_in_space(&space.id, None, "demo", "demo-1")
+            .unwrap();
+        let sub = spawn_subagent(&store, &coding.id, &space.id);
+        store.delete_session(&coding.id).unwrap();
+        assert!(store.get_session(&coding.id).unwrap().is_none());
+        assert!(store.get_session(&sub.id).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_space_and_session_ids_canonicalize() {
+        let (dir, store) = identity_test_store("ti-identity-canonical");
+        store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+        let legacy_root = store.get_space_bot(LEGACY_ROOT_SPACE_ID).unwrap().unwrap();
+        let root = store.get_space_bot(ROOT_SPACE_ID).unwrap().unwrap();
+        assert_eq!(legacy_root.id, root.id);
+        assert_eq!(
+            store.get_bot_by_session_id(LEGACY_TI_SESSION_ID).unwrap().map(|b| b.id),
+            Some(root.id.clone())
+        );
+        let mut meta = store.get_space(ROOT_SPACE_ID).unwrap().unwrap();
+        assert!(meta.is_root());
+        meta.id = LEGACY_ROOT_SPACE_ID.to_string();
+        assert!(meta.is_root());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

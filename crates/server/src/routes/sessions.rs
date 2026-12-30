@@ -215,6 +215,15 @@ pub async fn archive_session(
     State(state): State<Arc<ServerState>>,
     Path(session_id): Path<String>,
 ) -> ApiResult<Json<OkResponse>> {
+    if state
+        .store
+        .resolve_session_identity(&session_id)?
+        .is_some_and(|id| id.is_any_bot())
+    {
+        return Err(ServerError::bad_request(format!(
+            "Cannot archive bot backing session '{session_id}'; pause or delete the bot instead."
+        )));
+    }
     let sess = state
         .store
         .get_session(&session_id)?
@@ -244,6 +253,15 @@ pub async fn delete_session(
     State(state): State<Arc<ServerState>>,
     Path(session_id): Path<String>,
 ) -> ApiResult<Json<OkResponse>> {
+    if state
+        .store
+        .resolve_session_identity(&session_id)?
+        .is_some_and(|id| id.is_any_bot())
+    {
+        return Err(ServerError::bad_request(format!(
+            "Cannot delete bot backing session '{session_id}'; delete the bot instead."
+        )));
+    }
     let sess = state
         .store
         .get_session(&session_id)?

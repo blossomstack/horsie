@@ -1322,41 +1322,36 @@ impl PluginHooksHook {
     /// Resolves `(profile_id, fallback_plugins_dir, working_dir)` for `session_id` with strict
     /// space vs. bot isolation.
     fn resolve_session_scope(&self, session_id: &str) -> Option<(String, PathBuf, Option<PathBuf>)> {
-        // 1. Direct bot session
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            return Some((
-                SessionStore::bot_profile_id(&bot.id),
-                self.store.bot_plugins_dir(&bot.id),
-                Some(self.store.workspace_dir(&bot.space_id)),
-            ));
+        let identity = self.store.resolve_session_identity(session_id).ok().flatten()?;
+        let working_dir = Some(self.store.workspace_dir(&identity.space_id));
+        match identity.role {
+            horsie_core::SessionRole::BuiltinRootBot { bot_id }
+            | horsie_core::SessionRole::SpaceMaintainer { bot_id, .. }
+            | horsie_core::SessionRole::LegacyBot { bot_id, .. } => Some((
+                SessionStore::bot_profile_id(&bot_id),
+                self.store.bot_plugins_dir(&bot_id),
+                working_dir,
+            )),
+            horsie_core::SessionRole::CodingSession { space_id } => Some((
+                SessionStore::space_profile_id(&space_id),
+                self.store.space_plugins_dir(&space_id),
+                working_dir,
+            )),
+            horsie_core::SessionRole::Subagent { parent_role, .. } => match parent_role {
+                horsie_core::ParentSessionRole::BuiltinRootBot { bot_id }
+                | horsie_core::ParentSessionRole::SpaceMaintainer { bot_id, .. }
+                | horsie_core::ParentSessionRole::LegacyBot { bot_id, .. } => Some((
+                    SessionStore::bot_profile_id(&bot_id),
+                    self.store.bot_plugins_dir(&bot_id),
+                    working_dir,
+                )),
+                horsie_core::ParentSessionRole::CodingSession { space_id } => Some((
+                    SessionStore::space_profile_id(&space_id),
+                    self.store.space_plugins_dir(&space_id),
+                    working_dir,
+                )),
+            },
         }
-
-        // 2. Session metadata (coding session or subagent session)
-        let meta = self.store.get_session(session_id).ok().flatten()?;
-
-        // If this is a subagent session, inherit its parent session's strict scope.
-        if let Some(ref parent_id) = meta.parent_session_id {
-            if let Ok(Some(bot)) = self.store.get_bot_by_session_id(parent_id) {
-                return Some((
-                    SessionStore::bot_profile_id(&bot.id),
-                    self.store.bot_plugins_dir(&bot.id),
-                    Some(self.store.workspace_dir(&meta.space_id)),
-                ));
-            }
-            if let Ok(Some(parent_meta)) = self.store.get_session(parent_id) {
-                return Some((
-                    SessionStore::space_profile_id(&parent_meta.space_id),
-                    self.store.space_plugins_dir(&parent_meta.space_id),
-                    Some(self.store.workspace_dir(&meta.space_id)),
-                ));
-            }
-        }
-
-        Some((
-            SessionStore::space_profile_id(&meta.space_id),
-            self.store.space_plugins_dir(&meta.space_id),
-            Some(self.store.workspace_dir(&meta.space_id)),
-        ))
     }
 
     async fn run_hooks_for_event(

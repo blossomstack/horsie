@@ -135,14 +135,12 @@ struct BridgeState {
 
 /// Ti's per-call permission decision for bridged calls.
 ///
-/// - [`BridgePolicy::new`] (Claude Code, Pi, Agy): the native agent's full policy. The external
-///   CLI is told to allow Ti's bridged tools (`mcp__ti__*`), so this is the single gate:
-///   read-only tools run cleanly in Ask/Plan mode, mutating tools prompt via Ti's
-///   `ApprovalBroker` in Ask mode, and always-ask destructive `ti_*` actions confirm every time
-///   and are blocked when unattended.
-/// - [`BridgePolicy::confirmations_only`]: only the always-ask gate
-///   ([`Tool::confirmation_required`]); everything else is left to the external runtime's own
-///   permission system.
+/// [`BridgePolicy::new`] (Claude Code, Pi, Agy) runs the native agent's full policy, including
+/// all `SessionIdentity`-bound `before_tool_call` hooks (`SpaceBotGateHook`,
+/// `TiAdminToolGateHook`, `ServerControlGateHook`). The external CLI is told to allow Ti's
+/// bridged tools (`mcp__ti__*`), so this is the single gate: read-only tools run cleanly in
+/// Ask/Plan mode, mutating tools prompt via Ti's `ApprovalBroker` in Ask mode, and always-ask
+/// destructive `ti_*` actions confirm every time and are blocked when unattended.
 pub struct BridgePolicy {
     agent: Arc<Agent>,
     /// The turn the bridged calls belong to. A Claude Code CLI can outlive its turn (parked
@@ -151,7 +149,6 @@ pub struct BridgePolicy {
     /// permission mode, cancel token, and denial counters.
     turn: Arc<std::sync::RwLock<BridgeTurn>>,
     history: Vec<Message>,
-    confirmations_only: bool,
 }
 
 struct BridgeTurn {
@@ -176,18 +173,6 @@ impl BridgePolicy {
             agent,
             turn: Self::turn(config),
             history,
-            confirmations_only: false,
-        }
-    }
-
-    /// Only the always-ask gate ([`Tool::confirmation_required`]); everything else is left to
-    /// the external runtime's own permission system.
-    pub fn confirmations_only(agent: Arc<Agent>, config: AgentRunConfig) -> Self {
-        Self {
-            agent,
-            turn: Self::turn(config),
-            history: Vec::new(),
-            confirmations_only: true,
         }
     }
 
@@ -207,33 +192,16 @@ impl BridgePolicy {
         tool: &dyn Tool,
         cancel: CancellationToken,
     ) -> Option<String> {
-        // Only always-ask calls concern a confirmations-only policy; the others go straight
-        // through without waiting behind a pending approval.
-        if self.confirmations_only && tool.confirmation_required(call).is_none() {
-            return None;
-        }
         // Snapshot the turn state and drop the read lock immediately — NEVER hold any lock
         // across `.await` so confirmation-gated calls cannot starve read-only / non-gated tools.
         let (config, denials) = {
             let turn = self.turn.read().expect("bridge turn lock poisoned");
             (turn.config.clone(), turn.denials.clone())
         };
-        let verdict = if self.confirmations_only {
-            self.agent
-                .confirm_external_tool_call(&config, call, tool, &denials, cancel)
-                .await
-        } else {
-            self.agent
-                .authorize_external_tool_call(
-                    &config,
-                    &self.history,
-                    call,
-                    tool,
-                    &denials,
-                    cancel,
-                )
-                .await
-        };
+        let verdict = self
+            .agent
+            .authorize_external_tool_call(&config, &self.history, call, tool, &denials, cancel)
+            .await;
         match verdict {
             Ok(verdict) => verdict,
             Err(AgentError::Interrupted) => Some("Tool call cancelled.".to_string()),
@@ -1198,25 +1166,100 @@ mod tests {
         unattended: bool,
     ) -> (Arc<Agent>, BridgePolicy) {
         let agent = Agent::new(ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new()));
-        let policy = BridgePolicy::confirmations_only(
+        let policy = BridgePolicy::new(
             agent.clone(),
             make_run_config(session_id, mode, unattended),
+            Vec::new(),
         );
         (agent, policy)
     }
 
     #[tokio::test]
-    async fn claude_code_bridge_leaves_ordinary_calls_to_the_runtime() {
-        // Claude Code already applied its own permission mode before calling.
+    async fn claude_code_bridge_enforces_before_tool_call_hooks() {
+        struct BlockAllHook;
+
+        #[async_trait]
+        impl horsie_core::Hook for BlockAllHook {
+            fn id(&self) -> &str {
+                "test.block_all"
+            }
+
+            async fn before_tool_call(
+                &self,
+                _session_id: &str,
+                call: &mut ToolCall,
+            ) -> horsie_core::Result<horsie_core::HookAction> {
+                Ok(horsie_core::HookAction::Block(format!(
+                    "blocked by hook: {}",
+                    call.name
+                )))
+            }
+        }
+
         let runs = Arc::new(AtomicUsize::new(0));
-        let (_agent, policy) = claude_code_policy("sess-cc", PermissionMode::Ask, false);
-        let bridge = LocalMcpBridge::start(vec![ask_tool(&runs)], make_tool_ctx("sess-cc"), Some(policy))
-            .await
-            .expect("bridge starts");
+        let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        struct TestExt;
+        impl horsie_core::Extension for TestExt {
+            fn id(&self) -> &str {
+                "test.block_ext"
+            }
+            fn name(&self) -> &str {
+                "Test Block Ext"
+            }
+            fn register(
+                &self,
+                ctx: &mut horsie_core::ExtensionContext<'_>,
+            ) -> horsie_core::Result<()> {
+                ctx.register_hook(Arc::new(BlockAllHook));
+                Ok(())
+            }
+        }
+        host.register_extension(Arc::new(TestExt)).unwrap();
+        let agent = Agent::new(host);
+        let policy = BridgePolicy::new(
+            agent.clone(),
+            make_run_config("sess-cc-hook", PermissionMode::FullAuto, false),
+            Vec::new(),
+        );
+        let bridge = LocalMcpBridge::start(
+            vec![ask_tool(&runs)],
+            make_tool_ctx("sess-cc-hook"),
+            Some(policy),
+        )
+        .await
+        .expect("bridge starts");
         let resp = call_tool(&bridge, "computer_control", json!({})).await;
-        assert_eq!(resp["result"]["isError"], false);
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("blocked by hook: computer_control"),
+            "unexpected bridge error: {text}"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
         bridge.shutdown().await;
+
+        // The narrower confirmation-only entry point must not bypass hooks either.
+        let tool = ask_tool(&runs);
+        let call = ToolCall {
+            id: "c-confirm".into(),
+            name: "computer_control".into(),
+            arguments: json!({}),
+            provider_meta: Default::default(),
+        };
+        let verdict = agent
+            .confirm_external_tool_call(
+                &make_run_config("sess-cc-hook", PermissionMode::FullAuto, false),
+                &call,
+                tool.as_ref(),
+                &horsie_core::PolicyDenials::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("confirm_external_tool_call");
+        assert!(
+            verdict.as_deref().is_some_and(|m| m.contains("blocked by hook")),
+            "hook must block confirm_external_tool_call, got {verdict:?}"
+        );
     }
 
     /// Review blocker 1: a Claude Code session in Full Auto (`bypassPermissions`) must still
