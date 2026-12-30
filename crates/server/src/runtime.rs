@@ -2952,6 +2952,30 @@ impl ServerState {
         }
     }
 
+    /// Auto-dismisses any still-open transient `approval:*` or `question:*` User Inbox items
+    /// belonging to `session_id` (e.g. when a turn ends or is interrupted without emitting
+    /// `ApprovalResolved`/`QuestionAnswered`) without waking the space maintainer or emitting
+    /// Comms noise.
+    fn dismiss_transient_user_inbox_items_for_session(&self, session_id: &str, note: &str) {
+        match self
+            .store
+            .dismiss_open_transient_user_inbox_items_for_session(session_id, Some(note))
+        {
+            Ok(items) => {
+                for item in items {
+                    self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "failed to auto-dismiss transient user inbox items for session"
+                );
+            }
+        }
+    }
+
     /// Evaluates whether a non-hard-stop confirmation-gated tool call may be auto-approved
     /// under `root_bot_autonomy == "full"`.
     ///
@@ -3177,6 +3201,14 @@ impl ServerState {
                                 } = ev
                                 {
                                     state.dismiss_approval_user_inbox_item(approval_id, decision);
+                                }
+                                if let AgentEvent::TurnEnd { ref session_id, .. }
+                                | AgentEvent::Interrupted { ref session_id } = ev
+                                {
+                                    state.dismiss_transient_user_inbox_items_for_session(
+                                        session_id,
+                                        "Session turn ended",
+                                    );
                                 }
                                 if let Some(kind) = waiting_for_input_kind(&ev) {
                                     let msg = state.record_session_waiting_for_input(sid, kind);

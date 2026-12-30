@@ -852,3 +852,353 @@ async fn approval_timeout_records_timed_out_note_and_startup_cleans_up_approvals
 
     handle2.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn turn_end_and_interrupted_auto_dismiss_open_transient_items_only() {
+    use horsie_core::AgentEvent;
+
+    let dir = TempDir::new("horsie-user-inbox-turn-end");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let mut sse_rx = handle.state.event_tx.subscribe();
+    let space = handle.state.store.create_space("TurnCleanupSpace").unwrap();
+    let maintainer = handle
+        .state
+        .store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .unwrap();
+    let sess_turn_end = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Turn End".into()), "demo", "demo-1")
+        .unwrap();
+    let sess_interrupt = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Interrupt".into()), "demo", "demo-1")
+        .unwrap();
+
+    let appr_end = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: Some(maintainer.id.clone()),
+            session_id: Some(sess_turn_end.id.clone()),
+            title: "Stale approval on turn end".into(),
+            summary: "Should be dismissed".into(),
+            kind: UserInboxKind::Approval,
+            urgency: UserInboxUrgency::Urgent,
+            link: Some(format!("horsie://session/{}", sess_turn_end.id)),
+            dedup_key: Some("approval:turn-end-1".into()),
+        })
+        .unwrap();
+    let q_end = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: Some(maintainer.id.clone()),
+            session_id: Some(sess_turn_end.id.clone()),
+            title: "Stale question on turn end".into(),
+            summary: "Should be dismissed".into(),
+            kind: UserInboxKind::Decision,
+            urgency: UserInboxUrgency::High,
+            link: Some(format!("horsie://session/{}", sess_turn_end.id)),
+            dedup_key: Some("question:turn-end-1".into()),
+        })
+        .unwrap();
+    let normal_end = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: Some(maintainer.id.clone()),
+            session_id: Some(sess_turn_end.id.clone()),
+            title: "Normal task on turn end".into(),
+            summary: "Must remain open".into(),
+            kind: UserInboxKind::Action,
+            urgency: UserInboxUrgency::Normal,
+            link: None,
+            dedup_key: Some("task:keep-1".into()),
+        })
+        .unwrap();
+    let q_interrupt = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: Some(maintainer.id.clone()),
+            session_id: Some(sess_interrupt.id.clone()),
+            title: "Stale question on interrupt".into(),
+            summary: "Should be dismissed".into(),
+            kind: UserInboxKind::Decision,
+            urgency: UserInboxUrgency::High,
+            link: Some(format!("horsie://session/{}", sess_interrupt.id)),
+            dedup_key: Some("question:interrupt-1".into()),
+        })
+        .unwrap();
+
+    let bot_wakes_before = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&maintainer.id, false, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.event_type == "user_inbox_resolved")
+        .count();
+    let comms_before = handle
+        .state
+        .store
+        .list_comms_feed(None, None, 100)
+        .unwrap()
+        .len();
+
+    let agent_events = handle.state.agent.event_sender();
+    let _ = agent_events.send(AgentEvent::TurnEnd {
+        session_id: sess_turn_end.id.clone(),
+        stop_reason: horsie_core::StopReason::EndTurn,
+    });
+
+    // Wait for both turn-end items to be dismissed while normal_end and q_interrupt stay open (open_count == 2).
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 2)
+    })
+    .await;
+
+    assert_eq!(
+        handle
+            .state
+            .store
+            .get_user_inbox_item(&appr_end.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        UserInboxStatus::Dismissed
+    );
+    let q_end_after = handle
+        .state
+        .store
+        .get_user_inbox_item(&q_end.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_end_after.status, UserInboxStatus::Dismissed);
+    assert_eq!(
+        q_end_after.resolution_note.as_deref(),
+        Some("Session turn ended")
+    );
+    assert_eq!(
+        handle
+            .state
+            .store
+            .get_user_inbox_item(&normal_end.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        UserInboxStatus::Open
+    );
+    assert_eq!(
+        handle
+            .state
+            .store
+            .get_user_inbox_item(&q_interrupt.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        UserInboxStatus::Open
+    );
+
+    let _ = agent_events.send(AgentEvent::Interrupted {
+        session_id: sess_interrupt.id.clone(),
+    });
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 1)
+    })
+    .await;
+
+    let q_interrupt_after = handle
+        .state
+        .store
+        .get_user_inbox_item(&q_interrupt.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_interrupt_after.status, UserInboxStatus::Dismissed);
+    assert_eq!(
+        q_interrupt_after.resolution_note.as_deref(),
+        Some("Session turn ended")
+    );
+
+    // Zero maintainer wake-ups and zero Comms noise.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bot_wakes_after = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&maintainer.id, false, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.event_type == "user_inbox_resolved")
+        .count();
+    assert_eq!(bot_wakes_after, bot_wakes_before);
+    let comms_after = handle
+        .state
+        .store
+        .list_comms_feed(None, None, 100)
+        .unwrap()
+        .len();
+    assert_eq!(comms_after, comms_before);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn get_user_inbox_self_heals_orphaned_transient_items() {
+    use horsie_core::{QuestionOption, QuestionRequest};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new("horsie-user-inbox-self-heal");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let base = handle.base_url();
+    let http = Client::new();
+    let auth = "Bearer test-token";
+
+    let mut sse_rx = handle.state.event_tx.subscribe();
+    let space = handle.state.store.create_space("SelfHealSpace").unwrap();
+    let sess = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Heal".into()), "demo", "demo-1")
+        .unwrap();
+
+    // Live pending question in QuestionBroker (should remain open & hydrated).
+    let question_broker = handle.state.agent.question_broker.clone();
+    let agent_events = handle.state.agent.event_sender();
+    let cancel = CancellationToken::new();
+    let live_cancel = cancel.clone();
+    let live_req = QuestionRequest {
+        id: "q-live".into(),
+        session_id: sess.id.clone(),
+        tool_call_id: "tc-live".into(),
+        prompt: "Still waiting?".into(),
+        options: vec![QuestionOption {
+            id: "yes".into(),
+            label: "Yes".into(),
+            description: None,
+        }],
+        allow_multiple: false,
+        allow_freeform: true,
+    };
+    let live_task =
+        tokio::spawn(async move { question_broker.ask(live_req, &agent_events, live_cancel).await });
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 1)
+    })
+    .await;
+
+    // Seed orphaned approval:* and question:* items with no broker entries, plus a normal item.
+    let orphan_appr = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: None,
+            session_id: Some(sess.id.clone()),
+            title: "Ghost approval".into(),
+            summary: "Broker entry is gone".into(),
+            kind: UserInboxKind::Approval,
+            urgency: UserInboxUrgency::Urgent,
+            link: Some(format!("horsie://session/{}", sess.id)),
+            dedup_key: Some("approval:ghost-1".into()),
+        })
+        .unwrap();
+    let orphan_q = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: None,
+            session_id: Some(sess.id.clone()),
+            title: "Ghost question".into(),
+            summary: "Broker entry is gone".into(),
+            kind: UserInboxKind::Decision,
+            urgency: UserInboxUrgency::High,
+            link: Some(format!("horsie://session/{}", sess.id)),
+            dedup_key: Some("question:ghost-1".into()),
+        })
+        .unwrap();
+    let normal = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: None,
+            session_id: Some(sess.id.clone()),
+            title: "Normal action".into(),
+            summary: "Must remain open".into(),
+            kind: UserInboxKind::Action,
+            urgency: UserInboxUrgency::Normal,
+            link: None,
+            dedup_key: Some("normal:keep-2".into()),
+        })
+        .unwrap();
+
+    // GET /api/v1/user-inbox?status=open must self-heal the two ghosts and return only live + normal.
+    let resp: UserInboxListResponse = http
+        .get(format!("{base}/api/v1/user-inbox?status=open"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp.open_count, 2);
+    assert_eq!(resp.items.len(), 2);
+    assert!(resp.items.iter().any(|i| i.id == normal.id));
+    let live_item = resp
+        .items
+        .iter()
+        .find(|i| i.dedup_key.as_deref() == Some("question:q-live"))
+        .expect("live question must remain open");
+    assert!(live_item.pending_question.is_some());
+
+    // Orphans are persisted as Dismissed with note "No longer pending".
+    let orphan_appr_after = handle
+        .state
+        .store
+        .get_user_inbox_item(&orphan_appr.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(orphan_appr_after.status, UserInboxStatus::Dismissed);
+    assert_eq!(
+        orphan_appr_after.resolution_note.as_deref(),
+        Some("No longer pending")
+    );
+    let orphan_q_after = handle
+        .state
+        .store
+        .get_user_inbox_item(&orphan_q.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(orphan_q_after.status, UserInboxStatus::Dismissed);
+    assert_eq!(
+        orphan_q_after.resolution_note.as_deref(),
+        Some("No longer pending")
+    );
+
+    // Clean up live question task.
+    cancel.cancel();
+    let _ = live_task.await;
+    handle.shutdown().await.unwrap();
+}

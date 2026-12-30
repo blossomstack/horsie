@@ -761,6 +761,85 @@ impl SessionStore {
         Ok(dismissed)
     }
 
+    /// Auto-dismisses any still-open transient `approval:*` or `question:*` user inbox items
+    /// belonging to `session_id` (e.g. when a turn ends or is interrupted without emitting
+    /// `ApprovalResolved`/`QuestionAnswered`). Returns the newly dismissed records so callers
+    /// can broadcast `UserInboxUpdated`. Never touches normal user inbox items.
+    pub fn dismiss_open_transient_user_inbox_items_for_session(
+        &self,
+        session_id: &str,
+        note: Option<&str>,
+    ) -> Result<Vec<UserInboxItemRecord>, UserInboxError> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let note = normalize_opt(note);
+        let now = Utc::now().to_rfc3339();
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!(
+                "begin user_inbox session transient cleanup tx: {e}"
+            ))
+        })?;
+
+        let ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM user_inbox_items
+                     WHERE status = 'open'
+                       AND session_id = ?1
+                       AND (dedup_key LIKE 'approval:%' OR dedup_key LIKE 'question:%')",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!("prepare session transient cleanup lookup: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![trimmed], |row| row.get::<_, String>(0))
+                .map_err(|e| {
+                    AgentError::Storage(format!("query session transient cleanup lookup: {e}"))
+                })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| {
+                    AgentError::Storage(format!("read session transient cleanup id: {e}"))
+                })?);
+            }
+            out
+        };
+
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut dismissed = Vec::with_capacity(ids.len());
+        for id in &ids {
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET status = 'dismissed',
+                     resolution_note = COALESCE(resolution_note, ?1),
+                     resolved_at = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![note, now, now, id],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!("dismiss transient user_inbox item: {e}"))
+            })?;
+            if let Some(rec) = get_by_id_conn(&tx, id)? {
+                dismissed.push(rec);
+            }
+        }
+
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!(
+                "commit user_inbox session transient cleanup: {e}"
+            ))
+        })?;
+        Ok(dismissed)
+    }
+
     /// Auto-dismisses any stale `open` user inbox items whose `dedup_key` starts with
     /// `approval:` or `question:` (used on server startup because in-memory approval and
     /// question brokers do not persist across restarts). Never touches normal user inbox items.
@@ -1058,5 +1137,128 @@ mod tests {
         assert_eq!(normal_after.status, UserInboxStatus::Open);
         assert!(normal_after.resolved_at.is_none());
         assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 1);
+    }
+
+    #[test]
+    fn dismiss_open_transient_for_session_scopes_to_session_and_kind() {
+        let (_dir, store) = temp_store("session-transient-cleanup");
+        let space = store.create_space("Dev").unwrap();
+
+        let sess_a_appr = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some("sess-a".to_string()),
+                title: "Approval needed".to_string(),
+                summary: "Run bash".to_string(),
+                kind: UserInboxKind::Approval,
+                urgency: UserInboxUrgency::Urgent,
+                link: Some("horsie://session/sess-a".to_string()),
+                dedup_key: Some("approval:a-1".to_string()),
+            })
+            .unwrap();
+        let sess_a_q = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some("sess-a".to_string()),
+                title: "Question".to_string(),
+                summary: "Pick one".to_string(),
+                kind: UserInboxKind::Decision,
+                urgency: UserInboxUrgency::High,
+                link: Some("horsie://session/sess-a".to_string()),
+                dedup_key: Some("question:a-2".to_string()),
+            })
+            .unwrap();
+        let sess_a_normal = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some("sess-a".to_string()),
+                title: "Follow up on PR".to_string(),
+                summary: "Normal item".to_string(),
+                kind: UserInboxKind::Review,
+                urgency: UserInboxUrgency::Normal,
+                link: None,
+                dedup_key: Some("pr:99".to_string()),
+            })
+            .unwrap();
+        let sess_b_q = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some("sess-b".to_string()),
+                title: "Other session question".to_string(),
+                summary: "Keep open".to_string(),
+                kind: UserInboxKind::Decision,
+                urgency: UserInboxUrgency::High,
+                link: Some("horsie://session/sess-b".to_string()),
+                dedup_key: Some("question:b-1".to_string()),
+            })
+            .unwrap();
+
+        let dismissed = store
+            .dismiss_open_transient_user_inbox_items_for_session(
+                "sess-a",
+                Some("Session turn ended"),
+            )
+            .unwrap();
+        assert_eq!(dismissed.len(), 2);
+        for rec in &dismissed {
+            assert_eq!(rec.status, UserInboxStatus::Dismissed);
+            assert_eq!(rec.resolution_note.as_deref(), Some("Session turn ended"));
+            assert!(rec.resolved_at.is_some());
+        }
+
+        // Idempotent on second call
+        assert!(
+            store
+                .dismiss_open_transient_user_inbox_items_for_session(
+                    "sess-a",
+                    Some("Session turn ended"),
+                )
+                .unwrap()
+                .is_empty()
+        );
+        // Empty session_id is a no-op
+        assert!(
+            store
+                .dismiss_open_transient_user_inbox_items_for_session("   ", Some("x"))
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(
+            store
+                .get_user_inbox_item(&sess_a_appr.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            UserInboxStatus::Dismissed
+        );
+        assert_eq!(
+            store
+                .get_user_inbox_item(&sess_a_q.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            UserInboxStatus::Dismissed
+        );
+        assert_eq!(
+            store
+                .get_user_inbox_item(&sess_a_normal.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            UserInboxStatus::Open
+        );
+        assert_eq!(
+            store
+                .get_user_inbox_item(&sess_b_q.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            UserInboxStatus::Open
+        );
     }
 }
