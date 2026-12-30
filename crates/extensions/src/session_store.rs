@@ -6656,9 +6656,14 @@ impl SessionStore {
 
     /// Starts delivering `inbox_ids` in the wake-up prompt `prompt_id`: marks them notified and
     /// records them as in flight until [`Self::finish_bot_inbox_delivery`], so a crash or kill
-    /// before the prompt's turn finishes can be undone at startup
+    /// before the prompt's turn settles can be undone at startup
     /// ([`Self::reset_in_flight_bot_inbox_deliveries`]). Returns the highest number of earlier
     /// delivery attempts among them (0 when none was delivered before).
+    ///
+    /// Delivery is **at-least-once**: because the runtime persists turn messages before the turn
+    /// finishes and [`Self::finish_bot_inbox_delivery`] commits afterwards, a hard crash between
+    /// a finished turn and its settle leaves the delivery in flight and causes startup
+    /// reconciliation to redeliver the events with a redelivery note.
     pub fn begin_bot_inbox_delivery(
         &self,
         bot_id: &str,
@@ -6722,6 +6727,10 @@ impl SessionStore {
     /// Settles the events delivered in `prompt_ids`. `delivered`: the turn that saw them
     /// finished, so they're done. Otherwise they go back to unnotified (unless acked meanwhile)
     /// and are delivered again; their attempt count is kept. Returns how many went back.
+    ///
+    /// Runs atomically in a single `IMMEDIATE` write transaction (`write_tx`). Until this commits
+    /// with `delivered = true`, a crash or restart treats the prompt as in flight and redelivers
+    /// its unacked events (at-least-once delivery).
     pub fn finish_bot_inbox_delivery(
         &self,
         bot_id: &str,
@@ -6771,15 +6780,22 @@ impl SessionStore {
 
     /// Puts every in-flight delivery (of `bot_id`, or of all bots) back to undelivered and drops
     /// its wake-up prompt from `pending_messages` if it's still queued there, so the events go
-    /// out once, in a fresh wake-up. For startup (nothing is running yet) and for pausing a bot.
+    /// out in a fresh wake-up. Runs atomically in a single `IMMEDIATE` write transaction
+    /// (`write_tx`) so a crash cannot leave a queued prompt deleted while still marked in flight.
+    /// For startup (nothing is running yet) and for pausing a bot.
+    ///
+    /// Because a hard crash can land after a turn has persisted its messages but before settle
+    /// commits, reset events may already have been handled; callers deliver them **at-least-once**
+    /// with a redelivery note when `attempts` indicates a prior delivery.
     /// Returns `(bot_id, events reset)` per bot.
     pub fn reset_in_flight_bot_inbox_deliveries(
         &self,
         bot_id: Option<&str>,
     ) -> Result<Vec<(String, usize)>> {
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| AgentError::Storage(e.to_string()))?;
         let in_flight: Vec<(String, String)> = {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare(
                     "SELECT DISTINCT bot_id, prompt_message_id FROM bot_inbox_deliveries
                      WHERE prompt_message_id IS NOT NULL AND (?1 IS NULL OR bot_id = ?1)",
@@ -6788,26 +6804,48 @@ impl SessionStore {
             let rows = stmt
                 .query_map(params![bot_id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let v = rows
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            for (_, prompt_id) in &v {
-                conn.execute(
-                    "DELETE FROM pending_messages WHERE id = ?1",
-                    params![prompt_id],
-                )
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            }
-            v
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| AgentError::Storage(e.to_string()))?
         };
         let mut per_bot: Vec<(String, usize)> = Vec::new();
         for (bot, prompt_id) in in_flight {
-            let n = self.finish_bot_inbox_delivery(&bot, &[prompt_id], false)?;
+            tx.execute(
+                "DELETE FROM pending_messages WHERE id = ?1",
+                params![prompt_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            let reset = tx
+                .execute(
+                    "UPDATE bot_inbox_messages SET notified_at = NULL
+                     WHERE acked_at IS NULL AND id IN (
+                         SELECT inbox_id FROM bot_inbox_deliveries
+                         WHERE bot_id = ?1 AND prompt_message_id = ?2)",
+                    params![bot, prompt_id],
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            tx.execute(
+                "UPDATE bot_inbox_deliveries SET prompt_message_id = NULL
+                 WHERE bot_id = ?1 AND prompt_message_id = ?2",
+                params![bot, prompt_id],
+            )
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
             match per_bot.iter_mut().find(|(b, _)| *b == bot) {
-                Some(entry) => entry.1 += n,
-                None => per_bot.push((bot, n)),
+                Some(entry) => entry.1 += reset,
+                None => per_bot.push((bot, reset)),
             }
         }
+        // Acked events need no redelivery bookkeeping.
+        tx.execute(
+            "DELETE FROM bot_inbox_deliveries
+             WHERE (?1 IS NULL OR bot_id = ?1)
+               AND inbox_id IN (
+                   SELECT id FROM bot_inbox_messages WHERE acked_at IS NOT NULL
+               )",
+            params![bot_id],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(per_bot)
     }
 
@@ -12276,6 +12314,94 @@ mod tests {
         );
         // collect_plugin_text_files also refuses symlinked roots directly.
         assert!(collect_plugin_text_files(&space_plugins, None).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_in_flight_bot_inbox_deliveries_resets_atomically_and_preserves_attempts() {
+        let dir = std::env::temp_dir().join(format!(
+            "horsie-reset-in-flight-{}",
+            horsie_core::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("WakeSpace").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+
+        let unacked = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "system",
+                "app_started",
+                InboxSeverity::Urgent,
+                "Unacked event",
+                "body",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+        let acked = store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "system",
+                "schedule_fired",
+                InboxSeverity::Urgent,
+                "Acked event",
+                "body",
+                "{}",
+            )
+            .unwrap()
+            .unwrap();
+
+        let prompt_id = "wake-prompt-atomic".to_string();
+        let earlier = store
+            .begin_bot_inbox_delivery(
+                &bot.id,
+                &[unacked.id.clone(), acked.id.clone()],
+                &prompt_id,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(earlier, 0);
+
+        let mut queued_msg = Message::user_text("wake prompt");
+        queued_msg.id = prompt_id.clone();
+        store
+            .enqueue_pending_message(&bot.session_id, &queued_msg)
+            .unwrap();
+
+        // Simulate the bot acknowledging one event before the server crashes.
+        assert!(store.ack_bot_inbox_message(&bot.id, &acked.id).unwrap());
+
+        let reset = store.reset_in_flight_bot_inbox_deliveries(None).unwrap();
+        assert_eq!(reset, vec![(bot.id.clone(), 1)]);
+        assert!(store.pending_message_ids(&bot.session_id).unwrap().is_empty());
+        assert!(store.in_flight_bot_inbox_prompts(&bot.id).unwrap().is_empty());
+
+        let unnotified = store.list_unnotified_bot_inbox_messages(&bot.id).unwrap();
+        assert_eq!(unnotified.len(), 1);
+        assert_eq!(unnotified[0].id, unacked.id);
+
+        // Next delivery sees earlier == 1 so the redelivery note is shown.
+        let retry_earlier = store
+            .begin_bot_inbox_delivery(&bot.id, &[unacked.id.clone()], "wake-prompt-2", Utc::now())
+            .unwrap();
+        assert_eq!(retry_earlier, 1);
+
+        // Delivery row for the acked event was removed.
+        let acked_rows: i64 = {
+            let conn = store.db.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM bot_inbox_deliveries WHERE inbox_id = ?1",
+                params![acked.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(acked_rows, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2312,6 +2312,11 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
+            // Settle bot wake-ups immediately once the turn result is known to narrow the
+            // crash window between the turn's persisted messages and the settle commit.
+            reports.extend(
+                self.settle_session_wakes(&session_id, self.wake_settle_for(&session_id, &outcome)),
+            );
             if turn_triggered_by_human && matches!(outcome, SessionTurnOutcome::Finished) {
                 self.emit_maintainer_reply_comms_feed_item(
                     &session_id,
@@ -2349,9 +2354,6 @@ impl ServerState {
             } else {
                 consecutive_idle_hangs = 0;
             }
-            reports.extend(
-                self.settle_session_wakes(&session_id, self.wake_settle_for(&session_id, &outcome)),
-            );
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
             if consecutive_idle_hangs >= MAX_CONSECUTIVE_IDLE_HANGS {
@@ -3049,6 +3051,10 @@ impl ServerState {
     /// Every in-flight wake-up prompt that is no longer queued was consumed by this turn,
     /// whether it started the turn or was steered into it. Returns any delegation-outcome
     /// messages queued for the Ti bot so the caller can deliver them once this run is idle.
+    ///
+    /// Wake-up delivery is **at-least-once**: if the process is killed after the runtime persists
+    /// a turn's messages but before this method commits `finish_bot_inbox_delivery`, startup
+    /// reconciliation resets the in-flight rows and redelivers them with a redelivery note.
     fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) -> Vec<horsie_core::InboxMessage> {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
             return Vec::new();
@@ -3073,6 +3079,16 @@ impl ServerState {
         let mut reported = Vec::new();
         match settle {
             WakeSettle::Delivered { finished } => {
+                // Commit delivery settlement first so a crash during backoff clearing or
+                // delegation reporting cannot redeliver already-handled wake-ups.
+                if !consumed.is_empty() {
+                    let _ = self.store.finish_bot_inbox_delivery(&bot.id, &consumed, true);
+                    tracing::info!(
+                        bot_id = %bot.id,
+                        prompts = consumed.len(),
+                        "bot wake-up handled (turn finished or stopped by the user)"
+                    );
+                }
                 // A finished turn shows the runtime works again; a Stop doesn't touch it.
                 if finished {
                     let _ = self.store.clear_bot_wake_backoff(&bot.id);
@@ -3084,14 +3100,6 @@ impl ServerState {
                         stopped_by_user: !finished,
                     },
                 );
-                if !consumed.is_empty() {
-                    let _ = self.store.finish_bot_inbox_delivery(&bot.id, &consumed, true);
-                    tracing::info!(
-                        bot_id = %bot.id,
-                        prompts = consumed.len(),
-                        "bot wake-up handled (turn finished or stopped by the user)"
-                    );
-                }
             }
             WakeSettle::Failed(error) => {
                 if consumed.is_empty() {
@@ -3183,7 +3191,11 @@ impl ServerState {
 
     /// Undoes wake-ups that were in flight when the server last stopped (crash, kill or quit):
     /// their events go back to undelivered and their queued prompts are dropped, so each event
-    /// goes out exactly once, in a fresh wake-up. The backoff state is kept.
+    /// goes out in a fresh wake-up. The backoff state is kept.
+    ///
+    /// Delivery is **at-least-once**: if the previous process crashed between a turn persisting
+    /// its final messages and [`Self::settle_session_wakes`] committing, those events are still
+    /// marked in flight and will be redelivered with a redelivery note.
     fn reconcile_wake_deliveries(&self) {
         match self.store.reset_in_flight_bot_inbox_deliveries(None) {
             Ok(per_bot) => {
