@@ -175,14 +175,31 @@ pub async fn upload_comms_attachment(
     ))
 }
 
-async fn load_comms_attachment_from_disk(
+fn infer_safe_mime_type(bytes: &[u8], filename: &str) -> String {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg".to_string();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    let guessed = guess_media_type(StdPath::new(filename));
+    if guessed.is_empty() {
+        DEFAULT_COMMS_MEDIA_TYPE.to_string()
+    } else {
+        guessed.to_ascii_lowercase()
+    }
+}
+
+async fn load_attachment_from_comms_dir(
     state: &ServerState,
     id: &str,
 ) -> ApiResult<(CommsAttachmentMeta, std::path::PathBuf, Vec<u8>)> {
-    if !is_valid_attachment_id(id) {
-        return Err(ServerError::bad_request("invalid attachment id"));
-    }
-
     let comms_dir = state.store.comms_attachments_dir();
     let canonical_dir = tokio::fs::canonicalize(&comms_dir).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -235,12 +252,188 @@ async fn load_comms_attachment_from_disk(
     Ok((meta, canonical_file_path, bytes))
 }
 
+async fn load_session_attachment_fallback(
+    state: &ServerState,
+    id: &str,
+) -> ApiResult<(CommsAttachmentMeta, std::path::PathBuf, Vec<u8>)> {
+    let attachments_dir = state.store.attachments_dir();
+    let canonical_root = tokio::fs::canonicalize(&attachments_dir).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ServerError::not_found(format!("attachment not found: {id}"))
+        } else {
+            ServerError::internal(format!("failed to access attachments dir: {e}"))
+        }
+    })?;
+
+    let prefix_dash = format!("{id}-");
+    let prefix_dot = format!("{id}.");
+    let meta_name = format!("{id}.meta.json");
+
+    let mut root_entries = tokio::fs::read_dir(&canonical_root)
+        .await
+        .map_err(|e| ServerError::internal(format!("failed to read attachments dir: {e}")))?;
+
+    while let Some(dir_entry) = root_entries
+        .next_entry()
+        .await
+        .map_err(|e| ServerError::internal(format!("failed to iterate attachments dir: {e}")))?
+    {
+        if dir_entry.file_name() == "comms" {
+            continue;
+        }
+        let dir_type = match dir_entry.file_type().await {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if dir_type.is_symlink() || !dir_type.is_dir() {
+            continue;
+        }
+        let canonical_session_dir = match tokio::fs::canonicalize(dir_entry.path()).await {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if canonical_session_dir.parent() != Some(canonical_root.as_path())
+            || !canonical_session_dir.starts_with(&canonical_root)
+        {
+            continue;
+        }
+
+        let mut session_entries = match tokio::fs::read_dir(&canonical_session_dir).await {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+
+        while let Some(file_entry) = session_entries
+            .next_entry()
+            .await
+            .map_err(|e| ServerError::internal(format!("failed to iterate session attachments dir: {e}")))?
+        {
+            let file_name = file_entry.file_name().to_string_lossy().into_owned();
+            if file_name == meta_name {
+                continue;
+            }
+            if file_name != id
+                && !file_name.starts_with(&prefix_dash)
+                && !file_name.starts_with(&prefix_dot)
+            {
+                continue;
+            }
+
+            let file_path = canonical_session_dir.join(&file_name);
+            if file_path.parent() != Some(canonical_session_dir.as_path())
+                || !file_path.starts_with(&canonical_root)
+            {
+                return Err(ServerError::bad_request("invalid attachment path"));
+            }
+            let canonical_file_path = match tokio::fs::canonicalize(&file_path).await {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(ServerError::internal(format!(
+                        "failed to canonicalize attachment file: {e}"
+                    )));
+                }
+            };
+            if canonical_file_path.parent() != Some(canonical_session_dir.as_path())
+                || !canonical_file_path.starts_with(&canonical_root)
+            {
+                return Err(ServerError::bad_request("invalid attachment path"));
+            }
+
+            let fs_meta = match tokio::fs::metadata(&canonical_file_path).await {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(ServerError::internal(format!(
+                        "failed to stat attachment file: {e}"
+                    )));
+                }
+            };
+            if !fs_meta.is_file() {
+                continue;
+            }
+
+            let bytes = tokio::fs::read(&canonical_file_path).await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ServerError::not_found(format!("attachment file not found: {id}"))
+                } else {
+                    ServerError::internal(format!("failed to read attachment file: {e}"))
+                }
+            })?;
+
+            let mut filename = if let Some(rest) = file_name.strip_prefix(&prefix_dash) {
+                sanitize_attachment_filename(Some(rest))
+            } else {
+                sanitize_attachment_filename(Some(&file_name))
+            };
+            let mut mime_type = infer_safe_mime_type(&bytes, &filename);
+
+            let meta_path = canonical_session_dir.join(&meta_name);
+            if meta_path.parent() == Some(canonical_session_dir.as_path())
+                && meta_path.starts_with(&canonical_root)
+            {
+                if let Ok(canonical_meta_path) = tokio::fs::canonicalize(&meta_path).await {
+                    if canonical_meta_path.parent() == Some(canonical_session_dir.as_path())
+                        && canonical_meta_path.starts_with(&canonical_root)
+                    {
+                        if let Ok(meta_bytes) = tokio::fs::read(&canonical_meta_path).await {
+                            if let Ok(parsed) =
+                                serde_json::from_slice::<CommsAttachmentMeta>(&meta_bytes)
+                            {
+                                let meta_filename =
+                                    sanitize_attachment_filename(Some(&parsed.filename));
+                                if !meta_filename.is_empty() {
+                                    filename = meta_filename;
+                                }
+                                let trimmed_mime = parsed.mime_type.trim().to_ascii_lowercase();
+                                if !trimmed_mime.is_empty() {
+                                    mime_type = trimmed_mime;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let is_image = is_safe_raster_image_mime(&mime_type);
+            let meta = CommsAttachmentMeta {
+                id: id.to_string(),
+                filename,
+                stored_name: file_name,
+                mime_type,
+                size_bytes: bytes.len() as i64,
+                is_image,
+            };
+            return Ok((meta, canonical_file_path, bytes));
+        }
+    }
+
+    Err(ServerError::not_found(format!("attachment not found: {id}")))
+}
+
+async fn load_comms_attachment_from_disk(
+    state: &ServerState,
+    id: &str,
+) -> ApiResult<(CommsAttachmentMeta, std::path::PathBuf, Vec<u8>)> {
+    if !is_valid_attachment_id(id) {
+        return Err(ServerError::bad_request("invalid attachment id"));
+    }
+
+    load_attachment_from_comms_dir(state, id).await
+}
+
 /// Serves an uploaded Comms attachment (`GET /api/v1/comms/attachments/{id}`).
 pub async fn get_comms_attachment(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (meta, _file_path, bytes) = load_comms_attachment_from_disk(&state, &id).await?;
+    let (meta, _file_path, bytes) = match load_comms_attachment_from_disk(&state, &id).await {
+        Ok(res) => res,
+        Err(err) if err.status == StatusCode::NOT_FOUND => {
+            load_session_attachment_fallback(&state, &id).await?
+        }
+        Err(err) => return Err(err),
+    };
     let disposition = content_disposition_value(&meta.filename, &meta.mime_type);
     Ok((
         StatusCode::OK,

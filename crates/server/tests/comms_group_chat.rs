@@ -1387,3 +1387,196 @@ async fn comms_send_grouped_bubble_for_multi_and_all_and_dedup_single() {
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn comms_get_attachment_falls_back_to_session_attachments_and_enforces_security() {
+    use reqwest::header;
+
+    let dir = TempDir::new("ti-comms-session-att");
+    let outside_dir = TempDir::new("ti-comms-session-att-outside");
+    let secret_file = outside_dir.0.join("secret.png");
+    std::fs::write(&secret_file, b"TOP_SECRET_DATA").expect("write outside secret");
+
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let store = handle.state.store.clone();
+
+    let space = store
+        .create_space("DirectChat")
+        .expect("create space");
+    let bot = store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .expect("ensure bot");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+
+    // 1. Upload PNG via session attachment endpoint (stored in <attachments_dir>/<session_id>/<id>-photo.png)
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x42, 0x99];
+    let upload_resp: serde_json::Value = http
+        .post(format!("{base_url}/api/v1/sessions/{}/attachments", bot.session_id))
+        .bearer_auth("test-token")
+        .header(header::CONTENT_TYPE, "image/png")
+        .header("x-filename", "photo.png")
+        .body(png_bytes.clone())
+        .send()
+        .await
+        .expect("upload session png")
+        .error_for_status()
+        .expect("upload session png 2xx")
+        .json()
+        .await
+        .expect("parse session upload");
+    let att_id = upload_resp["id"].as_str().expect("attachment id").to_string();
+
+    // 2. Fetch via GET /api/v1/comms/attachments/{id} -> 200 OK with exact bytes and safe headers
+    let get_png = http
+        .get(format!("{base_url}/api/v1/comms/attachments/{att_id}"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get session png via comms endpoint");
+    assert_eq!(get_png.status().as_u16(), 200);
+    assert_eq!(
+        get_png.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        get_png
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        get_png.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=3600"
+    );
+    let png_disp = get_png
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        png_disp.starts_with("inline;"),
+        "safe raster image should be inline, got: {png_disp}"
+    );
+    assert_eq!(
+        get_png.bytes().await.expect("read png bytes").as_ref(),
+        png_bytes.as_slice()
+    );
+
+    // 2b. POST /api/v1/comms/send must reject a session-only attachment ID with 400
+    // (fallback is strictly scoped to GET /api/v1/comms/attachments/{id}).
+    let send_session_att_resp = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            "@DirectChat check".to_string(),
+            Some(vec![att_id.clone()]),
+        ))
+        .send()
+        .await
+        .expect("send with session-only attachment id");
+    assert_eq!(send_session_att_resp.status().as_u16(), 400);
+
+    // 3. Non-image (SVG) in session dir must be served with attachment disposition + nosniff
+    let session_dir = store.session_attachments_dir(&bot.session_id);
+    std::fs::create_dir_all(&session_dir).expect("create session dir");
+    let svg_id = "svg-fallback-id-001";
+    std::fs::write(
+        session_dir.join(format!("{svg_id}-icon.svg")),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .expect("write svg");
+    let get_svg = http
+        .get(format!("{base_url}/api/v1/comms/attachments/{svg_id}"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get svg via comms endpoint");
+    assert_eq!(get_svg.status().as_u16(), 200);
+    assert_eq!(
+        get_svg
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    let svg_disp = get_svg
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        svg_disp.starts_with("attachment;"),
+        "svg must never be served inline, got: {svg_disp}"
+    );
+
+    // 4. Reject path traversal IDs
+    for bad in ["..%2F..%2Fetc%2Fpasswd", "bad.id", "a%2Fb"] {
+        let resp = http
+            .get(format!("{base_url}/api/v1/comms/attachments/{bad}"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("get bad id");
+        assert!(
+            resp.status().as_u16() == 400 || resp.status().as_u16() == 404,
+            "unexpected status for bad id {bad}: {}",
+            resp.status()
+        );
+    }
+
+    // 5. Reject symlink inside session dir escaping attachments_dir()
+    #[cfg(unix)]
+    {
+        let escape_id = "escape-symlink-001";
+        std::os::unix::fs::symlink(
+            &secret_file,
+            session_dir.join(format!("{escape_id}-secret.png")),
+        )
+        .expect("create escaping file symlink");
+        let escape_resp = http
+            .get(format!("{base_url}/api/v1/comms/attachments/{escape_id}"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("get escaping symlink");
+        assert_eq!(escape_resp.status().as_u16(), 400);
+
+        // 6. Symlinked session directory escaping attachments_dir() must not be served
+        let dir_escape_id = "dir-escape-001";
+        std::fs::write(
+            outside_dir.0.join(format!("{dir_escape_id}-leak.png")),
+            b"LEAK",
+        )
+        .expect("write outside file");
+        std::os::unix::fs::symlink(
+            &outside_dir.0,
+            store.attachments_dir().join("symlink-session"),
+        )
+        .expect("create escaping dir symlink");
+        let dir_escape_resp = http
+            .get(format!("{base_url}/api/v1/comms/attachments/{dir_escape_id}"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("get escaping dir symlink");
+        assert_eq!(dir_escape_resp.status().as_u16(), 404);
+    }
+
+    let _ = handle.shutdown().await;
+}
