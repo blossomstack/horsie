@@ -537,7 +537,7 @@ impl Tool for SpaceMessageTool {
             description: "Peer message passing between Space Maintainer bots and the built-in Ti \
                 bot. Preserves strict workspace/data isolation: never exposes another space's \
                 files, memory, issues, or sessions. Supports `list_spaces`, `send`, and \
-                `list_thread`. Loop-guarded at 6 hops per thread within 30 minutes."
+                `list_thread`. Loop-guarded at 10 hops per thread (24 per space pair) within 30 minutes."
                 .to_string(),
             input_schema: json!({
                 "type": "object",

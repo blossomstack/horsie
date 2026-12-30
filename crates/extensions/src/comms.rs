@@ -16,12 +16,12 @@ pub const COMMS_FEED_ITEMS_BACKFILL_MIGRATION: &str = "comms_feed_items_backfill
 
 /// Maximum number of inter-space messages allowed in a single thread within
 /// [`INTER_SPACE_HOP_WINDOW_SECS`] before the loop guard blocks further delivery.
-pub const MAX_INTER_SPACE_HOPS: usize = 6;
+pub const MAX_INTER_SPACE_HOPS: usize = 10;
 
 /// Secondary cap: maximum number of inter-space messages allowed between any unordered pair
 /// of spaces within [`INTER_SPACE_HOP_WINDOW_SECS`] (prevents omitting `thread_id` to
 /// ping-pong indefinitely).
-pub const MAX_INTER_SPACE_PAIR_HOPS: usize = 12;
+pub const MAX_INTER_SPACE_PAIR_HOPS: usize = 24;
 
 /// Rolling time window (in seconds) for loop protection (30 minutes).
 pub const INTER_SPACE_HOP_WINDOW_SECS: i64 = 30 * 60;
