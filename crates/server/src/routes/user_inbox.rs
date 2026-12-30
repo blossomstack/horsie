@@ -57,9 +57,61 @@ pub async fn list_user_inbox(
         })?),
     };
 
-    let items = state
+    // Reconcile any orphaned open `approval:*` / `question:*` items whose in-memory broker entry
+    // is no longer pending BEFORE applying `LIMIT` and reading the response list. Batching all
+    // orphan dismissals into a single `IMMEDIATE` transaction avoids per-row lock churn and
+    // ensures concurrent `GET /api/v1/user-inbox` requests always observe committed dismissed
+    // rows instead of stale `open` snapshots.
+    let open_transients = state
         .store
-        .list_user_inbox_items(status_filter, space_filter, urgency_filter, query.limit)?
+        .list_open_transient_user_inbox_items(space_filter)?;
+    let orphan_ids: Vec<String> = open_transients
+        .into_iter()
+        .filter_map(|(id, key)| {
+            let is_orphan = if let Some(approval_id) = key.strip_prefix("approval:") {
+                state
+                    .agent
+                    .approval_broker
+                    .get_pending_by_id(approval_id)
+                    .is_none()
+            } else if let Some(question_id) = key.strip_prefix("question:") {
+                state
+                    .agent
+                    .question_broker
+                    .get_pending_by_id(question_id)
+                    .is_none()
+            } else {
+                false
+            };
+            is_orphan.then_some(id)
+        })
+        .collect();
+
+    if !orphan_ids.is_empty() {
+        match state
+            .store
+            .dismiss_open_user_inbox_items_by_ids(&orphan_ids, Some("No longer pending"))
+        {
+            Ok(dismissed) => {
+                for d in dismissed {
+                    state.emit_user_inbox_updated(Some(d.id), Some(d.space_id));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    count = orphan_ids.len(),
+                    error = %err,
+                    "failed to self-heal orphaned transient user inbox items"
+                );
+            }
+        }
+    }
+
+    let raw_items =
+        state
+            .store
+            .list_user_inbox_items(status_filter, space_filter, urgency_filter, query.limit)?;
+    let items = raw_items
         .iter()
         .map(|item| state.to_api_user_inbox_item(item))
         .collect();

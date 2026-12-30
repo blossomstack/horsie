@@ -296,6 +296,24 @@ impl ApprovalBroker {
             .map(|(req, _)| req.clone())
     }
 
+    pub fn cancel_by_id(&self, approval_id: &str) -> bool {
+        let removed = {
+            let mut guard = self
+                .pending
+                .lock()
+                .expect("approval broker pending mutex poisoned");
+            guard.remove(approval_id).is_some()
+        };
+        if removed {
+            let mut gates = self
+                .session_gates
+                .lock()
+                .expect("approval broker session gates mutex poisoned");
+            gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        }
+        removed
+    }
+
     pub fn cancel_session(&self, session_id: &str) {
         let mut guard = self
             .pending
