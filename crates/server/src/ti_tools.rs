@@ -1541,13 +1541,13 @@ impl Tool for TiBotsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_bots".to_string(),
-            description: "Manage bots in any space: list, create, update, pause, resume, open in UI, or delete.".to_string(),
+            description: "Manage bots in any space: list, create, update, pause, resume, open in UI, reset_worker (terminate/evict a wedged ACP worker and optionally drain pending messages), or delete.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "create", "update", "pause", "resume", "open", "delete"]
+                        "enum": ["list", "create", "update", "pause", "resume", "open", "reset_worker", "delete"]
                     },
                     "space_id": {
                         "type": "string",
@@ -1555,7 +1555,11 @@ impl Tool for TiBotsTool {
                     },
                     "bot_id": {
                         "type": "string",
-                        "description": "Target bot ID (required for update, pause, resume, open, delete)."
+                        "description": "Target bot ID (required for update, pause, resume, open, reset_worker, delete)."
+                    },
+                    "drain_pending": {
+                        "type": "boolean",
+                        "description": "For reset_worker: if true (default), start a fresh turn to drain queued pending_messages after resetting the worker (skipped if the bot is paused)."
                     },
                     "name": {
                         "type": "string",
@@ -1621,7 +1625,7 @@ impl Tool for TiBotsTool {
         }
     }
 
-    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
         let action = call
             .arguments
             .get("action")
@@ -1764,7 +1768,7 @@ impl Tool for TiBotsTool {
                     )),
                 }
             }
-            "update" | "pause" | "resume" | "open" | "delete" => {
+            "update" | "pause" | "resume" | "open" | "reset_worker" | "delete" => {
                 let bot_id = call
                     .arguments
                     .get("bot_id")
@@ -1848,6 +1852,57 @@ impl Tool for TiBotsTool {
                         &call.name,
                         serde_json::to_string_pretty(&json!({ "ok": true, "opened_bot_id": bot.id, "space_id": bot.space_id }))
                             .unwrap_or_default(),
+                    ));
+                }
+
+                if action == "reset_worker" {
+                    if bot.session_id == ctx.session_id {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            "Cannot reset the currently executing bot's own worker.",
+                        ));
+                    }
+                    let drain_pending = call
+                        .arguments
+                        .get("drain_pending")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if let Some(state) = self.admin.server_state() {
+                        return match state.reset_bot_worker(&bot.id, drain_pending).await {
+                            Ok(res) => Ok(ToolResult::text(
+                                &call.id,
+                                &call.name,
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "bot_id": res.bot_id,
+                                    "session_id": res.session_id,
+                                    "killed_pid": res.killed_pid,
+                                    "was_running": res.was_running,
+                                    "drained_pending": res.drained_pending,
+                                }))
+                                .unwrap_or_default(),
+                            )),
+                            Err(e) => Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!("Failed to reset bot worker: {e}"),
+                            )),
+                        };
+                    }
+                    let was_running = self.admin.stop_session(&bot.session_id).await;
+                    return Ok(ToolResult::text(
+                        &call.id,
+                        &call.name,
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "bot_id": bot.id,
+                            "session_id": bot.session_id,
+                            "killed_pid": Value::Null,
+                            "was_running": was_running,
+                            "drained_pending": false,
+                        }))
+                        .unwrap_or_default(),
                     ));
                 }
 

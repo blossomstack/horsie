@@ -270,6 +270,16 @@ pub fn build_secret_resolver() -> Arc<dyn SecretResolver> {
     }
 }
 
+/// Result of [`ServerState::reset_bot_worker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetWorkerResult {
+    pub bot_id: String,
+    pub session_id: String,
+    pub killed_pid: Option<u32>,
+    pub was_running: bool,
+    pub drained_pending: bool,
+}
+
 /// Shared headless Ti Agent server runtime state.
 pub struct ServerState {
     pub data_dir: PathBuf,
@@ -1189,8 +1199,10 @@ impl ServerState {
     }
 
     /// Interrupts a running turn (or parked background-task CLI) on `session_id`, awaits runtime
-    /// resource teardown, and keeps the session unarchived. Returns `true` if the session was
-    /// running or waiting on background tasks; safe and idempotent when already idle.
+    /// resource teardown, and keeps the session unarchived. If a wedged ACP worker ignores
+    /// `session/cancel` past the cancel grace window, forcefully kills and evicts it.
+    /// Returns `true` if the session was running or waiting on background tasks; safe and
+    /// idempotent when already idle.
     pub async fn stop_session(&self, session_id: &str) -> bool {
         let token = self
             .active_runs
@@ -1201,14 +1213,161 @@ impl ServerState {
         let was_parked = self.claude_code.is_parked(session_id);
         self.agent.question_broker.cancel_session(session_id);
         self.agent.approval_broker.cancel_session(session_id);
-        let was_running = if let Some(tok) = token {
+        let was_running = if let Some(ref tok) = token {
             tok.cancel();
             true
         } else {
             was_parked
         };
         self.runtimes.cancel_session_resources(session_id).await;
+
+        if token.is_some() {
+            let grace = self.agy.cancel_grace() + Duration::from_millis(500);
+            if !self.wait_for_session_idle(session_id, grace).await {
+                tracing::warn!(
+                    session_id = %session_id,
+                    grace_ms = grace.as_millis() as u64,
+                    "session did not stop within cancel grace; force-resetting wedged ACP worker"
+                );
+                let _ = self.agy.force_reset_worker(session_id).await;
+                let _ = self
+                    .wait_for_session_idle(session_id, Duration::from_secs(2))
+                    .await;
+            }
+        }
         was_running
+    }
+
+    async fn wait_for_session_idle(&self, session_id: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.run_finished_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_session_running(session_id) {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return !self.is_session_running(session_id);
+            }
+        }
+    }
+
+    /// Starts a fresh turn for `session_id` from the next queued `pending_messages` entry if the
+    /// session is currently idle and the server is not draining. Returns `true` if a turn was
+    /// dispatched.
+    pub fn dispatch_pending_messages(self: &Arc<Self>, session_id: &str) -> bool {
+        if self.is_draining() {
+            return false;
+        }
+        let Ok(Some(sess)) = self.store.get_session(session_id) else {
+            return false;
+        };
+        let now = Utc::now();
+        let started = {
+            let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            if self.is_draining() || runs.contains_key(session_id) {
+                return false;
+            }
+            let Some((msg, unattended)) = self
+                .store
+                .pop_next_pending_message_with_mode(session_id)
+                .ok()
+                .flatten()
+            else {
+                return false;
+            };
+            let tok = self.shutdown.child_token();
+            runs.insert(session_id.to_string(), tok.clone());
+            self.active_run_unattended
+                .lock()
+                .expect("active_run_unattended mutex poisoned")
+                .insert(session_id.to_string(), unattended);
+            self.turn_started_at
+                .lock()
+                .expect("turn_started_at mutex poisoned")
+                .insert(session_id.to_string(), now);
+            self.last_activity_at
+                .lock()
+                .expect("last_activity_at mutex poisoned")
+                .insert(session_id.to_string(), now);
+            (msg, unattended, tok)
+        };
+        let (msg, unattended, cancel_token) = started;
+        self.emit_session_updated(&sess);
+        let state = self.clone();
+        let sid = session_id.to_string();
+        let space_id = sess.space_id.clone();
+        tokio::spawn(async move {
+            state
+                .run_session_loop(sid, space_id, vec![msg], unattended, cancel_token)
+                .await;
+        });
+        true
+    }
+
+    /// Terminates and evicts a bot's active or warm ACP worker (and cancels any wedged running
+    /// turn cleanly without dropping queued `pending_messages`), waits for `running` state to
+    /// clear, and optionally dispatches a fresh turn to drain queued `pending_messages`.
+    pub async fn reset_bot_worker(
+        self: &Arc<Self>,
+        bot_id: &str,
+        drain_pending: bool,
+    ) -> anyhow::Result<ResetWorkerResult> {
+        let Some(bot) = self.store.get_bot(bot_id)? else {
+            anyhow::bail!("Bot '{bot_id}' not found.");
+        };
+        let sid = bot.session_id.clone();
+        let token = self
+            .active_runs
+            .lock()
+            .expect("active_runs mutex poisoned")
+            .get(&sid)
+            .cloned();
+        let was_running = token.is_some() || self.claude_code.is_parked(&sid);
+
+        self.agent.question_broker.cancel_session(&sid);
+        self.agent.approval_broker.cancel_session(&sid);
+        if let Some(tok) = token {
+            tok.cancel();
+        }
+        let killed_pid = self.agy.force_reset_worker(&sid).await;
+        self.runtimes.cancel_session_resources(&sid).await;
+
+        let idle = self
+            .wait_for_session_idle(&sid, Duration::from_secs(5))
+            .await;
+        if !idle {
+            tracing::warn!(
+                bot_id = %bot.id,
+                session_id = %sid,
+                killed_pid = ?killed_pid,
+                "bot session still marked running after reset_bot_worker wait timeout"
+            );
+        }
+
+        let drained_pending = if drain_pending && !bot.paused && idle {
+            self.dispatch_pending_messages(&sid)
+        } else {
+            false
+        };
+
+        tracing::info!(
+            bot_id = %bot.id,
+            session_id = %sid,
+            killed_pid = ?killed_pid,
+            was_running,
+            drained_pending,
+            "reset bot worker completed"
+        );
+
+        Ok(ResetWorkerResult {
+            bot_id: bot.id,
+            session_id: sid,
+            killed_pid,
+            was_running,
+            drained_pending,
+        })
     }
 
     pub fn running_session_ids(&self) -> HashSet<String> {
@@ -1894,11 +2053,12 @@ impl ServerState {
             *finished = true;
             return None;
         }
-        if let Some((m, msg_unattended)) = self
-            .store
-            .pop_next_pending_message_with_mode(session_id)
-            .ok()
-            .flatten()
+        if !cancel.is_cancelled()
+            && let Some((m, msg_unattended)) = self
+                .store
+                .pop_next_pending_message_with_mode(session_id)
+                .ok()
+                .flatten()
         {
             return Some((vec![m], msg_unattended));
         }
@@ -1974,8 +2134,10 @@ impl ServerState {
         cancel: CancellationToken,
     ) {
         self.live_run_loops.fetch_add(1, Ordering::SeqCst);
+        const MAX_CONSECUTIVE_IDLE_HANGS: u32 = 2;
         let mut next_messages = Some((initial_messages, unattended));
         let mut finished = false;
+        let mut consecutive_idle_hangs: u32 = 0;
         // Inbox events for finished turns, delivered once the session shows as idle.
         let mut reports = Vec::new();
 
@@ -2176,12 +2338,36 @@ impl ServerState {
                     let _ = self.event_tx.send(api_ev);
                 }
             }
+            let is_idle_hang = matches!(
+                &outcome,
+                SessionTurnOutcome::Failed(msg) if horsie_extensions::is_acp_idle_hang_message(msg)
+            );
+            if is_idle_hang {
+                consecutive_idle_hangs += 1;
+            } else {
+                consecutive_idle_hangs = 0;
+            }
             reports.extend(
                 self.settle_session_wakes(&session_id, self.wake_settle_for(&session_id, &outcome)),
             );
             reports.extend(self.record_session_turn_outcome(&session_id, outcome));
 
+            if consecutive_idle_hangs >= MAX_CONSECUTIVE_IDLE_HANGS {
+                tracing::warn!(
+                    session_id = %session_id,
+                    consecutive_idle_hangs,
+                    "stopping pending_messages drain after consecutive ACP idle-hang timeouts to prevent retry loop"
+                );
+                break;
+            }
+
             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
+        }
+
+        if cancel.is_cancelled()
+            && let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session_id)
+        {
+            self.requeue_queued_wakes(&bot.id, &session_id);
         }
 
         if !finished {
