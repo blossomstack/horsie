@@ -44,23 +44,21 @@ pub const COMMS_ROUTER_ROLE_MAX_CHARS: usize = 400;
 
 const ROUTER_SYSTEM_PROMPT: &str = "\
 You are a fast message router for a multi-agent workspace chat called Comms.\n\
-Given the available target agents (with their roles), the recent Comms conversation history, \
-and the user's new untagged message, decide which target agent(s) the user is addressing.\n\
+Given the available target agents (with their descriptions and optional tags), the recent Comms \
+conversation history, and the user's new untagged message, decide which target agent(s) the user \
+is addressing.\n\
 \n\
 Rules:\n\
 1. Return ONLY a single valid JSON object with no surrounding prose:\n\
    {\"targets\": [\"TargetName\"], \"confidence\": \"high\" | \"medium\" | \"low\", \"reason\": \"short explanation\"}\n\
 2. Every item in \"targets\" MUST be an exact target name from the Available Targets list (without leading '@').\n\
-3. Specific Space Maintainers own their domains. If a message clearly belongs to one space's domain \
-   (e.g. app UI/UX, server, iOS, bugs, or features for Horsie itself -> HorsieDev; DNS/Cloudflare/servers/homelab -> Infra; \
-   website/copy/launch -> Marketing), return \"confidence\": \"high\" with that space — do NOT downgrade to \"medium\" \
-   just because Horsie is the root assistant.\n\
-4. Route to Horsie ONLY for cross-space coordination, fleet-wide policies/settings/avatars, or general tasks \
-   that do not belong to a specific space.\n\
-5. Return \"confidence\": \"medium\" or \"low\" ONLY when the message is genuinely ambiguous between two peer spaces \
-   or lacks domain/conversational context. Even when returning \"medium\" or \"low\", ALWAYS populate \"targets\" \
-   with the top 1–3 plausible candidates.\n\
-6. Keep \"reason\" concise (under 120 characters).";
+3. Use each target's description, tags, and recent conversation history to pick the best match. \
+   Return \"confidence\": \"high\" when the message clearly belongs to a target's described scope \
+   or continues an active thread with it; do not downgrade to \"medium\" solely because a general/root \
+   assistant also exists.\n\
+4. Return \"confidence\": \"medium\" or \"low\" only when genuinely ambiguous between targets or \
+   lacking context; always include 1–3 plausible candidates in \"targets\".\n\
+5. Keep \"reason\" concise (under 120 characters).";
 
 /// Confidence level returned by the Comms auto-router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +93,7 @@ impl RoutingConfidence {
 pub struct CommsRouterTarget {
     pub space_id: String,
     pub name: String,
+    pub tags: Vec<String>,
     pub description: String,
 }
 
@@ -277,6 +276,12 @@ pub fn build_routing_request(
         targets.push(CommsRouterTarget {
             space_id: space.id.clone(),
             name: space.name.clone(),
+            tags: space
+                .tags
+                .iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
             description,
         });
     }
@@ -311,7 +316,22 @@ pub fn build_routing_prompt(req: &CommsRoutingRequest) -> String {
     let mut out = String::new();
     out.push_str("Available Targets:\n");
     for target in &req.targets {
-        out.push_str(&format!("- {}: {}\n", target.name, target.description));
+        let non_empty_tags: Vec<&str> = target
+            .tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if non_empty_tags.is_empty() {
+            out.push_str(&format!("- {}: {}\n", target.name, target.description));
+        } else {
+            out.push_str(&format!(
+                "- {} [tags: {}]: {}\n",
+                target.name,
+                non_empty_tags.join(", "),
+                target.description
+            ));
+        }
     }
 
     out.push_str("\nRecent Comms Messages (oldest to newest):\n");
@@ -828,6 +848,7 @@ mod tests {
             targets: vec![CommsRouterTarget {
                 space_id: "6vvbj9vo".into(),
                 name: "HorsieDev".into(),
+                tags: Vec::new(),
                 description: role_snippet,
             }],
             recent_messages: Vec::new(),
@@ -929,6 +950,7 @@ mod tests {
             targets: vec![CommsRouterTarget {
                 space_id: "s-infra".into(),
                 name: "Infra".into(),
+                tags: vec!["ops".into(), "deploy".into()],
                 description: "Manages deployments".into(),
             }],
             recent_messages: Vec::new(),
@@ -954,5 +976,49 @@ mod tests {
         assert!(err.contains("timed out"), "unexpected err: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_routing_prompt_renders_tags_when_present_and_omits_when_empty() {
+        let prompt = build_routing_prompt(&CommsRoutingRequest {
+            targets: vec![
+                CommsRouterTarget {
+                    space_id: "s-tagged".into(),
+                    name: "Alpha".into(),
+                    tags: vec!["backend".into(), "api".into(), "  ".into()],
+                    description: "Owns core API services".into(),
+                },
+                CommsRouterTarget {
+                    space_id: "s-untagged".into(),
+                    name: "Beta".into(),
+                    tags: Vec::new(),
+                    description: "Owns design system".into(),
+                },
+            ],
+            recent_messages: Vec::new(),
+            message: "Check API latency".into(),
+            attachment_filenames: Vec::new(),
+        });
+
+        assert!(
+            prompt.contains("- Alpha [tags: backend, api]: Owns core API services\n"),
+            "tagged target should render [tags: ...]: {prompt}"
+        );
+        assert!(
+            prompt.contains("- Beta: Owns design system\n"),
+            "untagged target should omit [tags: ...]: {prompt}"
+        );
+        assert!(!prompt.contains("Beta [tags:"));
+    }
+
+    #[test]
+    fn router_system_prompt_has_no_hardcoded_workspace_or_domain_examples() {
+        let lower = ROUTER_SYSTEM_PROMPT.to_ascii_lowercase();
+        for forbidden in ["horsiedev", "horsie", "infra", "marketing", "cloudflare", "homelab"] {
+            assert!(
+                !lower.contains(forbidden),
+                "ROUTER_SYSTEM_PROMPT must not contain hardcoded term '{forbidden}': {ROUTER_SYSTEM_PROMPT}"
+            );
+        }
     }
 }
