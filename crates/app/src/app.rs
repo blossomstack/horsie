@@ -10,7 +10,7 @@ use crate::comms::{
     is_auto_routed_item, is_safe_image_attachment, is_safe_raster_image_mime,
     is_system_notice_item, prepend_comms_target, recipient_pill_label,
     safe_attachment_cache_filename, sender_display_icon, sender_display_name, short_thread_id,
-    validate_comms_draft,
+    should_show_recipient, validate_comms_draft,
 };
 use crate::drafts::{COMMS_DRAFT_KEY, DraftStore};
 use crate::issue_autocomplete::{
@@ -1075,8 +1075,8 @@ impl PendingAttachment {
 
     fn label(&self) -> String {
         match self {
-            Self::Image(i) => format!("🖼 {}", i.filename.as_deref().unwrap_or("image")),
-            Self::File(f) => format!("📄 {}", f.filename),
+            Self::Image(i) => i.filename.as_deref().unwrap_or("image").to_string(),
+            Self::File(f) => f.filename.clone(),
         }
     }
 }
@@ -9836,8 +9836,10 @@ impl TiApp {
         let busy_item_id = self.user_inbox.busy_item_id.clone();
 
         let header = div()
-            .px_6()
+            .px_5()
             .py_3()
+            .min_h(px(52.0))
+            .bg(theme.background)
             .border_b_1()
             .border_color(theme.border)
             .flex()
@@ -9856,8 +9858,8 @@ impl TiApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .child(
                                 Icon::new(gpui_kit::assets::IconName::Inbox)
@@ -9867,12 +9869,17 @@ impl TiApp {
                             .child("Inbox"),
                     )
                     .when(open_count > 0, |el| {
+                        let has_urgent = self.user_inbox.has_open_urgent();
                         el.child(
                             div()
                                 .px_2()
                                 .py(px(1.0))
                                 .rounded_full()
-                                .bg(rgb(0xf85149))
+                                .bg(if has_urgent {
+                                    rgb(0xf85149)
+                                } else {
+                                    rgb(0xd97706)
+                                })
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(gpui::white())
@@ -9990,7 +9997,16 @@ impl TiApp {
                         .items_center()
                         .gap_2()
                         .text_center()
-                        .child(div().text_2xl().child("🎉"))
+                        .child(
+                            Icon::new(if !is_loading && status_filter == UserInboxStatusFilter::Open {
+                                gpui_kit::assets::IconName::CircleCheck
+                            } else {
+                                gpui_kit::assets::IconName::Inbox
+                            })
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .text_color(theme.muted_foreground),
+                        )
                         .child(
                             div()
                                 .text_sm()
@@ -10046,27 +10062,47 @@ impl TiApp {
                             theme.border.into(),
                         ),
                     };
-                    let space_icon = item
+                    let space_icon_opt = item
                         .space_icon
                         .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("📁")
-                        .to_string();
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     let avatar_path = item
                         .avatar_url
                         .as_deref()
                         .and_then(|u| self.bot_avatar_cache.resolve_path_from_url(u))
                         .or_else(|| self.bot_avatar_cache.resolve_path_for_space(&item.space_id));
                     let show_urgency = should_show_urgency_pill(&item.urgency);
-                    let avatar_el = render_bot_avatar(
-                        SharedString::from(format!("user-inbox-avatar-{item_id}")),
-                        avatar_path,
-                        &space_icon,
-                        20.0,
-                        theme.border.into(),
-                        theme.secondary.into(),
-                        theme.foreground.into(),
-                    );
+                    let avatar_el = if avatar_path.is_none() && space_icon_opt.is_none() {
+                        div()
+                            .id(SharedString::from(format!("user-inbox-avatar-{item_id}")))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Folder)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .into_any_element()
+                    } else {
+                        render_bot_avatar(
+                            SharedString::from(format!("user-inbox-avatar-{item_id}")),
+                            avatar_path,
+                            space_icon_opt.unwrap_or(""),
+                            20.0,
+                            theme.border.into(),
+                            theme.secondary.into(),
+                            theme.foreground.into(),
+                        )
+                    };
                     let space_label = item
                         .space_name
                         .as_deref()
@@ -10668,8 +10704,10 @@ impl TiApp {
         let is_sending = self.comms.sending;
 
         let header = div()
-            .px_6()
+            .px_5()
             .py_3()
+            .min_h(px(52.0))
+            .bg(theme.background)
             .border_b_1()
             .border_color(theme.border)
             .flex()
@@ -10688,8 +10726,8 @@ impl TiApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .child(
                                 Icon::new(gpui_kit::assets::IconName::MessageSquare)
@@ -10790,7 +10828,12 @@ impl TiApp {
                         .items_center()
                         .gap_2()
                         .text_center()
-                        .child(div().text_2xl().child("💬"))
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::MessageSquare)
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .text_color(theme.muted_foreground),
+                        )
                         .child(
                             div()
                                 .text_sm()
@@ -10912,6 +10955,7 @@ impl TiApp {
                     let sender_icon = sender_display_icon(item);
                     let sender_name = sender_display_name(item);
                     let sender_space_id = item.sender_space_id.clone();
+                    let show_recipient = should_show_recipient(item);
                     let recipient_label = recipient_pill_label(item);
                     let is_auto_routed = is_auto_routed_item(item);
                     let recipient_session_id = item.recipient_session_id.clone();
@@ -11025,46 +11069,50 @@ impl TiApp {
                                         .gap_1p5()
                                         .min_w_0()
                                         .flex_1()
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child(sender_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("→"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "comms-to-{item_id}"
-                                                )))
-                                                .min_w_0()
-                                                .truncate()
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.accent)
-                                                .hover(|s| s.opacity(0.85))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.jump_to_comms_target(
-                                                            recipient_session_id.as_deref(),
-                                                            recipient_space_id.as_deref(),
-                                                            &recipient_alias,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(recipient_label),
-                                        )
+                                        .when(!is_user, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child(sender_name),
+                                            )
+                                        })
+                                        .when(show_recipient, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("→"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comms-to-{item_id}"
+                                                    )))
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.accent)
+                                                    .hover(|s| s.opacity(0.85))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.jump_to_comms_target(
+                                                                recipient_session_id.as_deref(),
+                                                                recipient_space_id.as_deref(),
+                                                                &recipient_alias,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(recipient_label),
+                                            )
+                                        })
                                         .when(is_auto_routed, |el| {
                                             el.child(
                                                 div()
@@ -11194,7 +11242,12 @@ impl TiApp {
                                                         );
                                                     },
                                                 ))
-                                                .child(format!("🖼 {}", att.filename))
+                                                .child(
+                                                    Icon::new(gpui_kit::assets::IconName::Image)
+                                                        .xsmall()
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .child(att.filename.clone())
                                                 .child(
                                                     div()
                                                         .text_color(theme.muted_foreground)
@@ -11227,7 +11280,12 @@ impl TiApp {
                                                     cx,
                                                 );
                                             }))
-                                            .child(format!("📄 {}", att.filename))
+                                            .child(
+                                                Icon::new(IconName::FileText)
+                                                    .xsmall()
+                                                    .text_color(theme.muted_foreground),
+                                            )
+                                            .child(att.filename.clone())
                                             .child(
                                                 div()
                                                     .text_color(theme.muted_foreground)
@@ -11458,6 +11516,15 @@ impl TiApp {
                                             .gap_2()
                                             .text_xs()
                                             .text_color(theme.foreground)
+                                            .child(
+                                                Icon::new(if att.is_image {
+                                                    gpui_kit::assets::IconName::Image
+                                                } else {
+                                                    gpui_kit::assets::IconName::FileText.into()
+                                                })
+                                                .xsmall()
+                                                .text_color(theme.muted_foreground),
+                                            )
                                             .child(att.label())
                                             .child(
                                                 div()
@@ -18053,6 +18120,10 @@ impl TiApp {
     }
 
     fn render_classifier_and_utility_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let extensions = self.extension_names.get().cloned().unwrap_or_default();
+        let db_path = horsie_core::resolve_db_path(&self.data_dir);
+        let jsonl_dir = self.data_dir.join("sessions");
+        let settings_path = AppSettings::file_path(&self.data_dir);
         let theme = cx.theme().clone();
 
         div()
@@ -18096,6 +18167,52 @@ impl TiApp {
                             .into_any_element(),
                         &theme,
                     ))
+                    .into_any_element(),
+                &theme,
+            ))
+            .child(settings_section_card(
+                "Local Storage",
+                None,
+                None,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("SQLite Index: {}", db_path.display())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Session Data: {}", jsonl_dir.display())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Settings File: {}", settings_path.display())),
+                    )
+                    .into_any_element(),
+                &theme,
+            ))
+            .child(settings_section_card(
+                "Loaded Extensions",
+                None,
+                None,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(extensions.into_iter().map(|ext| {
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("• {ext}"))
+                    }))
                     .into_any_element(),
                 &theme,
             ))
@@ -20298,10 +20415,6 @@ impl TiApp {
     }
 
     fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let extensions = self.extension_names.get().cloned().unwrap_or_default();
-        let db_path = horsie_core::resolve_db_path(&self.data_dir);
-        let jsonl_dir = self.data_dir.join("sessions");
-        let settings_path = AppSettings::file_path(&self.data_dir);
         let archived_count = self
             .server_client
             .as_ref()
@@ -20424,52 +20537,6 @@ impl TiApp {
                             .into_any_element(),
                         &theme,
                     ))
-                    .into_any_element(),
-                &theme,
-            ))
-            .child(settings_section_card(
-                "Local Storage",
-                None,
-                None,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("SQLite Index: {}", db_path.display())),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Session Data: {}", jsonl_dir.display())),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Settings File: {}", settings_path.display())),
-                    )
-                    .into_any_element(),
-                &theme,
-            ))
-            .child(settings_section_card(
-                "Loaded Extensions",
-                None,
-                None,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(extensions.into_iter().map(|ext| {
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("• {ext}"))
-                    }))
                     .into_any_element(),
                 &theme,
             ))
@@ -21126,6 +21193,24 @@ impl TiApp {
         let has_q = run_state
             .map(|r| r.pending_question.is_some())
             .unwrap_or(false);
+        let is_root_bot = bot.space_id == horsie_core::ROOT_SPACE_ID;
+        let bot_subtitle: Option<(gpui::Hsla, &str)> = if has_q {
+            Some((gpui::Hsla::from(rgb(0xd29922)), "Waiting for input"))
+        } else if is_running {
+            Some((gpui::Hsla::from(rgb(0x3fb950)), "Running in background"))
+        } else if bot.paused {
+            Some((
+                theme.muted_foreground,
+                "Paused · Background wake-ups & schedules suspended",
+            ))
+        } else if is_root_bot {
+            None
+        } else {
+            Some((
+                theme.muted_foreground,
+                "Space maintainer (read-only workspace)",
+            ))
+        };
         let (status_color, status_text) = if has_q {
             (gpui::Hsla::from(rgb(0xd29922)), "Waiting for input")
         } else if is_running {
@@ -21166,9 +21251,10 @@ impl TiApp {
             .child(
                 div()
                     .flex_shrink_0()
-                    .px_4()
-                    .py_2()
-                    .bg(theme.sidebar)
+                    .px_5()
+                    .py_3()
+                    .min_h(px(52.0))
+                    .bg(theme.background)
                     .border_b_1()
                     .border_color(theme.border)
                     .flex()
@@ -21229,15 +21315,15 @@ impl TiApp {
                                                 )
                                             }),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(status_color)
-                                            .truncate()
-                                            .child(format!(
-                                                "{status_text} · Space maintainer (read-only workspace)"
-                                            )),
-                                    ),
+                                    .when_some(bot_subtitle, |el, (sub_color, sub_text)| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(sub_color)
+                                                .truncate()
+                                                .child(sub_text),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -21845,15 +21931,17 @@ impl TiApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(settings_status_badge(
-                            status_text.to_string(),
-                            if bot.paused {
-                                StatusBadgeTone::Warning
-                            } else {
-                                StatusBadgeTone::Success
-                            },
-                            &theme,
-                        )),
+                        .when(bot.paused || is_running, |el| {
+                            el.child(settings_status_badge(
+                                status_text.to_string(),
+                                if bot.paused {
+                                    StatusBadgeTone::Warning
+                                } else {
+                                    StatusBadgeTone::Success
+                                },
+                                &theme,
+                            ))
+                        }),
                 )
                 .into_any_element();
             let mut detail_children: Vec<AnyElement> = vec![detail_header, tab_strip];
@@ -23075,16 +23163,36 @@ impl TiApp {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(render_bot_avatar(
+                                        SharedString::from(format!(
+                                            "settings-bot-identity-avatar-{}",
+                                            bot.id
+                                        )),
+                                        self.bot_avatar_path(bot),
+                                        &self.bot_edit_icon,
+                                        44.0,
+                                        theme.border.into(),
+                                        theme.background.into(),
+                                        theme.foreground.into(),
+                                    ))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.muted_foreground)
-                                            .child("Name"),
-                                    )
-                                    .child(Input::new(&self.bot_edit_name_input).small()),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Name"),
+                                            )
+                                            .child(Input::new(&self.bot_edit_name_input).small()),
+                                    ),
                             )
                             .child(
                                 div()
@@ -23096,7 +23204,7 @@ impl TiApp {
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.muted_foreground)
-                                            .child("Icon"),
+                                            .child("Fallback Icon"),
                                     )
                                     .child(
                                         div()
@@ -24138,10 +24246,6 @@ impl TiApp {
 
     fn render_issues_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let space_name = self
-            .active_space()
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "Default".to_string());
         let selected_issue = self
             .selected_issue_id
             .as_ref()
@@ -24181,9 +24285,10 @@ impl TiApp {
             // Top Kanban Toolbar
             .child(
                 div()
-                    .px_4()
+                    .px_5()
                     .py_3()
-                    .bg(theme.sidebar)
+                    .min_h(px(52.0))
+                    .bg(theme.background)
                     .border_b_1()
                     .border_color(theme.border)
                     .flex()
@@ -24195,12 +24300,21 @@ impl TiApp {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
                                     .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(format!("📋 Issues · {space_name}")),
+                                    .child(
+                                        Icon::new(gpui_kit::assets::IconName::ListTodo)
+                                            .small()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                    .child("Issues"),
                             )
                             .child(
                                 div()
@@ -24239,10 +24353,13 @@ impl TiApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .w(px(360.0))
+                            .w(px(260.0))
+                            .flex_shrink(1.0)
+                            .min_w(px(180.0))
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .child(Input::new(&self.new_issue_title_input).small()),
                             )
                             .child(
@@ -24499,10 +24616,14 @@ impl TiApp {
                                                 let next_st = issue.status.next();
                                                 let bot_badge =
                                                     issue.assigned_bot_id.as_ref().and_then(|bid| {
-                                                        self.bots
-                                                            .iter()
-                                                            .find(|b| &b.id == bid)
-                                                            .map(|b| format!("{} {}", b.icon, b.name))
+                                                        self.bots.iter().find(|b| &b.id == bid).map(|b| {
+                                                            (
+                                                                b.id.clone(),
+                                                                b.name.clone(),
+                                                                b.icon.clone(),
+                                                                self.bot_avatar_path(b),
+                                                            )
+                                                        })
                                                     });
 
                                                 div()
@@ -24621,15 +24742,31 @@ impl TiApp {
                                                             .items_center()
                                                             .justify_between()
                                                             .gap_1()
-                                                            .child(if let Some(badge) = bot_badge {
+                                                            .child(if let Some((bid, bname, bicon, bavatar)) = bot_badge {
                                                                 div()
                                                                     .px_1p5()
                                                                     .py(px(1.0))
                                                                     .rounded_sm()
                                                                     .bg(theme.secondary)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .min_w_0()
                                                                     .text_xs()
                                                                     .text_color(theme.foreground)
-                                                                    .child(badge)
+                                                                    .child(render_bot_avatar(
+                                                                        SharedString::from(format!(
+                                                                            "issue-card-bot-{}-{bid}",
+                                                                            issue.id
+                                                                        )),
+                                                                        bavatar,
+                                                                        &bicon,
+                                                                        16.0,
+                                                                        theme.border.into(),
+                                                                        theme.background.into(),
+                                                                        theme.foreground.into(),
+                                                                    ))
+                                                                    .child(div().truncate().child(bname))
                                                             } else {
                                                                 div()
                                                             })
@@ -27079,8 +27216,10 @@ impl TiApp {
                 el.child(
                 // Minimal Chat Top Bar
                 div()
-                    .px_4()
+                    .px_5()
                     .py_3()
+                    .min_h(px(52.0))
+                    .bg(theme.background)
                     .border_b_1()
                     .border_color(theme.border)
                     .flex()
@@ -27090,6 +27229,7 @@ impl TiApp {
                     .child(
                         div()
                             .group("session-title-bar")
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
@@ -27182,6 +27322,8 @@ impl TiApp {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(header_meta),
@@ -27203,20 +27345,18 @@ impl TiApp {
                                     cx,
                                 ))
                             })
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(theme.secondary)
-                                    .text_xs()
-                                    .text_color(if is_running {
-                                        gpui::Hsla::from(rgb(0xd29922))
-                                    } else {
-                                        gpui::Hsla::from(rgb(0x3fb950))
-                                    })
-                                    .child(if is_running { "Running…" } else { "Ready" }),
-                            ),
+                            .when(is_running, |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(theme.secondary)
+                                        .text_xs()
+                                        .text_color(gpui::Hsla::from(rgb(0xd29922)))
+                                        .child("Running…"),
+                                )
+                            }),
                     ),
                 )
             })
@@ -27892,6 +28032,11 @@ impl TiApp {
                                                             .gap_2()
                                                             .text_xs()
                                                             .text_color(theme.foreground)
+                                                            .child(
+                                                                Icon::new(gpui_kit::assets::IconName::Image)
+                                                                    .xsmall()
+                                                                    .text_color(theme.muted_foreground),
+                                                            )
                                                             .child(att.label())
                                                             .child(
                                                                 div()
@@ -27932,6 +28077,11 @@ impl TiApp {
                                                     .gap_2()
                                                     .text_xs()
                                                     .text_color(theme.foreground)
+                                                    .child(
+                                                        Icon::new(IconName::FileText)
+                                                            .xsmall()
+                                                            .text_color(theme.muted_foreground),
+                                                    )
                                                     .child(att.label())
                                                     .child(
                                                         div()
@@ -28999,18 +29149,26 @@ impl TiApp {
                 space_bots.len(),
                 if space_bots.len() == 1 { "" } else { "s" }
             );
-            items.push(QuickSwitchItem::new(
-                format!("space:{}", space.id),
-                QuickSwitchKind::Space,
-                space.name.clone(),
-                space_subtitle,
-                false,
-                is_active_space,
-                recency,
-                QuickSwitchTarget::Space {
-                    space_id: space.id.clone(),
-                },
-            ));
+            let space_avatar_path = self.bot_avatar_cache.resolve_path_for_space(&space.id);
+            let space_fallback_icon = space_bots
+                .first()
+                .map(|b| b.icon.clone())
+                .unwrap_or_default();
+            items.push(
+                QuickSwitchItem::new(
+                    format!("space:{}", space.id),
+                    QuickSwitchKind::Space,
+                    space.name.clone(),
+                    space_subtitle,
+                    false,
+                    is_active_space,
+                    recency,
+                    QuickSwitchTarget::Space {
+                        space_id: space.id.clone(),
+                    },
+                )
+                .with_avatar(space_avatar_path, space_fallback_icon),
+            );
             recency += 1;
 
             for sess in space_sessions {
@@ -29053,19 +29211,23 @@ impl TiApp {
                 } else {
                     space.name.clone()
                 };
-                items.push(QuickSwitchItem::new(
-                    format!("bot:{}", bot.id),
-                    QuickSwitchKind::Bot,
-                    format!("{} {}", bot.icon, bot.name),
-                    subtitle,
-                    is_running,
-                    is_active,
-                    recency,
-                    QuickSwitchTarget::Bot {
-                        space_id: space.id.clone(),
-                        bot_id: bot.id,
-                    },
-                ));
+                let bot_avatar_path = self.bot_avatar_path(&bot);
+                items.push(
+                    QuickSwitchItem::new(
+                        format!("bot:{}", bot.id),
+                        QuickSwitchKind::Bot,
+                        bot.name.clone(),
+                        subtitle,
+                        is_running,
+                        is_active,
+                        recency,
+                        QuickSwitchTarget::Bot {
+                            space_id: space.id.clone(),
+                            bot_id: bot.id,
+                        },
+                    )
+                    .with_avatar(bot_avatar_path, bot.icon.clone()),
+                );
                 recency += 1;
             }
 
@@ -29124,11 +29286,12 @@ impl TiApp {
             .is_some_and(|r| r.is_running);
         let ti_active = self.active_view == ActiveView::Bot
             && self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(self.ti_bot.id.as_str());
+        let ti_avatar_path = self.bot_avatar_path(&self.ti_bot);
         items.push(
             QuickSwitchItem::new(
                 format!("bot:{}", self.ti_bot.id),
                 QuickSwitchKind::Bot,
-                format!("{} {}", self.ti_bot.icon, self.ti_bot.name),
+                self.ti_bot.name.clone(),
                 "Global Assistant · Bot",
                 ti_running,
                 ti_active,
@@ -29138,6 +29301,7 @@ impl TiApp {
                     bot_id: self.ti_bot.id.clone(),
                 },
             )
+            .with_avatar(ti_avatar_path, self.ti_bot.icon.clone())
             .with_keywords("ti root assistant global bot"),
         );
         recency += 1;

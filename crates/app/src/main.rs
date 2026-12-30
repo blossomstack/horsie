@@ -626,6 +626,7 @@ mod tests {
         }
 
         let extra_icons = [
+            gpui_kit::assets::IconName::Image,
             gpui_kit::assets::IconName::ListTodo,
             gpui_kit::assets::IconName::MessageSquare,
             gpui_kit::assets::IconName::Pencil,
