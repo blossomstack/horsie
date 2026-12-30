@@ -915,7 +915,7 @@ fn is_strictly_read_only_simple_command(
 /// Strict read-only check for `sort`: uses an explicit allowlist of safe read-only short and
 /// long flags, rejecting all unrecognized or abbreviated GNU long options (such as `--out=...`,
 /// `--compress-prog=...`, `--files0=...`, `--random-...`, `--temp...`) as well as `-o` and `-T`.
-fn is_read_only_sort_command(args: &[&str]) -> bool {
+pub fn is_read_only_sort_command(args: &[&str]) -> bool {
     let mut i = 0;
     let mut end_of_options = false;
 
@@ -1020,7 +1020,7 @@ fn is_read_only_sort_command(args: &[&str]) -> bool {
 
 /// Strict read-only check for `uniq`: `uniq [OPTIONS] [INPUT [OUTPUT]]` writes to `OUTPUT`
 /// when given two positional arguments, so allow at most 1 positional argument.
-fn is_read_only_uniq_command(args: &[&str]) -> bool {
+pub fn is_read_only_uniq_command(args: &[&str]) -> bool {
     let mut i = 0;
     let mut end_of_options = false;
     let mut positional_count = 0usize;
@@ -1304,7 +1304,7 @@ pub fn split_shell_tokens(cmd: &str) -> Option<Vec<String>> {
 }
 
 /// Strict read-only check for `git` global options, subcommands, and arguments.
-fn is_read_only_git_command(args: &[&str]) -> bool {
+pub fn is_read_only_git_command(args: &[&str]) -> bool {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
@@ -1404,7 +1404,7 @@ fn is_read_only_git_command(args: &[&str]) -> bool {
 
 /// Strict read-only check for `curl`: allows only plain HTTP/HTTPS GET/HEAD requests
 /// with an explicit allowlist of non-mutating, non-file-writing flags.
-fn is_read_only_curl_command(args: &[&str]) -> bool {
+pub fn is_read_only_curl_command(args: &[&str]) -> bool {
     let mut i = 0;
     let mut url_count = 0usize;
     let mut end_of_options = false;
@@ -1511,6 +1511,20 @@ fn is_read_only_curl_command(args: &[&str]) -> bool {
                         return false;
                     }
                 }
+                "output" => {
+                    let val = if let Some(v) = attached_val {
+                        i += 1;
+                        v
+                    } else if let Some(v) = args.get(i + 1) {
+                        i += 2;
+                        *v
+                    } else {
+                        return false;
+                    };
+                    if val != "/dev/null" {
+                        return false;
+                    }
+                }
                 "url" => {
                     let val = if let Some(v) = attached_val {
                         i += 1;
@@ -1546,7 +1560,7 @@ fn is_read_only_curl_command(args: &[&str]) -> bool {
                 | 'G' => {
                     ci += 1;
                 }
-                'X' | 'm' | 'A' | 'e' | 'H' | 'w' => {
+                'X' | 'm' | 'A' | 'e' | 'H' | 'w' | 'o' => {
                     let rest_in_tok: String = chars[ci + 1..].iter().collect();
                     let val: &str = if !rest_in_tok.is_empty() {
                         &rest_in_tok
@@ -1559,6 +1573,11 @@ fn is_read_only_curl_command(args: &[&str]) -> bool {
                     match ch {
                         'X' => {
                             if !is_read_only_http_method(val) {
+                                return false;
+                            }
+                        }
+                        'o' => {
+                            if val != "/dev/null" {
                                 return false;
                             }
                         }
@@ -2709,6 +2728,10 @@ mod tests {
             "curl -s -w \"%{http_code}\" https://example.com/health",
             "curl --url https://example.com/apps.json",
             "curl -s http://127.0.0.1:8080/health",
+            "curl -s -o /dev/null https://example.com/health",
+            "curl -sSo /dev/null https://example.com/health",
+            "curl -s --output /dev/null https://example.com/health",
+            "curl -s --output=/dev/null https://example.com/health",
         ] {
             assert!(
                 is_read_only_bash_command(allowed, &ws),
