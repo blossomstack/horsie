@@ -5,6 +5,7 @@ pub mod comms_router;
 pub mod convert;
 pub mod error;
 pub mod horsie_message_user_tool;
+pub mod in_process;
 pub mod inter_space_tool;
 pub mod notifications;
 pub mod oversight;
@@ -25,12 +26,23 @@ pub mod titles;
 use crate::auth::AuthConfig;
 use crate::routes::build_router;
 use crate::runtime::ServerState;
+pub use in_process::{EmbeddedServerHandle, RemoteListenerHandle, RouterTransport};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+pub(crate) fn socket_addr_to_local_url(mut addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr {
+            SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    format!("http://{addr}")
+}
 
 /// Configuration for starting a headless `ti-server` instance.
 #[derive(Debug, Clone)]
@@ -64,14 +76,7 @@ pub struct ServerHandle {
 impl ServerHandle {
     /// URL for an in-process client; a wildcard bind is reached over loopback.
     pub fn base_url(&self) -> String {
-        let mut addr = self.local_addr;
-        if addr.ip().is_unspecified() {
-            addr.set_ip(match addr {
-                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
-                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
-            });
-        }
-        format!("http://{addr}")
+        socket_addr_to_local_url(self.local_addr)
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -128,4 +133,29 @@ pub async fn start_server_with_state(
         http_shutdown,
         join_handle,
     })
+}
+
+/// Initializes runtime state and returns an [`EmbeddedServerHandle`] with **zero TCP ports bound**.
+///
+/// Use [`EmbeddedServerHandle::client`] for zero-TCP in-process calls, and optionally call
+/// [`EmbeddedServerHandle::start_remote_listener`] to enable Phone / Remote HTTP access on demand.
+pub fn start_embedded_server(
+    data_dir: PathBuf,
+    token: Option<String>,
+) -> anyhow::Result<EmbeddedServerHandle> {
+    let state = ServerState::initialize(data_dir.clone(), |_| Vec::new())?;
+    start_embedded_server_with_state(state, &data_dir, token, false)
+}
+
+/// Constructs an [`EmbeddedServerHandle`] around an already-initialized [`ServerState`]
+/// with **zero TCP ports bound**.
+pub fn start_embedded_server_with_state(
+    state: Arc<ServerState>,
+    data_dir: &Path,
+    token: Option<String>,
+    disable_auth: bool,
+) -> anyhow::Result<EmbeddedServerHandle> {
+    let loopback: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+    let auth = Arc::new(AuthConfig::resolve(loopback, data_dir, token, disable_auth)?);
+    Ok(EmbeddedServerHandle::new(state, auth))
 }

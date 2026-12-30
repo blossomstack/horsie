@@ -1,6 +1,6 @@
+use crate::transport::{ClientTransport, TransportRequest, TransportStreamResponse};
 use futures::StreamExt;
 use horsie_api::events::ServerEvent;
-use reqwest::StatusCode;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -119,10 +119,76 @@ fn backoff_duration(attempt: u32) -> Duration {
     Duration::from_millis(ms)
 }
 
+pub(crate) enum SseTarget {
+    Http(reqwest::Url),
+    InProcess(String),
+}
+
+async fn open_sse_stream(
+    transport: &ClientTransport,
+    target: &SseTarget,
+) -> Result<TransportStreamResponse, String> {
+    match (transport, target) {
+        (
+            ClientTransport::Http {
+                client, token, ..
+            },
+            SseTarget::Http(url),
+        ) => {
+            let mut req = client
+                .get(url.clone())
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .header(reqwest::header::CACHE_CONTROL, "no-cache");
+            if let Some(tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|vs| (k.as_str().to_string(), vs.to_string()))
+                })
+                .collect();
+            let body = resp
+                .bytes_stream()
+                .map(|chunk| chunk.map(|b| b.to_vec()).map_err(|e| e.to_string()))
+                .boxed();
+            Ok(TransportStreamResponse {
+                status,
+                headers,
+                body,
+            })
+        }
+        (
+            ClientTransport::InProcess { transport, token },
+            SseTarget::InProcess(path_and_query),
+        ) => {
+            let mut headers = vec![
+                ("accept".to_string(), "text/event-stream".to_string()),
+                ("cache-control".to_string(), "no-cache".to_string()),
+            ];
+            if let Some(tok) = token {
+                headers.push(("authorization".to_string(), format!("Bearer {tok}")));
+            }
+            let req = TransportRequest {
+                method: "GET".to_string(),
+                path_and_query: path_and_query.clone(),
+                headers,
+                body: Vec::new(),
+            };
+            transport.send_stream(req).await
+        }
+        _ => Err("mismatched SSE transport and target".to_string()),
+    }
+}
+
 pub(crate) async fn run_sse_loop(
-    http: reqwest::Client,
-    url: reqwest::Url,
-    token: Option<String>,
+    transport: ClientTransport,
+    target: SseTarget,
     tx: mpsc::UnboundedSender<StreamItem>,
     cancel: CancellationToken,
 ) {
@@ -136,14 +202,6 @@ pub(crate) async fn run_sse_loop(
             return;
         }
 
-        let mut req = http
-            .get(url.clone())
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .header(reqwest::header::CACHE_CONTROL, "no-cache");
-        if let Some(ref tok) = token {
-            req = req.bearer_auth(tok);
-        }
-
         let response = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = tx.send(StreamItem::State(ConnectionState::Disconnected {
@@ -151,7 +209,7 @@ pub(crate) async fn run_sse_loop(
                 }));
                 return;
             }
-            res = req.send() => res,
+            res = open_sse_stream(&transport, &target) => res,
         };
 
         let resp = match response {
@@ -178,17 +236,17 @@ pub(crate) async fn run_sse_loop(
             }
         };
 
-        let status = resp.status();
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        let status = resp.status;
+        if status == 401 || status == 403 {
             let _ = tx.send(StreamItem::State(ConnectionState::Disconnected {
-                reason: format!("authentication failed (HTTP {})", status.as_u16()),
+                reason: format!("authentication failed (HTTP {status})"),
             }));
             return;
         }
 
-        if !status.is_success() {
+        if !resp.is_success() {
             attempt = attempt.saturating_add(1);
-            let reason = format!("server returned HTTP {}", status.as_u16());
+            let reason = format!("server returned HTTP {status}");
             if tx
                 .send(StreamItem::State(ConnectionState::Reconnecting {
                     attempt,
@@ -217,7 +275,7 @@ pub(crate) async fn run_sse_loop(
         }
 
         let mut parser = SseParser::default();
-        let mut bytes_stream = resp.bytes_stream();
+        let mut bytes_stream = resp.body;
         let disconnect_reason: String;
 
         loop {

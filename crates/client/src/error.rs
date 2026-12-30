@@ -10,6 +10,9 @@ pub enum ClientError {
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
 
+    #[error("in-process transport error: {0}")]
+    Transport(String),
+
     #[error("API error ({status} {code}): {message}")]
     Api {
         status: u16,
@@ -22,31 +25,35 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    pub(crate) async fn from_response(resp: reqwest::Response) -> Self {
-        let status = resp.status().as_u16();
-        let fallback_reason = resp
-            .status()
-            .canonical_reason()
-            .unwrap_or("request failed")
-            .to_string();
-        let body = resp.text().await.unwrap_or_default();
-        if let Ok(api_err) = serde_json::from_str::<ApiError>(&body) {
+    pub(crate) fn from_status_and_body(status: u16, body: &str) -> Self {
+        if let Ok(api_err) = serde_json::from_str::<ApiError>(body) {
             return Self::Api {
                 status,
                 code: api_err.code,
                 message: api_err.message,
             };
         }
+        let fallback_reason = reqwest::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("request failed")
+            .to_string();
         let message = if body.trim().is_empty() {
             fallback_reason
         } else {
-            body
+            body.to_string()
         };
         Self::Api {
             status,
             code: format!("http_{status}"),
             message,
         }
+    }
+
+    pub(crate) async fn from_response(resp: reqwest::Response) -> Self {
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        Self::from_status_and_body(status, &body)
     }
 
     pub fn is_unauthorized(&self) -> bool {
