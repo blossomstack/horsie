@@ -284,6 +284,7 @@ const AGENT_MEMORY_FILES_SCHEMA: &str = "
     );
 ";
 const AGENT_MEMORY_FILES_MIGRATION: &str = "agent_memory_files_v1";
+const AGENT_MEMORY_FILES_BACKFILL_MIGRATION: &str = "agent_memory_files_v2_backfill";
 
 const AGENT_PLUGIN_FILES_SCHEMA_MIGRATION: &str = "agent_plugin_files_schema";
 const AGENT_PLUGIN_FILES_SCHEMA: &str = "
@@ -1536,6 +1537,7 @@ impl SessionStore {
         store.migrate_root_space_to_full_space();
         store.migrate_ti_agent_md_mcp_servers_v1();
         store.migrate_agent_memory_files_v1()?;
+        store.migrate_agent_memory_files_v2_backfill()?;
         store.migrate_agent_plugins_v1()?;
         store.warn_on_reserved_space_name_clash();
 
@@ -2046,6 +2048,179 @@ impl SessionStore {
         tx.commit().map_err(|e| {
             AgentError::Storage(format!("migration {AGENT_MEMORY_FILES_MIGRATION}: {e}"))
         })?;
+        Ok(())
+    }
+
+    /// One-time idempotent backfill migration that imports any disk-only `.md` files under
+    /// `<data_dir>/spaces/<space_id>/memory/**` and `<data_dir>/bots/<bot_id>/memory/**` into
+    /// SQLite `agent_memory_files` using `INSERT OR IGNORE` so existing DB rows are strictly
+    /// preserved.
+    fn migrate_agent_memory_files_v2_backfill(&self) -> Result<()> {
+        if self.migration_applied(AGENT_MEMORY_FILES_BACKFILL_MIGRATION) {
+            return Ok(());
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!(
+                "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: {e}"
+            ))
+        })?;
+
+        let already_applied = tx
+            .query_row(
+                "SELECT 1 FROM migrations WHERE name = ?1",
+                params![AGENT_MEMORY_FILES_BACKFILL_MIGRATION],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if already_applied {
+            return Ok(());
+        }
+
+        let space_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM spaces").map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: query spaces: {e}"
+                ))
+            })?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: map spaces: {e}"
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: row space: {e}"
+                    ))
+                })?);
+            }
+            out
+        };
+
+        let mut imported_by_profile: Vec<(String, usize)> = Vec::new();
+        let mut total_imported: usize = 0;
+
+        for space_id in space_ids {
+            let profile_id = Self::space_profile_id(&space_id);
+            let root = self.space_memory_dir(&space_id);
+            let files = collect_disk_memory_files_for_migration(&root);
+            let mut imported_count: usize = 0;
+            for (rel_path, content) in files {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO agent_memory_files (profile_id, path, content, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![profile_id, rel_path, content, now_str],
+                    )
+                    .map_err(|e| {
+                        AgentError::Storage(format!(
+                            "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: insert space memory '{space_id}/{rel_path}': {e}"
+                        ))
+                    })?;
+                imported_count += inserted;
+            }
+            if imported_count > 0 {
+                total_imported += imported_count;
+                imported_by_profile.push((profile_id, imported_count));
+            }
+        }
+
+        let bots: Vec<(String, PathBuf)> = {
+            let mut stmt = tx.prepare("SELECT id, bot_dir FROM bots").map_err(|e| {
+                AgentError::Storage(format!(
+                    "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: query bots: {e}"
+                ))
+            })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let dir: String = row.get(1)?;
+                    Ok((id, PathBuf::from(dir)))
+                })
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: map bots: {e}"
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    AgentError::Storage(format!(
+                        "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: row bot: {e}"
+                    ))
+                })?);
+            }
+            out
+        };
+
+        for (bot_id, bot_dir) in bots {
+            let profile_id = Self::bot_profile_id(&bot_id);
+            let mem_root = if bot_dir.join("memory").is_dir() {
+                bot_dir.join("memory")
+            } else {
+                self.bot_memory_dir(&bot_id)
+            };
+            let files = collect_disk_memory_files_for_migration(&mem_root);
+            let mut imported_count: usize = 0;
+            for (rel_path, content) in files {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO agent_memory_files (profile_id, path, content, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![profile_id, rel_path, content, now_str],
+                    )
+                    .map_err(|e| {
+                        AgentError::Storage(format!(
+                            "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: insert bot memory '{bot_id}/{rel_path}': {e}"
+                        ))
+                    })?;
+                imported_count += inserted;
+            }
+            if imported_count > 0 {
+                total_imported += imported_count;
+                imported_by_profile.push((profile_id, imported_count));
+            }
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES (?1, ?2)",
+            params![AGENT_MEMORY_FILES_BACKFILL_MIGRATION, now_str],
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!(
+                "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: record migration: {e}"
+            ))
+        })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!(
+                "migration {AGENT_MEMORY_FILES_BACKFILL_MIGRATION}: {e}"
+            ))
+        })?;
+
+        if total_imported > 0 {
+            let per_profile = imported_by_profile
+                .iter()
+                .map(|(profile_id, count)| format!("{profile_id}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::info!(
+                migration = AGENT_MEMORY_FILES_BACKFILL_MIGRATION,
+                total_imported,
+                profiles = %per_profile,
+                "backfilled disk-only memory files into agent_memory_files"
+            );
+        } else {
+            tracing::info!(
+                migration = AGENT_MEMORY_FILES_BACKFILL_MIGRATION,
+                total_imported = 0usize,
+                "no disk-only memory files to backfill into agent_memory_files"
+            );
+        }
         Ok(())
     }
 
@@ -11895,6 +12070,196 @@ mod tests {
             assert_eq!(
                 store
                     .read_memory_file(&space_profile, "retros/2026-12-27.md")
+                    .unwrap(),
+                None
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_memory_files_v2_backfill_imports_disk_only_files_without_overwriting_db() {
+        let dir = std::env::temp_dir().join(format!("ti-mem-backfill-{}", horsie_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (space_id, bot_id, space_mem_dir, bot_mem_dir) = {
+            let store = SessionStore::open(&dir).unwrap();
+            let space = store.create_space("BackfillSpace").unwrap();
+            let bot = store
+                .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+                .unwrap();
+
+            let space_profile = SessionStore::space_profile_id(&space.id);
+            let bot_profile = SessionStore::bot_profile_id(&bot.id);
+
+            // Seed authoritative DB versions for index.md and existing.md.
+            store
+                .write_memory_file(&space_profile, "index.md", "DB VERSION")
+                .unwrap();
+            store
+                .write_memory_file(&space_profile, "existing.md", "DB VERSION")
+                .unwrap();
+            store
+                .write_memory_file(&bot_profile, "index.md", "DB VERSION")
+                .unwrap();
+            store
+                .write_memory_file(&bot_profile, "existing.md", "DB VERSION")
+                .unwrap();
+
+            // Write stale disk versions plus disk-only files for both space and bot.
+            let space_mem_dir = store.space_memory_dir(&space.id);
+            std::fs::create_dir_all(space_mem_dir.join("nested")).unwrap();
+            std::fs::write(space_mem_dir.join("index.md"), "OLD DISK VERSION").unwrap();
+            std::fs::write(space_mem_dir.join("existing.md"), "STALE DISK VERSION").unwrap();
+            std::fs::write(space_mem_dir.join("seedboxd.md"), "SPACE DISK ONLY").unwrap();
+            std::fs::write(
+                space_mem_dir.join("nested/notes.md"),
+                "SPACE NESTED DISK ONLY",
+            )
+            .unwrap();
+            std::fs::write(space_mem_dir.join("ignore.txt"), "not markdown").unwrap();
+
+            let bot_mem_dir = store.bot_memory_dir(&bot.id);
+            std::fs::create_dir_all(bot_mem_dir.join("nested")).unwrap();
+            std::fs::write(bot_mem_dir.join("index.md"), "OLD DISK VERSION").unwrap();
+            std::fs::write(bot_mem_dir.join("existing.md"), "STALE DISK VERSION").unwrap();
+            std::fs::write(bot_mem_dir.join("seedboxd.md"), "BOT DISK ONLY").unwrap();
+            std::fs::write(bot_mem_dir.join("nested/notes.md"), "BOT NESTED DISK ONLY").unwrap();
+
+            #[cfg(unix)]
+            {
+                let outside = dir.join("secret.md");
+                std::fs::write(&outside, "TOP SECRET").unwrap();
+                let _ = std::os::unix::fs::symlink(&outside, bot_mem_dir.join("leak.md"));
+            }
+
+            // Simulate an already-upgraded DB where v1 ran, but v2_backfill has not yet run.
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "DELETE FROM migrations WHERE name = ?1",
+                params![AGENT_MEMORY_FILES_BACKFILL_MIGRATION],
+            )
+            .unwrap();
+            (space.id, bot.id, space_mem_dir, bot_mem_dir)
+        };
+
+        let space_profile = SessionStore::space_profile_id(&space_id);
+        let bot_profile = SessionStore::bot_profile_id(&bot_id);
+
+        // First reopen runs agent_memory_files_v2_backfill.
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert!(store.migration_applied(AGENT_MEMORY_FILES_MIGRATION));
+            assert!(store.migration_applied(AGENT_MEMORY_FILES_BACKFILL_MIGRATION));
+
+            // Space: existing DB rows strictly preserved; disk-only .md files imported.
+            let space_files: Vec<String> = store
+                .list_memory_files(&space_profile)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+            assert_eq!(
+                space_files,
+                vec!["existing.md", "index.md", "nested/notes.md", "seedboxd.md"]
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&space_profile, "index.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("DB VERSION")
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&space_profile, "existing.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("DB VERSION")
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&space_profile, "seedboxd.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("SPACE DISK ONLY")
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&space_profile, "nested/notes.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("SPACE NESTED DISK ONLY")
+            );
+
+            // Bot: existing DB rows strictly preserved; disk-only .md files imported; symlink ignored.
+            let bot_files: Vec<String> = store
+                .list_memory_files(&bot_profile)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+            assert_eq!(
+                bot_files,
+                vec!["existing.md", "index.md", "nested/notes.md", "seedboxd.md"]
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&bot_profile, "index.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("DB VERSION")
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&bot_profile, "existing.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("DB VERSION")
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&bot_profile, "seedboxd.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("BOT DISK ONLY")
+            );
+            assert_eq!(
+                store
+                    .read_memory_file(&bot_profile, "nested/notes.md")
+                    .unwrap()
+                    .as_deref(),
+                Some("BOT NESTED DISK ONLY")
+            );
+            assert_eq!(
+                store.read_memory_file(&bot_profile, "leak.md").unwrap(),
+                None
+            );
+
+            // Disk files remain untouched.
+            assert_eq!(
+                std::fs::read_to_string(space_mem_dir.join("index.md")).unwrap(),
+                "OLD DISK VERSION"
+            );
+            assert_eq!(
+                std::fs::read_to_string(bot_mem_dir.join("seedboxd.md")).unwrap(),
+                "BOT DISK ONLY"
+            );
+
+            // Delete a backfilled file and verify reopening again is a no-op.
+            assert!(
+                store
+                    .delete_memory_file(&bot_profile, "seedboxd.md")
+                    .unwrap()
+            );
+        }
+
+        {
+            let store = SessionStore::open(&dir).unwrap();
+            assert_eq!(
+                store
+                    .read_memory_file(&bot_profile, "seedboxd.md")
                     .unwrap(),
                 None
             );
