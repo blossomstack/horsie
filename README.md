@@ -32,7 +32,7 @@ git clone https://github.com/blossomstack/horsie.git && cd horsie
 cargo +1.100.0 run --release -p horsie-app --bin horsie
 ```
 
-Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie-server -- --no-auth` (listens on `127.0.0.1:7420`). See [docs/install.md](docs/install.md) for full verification, Gatekeeper GUI steps, updating, and uninstall instructions.
+Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie-server -- --no-auth` (listens on `127.0.0.1:7420`). See [docs/install.md](docs/install.md) for full verification, Gatekeeper GUI steps, updating, and uninstall instructions, [docs/getting-started.md](docs/getting-started.md) for the Setup Wizard and 3-column desktop tour, and [docs/troubleshooting.md](docs/troubleshooting.md) for common fixes.
 
 ## Highlights
 
@@ -99,9 +99,9 @@ To package a macOS `.app` bundle locally:
 
 ### Desktop App
 
-Launch `horsie` directly. By default, Horsie starts on the offline `demo` provider so you can explore streaming thoughts, grouped tool calls, interactive questions, interrupts, and attachments without an API key.
+Launch `horsie` directly. On a fresh install, the guided **Setup Wizard** helps you connect Claude Code, Antigravity (`agy`), a BYOK/local provider, or the offline `demo` provider (`demo` / `ti-demo-v1`). See [docs/getting-started.md](docs/getting-started.md) for the full first-run walkthrough (3-column UI, Spaces, Kanban issues, Memory, Schedules, and opt-in Phone / Remote Access).
 
-To connect a real model, set environment variables (see [Supported Providers & Runtimes](#supported-providers--runtimes) and [docs/providers.md](docs/providers.md)) or configure provider keys in Settings.
+To connect or switch providers anytime, see [Supported Providers & Runtimes](#supported-providers--runtimes) and [docs/providers.md](docs/providers.md), or re-run the wizard from **Settings → General → Run Setup Wizard**.
 
 ### Headless Server
 
@@ -140,6 +140,14 @@ See [docs/providers.md](docs/providers.md) for setup details, local servers (Oll
 - **Claude Code CLI** (`claude_code`): Runs the local Claude Code CLI with MCP bridge tools and `PreToolUse` permission gating.
 - **Antigravity / ACP** (`agy`): Integrates with ACP-compatible agent runtimes and MCP tool bridging.
 - **Pi Agent CLI** (`pi`): Runs the local Pi agent CLI runtime.
+
+## Documentation
+
+- [Getting Started](docs/getting-started.md) — Setup Wizard, 3-column Desktop UI, first Space workflow, and opt-in Phone / Remote Access.
+- [Installing Horsie](docs/install.md) — Downloads, SHA-256 verification, macOS Gatekeeper, updating, and uninstalling.
+- [Providers & Runtimes](docs/providers.md) — Anthropic, OpenAI/Ollama/oMLX/llama.cpp, Vertex, Demo, and external CLIs (`claude_code`, `agy`, `pi`).
+- [Troubleshooting](docs/troubleshooting.md) — Gatekeeper, CLI/provider auth, remote listener errors, and `~/.horsie/` data & logs.
+- [Self-Development](docs/self-development.md) — Isolated test instances and safe local restart workflows.
 
 ## Architecture
 
