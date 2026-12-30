@@ -1,75 +1,131 @@
 # Horsie
 
-A minimal, extensible desktop coding agent built from scratch in Rust with [GPUI](https://gpui.rs).
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/blossomstack/horsie/actions/workflows/ci.yml/badge.svg)](https://github.com/blossomstack/horsie/actions/workflows/ci.yml)
 
-## Workspace Structure
+An open-source, local-first multi-space AI agent workbench built in Rust with [GPUI](https://gpui.rs) — plus a native iOS companion app — by [BlossomStack](https://horsie.dev).
 
-```text
-horsie/
-├── Cargo.toml
-└── crates/
-    ├── core/        # Generic provider-agnostic data model, pi-style Agent loop,
-    │                # Extension/Hook host, ToolRegistry, ProviderRegistry, QuestionBroker
-    ├── providers/   # Built-in ModelProvider implementations:
-    │                #   - OpenAiCompatibleProvider (OpenAI, Ollama, oMLX, OpenRouter, etc.)
-    │                #   - AnthropicProvider (Claude Messages API + extended thinking)
-    │                #   - DemoProvider (offline local test provider)
-    ├── extensions/  # Built-in Extensions:
-    │                #   - SessionStoreExtension (SQLite session index + local JSONL logs)
-    │                #   - CoreToolsExtension (read, write, edit, bash, ask_user)
-    └── app/         # GPUI desktop UI (horsie-app / horsie)
-```
+Horsie is free and [MIT-licensed](LICENSE). Your sessions, memory, workspaces, and API keys stay local on your machine under `~/.horsie`.
 
-## Key Features
+> **iOS Companion:** Free; source not yet public.
 
-- **Core Agent Loop (`horsie-core`)**: Provider-agnostic `Message`, `ContentBlock` (`Text`, `Thinking`, `Image`, `File`, `ToolCall`, `ToolResult`, `Question`, `QuestionAnswer`), streaming events, multi-step tool loop, and cancellation (`CancellationToken`).
-- **Extension & Hook System**: Implement `horsie_core::Extension` to register custom `Tool`s, `ModelProvider`s, and `Hook`s (`before_model_request`, `before_tool_call`, `after_tool_call`, `on_message_appended`, `on_interrupted`, `on_event`).
-- **Hybrid Persistence (`SessionStoreExtension`)**:
-  - Session list & metadata stored in SQLite (`~/.horsie/horsie.db`).
-  - Session history stored as append-only local JSONL files (`~/.horsie/sessions/<id>.jsonl`).
-- **Spaces & workspaces**: a space is created with just a name and gets a short id (e.g. `k7x2m9qa`). Every session and bot in it runs in the space's workspace folder, `~/.horsie/workspaces/<space_id>`; agents clone repos or create files there. Space memory and plugins stay under `~/.horsie/spaces/<space_id>/`.
-- **Desktop UI (`horsie-app`)**:
-  - Create, switch, and delete sessions.
-  - Attach images and files (`+ Attach`) with inline image thumbnails.
-  - Interrupt running turns or shell commands (`Stop` / `Esc`).
-  - Interactive question cards rendered when the agent invokes `ask_user`.
-  - Consecutive thoughts and tool calls grouped together and **collapsed by default** (click to expand).
+## Highlights
 
-## Running
+- **Multi-space workbench**: Organize coding sessions, maintainer bots, issues, memory, and plugins into isolated spaces. Each space gets a short ID and its own workspace folder (`~/.horsie/workspaces/<space_id>`).
+- **Local-first persistence**: SQLite session index and metadata (`~/.horsie/horsie.db`) paired with append-only JSONL transcripts (`~/.horsie/sessions/<id>.jsonl`).
+- **Bring your own keys & runtimes (BYOK)**: Use direct API providers or local agent CLIs you already run — no proxy or vendor lock-in.
+- **Extensible by design**: Built-in MCP client/bridge, custom skills, subagents, lifecycle hooks, secret handle policies, and scheduled wake-ups.
+- **Headless server included**: Run `horsie-server` standalone over HTTP/SSE with bearer-token auth to drive Horsie remotely (including from the iOS companion).
+- **Native macOS UI**: Fast desktop interface built with GPUI featuring streaming output, collapsible thought/tool groups, interactive `ask_user` question cards, file/image attachments, and clean interruption (`Stop` / `Esc`).
+
+## Installation
+
+### macOS Desktop App
+
+Download the latest release archive (`Horsie-<tag>-darwin-arm64.tar.gz`) from [GitHub Releases](https://github.com/blossomstack/horsie/releases), extract `Horsie.app`, and move it to `/Applications`.
+
+Verify downloads against `SHA256SUMS.txt` attached to each release.
+
+### Headless Server (`horsie-server`)
+
+Prebuilt server archives are published on [GitHub Releases](https://github.com/blossomstack/horsie/releases) for:
+
+- `horsie-server-<tag>-darwin-arm64.tar.gz` (macOS Apple Silicon)
+- `horsie-server-<tag>-linux-x86_64.tar.gz` (Linux x86_64)
+
+## Build from Source
+
+Requires **Rust 1.100.0** (`rustup toolchain install 1.100.0`). The GPUI desktop app (`horsie-app`) targets macOS; the server and core crates are standard Rust.
 
 ```bash
+git clone https://github.com/blossomstack/horsie.git
 cd horsie
-cargo run --bin horsie
+
+# Run the desktop app (binary: horsie)
+cargo +1.100.0 run --release -p horsie-app --bin horsie
+
+# Build the headless server (binary: horsie-server)
+cargo +1.100.0 build --locked --release -p horsie-server --bin horsie-server
 ```
 
-By default, Horsie starts on the `demo` provider so you can test streaming thoughts, grouped tool calls (`check files`), interactive questions (`ask me a question`), interrupts (`slow task`), and image/file attachments without an API key.
-
-To use a real model, set `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_KEY` (or click **Configure Provider Keys / URL** in the sidebar).
-
-## Testing
+To package a macOS `.app` bundle locally:
 
 ```bash
-cd horsie
-cargo test --workspace
+./scripts/package-macos-app.sh \
+  --binary target/release/horsie \
+  --icon crates/app/assets/AppIcon.icns \
+  --out-dir dist/bundle
 ```
 
-## Self-Development & Verification
+## Quick Start
 
-Horsie includes helper scripts for isolated UI testing and graceful self-restart:
+### Desktop App
+
+Launch `horsie` directly. By default, Horsie starts on the offline `demo` provider so you can explore streaming thoughts, grouped tool calls, interactive questions, interrupts, and attachments without an API key.
+
+To connect a real model, set environment variables (see [Supported Providers & Runtimes](#supported-providers--runtimes)) or configure provider keys in Settings.
+
+### Headless Server
 
 ```bash
-# 1. Run all tests
-cargo test --workspace
+# Start on loopback (default: 127.0.0.1:7420)
+./target/release/horsie-server
 
-# 2. Build and launch an isolated test instance (leaves ~/.horsie and ~/.ti untouched)
-scripts/test-instance.sh start --build
-
-# 3. Verify visually / interactively (e.g. via computer_control), then tear down
-scripts/test-instance.sh stop --clean
-
-# 4. Preview or execute a graceful self-restart of your live Horsie instance
-scripts/restart-ti.sh --dry-run
-scripts/restart-ti.sh
+# Custom bind address, data directory, and bearer token
+./target/release/horsie-server \
+  --bind 0.0.0.0:7420 \
+  --data-dir ~/.horsie \
+  --token "$HORSIE_SERVER_TOKEN"
 ```
 
-See [docs/self-development.md](docs/self-development.md) for the complete workflow.
+Bearer authentication is required when binding non-loopback; on loopback, a token is auto-generated and persisted to `<data_dir>/server.token` if omitted (or pass `--no-auth` for local-only development).
+
+If migrating from a legacy `~/.ti` directory, a non-destructive copy command is built in:
+
+```bash
+./target/release/horsie-server migrate-from-ti --from ~/.ti --to ~/.horsie
+```
+
+## Supported Providers & Runtimes
+
+### Built-in Model Providers (`horsie-providers`)
+
+- **OpenAI & OpenAI-compatible** (`OpenAiCompatibleProvider`): OpenAI, Ollama, oMLX, OpenRouter, and other compatible endpoints via `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
+- **Anthropic** (`AnthropicProvider`): Claude Messages API (with extended thinking) via `ANTHROPIC_API_KEY` and optional `ANTHROPIC_BASE_URL`.
+- **Google Vertex AI** (`VertexProvider`): Authenticated via Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS` or `GOOGLE_OAUTH_ACCESS_TOKEN`), with project/location from `GOOGLE_CLOUD_PROJECT` / `VERTEX_PROJECT_ID` / `GCLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` / `VERTEX_LOCATION`.
+- **Demo** (`DemoProvider`): Built-in offline local provider for testing without credentials.
+
+### External Agent Runtimes (`horsie-extensions`)
+
+- **Claude Code CLI** (`claude_code`): Runs the local Claude Code CLI with MCP bridge tools and `PreToolUse` permission gating.
+- **Antigravity / ACP** (`agy`, `acp`): Integrates with ACP-compatible agent runtimes and MCP tool bridging.
+- **Pi Agent CLI** (`pi_agent`): Runs the local Pi agent CLI runtime.
+
+## Architecture
+
+The Cargo workspace contains seven crates:
+
+- `horsie-core` (`crates/core`) — Provider-agnostic data model, agent loop, extension/hook host, `ToolRegistry`, `ProviderRegistry`, and `QuestionBroker`.
+- `horsie-providers` (`crates/providers`) — Built-in `ModelProvider` implementations (`OpenAiCompatibleProvider`, `AnthropicProvider`, `VertexProvider`, `DemoProvider`) and SSE streaming parser.
+- `horsie-extensions` (`crates/extensions`) — SQLite + JSONL session store, core tools, MCP client/bridge, skills/plugins/hooks, scheduler, secret handles, pages, user inbox, metrics, inter-space comms, and external agent runtimes.
+- `horsie-api` (`crates/api`) — Canonical Fluorite-generated HTTP/SSE API contract types from `api/*.fl`.
+- `horsie-client` (`crates/client`) — Typed HTTP/SSE client for `horsie-server`.
+- `horsie-server` (`crates/server`) — Headless Axum HTTP/SSE daemon (`horsie-server` binary) with bearer auth and `migrate-from-ti`.
+- `horsie-app` (`crates/app`) — Native macOS desktop UI built with GPUI (`horsie` binary).
+
+## Development & Testing
+
+```bash
+cargo +1.100.0 check --locked --workspace --all-targets
+cargo +1.100.0 test --locked --workspace
+```
+
+CI runs both commands on `macos-latest` for every pull request and push to `main`. See [CONTRIBUTING.md](CONTRIBUTING.md) for project conventions (including `no_deferred_tx` and Fluorite schema rules) and [docs/self-development.md](docs/self-development.md) for isolated test instance workflows.
+
+## Security
+
+Please report security vulnerabilities privately — do **not** open a public issue. See [SECURITY.md](SECURITY.md) for reporting instructions and scope.
+
+## License
+
+[MIT License](LICENSE) — Copyright (c) 2026 BlossomStack Technologies Inc.
