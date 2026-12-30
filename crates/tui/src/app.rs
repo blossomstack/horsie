@@ -1028,7 +1028,7 @@ pub fn route_broker_key(state: &AppState, key: KeyEvent) -> BrokerKeyAction {
                 BrokerKeyAction::SubmitApproval(ApprovalDecision::AllowForSession)
             }
             KeyCode::Char('n') => {
-                BrokerKeyAction::SubmitApproval(ApprovalDecision::Deny("denied in ti-tui".into()))
+                BrokerKeyAction::SubmitApproval(ApprovalDecision::Deny("denied in horsie-tui".into()))
             }
             _ => BrokerKeyAction::None,
         };

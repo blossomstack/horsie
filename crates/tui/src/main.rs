@@ -1,17 +1,17 @@
 use anyhow::Result;
 use clap::Parser;
+use horsie_tui::app;
+use horsie_tui::config::TuiConfig;
 use std::path::PathBuf;
-use ti_tui::app;
-use ti_tui::config::TuiConfig;
 
 #[derive(Debug, Parser)]
-#[command(name = "ti-tui", about = "Lightweight terminal UI for Ti Agent")]
+#[command(name = "horsie-tui", about = "Lightweight terminal UI for Horsie")]
 struct Args {
-    /// Ti server URL (e.g. http://127.0.0.1:7420 or https://ti.bloomstack.app)
+    /// Horsie server URL (e.g. http://127.0.0.1:7421 or https://horsie.bloomstack.app)
     #[arg(long)]
     url: Option<String>,
 
-    /// Bearer token for ti-server authentication
+    /// Bearer token for horsie-server authentication
     #[arg(long)]
     token: Option<String>,
 
@@ -31,11 +31,11 @@ struct Args {
     #[arg(long)]
     cf_login: bool,
 
-    /// Unix socket path exposed for launchers and ti-ctl
+    /// Unix socket path exposed for launchers and horsie-ctl
     #[arg(long)]
     socket: Option<PathBuf>,
 
-    /// Path to config.toml (defaults to ~/.config/ti-tui/config.toml)
+    /// Path to config.toml (defaults to ~/.config/horsie-tui/config.toml)
     #[arg(long)]
     config: Option<PathBuf>,
 }

@@ -1,28 +1,28 @@
 #!/bin/sh
 set -eu
 
-VERSION="${TI_TUI_VERSION:-tui-latest}"
-INSTALL_DIR="${TI_TUI_INSTALL_DIR:-${HOME}/.local/bin}"
-REPO="${TI_TUI_REPO:-blossomstack/ti-agent}"
-BASE_URL="${TI_TUI_BASE_URL:-}"
+VERSION="${HORSIE_TUI_VERSION:-${TI_TUI_VERSION:-tui-latest}}"
+INSTALL_DIR="${HORSIE_TUI_INSTALL_DIR:-${TI_TUI_INSTALL_DIR:-${HOME}/.local/bin}}"
+REPO="${HORSIE_TUI_REPO:-${TI_TUI_REPO:-blossomstack/horsie}}"
+BASE_URL="${HORSIE_TUI_BASE_URL:-${TI_TUI_BASE_URL:-}}"
 
 usage() {
   cat <<EOF
-Install ti-tui (and ti-ctl when bundled) from GitHub Releases.
+Install horsie-tui (and horsie-ctl when bundled) from GitHub Releases.
 
 Usage:
   install-tui.sh [--version <tag>] [--dir <path>]
 
 Options:
-  --version <tag>  Release tag to install (env: TI_TUI_VERSION, default: tui-latest)
-  --dir <path>     Installation directory (env: TI_TUI_INSTALL_DIR, default: ~/.local/bin)
+  --version <tag>  Release tag to install (env: HORSIE_TUI_VERSION, default: tui-latest)
+  --dir <path>     Installation directory (env: HORSIE_TUI_INSTALL_DIR, default: ~/.local/bin)
   -h, --help       Show this help message
 
 Environment variables:
-  TI_TUI_VERSION      Release tag (default: tui-latest)
-  TI_TUI_INSTALL_DIR  Destination directory (default: \$HOME/.local/bin)
-  TI_TUI_REPO         GitHub repository (default: blossomstack/ti-agent)
-  TI_TUI_BASE_URL     Override download base URL (for mirrors or local testing)
+  HORSIE_TUI_VERSION      Release tag (default: tui-latest)
+  HORSIE_TUI_INSTALL_DIR  Destination directory (default: \$HOME/.local/bin)
+  HORSIE_TUI_REPO         GitHub repository (default: blossomstack/horsie)
+  HORSIE_TUI_BASE_URL     Override download base URL (for mirrors or local testing)
 EOF
 }
 
@@ -115,7 +115,7 @@ sha256_file() {
 
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
-ASSET="ti-tui-${OS}-${ARCH}.tar.gz"
+ASSET="horsie-tui-${OS}-${ARCH}.tar.gz"
 
 if [ -z "$BASE_URL" ]; then
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
@@ -153,15 +153,15 @@ fi
 mkdir -p "$EXTRACT_DIR"
 tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
 
-if [ ! -f "${EXTRACT_DIR}/ti-tui" ]; then
-  echo "error: expected binary 'ti-tui' not found in ${ASSET}" >&2
+if [ ! -f "${EXTRACT_DIR}/horsie-tui" ]; then
+  echo "error: expected binary 'horsie-tui' not found in ${ASSET}" >&2
   exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
 
 INSTALLED=""
-for bin in ti-tui ti-ctl; do
+for bin in horsie-tui horsie-ctl; do
   if [ -f "${EXTRACT_DIR}/${bin}" ]; then
     stage_path="${INSTALL_DIR}/.${bin}.tmp.$$"
     cp "${EXTRACT_DIR}/${bin}" "$stage_path"

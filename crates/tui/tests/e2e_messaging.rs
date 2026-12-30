@@ -7,9 +7,9 @@ use horsie_api::sessions::{
 use horsie_api::settings::{ClassifierConfig, Settings};
 use horsie_api::spaces::{Space, SpaceListResponse, SpaceViewResponse};
 use horsie_client::TiClient;
-use ti_tui::app::execute_command;
-use ti_tui::protocol::{AppCommand, ViewKind};
-use ti_tui::state::AppState;
+use horsie_tui::app::execute_command;
+use horsie_tui::protocol::{AppCommand, ViewKind};
+use horsie_tui::state::AppState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

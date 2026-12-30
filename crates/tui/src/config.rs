@@ -30,19 +30,25 @@ pub struct TuiConfig {
 
 impl TuiConfig {
     pub fn default_config_path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("ti-tui")
-            .join("config.toml")
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        let primary = base.join("horsie-tui").join("config.toml");
+        if primary.exists() {
+            return primary;
+        }
+        let legacy = base.join("ti-tui").join("config.toml");
+        if legacy.exists() {
+            return legacy;
+        }
+        primary
     }
 
     pub fn default_socket_path() -> PathBuf {
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
             && !runtime_dir.trim().is_empty()
         {
-            return PathBuf::from(runtime_dir).join("ti-tui.sock");
+            return PathBuf::from(runtime_dir).join("horsie-tui.sock");
         }
-        std::env::temp_dir().join("ti-tui.sock")
+        std::env::temp_dir().join("horsie-tui.sock")
     }
 
     pub fn load_file(path: &Path) -> FileConfig {
@@ -66,16 +72,40 @@ impl TuiConfig {
         let file = Self::load_file(&path);
 
         let server_url = cli_url
-            .or_else(|| std::env::var("TI_SERVER_URL").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("HORSIE_SERVER_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("TI_SERVER_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or(file.server_url)
             .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
 
         let token = cli_token
-            .or_else(|| std::env::var("TI_SERVER_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("HORSIE_SERVER_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("TI_SERVER_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or(file.token)
             .filter(|s| !s.trim().is_empty());
 
         let socket_path = cli_socket
+            .or_else(|| {
+                std::env::var("HORSIE_TUI_SOCKET")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
             .or_else(|| {
                 std::env::var("TI_TUI_SOCKET")
                     .ok()
@@ -86,6 +116,11 @@ impl TuiConfig {
             .unwrap_or_else(Self::default_socket_path);
 
         let cf_access_token = cli_cf_access_token
+            .or_else(|| {
+                std::env::var("HORSIE_CF_ACCESS_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| {
                 std::env::var("TI_CF_ACCESS_TOKEN")
                     .ok()

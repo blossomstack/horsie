@@ -26,7 +26,7 @@ impl Drop for IpcServerHandle {
     }
 }
 
-/// Starts a newline-delimited JSON Unix domain socket server for launchers & `ti-ctl`.
+/// Starts a newline-delimited JSON Unix domain socket server for launchers & `horsie-ctl`.
 pub fn start_ipc_server(
     socket_path: PathBuf,
     tx: mpsc::UnboundedSender<IncomingIpc>,
@@ -99,11 +99,11 @@ async fn handle_connection(
                     .is_err()
                 {
                     IpcResponse::Error {
-                        message: "ti-tui is shutting down".to_string(),
+                        message: "horsie-tui is shutting down".to_string(),
                     }
                 } else {
                     reply_rx.await.unwrap_or_else(|_| IpcResponse::Error {
-                        message: "ti-tui dropped IPC reply".to_string(),
+                        message: "horsie-tui dropped IPC reply".to_string(),
                     })
                 }
             }
@@ -121,11 +121,11 @@ async fn handle_connection(
     Ok(())
 }
 
-/// Sends a single IPC request to a running `ti-tui` instance and waits for the response.
+/// Sends a single IPC request to a running `horsie-tui` instance and waits for the response.
 pub async fn send_ipc_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse> {
     let stream = UnixStream::connect(socket_path).await.with_context(|| {
         format!(
-            "could not connect to ti-tui socket at {} (is ti-tui running?)",
+            "could not connect to horsie-tui socket at {} (is horsie-tui running?)",
             socket_path.display()
         )
     })?;
@@ -140,7 +140,7 @@ pub async fn send_ipc_request(socket_path: &Path, request: &IpcRequest) -> Resul
     let mut buf_reader = BufReader::new(reader);
     buf_reader.read_line(&mut line).await?;
     if line.trim().is_empty() {
-        anyhow::bail!("ti-tui closed connection without sending a response");
+        anyhow::bail!("horsie-tui closed connection without sending a response");
     }
     let resp: IpcResponse = serde_json::from_str(line.trim())
         .with_context(|| format!("failed to decode IPC response: {line}"))?;
@@ -154,7 +154,7 @@ mod tests {
 
     #[tokio::test]
     async fn ipc_roundtrip_ping_and_command() {
-        let dir = std::env::temp_dir().join(format!("ti-tui-ipc-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("horsie-tui-ipc-test-{}", std::process::id()));
         let sock = dir.join("test.sock");
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _server = start_ipc_server(sock.clone(), tx).expect("start ipc");

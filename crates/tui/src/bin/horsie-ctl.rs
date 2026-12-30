@@ -3,17 +3,17 @@ use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use ti_tui::config::TuiConfig;
-use ti_tui::ipc::send_ipc_request;
-use ti_tui::protocol::{AppCommand, IpcRequest, IpcResponse, StateSnapshot};
+use horsie_tui::config::TuiConfig;
+use horsie_tui::ipc::send_ipc_request;
+use horsie_tui::protocol::{AppCommand, IpcRequest, IpcResponse, StateSnapshot};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "ti-ctl",
-    about = "Query live ti-tui state and send commands from CLI or external launchers"
+    name = "horsie-ctl",
+    about = "Query live horsie-tui state and send commands from CLI or external launchers"
 )]
 struct Cli {
-    /// Path to ti-tui Unix socket (defaults to $XDG_RUNTIME_DIR/ti-tui.sock)
+    /// Path to horsie-tui Unix socket (defaults to $XDG_RUNTIME_DIR/horsie-tui.sock)
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
@@ -27,11 +27,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Sub {
-    /// Check if ti-tui is running
+    /// Check if horsie-tui is running
     Ping,
     /// Print the live cached StateSnapshot as JSON (for launchers)
     State,
-    /// Show the spaces list view in ti-tui
+    /// Show the spaces list view in horsie-tui
     ShowSpaces,
     /// Switch active space (by ID or name) and open its maintainer session
     SwitchSpace { space: String },
@@ -63,11 +63,11 @@ enum Sub {
     Interrupt,
     /// Force-refresh state from ti-server
     Refresh,
-    /// Quit ti-tui
+    /// Quit horsie-tui
     Quit,
     /// Send a raw AppCommand JSON payload
     Raw { json_command: String },
-    /// Open a Spotlight-style menu (fuzzel/wmenu/rofi/fzf) powered by ti-tui's live state
+    /// Open a Spotlight-style menu (fuzzel/wmenu/rofi/fzf) powered by horsie-tui's live state
     Launch {
         /// Menu binary to use: auto, fuzzel, wmenu, rofi, or fzf
         #[arg(long, default_value = "auto")]

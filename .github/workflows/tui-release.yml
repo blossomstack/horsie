@@ -36,7 +36,7 @@ env:
 
 jobs:
   test:
-    name: Test ti-tui
+    name: Test horsie-tui
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -50,8 +50,8 @@ jobs:
         with:
           key: tui-test
 
-      - name: Run ti-tui tests
-        run: cargo test --locked -p ti-tui
+      - name: Run horsie-tui tests
+        run: cargo test --locked -p horsie-tui
 
   build:
     name: Build (${{ matrix.name }})
@@ -85,7 +85,7 @@ jobs:
           key: tui-build-${{ matrix.name }}
 
       - name: Build release binaries
-        run: cargo build --locked --release -p ti-tui --target "${{ matrix.target }}"
+        run: cargo build --locked --release -p horsie-tui --target "${{ matrix.target }}"
 
       - name: Package binaries
         shell: bash
@@ -97,7 +97,7 @@ jobs:
           mkdir -p dist
 
           bins=()
-          for bin in ti-tui ti-ctl; do
+          for bin in horsie-tui horsie-ctl; do
             if [ -f "${BIN_DIR}/${bin}" ]; then
               cp "${BIN_DIR}/${bin}" "${STAGE_DIR}/${bin}"
               chmod 755 "${STAGE_DIR}/${bin}"
@@ -106,18 +106,18 @@ jobs:
           done
 
           if [ "${#bins[@]}" -eq 0 ]; then
-            echo "No ti-tui binaries found in ${BIN_DIR}" >&2
+            echo "No horsie-tui binaries found in ${BIN_DIR}" >&2
             exit 1
           fi
 
-          tar -czf "dist/ti-tui-${{ matrix.name }}.tar.gz" -C "${STAGE_DIR}" "${bins[@]}"
-          echo "Packaged ${bins[*]} into dist/ti-tui-${{ matrix.name }}.tar.gz"
+          tar -czf "dist/horsie-tui-${{ matrix.name }}.tar.gz" -C "${STAGE_DIR}" "${bins[@]}"
+          echo "Packaged ${bins[*]} into dist/horsie-tui-${{ matrix.name }}.tar.gz"
 
       - name: Upload tarball artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ti-tui-${{ matrix.name }}
-          path: dist/ti-tui-${{ matrix.name }}.tar.gz
+          name: horsie-tui-${{ matrix.name }}
+          path: dist/horsie-tui-${{ matrix.name }}.tar.gz
           if-no-files-found: error
 
   release:
@@ -141,7 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum ti-tui-*.tar.gz > SHA256SUMS
+          sha256sum horsie-tui-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish or update GitHub Release
@@ -177,13 +177,13 @@ jobs:
               gh release edit "${TAG}" \
                 --prerelease \
                 --target "${GITHUB_SHA}" \
-                --title "ti-tui (${TAG})" \
+                --title "horsie-tui (${TAG})" \
                 --notes "${NOTES}"
             else
               gh release create "${TAG}" dist/* \
                 --prerelease \
                 --target "${GITHUB_SHA}" \
-                --title "ti-tui (${TAG})" \
+                --title "horsie-tui (${TAG})" \
                 --notes "${NOTES}"
             fi
           else

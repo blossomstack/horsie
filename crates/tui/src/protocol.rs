@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use horsie_api::issues::IssueStatus;
 
-/// Active top-level view rendered by `ti-tui`.
+/// Active top-level view rendered by `horsie-tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewKind {
@@ -142,7 +142,7 @@ pub struct StateSnapshot {
     pub updated_at: String,
 }
 
-/// Request sent from `ti-ctl` or a launcher app to `ti-tui` over Unix socket.
+/// Request sent from `horsie-ctl` or a launcher app to `horsie-tui` over Unix socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -151,7 +151,7 @@ pub enum IpcRequest {
     Command { command: AppCommand },
 }
 
-/// Response returned by `ti-tui` over Unix socket.
+/// Response returned by `horsie-tui` over Unix socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
