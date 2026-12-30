@@ -912,37 +912,109 @@ fn is_strictly_read_only_simple_command(
     }
 }
 
-/// Strict read-only check for `sort`: blocks output-file flags (`-o`, `--output`),
-/// external command execution (`--compress-program`), file-list input (`--files0-from`),
-/// `--random-source`, and temp-dir overrides (`-T`, `--temporary-directory`).
+/// Strict read-only check for `sort`: uses an explicit allowlist of safe read-only short and
+/// long flags, rejecting all unrecognized or abbreviated GNU long options (such as `--out=...`,
+/// `--compress-prog=...`, `--files0=...`, `--random-...`, `--temp...`) as well as `-o` and `-T`.
 fn is_read_only_sort_command(args: &[&str]) -> bool {
+    let mut i = 0;
     let mut end_of_options = false;
-    for &arg in args {
-        if end_of_options {
+
+    while i < args.len() {
+        let arg = args[i];
+        if end_of_options || !arg.starts_with('-') || arg == "-" {
+            i += 1;
             continue;
         }
         if arg == "--" {
             end_of_options = true;
+            i += 1;
             continue;
         }
         if let Some(long) = arg.strip_prefix("--") {
-            let name = long.split_once('=').map(|(k, _)| k).unwrap_or(long);
-            if matches!(
-                name,
-                "output"
-                    | "compress-program"
-                    | "files0-from"
-                    | "random-source"
-                    | "temporary-directory"
-            ) {
-                return false;
+            let (name, attached_val) = match long.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (long, None),
+            };
+            match name {
+                "reverse"
+                | "numeric-sort"
+                | "unique"
+                | "ignore-case"
+                | "version-sort"
+                | "human-numeric-sort"
+                | "month-sort"
+                | "general-numeric-sort"
+                | "ignore-leading-blanks"
+                | "dictionary-order"
+                | "ignore-nonprinting"
+                | "stable"
+                | "zero-terminated" => {
+                    if attached_val.is_some() {
+                        return false;
+                    }
+                    i += 1;
+                }
+                "check" => {
+                    if let Some(val) = attached_val {
+                        if !matches!(val, "quiet" | "silent" | "diagnose-first") {
+                            return false;
+                        }
+                    }
+                    i += 1;
+                }
+                "key" | "field-separator" => {
+                    if let Some(val) = attached_val {
+                        if val.is_empty() {
+                            return false;
+                        }
+                        i += 1;
+                    } else if let Some(next_val) = args.get(i + 1) {
+                        if next_val.is_empty() {
+                            return false;
+                        }
+                        i += 2;
+                    } else {
+                        return false;
+                    }
+                }
+                // Reject all other (including abbreviated) long options.
+                _ => return false,
             }
-        } else if arg.starts_with('-') && arg.len() > 1 {
-            if arg[1..].contains('o') || arg[1..].contains('T') {
-                return false;
+            continue;
+        }
+
+        // Short flags (including bundled safe flags such as `-rn`, `-k2,2n`, `-t,`).
+        let short = &arg[1..];
+        let chars: Vec<char> = short.chars().collect();
+        let mut ci = 0;
+        let mut consumed_next = false;
+        while ci < chars.len() {
+            match chars[ci] {
+                'r' | 'n' | 'u' | 'f' | 'V' | 'h' | 'M' | 'g' | 'b' | 'd' | 'i' | 's' | 'c'
+                | 'C' | 'z' => {
+                    ci += 1;
+                }
+                'k' | 't' => {
+                    if ci + 1 < chars.len() {
+                        // Attached value consumes the rest of this token.
+                        break;
+                    } else if let Some(next_val) = args.get(i + 1) {
+                        if next_val.is_empty() {
+                            return false;
+                        }
+                        consumed_next = true;
+                        break;
+                    } else {
+                        return false;
+                    }
+                }
+                // Reject all other short flags (including `-o`, `-T`, etc.).
+                _ => return false,
             }
         }
+        i += if consumed_next { 2 } else { 1 };
     }
+
     true
 }
 
@@ -1034,14 +1106,21 @@ fn is_allowlisted_bot_bin_script(prog: &str, working_dir: &Path, bot_dir: &Path)
         working_dir.join(expanded)
     };
 
-    // Verify canonical bot_dir and canonical bot_dir/bin/ (blocks symlinked bin/ escaping bot_dir).
+    // Verify canonical bot_dir and real (non-symlink) bot_dir/bin/ directory.
     let Ok(canon_bot_dir) = std::fs::canonicalize(bot_dir) else {
         return false;
     };
-    let Ok(canon_bin_dir) = std::fs::canonicalize(bot_dir.join("bin")) else {
+    let bin_dir = bot_dir.join("bin");
+    let Ok(bin_sym_meta) = std::fs::symlink_metadata(&bin_dir) else {
         return false;
     };
-    if !canon_bin_dir.is_dir() || canon_bin_dir.parent() != Some(canon_bot_dir.as_path()) {
+    if bin_sym_meta.file_type().is_symlink() || !bin_sym_meta.file_type().is_dir() {
+        return false;
+    }
+    let Ok(canon_bin_dir) = std::fs::canonicalize(&bin_dir) else {
+        return false;
+    };
+    if !canon_bin_dir.is_dir() || canon_bin_dir != canon_bot_dir.join("bin") {
         return false;
     }
 
@@ -2776,6 +2855,8 @@ mod tests {
             "ls | wc -l",
             "cat file.txt | sort | uniq",
             "cat file.txt | sort -rn | uniq -c | head -10",
+            "cat file.txt | sort -t, -k2,2n --reverse --unique",
+            "cat file.txt | sort --field-separator=: --key 1,1 --version-sort",
             "cat file.txt | cut -d, -f1 | tr 'a-z' 'A-Z'",
             "uniq -c file.txt",
             "ls | wc -l && git status",
@@ -2796,9 +2877,17 @@ mod tests {
             "ls | sort -uo /tmp/out",
             "ls | sort --output=/tmp/out",
             "ls | sort --output /tmp/out",
+            "ls | sort --out=/tmp/x",
+            "ls | sort --out /tmp/x",
             "ls | sort --compress-program=sh",
+            "ls | sort --compress-prog=/bin/cat",
             "ls | sort --files0-from=/etc/passwd",
+            "ls | sort --files0=/etc/passwd",
+            "ls | sort --random-source=/dev/urandom",
+            "ls | sort --temp=/tmp",
             "ls | sort -T /tmp",
+            "ls | sort -k",
+            "ls | sort --reverse=1",
             "uniq input.txt /tmp/out.txt",
             "cat file.txt | uniq - /tmp/out.txt",
             "cat /etc/passwd | head -1",
@@ -2974,6 +3063,27 @@ mod tests {
             &resolve_path(&ws, &bot_a.join("agent.md").to_string_lossy()),
             &bot_a
         ));
+
+        // Symlinked `<bot_dir>/bin` pointing to a sibling directory inside `bot_dir`
+        // (e.g. `memory/`) must be rejected even when the script is manifest-listed.
+        #[cfg(unix)]
+        {
+            let bot_c = base.join("bots").join("bot-c");
+            let bot_c_memory = bot_c.join("memory");
+            std::fs::create_dir_all(&bot_c_memory).unwrap();
+            let mem_script = bot_c_memory.join("ghs");
+            make_script(&mem_script, true);
+            std::os::unix::fs::symlink(&bot_c_memory, bot_c.join("bin")).unwrap();
+            std::fs::write(bot_readonly_bin_manifest_path(&bot_c), r#"["ghs"]"#).unwrap();
+            assert!(
+                !is_read_only_bash_command_for_bot(
+                    &format!("{} pr list", bot_c.join("bin").join("ghs").display()),
+                    &ws,
+                    &bot_c
+                ),
+                "symlinked bot_dir/bin pointing to sibling dir inside bot_dir must be rejected"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
