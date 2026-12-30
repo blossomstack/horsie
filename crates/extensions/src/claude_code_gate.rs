@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use horsie_core::policy::{
     extract_read_only_bash_path_args, is_bot_readonly_bin_protected_path, is_plugin_hooks_target,
     is_read_only_bash_command, is_read_only_bash_command_for_bot, is_read_only_curl_command,
@@ -47,6 +48,10 @@ use horsie_core::{
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+
+const DEFAULT_APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(570);
+const GATE_APPROVAL_TIMEOUT_MSG: &str =
+    "Horsie security gate: approval timed out — retry when the user is present.";
 
 /// Matcher registered in the Ti-managed Claude Code `PreToolUse` plugin `hooks.json`.
 /// Deliberately omits `mcp__ti__*` tools, which are already governed by `LocalMcpBridge`.
@@ -88,7 +93,7 @@ impl ClaudeCodeGatePluginDir {
         }
 
         let manifest = json!({
-            "name": "ti-gate",
+            "name": "horsie-gate",
             "version": "1.0.0",
             "description": "Horsie security and read-only enforcement gate"
         });
@@ -115,7 +120,7 @@ impl ClaudeCodeGatePluginDir {
                             {
                                 "type": "command",
                                 "command": quoted_script,
-                                "timeout": 300
+                                "timeout": 600
                             }
                         ]
                     }
@@ -190,16 +195,22 @@ set -eu
 CURL_BIN=$(command -v curl 2>/dev/null || echo /usr/bin/curl)
 URL={url}
 TOKEN={token}
-RESP=$("$CURL_BIN" -sS --noproxy '*' --max-time 285 \
+CURL_RC=0
+RESP=$("$CURL_BIN" -sS --noproxy '*' --max-time 585 \
   -X POST \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $TOKEN" \
   --data-binary @- \
   -w "\n%{{http_code}}" \
-  "$URL" 2>/dev/null) || {{
-    echo "Ti security gate unavailable; blocking tool call." >&2
-    exit 2
-}}
+  "$URL" 2>/dev/null) || CURL_RC=$?
+if [ "$CURL_RC" -ne 0 ]; then
+  if [ "$CURL_RC" -eq 28 ]; then
+    echo "Horsie security gate: approval timed out — retry when the user is present." >&2
+  else
+    echo "Horsie security gate unavailable (curl exit $CURL_RC); blocking tool call." >&2
+  fi
+  exit 2
+fi
 HTTP_CODE=$(printf '%s\n' "$RESP" | tail -n 1)
 BODY=$(printf '%s\n' "$RESP" | sed '$d')
 if [ "$HTTP_CODE" = "200" ]; then
@@ -209,7 +220,7 @@ fi
 if [ -n "$BODY" ]; then
   printf '%s\n' "$BODY" >&2
 else
-  echo "Ti security gate blocked tool call (HTTP $HTTP_CODE)." >&2
+  echo "Horsie security gate blocked tool call (HTTP $HTTP_CODE)." >&2
 fi
 exit 2
 "#
@@ -224,6 +235,7 @@ pub struct ClaudeCodePreToolUseGate {
     events: broadcast::Sender<AgentEvent>,
     session_id: String,
     gate_dir: PathBuf,
+    approval_timeout: Duration,
 }
 
 impl ClaudeCodePreToolUseGate {
@@ -240,7 +252,14 @@ impl ClaudeCodePreToolUseGate {
             events,
             session_id,
             gate_dir,
+            approval_timeout: DEFAULT_APPROVAL_WAIT_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout;
+        self
     }
 
     async fn request_approval_or_deny(
@@ -270,21 +289,23 @@ impl ClaudeCodePreToolUseGate {
             source: PolicyDecisionSource::Rule,
         };
 
-        match self
-            .approval_broker
-            .request(req, &self.events, cancel)
-            .await
+        match tokio::time::timeout(
+            self.approval_timeout,
+            self.approval_broker.request(req, &self.events, cancel),
+        )
+        .await
         {
-            Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession) => Ok(()),
-            Ok(ApprovalDecision::Deny(msg)) => {
+            Ok(Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession)) => Ok(()),
+            Ok(Ok(ApprovalDecision::Deny(msg))) => {
                 if msg.trim().is_empty() {
                     Err(format!("Permission denied by user: {reason}"))
                 } else {
                     Err(msg)
                 }
             }
-            Err(AgentError::Interrupted) => Err("Tool call cancelled.".to_string()),
-            Err(err) => Err(format!("Approval failed (blocking tool call): {err}")),
+            Ok(Err(AgentError::Interrupted)) => Err("Tool call cancelled.".to_string()),
+            Ok(Err(err)) => Err(format!("Approval failed (blocking tool call): {err}")),
+            Err(_) => Err(GATE_APPROVAL_TIMEOUT_MSG.to_string()),
         }
     }
 }
@@ -439,7 +460,7 @@ fn evaluate_maintainer_tool_call(
             let resolved = resolve_path(effective_cwd, path_str);
             if is_within_dir(&resolved, gate_dir) {
                 return GateDecision::Block(
-                    "Modifying Ti security gate files is not permitted.".to_string(),
+                    "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
             }
             if !is_within_dir(&resolved, &bot.bot_dir) {
@@ -556,7 +577,7 @@ fn evaluate_regular_session_tool_call(
             let resolved = resolve_path(effective_cwd, path_str);
             if is_within_dir(&resolved, gate_dir) {
                 return GateDecision::Block(
-                    "Modifying Ti security gate files is not permitted.".to_string(),
+                    "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
             }
             if let Some(reason) = check_protected_ti_data_path(store, session_id, &resolved) {
@@ -946,7 +967,7 @@ fn evaluate_regular_session_bash_inner(
                             let resolved = resolve_path(cwd, val);
                             if is_within_dir(&resolved, gate_dir) {
                                 *exported_protected = Some(GateDecision::Block(
-                                    "Modifying Ti security gate files is not permitted.".to_string(),
+                                    "Modifying Horsie security gate files is not permitted.".to_string(),
                                 ));
                                 break;
                             }
@@ -1083,7 +1104,7 @@ fn evaluate_regular_session_bash_inner(
         for cwd in &stmt_cwds {
             if is_within_dir(cwd, gate_dir) {
                 return GateDecision::Block(
-                    "Modifying Ti security gate files is not permitted.".to_string(),
+                    "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
             }
             if let Some(reason) = check_protected_ti_data_path(store, session_id, cwd) {
@@ -1127,7 +1148,7 @@ fn evaluate_regular_session_bash_inner(
                 let candidate = resolve_path(cwd, &token);
                 if is_within_dir(&candidate, gate_dir) {
                     return GateDecision::Block(
-                        "Modifying Ti security gate files is not permitted.".to_string(),
+                        "Modifying Horsie security gate files is not permitted.".to_string(),
                     );
                 }
                 if let Some(reason) = check_protected_ti_data_path(store, session_id, &candidate) {
@@ -4189,8 +4210,8 @@ mod tests {
             "hook script must bypass proxy for loopback requests"
         );
         assert!(
-            content.contains("--max-time 285"),
-            "hook script curl timeout must be strictly shorter than 300s hooks.json timeout"
+            content.contains("--max-time 585"),
+            "hook script curl timeout must be strictly shorter than 600s hooks.json timeout"
         );
 
         #[cfg(unix)]
@@ -5400,6 +5421,154 @@ mod tests {
             assert!(res.is_err(), "expected blocked command '{cmd}'");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hook_script_distinguishes_curl_timeout_from_unavailable() {
+        let dir = make_temp_dir("horsie-gate-plugin-test");
+        let plugin_dir = dir.join("plugin");
+        let plugin = ClaudeCodeGatePluginDir::create_at(
+            plugin_dir.clone(),
+            "http://127.0.0.1:1/hook/pre-tool-use",
+            "test-token",
+        )
+        .expect("create plugin dir");
+
+        let manifest = std::fs::read_to_string(plugin_dir.join(".claude-plugin/plugin.json"))
+            .expect("read plugin.json");
+        assert!(
+            manifest.contains(r#""name": "horsie-gate""#),
+            "expected horsie-gate plugin name, got: {manifest}"
+        );
+        assert!(!manifest.contains("ti-gate"));
+
+        let hooks_json =
+            std::fs::read_to_string(plugin_dir.join("hooks/hooks.json")).expect("read hooks.json");
+        assert!(
+            hooks_json.contains(r#""timeout": 600"#),
+            "expected 600s hooks.json timeout, got: {hooks_json}"
+        );
+
+        let script_text = std::fs::read_to_string(plugin.script_path()).expect("read script");
+        assert!(script_text.contains("--max-time 585"));
+        assert!(script_text.contains(GATE_APPROVAL_TIMEOUT_MSG));
+        assert!(script_text.contains("Horsie security gate unavailable (curl exit $CURL_RC)"));
+        assert!(!script_text.contains("Ti security gate"));
+
+        #[cfg(unix)]
+        {
+            let run_with_fake_curl = |rc: i32| {
+                let bin_dir = make_temp_dir(&format!("horsie-fake-curl-{rc}"));
+                let curl_path = bin_dir.join("curl");
+                write_file_with_mode(
+                    &curl_path,
+                    format!("#!/bin/sh\nexit {rc}\n").as_bytes(),
+                    0o700,
+                )
+                .expect("write fake curl");
+                let path_env = format!(
+                    "{}:{}",
+                    bin_dir.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                );
+                let out = std::process::Command::new(plugin.script_path())
+                    .env("PATH", path_env)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .expect("run hook script");
+                let _ = std::fs::remove_dir_all(&bin_dir);
+                (
+                    out.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&out.stderr).to_string(),
+                )
+            };
+
+            let (code28, stderr28) = run_with_fake_curl(28);
+            assert_eq!(code28, 2);
+            assert!(
+                stderr28.contains(GATE_APPROVAL_TIMEOUT_MSG),
+                "expected timeout message for curl exit 28, got: {stderr28}"
+            );
+
+            let (code7, stderr7) = run_with_fake_curl(7);
+            assert_eq!(code7, 2);
+            assert!(
+                stderr7.contains("Horsie security gate unavailable (curl exit 7); blocking tool call."),
+                "expected unavailable message for curl exit 7, got: {stderr7}"
+            );
+        }
+
+        drop(plugin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn server_side_approval_timeout_returns_clear_error_and_clears_pending() {
+        let dir = make_temp_dir("horsie-gate-timeout-test");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space = store.list_user_spaces().unwrap()[0].clone();
+        let ws = store.workspace_dir(&space.id);
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let session = store
+            .create_session_in_space(&space.id, Some("Dev".into()), "claude_code", "sonnet")
+            .expect("create session");
+
+        let broker = ApprovalBroker::new();
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let gate_dir = make_temp_dir("horsie-gate-dir");
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            broker.clone(),
+            events_tx,
+            session.id.clone(),
+            gate_dir.clone(),
+        )
+        .with_approval_timeout(Duration::from_millis(80));
+
+        let cfg = make_config(&session.id, &ws, PermissionMode::FullAuto, false);
+        let protected_target = store.data_dir().join("settings.json");
+
+        let res = gate
+            .evaluate(
+                &json!({
+                    "tool_name": "Write",
+                    "tool_input": {
+                        "file_path": protected_target.to_string_lossy(),
+                        "content": "{}"
+                    },
+                    "cwd": ws.to_string_lossy()
+                }),
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            res,
+            Err(GATE_APPROVAL_TIMEOUT_MSG.to_string()),
+            "expected clear timeout error"
+        );
+        assert!(
+            broker.pending_for_session(&session.id).is_none(),
+            "pending approval must be cleared on timeout"
+        );
+
+        let mut saw_requested = false;
+        let mut saw_resolved = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                AgentEvent::ApprovalRequested { .. } => saw_requested = true,
+                AgentEvent::ApprovalResolved { .. } => saw_resolved = true,
+                _ => {}
+            }
+        }
+        assert!(saw_requested, "expected ApprovalRequested event");
+        assert!(saw_resolved, "expected ApprovalResolved cleanup event");
+
+        let _ = std::fs::remove_dir_all(&gate_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
