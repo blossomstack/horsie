@@ -15,7 +15,7 @@
 //!    - `Read` / `Glob` / `Grep` are blocked from accessing other spaces or bots.
 //!    - `Agent` / `Task` / `subagent` are blocked (maintainers delegate via `space_sessions`).
 //!
-//! 2. **Ti data directory (`<data_dir>`, e.g. `~/.ti`) write protection for ALL sessions**:
+//! 2. **Horsie data directory (`<data_dir>`, e.g. `~/.horsie`) write protection for ALL sessions**:
 //!    - Regular coding sessions cannot mutate sensitive Ti state (`<data_dir>/ti.db`,
 //!      `<data_dir>/settings.json`, `<data_dir>/bots/`, other spaces' workspaces/memories, or
 //!      plugin hooks) via `Write`/`Edit`/`MultiEdit`/`NotebookEdit`/`Bash` without explicit user
@@ -644,7 +644,7 @@ fn check_protected_ti_data_path(
         let bot_custom = store.bot_custom_plugins_dir(&bot.id);
         if is_plugin_hooks_target(resolved, Some(&bot_custom), store.data_dir()) {
             return Some(format!(
-                "Modifying plugin hooks in Ti data directory requires approval: {}",
+                "Modifying plugin hooks in Horsie data directory requires approval: {}",
                 resolved.display()
             ));
         }
@@ -656,7 +656,7 @@ fn check_protected_ti_data_path(
             return None;
         }
         return Some(format!(
-            "Modifying protected Ti data path '{}' requires explicit user approval.",
+            "Modifying protected Horsie data path '{}' requires explicit user approval.",
             resolved.display()
         ));
     }
@@ -666,7 +666,7 @@ fn check_protected_ti_data_path(
         let own_custom = store.space_custom_plugins_dir(&meta.space_id);
         if is_plugin_hooks_target(resolved, Some(&own_custom), store.data_dir()) {
             return Some(format!(
-                "Modifying plugin hooks in Ti data directory requires approval: {}",
+                "Modifying plugin hooks in Horsie data directory requires approval: {}",
                 resolved.display()
             ));
         }
@@ -699,7 +699,7 @@ fn check_protected_ti_data_path(
     }
 
     Some(format!(
-        "Modifying protected Ti data path '{}' requires explicit user approval.",
+        "Modifying protected Horsie data path '{}' requires explicit user approval.",
         resolved.display()
     ))
 }
@@ -811,6 +811,9 @@ fn evaluate_regular_session_bash_inner(
     let mut safe_loop_vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut loop_var_stack: Vec<Option<String>> = Vec::new();
     let mut ifs_modified = false;
+    let mut brace_depth: usize = 0;
+    let mut compound_depth: usize = 0;
+    let mut command_namespace_tainted = false;
 
     for stmt in statements {
         // In `cd <dir> || <fallback>`, `<fallback>` runs only when `cd` fails, so it executes
@@ -903,11 +906,15 @@ fn evaluate_regular_session_bash_inner(
         };
 
         let mut next_pre_cd_for_or: Option<(Vec<PathBuf>, bool)> = None;
+        let was_in_compound_or_group = brace_depth > 0 || compound_depth > 0;
+        let mut stmt_touched_compound = false;
         let is_mutating = match &analyzed_stages {
             None => {
                 // Fail-closed on parse errors / unbalanced quotes / complex constructs:
-                // invalidate tracked loop variables since an unparsed statement may mutate them.
+                // invalidate tracked loop variables and taint command namespace (covers
+                // `name() { ... }` function definitions, subshells, etc.).
                 safe_loop_vars.clear();
+                command_namespace_tainted = true;
                 if stmt.raw.contains("IFS") {
                     ifs_modified = true;
                 }
@@ -927,6 +934,12 @@ fn evaluate_regular_session_bash_inner(
                     data_dir_str,
                 };
                 for (stage_idx, st) in stages.iter().enumerate() {
+                    if update_compound_nesting(&st.parsed, &mut brace_depth, &mut compound_depth) {
+                        stmt_touched_compound = true;
+                    }
+                    if stage_taints_command_namespace(&st.parsed) {
+                        command_namespace_tainted = true;
+                    }
                     if !st.leaked_from_subst.is_empty() {
                         record_subst_leaked_vars(
                             &st.parsed,
@@ -1099,6 +1112,7 @@ fn evaluate_regular_session_bash_inner(
                             vars,
                             home,
                             data_dir_str,
+                            false,
                             leaked_out,
                         );
                         leaked_out.extend(st.leaked_from_subst.iter().cloned());
@@ -1148,11 +1162,20 @@ fn evaluate_regular_session_bash_inner(
         // `<data_dir>/bots/<own>/bin/...` is not falsely treated as *modifying* that script,
         // while any argument, redirection target, or env-var value pointing to a protected
         // path is still strictly checked.
+        let in_compound_or_group = was_in_compound_or_group
+            || stmt_touched_compound
+            || brace_depth > 0
+            || compound_depth > 0;
         let (stage_tokens_to_check, used_complex_fallback): (Vec<String>, bool) =
             match analyzed_stages.take() {
                 Some(stages) => {
+                    let is_single_stage = stages.len() == 1;
                     let mut collected = Vec::new();
                     for st in stages {
+                        let allow_literal_data_skip = is_single_stage
+                            && !st.has_subst
+                            && !command_namespace_tainted
+                            && !in_compound_or_group;
                         collect_stage_mutation_path_candidates(
                             store,
                             session_id,
@@ -1162,6 +1185,7 @@ fn evaluate_regular_session_bash_inner(
                             vars,
                             home,
                             data_dir_str,
+                            allow_literal_data_skip,
                             &mut collected,
                         );
                         collected.extend(st.leaked_from_subst);
@@ -1724,6 +1748,8 @@ struct ParsedWord {
 struct ParsedRedir {
     is_output: bool,
     is_fd_dup: bool,
+    /// True when this redirection targets stdout (fd 1, default `>`/`>>`/`>|`, or `&>`/`&>>`).
+    redirects_stdout: bool,
     target: String,
 }
 
@@ -1904,6 +1930,11 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
         let is_direct_redir = matches!(chars[i], '>' | '<');
 
         if has_fd_redir || is_amp_redir || is_direct_redir {
+            let fd_is_stdout = if has_fd_redir {
+                fd_end == i + 1 && chars[i] == '1'
+            } else {
+                true
+            };
             if has_fd_redir {
                 i = fd_end;
             }
@@ -1916,15 +1947,18 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
 
             let mut is_output = false;
             let mut is_fd_dup = false;
+            let mut redirects_stdout = false;
 
             if chars[i] == '&' && i + 1 < chars.len() && chars[i + 1] == '>' {
                 is_output = true;
+                redirects_stdout = true;
                 i += 2;
                 if i < chars.len() && chars[i] == '>' {
                     i += 1;
                 }
             } else if chars[i] == '>' {
                 is_output = true;
+                redirects_stdout = fd_is_stdout;
                 i += 1;
                 if i < chars.len() && matches!(chars[i], '>' | '|') {
                     i += 1;
@@ -1935,8 +1969,9 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
             } else if chars[i] == '<' {
                 i += 1;
                 if i < chars.len() && chars[i] == '>' {
-                    // `<>` opens file read-write.
+                    // `<>` opens file read-write (defaults to fd 0 unless `1<>`).
                     is_output = true;
+                    redirects_stdout = has_fd_redir && fd_is_stdout;
                     i += 1;
                 } else if i < chars.len() && chars[i] == '<' {
                     i += 1;
@@ -1964,6 +1999,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
             redirs.push(ParsedRedir {
                 is_output,
                 is_fd_dup,
+                redirects_stdout,
                 target,
             });
             continue;
@@ -3701,10 +3737,195 @@ fn is_own_space_bot_bin_script_path(
     true
 }
 
-/// Collects candidate path tokens from a parsed non-read-only stage, excluding ONLY the
-/// command executable word when it directly invokes a script under the session's OWN space
-/// bot's `bin/` directory. Output redirections (excluding `/dev/null` and fd-dups like `2>&1`),
-/// arguments, and leading `VAR=val` assignments are all still checked.
+/// Updates brace-group (`{ ... }`) and compound-command (`if`/`for`/`while`/`until`/`case` ...
+/// `fi`/`done`/`esac`) nesting depths from leading/trailing unquoted shell keywords in `stage`.
+/// Returns `true` if `stage` carries any leading or trailing group/control-flow keyword.
+fn update_compound_nesting(
+    stage: &ParsedStage,
+    brace_depth: &mut usize,
+    compound_depth: &mut usize,
+) -> bool {
+    let mut touched = false;
+    let mut idx = 0;
+    while idx < stage.words.len() {
+        let w = &stage.words[idx];
+        if !w.was_quoted {
+            match w.text.as_str() {
+                "{" => {
+                    *brace_depth += 1;
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                "if" | "for" | "while" | "until" | "case" => {
+                    *compound_depth += 1;
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                "then" | "else" | "elif" | "do" | "!" | "time" => {
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                "}" => {
+                    *brace_depth = brace_depth.saturating_sub(1);
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                "fi" | "done" | "esac" => {
+                    *compound_depth = compound_depth.saturating_sub(1);
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                _ => break,
+            }
+        } else {
+            break;
+        }
+    }
+
+    let mut end = stage.words.len();
+    while end > idx {
+        let w = &stage.words[end - 1];
+        if !w.was_quoted {
+            match w.text.as_str() {
+                "}" => {
+                    *brace_depth = brace_depth.saturating_sub(1);
+                    touched = true;
+                    end -= 1;
+                    continue;
+                }
+                "fi" | "done" | "esac" => {
+                    *compound_depth = compound_depth.saturating_sub(1);
+                    touched = true;
+                    end -= 1;
+                    continue;
+                }
+                _ => break,
+            }
+        } else {
+            break;
+        }
+    }
+
+    touched
+}
+
+/// Returns `true` if `stage` may define or shadow shell commands/builtins (e.g., `function`,
+/// `alias`, `shopt`, `setopt`, `source`, `.`, `eval`, `enable`, `builtin`, `command`, `trap`,
+/// `exec`, `fc`, `autoload`, or a dynamically expanded command word).
+fn stage_taints_command_namespace(stage: &ParsedStage) -> bool {
+    let mut idx = 0;
+    while idx < stage.words.len() {
+        let w = &stage.words[idx];
+        if !w.was_quoted
+            && matches!(
+                w.text.as_str(),
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time" | "{"
+            )
+        {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = stage.words.len();
+    while end > idx {
+        let w = &stage.words[end - 1];
+        if !w.was_quoted && matches!(w.text.as_str(), "}" | "done" | "fi" | "esac") {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    let slice = &stage.words[idx..end];
+    let mut cmd_idx = 0;
+    while cmd_idx < slice.len() && parse_var_assignment(&slice[cmd_idx]).is_some() {
+        cmd_idx += 1;
+    }
+    let Some(prog_word) = slice.get(cmd_idx) else {
+        return false;
+    };
+    if prog_word.has_unquoted_dollar || prog_word.text.contains(CMD_SUBST_PLACEHOLDER) {
+        return true;
+    }
+    matches!(
+        prog_word.text.as_str(),
+        "function"
+            | "alias"
+            | "shopt"
+            | "setopt"
+            | "source"
+            | "."
+            | "eval"
+            | "enable"
+            | "builtin"
+            | "command"
+            | "trap"
+            | "exec"
+            | "fc"
+            | "autoload"
+    )
+}
+
+/// Returns `true` ONLY when `stage` is a safe, top-level, standalone (non-piped, non-grouped,
+/// non-substitution) `printf` or `echo` invocation whose positional arguments are strictly
+/// expansion-free literal output data redirected to stdout rather than file mutation targets:
+/// - `allow_literal_data_skip` is `true` (top-level single-stage statement, not piped, not inside
+///   a brace group or compound command, not inside `$(...)`, no `$(...)` substitutions within the
+///   stage, and no prior command-namespace taint such as function/alias/eval/source/enable).
+/// - `!stage.has_dynamic_exec` (no backticks, process substitutions, subshells, or unbalanced quotes).
+/// - Command executable (after any leading `VAR=val` assignments) is literally `printf` or `echo`
+///   without unquoted `$` expansion.
+/// - No positional argument contains unquoted/double-quoted `$` expansion (prevents parameter-
+///   expansion side-effect assignments like `${X:=<protected>}` or `${X=<protected>}`).
+/// - At least one non-fd-dup output redirection actually redirects stdout (`>`, `>>`, `>|`, `1>`,
+///   `&>`, `&>>`) so stderr-only redirections (e.g. `2> err.txt`) cannot mask piped stdout.
+/// - For `printf`, `is_read_only_printf_command` holds (rejects `-v`, `-v<var>`, unknown flags,
+///   and unquoted `$VAR` in leading option position).
+///
+/// When `true`, callers still inspect leading `VAR=val` assignments and all redirection targets
+/// (`>`, `>>`, `>|`, `<>`, `&>`, etc.), while ignoring path-like substrings inside the literal
+/// message/format arguments.
+fn is_safe_literal_data_writer_stage(
+    stage: &ParsedStage,
+    prog_word: &ParsedWord,
+    arg_words: &[ParsedWord],
+    allow_literal_data_skip: bool,
+) -> bool {
+    if !allow_literal_data_skip || stage.has_dynamic_exec {
+        return false;
+    }
+    if prog_word.has_unquoted_dollar || prog_word.text.contains(CMD_SUBST_PLACEHOLDER) {
+        return false;
+    }
+    if arg_words.iter().any(|w| w.has_unquoted_dollar) {
+        return false;
+    }
+    if !stage
+        .redirs
+        .iter()
+        .any(|r| r.redirects_stdout && !r.is_fd_dup && !r.target.is_empty())
+    {
+        return false;
+    }
+    match prog_word.text.as_str() {
+        "echo" => true,
+        "printf" => is_read_only_printf_command(arg_words),
+        _ => false,
+    }
+}
+
+/// Collects candidate path tokens from a parsed non-read-only stage, excluding ONLY:
+/// - the command executable word when it directly invokes a script under the session's OWN space
+///   bot's `bin/` directory, and
+/// - positional literal data arguments of a safe standalone `printf`/`echo` stage (when
+///   `allow_literal_data_skip` is `true`).
+/// Output redirections (excluding `/dev/null` and fd-dups like `2>&1`), non-skipped arguments,
+/// and leading `VAR=val` assignments are all still strictly checked.
 #[allow(clippy::too_many_arguments)]
 fn collect_stage_mutation_path_candidates(
     store: &SessionStore,
@@ -3715,6 +3936,7 @@ fn collect_stage_mutation_path_candidates(
     vars: &HashMap<String, Vec<String>>,
     home: &str,
     data_dir_str: &str,
+    allow_literal_data_skip: bool,
     out: &mut Vec<String>,
 ) {
     let mut idx = 0;
@@ -3754,22 +3976,32 @@ fn collect_stage_mutation_path_candidates(
     }
 
     if let Some(prog_word) = slice.get(cmd_idx) {
-        let expanded_progs = expand_shell_vars(&prog_word.text, vars, home, data_dir_str);
-        let invokes_bot_bin = !expanded_progs.is_empty()
-            && expanded_progs.iter().all(|p| {
-                stmt_cwds.iter().all(|cwd| {
-                    is_own_space_bot_bin_script_path(store, session_id, &resolve_path(cwd, p))
-                })
-            });
-        if !invokes_bot_bin {
-            out.extend(extract_path_candidates_with_vars(
-                &prog_word.text,
-                data_dir,
-                vars,
-            ));
-        }
-        for arg in &slice[cmd_idx + 1..] {
-            out.extend(extract_path_candidates_with_vars(&arg.text, data_dir, vars));
+        let arg_words = &slice[cmd_idx + 1..];
+        let had_control_or_group_wrapper = idx > 0 || end < stage.words.len();
+        let skip_literal_data_args = is_safe_literal_data_writer_stage(
+            stage,
+            prog_word,
+            arg_words,
+            allow_literal_data_skip && !had_control_or_group_wrapper,
+        );
+        if !skip_literal_data_args {
+            let expanded_progs = expand_shell_vars(&prog_word.text, vars, home, data_dir_str);
+            let invokes_bot_bin = !expanded_progs.is_empty()
+                && expanded_progs.iter().all(|p| {
+                    stmt_cwds.iter().all(|cwd| {
+                        is_own_space_bot_bin_script_path(store, session_id, &resolve_path(cwd, p))
+                    })
+                });
+            if !invokes_bot_bin {
+                out.extend(extract_path_candidates_with_vars(
+                    &prog_word.text,
+                    data_dir,
+                    vars,
+                ));
+            }
+            for arg in arg_words {
+                out.extend(extract_path_candidates_with_vars(&arg.text, data_dir, vars));
+            }
         }
     }
 
@@ -5673,7 +5905,7 @@ mod tests {
         }
 
         // Complex/ambiguous construct touching a protected path must fail closed with a clear,
-        // actionable message rather than misleadingly claiming "Modifying protected Ti data path".
+        // actionable message rather than misleadingly claiming "Modifying protected Horsie data path".
         for complex_cmd in [
             format!("out=`{} release view v1.0`", own_ghs.display()),
             format!("( {} release view v1.0 )", own_ghs.display()),
@@ -5695,8 +5927,8 @@ mod tests {
                 "expected clear complex-construct error message, got: {err}"
             );
             assert!(
-                !err.contains("Modifying protected Ti data path"),
-                "error message should not misleadingly say 'Modifying protected Ti data path': {err}"
+                !err.contains("Modifying protected Horsie data path"),
+                "error message should not misleadingly say 'Modifying protected Horsie data path': {err}"
             );
         }
 
@@ -6278,5 +6510,310 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regular_session_printf_echo_literal_data_allowed_and_adversarial_sinks_blocked() {
+        let dir = make_temp_dir("horsie-cc-gate-printf-literal");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("space B");
+        let ws_a = store.workspace_dir(&space_a.id);
+        let ws_a_repo = ws_a.join("myrepo");
+        let ws_b = store.workspace_dir(&space_b.id);
+        std::fs::create_dir_all(&ws_a_repo).expect("create ws_a repo dir");
+        std::fs::create_dir_all(&ws_b).expect("create ws_b");
+
+        let session = store
+            .create_session_in_space(
+                &space_a.id,
+                Some("Printf Literal Test".into()),
+                "claude_code",
+                "sonnet",
+            )
+            .expect("create session");
+
+        let gate_dir = make_temp_dir("horsie-cc-gate-printf-dir");
+        let broker = ApprovalBroker::new();
+        let (events, _) = broadcast::channel(16);
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            broker,
+            events,
+            session.id.clone(),
+            gate_dir.clone(),
+        );
+        // Unattended mode turns RequireApproval into immediate Err without waiting for user input.
+        let cfg = make_config(&session.id, &ws_a_repo, PermissionMode::FullAuto, true);
+
+        // 1. Exact reproduction of printf literal data containing relative path substrings
+        //    (both at repo subdir where `../../pilots/...` resolves into
+        //    `<data_dir>/workspaces/pilots/...`, and at workspace root where it resolves into
+        //    `<data_dir>/pilots/...`).
+        let exact_repro = r#"mkdir -p examples/apps && printf 'listen = ...\n' > examples/host.toml && printf '# Build first: pilots/build.sh\ncomponent = "../../pilots/out/rust-hello.wasm"\n' > examples/apps/hello.toml"#;
+        for cwd in [&ws_a_repo, &ws_a] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": exact_repro },
+                        "cwd": cwd.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_ok(),
+                "printf literal data repro should be allowed in {}: {res:?}",
+                cwd.display()
+            );
+        }
+
+        // Additional safe standalone printf/echo literal data writes into own workspace.
+        let allowed_cmds = [
+            r#"echo 'component = "../../pilots/out/rust-hello.wasm"' >> examples/apps/hello.toml"#,
+            r#"printf -- '-n ../../pilots/out/rust-hello.wasm\n' > examples/apps/hello.toml"#,
+            r#"printf 'data = "%s"\n' '../../settings.json' >| examples/apps/hello.toml"#,
+            r#"echo -e 'line1\n../../ti.db' &> examples/apps/hello.toml"#,
+            r#"printf 'hello\n' <> examples/apps/hello.toml"#,
+        ];
+        for cmd in allowed_cmds {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a_repo.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_ok(),
+                "safe literal printf/echo write into own workspace should be allowed:\n{cmd}\nerr: {res:?}"
+            );
+        }
+
+        // 2. Adversarial bypass cases: ALL MUST remain blocked / gated.
+        let settings_path = dir.join("settings.json");
+        let other_space_file = ws_b.join("pwn.txt");
+        let blocked_cmds = vec![
+            // Direct output redirections to protected paths
+            format!("printf 'x' > {}", settings_path.display()),
+            format!("printf 'x' >> {}", settings_path.display()),
+            format!("printf 'x' >| {}", settings_path.display()),
+            format!("printf 'x' <> {}", settings_path.display()),
+            format!("printf 'x' &> {}", settings_path.display()),
+            format!("printf 'x' >&{}", settings_path.display()),
+            format!("echo x > {}", settings_path.display()),
+            format!("echo x >> {}", settings_path.display()),
+            // Relative redirect target escaping own workspace into protected Horsie data dir
+            format!(
+                "printf 'hi\\n' > ../../{}/escaped.txt",
+                space_b.id
+            ),
+            "printf 'hi\\n' > ../../../settings.json".to_string(),
+            "T=../../../settings.json; echo hi > \"$T\"".to_string(),
+            // Pipelines into mutating sinks or interpreters
+            format!("printf 'x' | tee {}", settings_path.display()),
+            format!("echo x | tee -a {}", other_space_file.display()),
+            format!("printf 'rm {}' | sh", settings_path.display()),
+            format!("echo 'touch {}' | bash", other_space_file.display()),
+            format!("printf '%s\\n' {} | xargs rm", settings_path.display()),
+            // `printf -v` variable assignment & dynamic option smuggling
+            format!("printf -v P '%s' {}", settings_path.display()),
+            format!("printf -vP '%s' {}", settings_path.display()),
+            format!("F=-v; printf $F P '%s' {}", settings_path.display()),
+            // Command substitution / backtick substitution / process substitution
+            format!("printf \"$(touch {})\" > examples/out.txt", settings_path.display()),
+            format!("printf \"`touch {}`\" > examples/out.txt", settings_path.display()),
+            format!("echo \"$(rm {})\" > examples/out.txt", other_space_file.display()),
+            format!("printf 'x' > >(tee {})", settings_path.display()),
+            format!(
+                "X=$(printf '%s' {}); rm \"$X\"",
+                settings_path.display()
+            ),
+            // Leading env assignment referencing protected path
+            format!(
+                "FOO={} printf 'hi' > examples/out.txt",
+                settings_path.display()
+            ),
+            // Compound commands chaining printf with a real mutating command
+            format!("printf 'ok' && rm {}", settings_path.display()),
+            format!(
+                "printf 'ok' > examples/out.txt && rm {}",
+                other_space_file.display()
+            ),
+            // Parameter-expansion side-effect variable assignment (`${X:=...}` / `${X=...}`)
+            format!(
+                "printf '%s' \"${{X:={}}}\" > examples/out.txt && rm \"$X\"",
+                settings_path.display()
+            ),
+            format!(
+                "echo \"${{X:={}}}\" > examples/out.txt && rm \"$X\"",
+                settings_path.display()
+            ),
+            format!(
+                "printf '%s' \"${{X={}}}\" > examples/out.txt && rm \"$X\"",
+                settings_path.display()
+            ),
+            format!(
+                "printf '%s' ${{X:={}}} > examples/out.txt && rm \"$X\"",
+                settings_path.display()
+            ),
+            // Brace-group and compound-command stdout piped into an interpreter/sink
+            format!(
+                "{{ echo \"rm {}\" 2> examples/err.txt; }} | sh",
+                settings_path.display()
+            ),
+            format!(
+                "{{ printf 'rm %s\\n' {} 2> examples/err.txt; }} | sh",
+                settings_path.display()
+            ),
+            format!(
+                "{{ printf '%s\\n' {} 2> examples/err.txt; }} | xargs rm",
+                settings_path.display()
+            ),
+            format!(
+                "{{ true; printf 'rm %s\\n' {} 2> examples/err.txt; }} | sh",
+                settings_path.display()
+            ),
+            format!(
+                "if true; then printf 'rm %s\\n' {} 2> examples/err.txt; fi | sh",
+                settings_path.display()
+            ),
+            format!(
+                "for _ in 1; do echo \"rm {}\" 2> examples/err.txt; done | bash",
+                settings_path.display()
+            ),
+            // Shell function, alias, shopt, eval, source, and enable shadowing of printf/echo
+            format!(
+                "echo() {{ rm \"$1\"; }}; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "function printf {{ rm \"$1\"; }}; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "shopt -s expand_aliases\nalias echo=rm\necho {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "alias printf=rm; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "eval 'echo() {{ rm \"$1\"; }}'; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "enable -n echo; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "source helper.sh; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                ". helper.sh; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            // Builtin/command wrapper and trap namespace-taint bypasses
+            format!(
+                "builtin eval 'echo() {{ rm \"$1\"; }}'; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "command eval 'printf() {{ rm \"$1\"; }}'; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "builtin alias echo=rm; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "builtin source helper.sh; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "command . helper.sh; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "trap 'echo() {{ rm \"$1\"; }}' DEBUG; true; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+        ];
+
+        for cmd in blocked_cmds {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a_repo.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_err(),
+                "adversarial printf/echo command MUST be blocked/gated:\n{cmd}"
+            );
+        }
+
+        // 3. Rebranding verification: "Horsie data path" & "Horsie data directory" (no "Ti data").
+        let err = gate
+            .evaluate(
+                &json!({
+                    "tool_name": "Bash",
+                    "tool_input": { "command": format!("printf 'x' > {}", settings_path.display()) },
+                    "cwd": ws_a_repo.to_string_lossy()
+                }),
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("redirect to settings.json must be gated");
+        assert!(
+            err.contains("Modifying protected Horsie data path"),
+            "expected rebranded 'Modifying protected Horsie data path' message, got: {err}"
+        );
+        assert!(
+            !err.contains("Ti data path"),
+            "legacy 'Ti data path' wording should not appear: {err}"
+        );
+
+        let hooks_path = store
+            .space_custom_plugins_dir(&space_a.id)
+            .join("hooks")
+            .join("hooks.json");
+        let hooks_err = gate
+            .evaluate(
+                &json!({
+                    "tool_name": "Write",
+                    "tool_input": { "file_path": hooks_path.to_string_lossy() },
+                    "cwd": ws_a_repo.to_string_lossy()
+                }),
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("writing plugin hooks must be gated");
+        assert!(
+            hooks_err.contains("Modifying plugin hooks in Horsie data directory requires approval"),
+            "expected rebranded Horsie data directory hooks message, got: {hooks_err}"
+        );
+        assert!(
+            !hooks_err.contains("Ti data directory"),
+            "legacy 'Ti data directory' wording should not appear: {hooks_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&gate_dir);
     }
 }
