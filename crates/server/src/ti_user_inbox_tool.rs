@@ -11,6 +11,7 @@ use horsie_core::{
 use horsie_extensions::{
     BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, SessionStore, UpdateUserInboxItem,
     UpsertUserInboxItem, UserInboxItemRecord, UserInboxKind, UserInboxStatus, UserInboxUrgency,
+    is_reserved_transient_dedup_key,
 };
 
 pub const TI_USER_INBOX_TOOL_NAME: &str = "horsie_user_inbox";
@@ -149,7 +150,7 @@ impl Tool for TiUserInboxTool {
                     },
                     "dedup_key": {
                         "type": "string",
-                        "description": "Optional per-space idempotency key for upsert/create: if an open item with the same (space_id, dedup_key) exists, it is updated in place."
+                        "description": "Optional per-space idempotency key for upsert/create: if an open item with the same (space_id, dedup_key) exists, it is updated in place. Prefixes 'approval:' and 'question:' are reserved for system-managed interactive prompts."
                     },
                     "note": {
                         "type": "string",
@@ -276,6 +277,17 @@ impl Tool for TiUserInboxTool {
                     .get("dedup_key")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
+                if let Some(ref key) = dedup_key {
+                    if is_reserved_transient_dedup_key(key) {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            format!(
+                                "Reserved dedup_key prefix in '{key}': prefixes 'approval:' and 'question:' are reserved for system-managed interactive prompts. Use a different prefix (e.g. 'deploy-approval:...' or 'decision:...')."
+                            ),
+                        ));
+                    }
+                }
 
                 let target_space_id = if caller.is_ti_bot {
                     requested_space
@@ -904,6 +916,80 @@ mod tests {
         assert!(!serialized.contains("oneOf"));
         assert!(!serialized.contains("anyOf"));
         assert!(!serialized.contains("$ref"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ti_user_inbox_rejects_reserved_transient_dedup_key_prefixes() {
+        let dir = temp_dir("reserved-dedup");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Dev").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let settings = crate::settings::SettingsService::load(
+            store.clone(),
+            ProviderRegistry::new(),
+            tx.clone(),
+        );
+        let admin = TiAdminContext::new(store.clone(), settings, tx);
+        let tool = TiUserInboxTool::new(admin);
+        let ctx = tool_ctx(&bot.session_id, space.workspace_dir.clone());
+
+        for (action, bad_key) in [
+            ("upsert", "approval:deploy-prod"),
+            ("create", "question:api-design"),
+            ("upsert", "Approval:MixedCase"),
+            ("create", "  QUESTION:padded  "),
+        ] {
+            let res = tool
+                .execute(
+                    &call(json!({
+                        "action": action,
+                        "title": "Should fail",
+                        "summary": "Reserved prefix",
+                        "kind": "approval",
+                        "dedup_key": bad_key
+                    })),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(
+                res.is_error,
+                "expected error for action={action} dedup_key={bad_key:?}"
+            );
+            let msg = result_text(&res);
+            assert!(
+                msg.contains("Reserved dedup_key prefix"),
+                "unexpected error message for {bad_key:?}: {msg}"
+            );
+        }
+
+        // Non-reserved prefixes still succeed.
+        for ok_key in ["deploy-approval:prod", "decision:api-design"] {
+            let res = tool
+                .execute(
+                    &call(json!({
+                        "action": "upsert",
+                        "title": "Allowed item",
+                        "summary": "Normal prefix",
+                        "kind": "decision",
+                        "dedup_key": ok_key
+                    })),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !res.is_error,
+                "expected success for dedup_key={ok_key:?}, got: {}",
+                result_text(&res)
+            );
+        }
+        assert_eq!(store.count_open_user_inbox_items(Some(&space.id)).unwrap(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

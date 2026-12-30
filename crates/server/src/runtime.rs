@@ -1398,8 +1398,7 @@ impl ServerState {
             .get(session_id)
             .cloned();
         let was_parked = self.claude_code.is_parked(session_id);
-        self.agent.question_broker.cancel_session(session_id);
-        self.agent.approval_broker.cancel_session(session_id);
+        self.cancel_session_interactive_prompts(session_id, "Session cancelled");
         let was_running = if let Some(ref tok) = token {
             tok.cancel();
             true
@@ -1513,8 +1512,7 @@ impl ServerState {
             .cloned();
         let was_running = token.is_some() || self.claude_code.is_parked(&sid);
 
-        self.agent.question_broker.cancel_session(&sid);
-        self.agent.approval_broker.cancel_session(&sid);
+        self.cancel_session_interactive_prompts(&sid, "Session cancelled");
         if let Some(tok) = token {
             tok.cancel();
         }
@@ -1734,8 +1732,7 @@ impl ServerState {
         for sid in &all_ids {
             let _ = self.store.drain_pending_messages(sid);
             self.mark_unreported_cancel(sid);
-            self.agent.question_broker.cancel_session(sid);
-            self.agent.approval_broker.cancel_session(sid);
+            self.cancel_session_interactive_prompts(sid, "Session cancelled");
             if let Some(tok) = self
                 .active_runs
                 .lock()
@@ -1826,8 +1823,7 @@ impl ServerState {
             .expect("active_runs mutex poisoned")
             .get(session_id)
             .cloned();
-        self.agent.question_broker.cancel_session(session_id);
-        self.agent.approval_broker.cancel_session(session_id);
+        self.cancel_session_interactive_prompts(session_id, "Session cancelled");
         let runtimes = self.runtimes.clone();
         let sid = session_id.to_string();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -2952,19 +2948,34 @@ impl ServerState {
         }
     }
 
+    /// Cancels any pending in-memory `QuestionBroker` / `ApprovalBroker` entries for
+    /// `session_id` (releasing `session_gates` cleanly) and auto-dismisses any still-open
+    /// transient `approval:*` or `question:*` User Inbox items belonging to `session_id`
+    /// without waking the space maintainer or emitting Comms noise.
+    fn cancel_session_interactive_prompts(&self, session_id: &str, note: &str) {
+        self.agent.question_broker.cancel_session(session_id);
+        self.agent.approval_broker.cancel_session(session_id);
+        self.dismiss_transient_user_inbox_items_for_session(session_id, note);
+    }
+
     /// Auto-dismisses any still-open transient `approval:*` or `question:*` User Inbox items
     /// belonging to `session_id` (e.g. when a turn ends or is interrupted without emitting
     /// `ApprovalResolved`/`QuestionAnswered`) without waking the space maintainer or emitting
-    /// Comms noise.
-    fn dismiss_transient_user_inbox_items_for_session(&self, session_id: &str, note: &str) {
+    /// Comms noise. Returns the dismissed records so callers can inspect their `dedup_key`s.
+    fn dismiss_transient_user_inbox_items_for_session(
+        &self,
+        session_id: &str,
+        note: &str,
+    ) -> Vec<horsie_extensions::UserInboxItemRecord> {
         match self
             .store
             .dismiss_open_transient_user_inbox_items_for_session(session_id, Some(note))
         {
             Ok(items) => {
-                for item in items {
-                    self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+                for item in &items {
+                    self.emit_user_inbox_updated(Some(item.id.clone()), Some(item.space_id.clone()));
                 }
+                items
             }
             Err(err) => {
                 tracing::warn!(
@@ -2972,6 +2983,7 @@ impl ServerState {
                     error = %err,
                     "failed to auto-dismiss transient user inbox items for session"
                 );
+                Vec::new()
             }
         }
     }
@@ -3167,6 +3179,13 @@ impl ServerState {
         let shutdown = self.shutdown.clone();
 
         tokio::spawn(async move {
+            // Track question/approval IDs observed in FIFO event order per session so that on
+            // `TurnEnd` / `Interrupted` we cancel ONLY stale broker entries emitted BEFORE that
+            // turn boundary, never racing with a back-to-back next turn that already registered
+            // a fresh prompt in the broker.
+            let mut active_questions: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut active_approvals: HashMap<String, HashSet<String>> = HashMap::new();
+
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -3185,30 +3204,75 @@ impl ServerState {
                                 let api_ev = to_api_server_event(&ev, space_id);
                                 let _ = event_tx.send(api_ev);
                                 if let AgentEvent::QuestionAsked { ref request } = ev {
+                                    active_questions
+                                        .entry(request.session_id.clone())
+                                        .or_default()
+                                        .insert(request.id.clone());
                                     state.record_question_comms_feed_item(request);
                                     state.record_question_user_inbox_item(request);
                                 }
-                                if let AgentEvent::QuestionAnswered { ref answer, .. } = ev {
+                                if let AgentEvent::QuestionAnswered {
+                                    ref session_id,
+                                    ref answer,
+                                } = ev
+                                {
+                                    if let Some(set) = active_questions.get_mut(session_id) {
+                                        set.remove(&answer.question_id);
+                                        if set.is_empty() {
+                                            active_questions.remove(session_id);
+                                        }
+                                    }
                                     state.dismiss_question_user_inbox_item(&answer.question_id);
                                 }
                                 if let AgentEvent::ApprovalRequested { ref request } = ev {
+                                    active_approvals
+                                        .entry(request.session_id.clone())
+                                        .or_default()
+                                        .insert(request.id.clone());
                                     state.record_approval_user_inbox_item(request);
                                 }
                                 if let AgentEvent::ApprovalResolved {
+                                    ref session_id,
                                     ref approval_id,
                                     ref decision,
                                     ..
                                 } = ev
                                 {
+                                    if let Some(set) = active_approvals.get_mut(session_id) {
+                                        set.remove(approval_id);
+                                        if set.is_empty() {
+                                            active_approvals.remove(session_id);
+                                        }
+                                    }
                                     state.dismiss_approval_user_inbox_item(approval_id, decision);
                                 }
                                 if let AgentEvent::TurnEnd { ref session_id, .. }
                                 | AgentEvent::Interrupted { ref session_id } = ev
                                 {
-                                    state.dismiss_transient_user_inbox_items_for_session(
-                                        session_id,
-                                        "Session turn ended",
-                                    );
+                                    if let Some(q_ids) = active_questions.remove(session_id) {
+                                        for qid in q_ids {
+                                            state.agent.question_broker.cancel_by_id(&qid);
+                                        }
+                                    }
+                                    if let Some(a_ids) = active_approvals.remove(session_id) {
+                                        for aid in a_ids {
+                                            state.agent.approval_broker.cancel_by_id(&aid);
+                                        }
+                                    }
+                                    let dismissed = state
+                                        .dismiss_transient_user_inbox_items_for_session(
+                                            session_id,
+                                            "Session turn ended",
+                                        );
+                                    for item in dismissed {
+                                        if let Some(key) = item.dedup_key.as_deref() {
+                                            if let Some(aid) = key.strip_prefix("approval:") {
+                                                state.agent.approval_broker.cancel_by_id(aid);
+                                            } else if let Some(qid) = key.strip_prefix("question:") {
+                                                state.agent.question_broker.cancel_by_id(qid);
+                                            }
+                                        }
+                                    }
                                 }
                                 if let Some(kind) = waiting_for_input_kind(&ev) {
                                     let msg = state.record_session_waiting_for_input(sid, kind);
@@ -3888,8 +3952,7 @@ impl ServerState {
             }
         };
         let interrupted = if cancelled_running {
-            self.agent.question_broker.cancel_session(session_id);
-            self.agent.approval_broker.cancel_session(session_id);
+            self.cancel_session_interactive_prompts(session_id, "Session cancelled");
             let runtimes = self.runtimes.clone();
             let sid = session_id.to_string();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {

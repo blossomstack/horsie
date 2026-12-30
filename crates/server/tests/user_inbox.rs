@@ -1202,3 +1202,386 @@ async fn get_user_inbox_self_heals_orphaned_transient_items() {
     let _ = live_task.await;
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn turn_end_and_stop_session_cancel_stale_brokers_and_release_session_gates() {
+    use horsie_core::{
+        AgentError, AgentEvent, ApprovalRequest, PolicyDecisionSource, QuestionOption,
+        QuestionRequest,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new("horsie-user-inbox-broker-cancel");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let mut sse_rx = handle.state.event_tx.subscribe();
+    let space = handle.state.store.create_space("BrokerCancelSpace").unwrap();
+    let sess = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("KeptAlive".into()), "demo", "demo-1")
+        .unwrap();
+
+    let question_broker = handle.state.agent.question_broker.clone();
+    let approval_broker = handle.state.agent.approval_broker.clone();
+    let agent_events = handle.state.agent.event_sender();
+
+    // Spawn lingering question + approval whose own cancel tokens are NEVER cancelled
+    // (simulating a kept-alive runtime where TurnEnd fires while an in-flight broker call lingers).
+    let q_req = QuestionRequest {
+        id: "q-linger-1".into(),
+        session_id: sess.id.clone(),
+        tool_call_id: "tc-q1".into(),
+        prompt: "Lingering question?".into(),
+        options: vec![QuestionOption {
+            id: "a".into(),
+            label: "A".into(),
+            description: None,
+        }],
+        allow_multiple: false,
+        allow_freeform: true,
+    };
+    let a_req = ApprovalRequest {
+        id: "appr-linger-1".into(),
+        session_id: sess.id.clone(),
+        tool_call_id: "tc-a1".into(),
+        tool_name: "bash".into(),
+        arguments: json!({ "command": "echo linger" }),
+        reason: "Lingering approval".into(),
+        source: PolicyDecisionSource::Rule,
+    };
+
+    let qb1 = question_broker.clone();
+    let ev1 = agent_events.clone();
+    let q_task_1 =
+        tokio::spawn(async move { qb1.ask(q_req, &ev1, CancellationToken::new()).await });
+
+    let ab1 = approval_broker.clone();
+    let ev2 = agent_events.clone();
+    let a_task_1 =
+        tokio::spawn(async move { ab1.request(a_req, &ev2, CancellationToken::new()).await });
+
+    // Wait until both inbox items exist and both brokers hold pending entries.
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 2)
+    })
+    .await;
+    assert!(question_broker.pending_for_session(&sess.id).is_some());
+    assert!(approval_broker.pending_for_session(&sess.id).is_some());
+
+    // Emit TurnEnd: must cancel BOTH brokers, release session_gates, and dismiss DB rows.
+    let _ = agent_events.send(AgentEvent::TurnEnd {
+        session_id: sess.id.clone(),
+        stop_reason: horsie_core::StopReason::EndTurn,
+    });
+
+    let q_res = tokio::time::timeout(Duration::from_secs(3), q_task_1)
+        .await
+        .expect("TurnEnd must wake lingering QuestionBroker::ask")
+        .unwrap();
+    assert!(matches!(q_res, Err(AgentError::Interrupted)));
+
+    let a_res = tokio::time::timeout(Duration::from_secs(3), a_task_1)
+        .await
+        .expect("TurnEnd must wake lingering ApprovalBroker::request")
+        .unwrap();
+    assert!(matches!(a_res, Err(AgentError::Interrupted)));
+
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 0)
+    })
+    .await;
+    assert!(question_broker.pending_for_session(&sess.id).is_none());
+    assert!(approval_broker.pending_for_session(&sess.id).is_none());
+
+    // Subsequent question + approval on the SAME session must NOT deadlock on session_gates.
+    let q_req_2 = QuestionRequest {
+        id: "q-next-2".into(),
+        session_id: sess.id.clone(),
+        tool_call_id: "tc-q2".into(),
+        prompt: "Next turn question?".into(),
+        options: vec![QuestionOption {
+            id: "b".into(),
+            label: "B".into(),
+            description: None,
+        }],
+        allow_multiple: false,
+        allow_freeform: true,
+    };
+    let a_req_2 = ApprovalRequest {
+        id: "appr-next-2".into(),
+        session_id: sess.id.clone(),
+        tool_call_id: "tc-a2".into(),
+        tool_name: "bash".into(),
+        arguments: json!({ "command": "echo next" }),
+        reason: "Next turn approval".into(),
+        source: PolicyDecisionSource::Rule,
+    };
+
+    let qb2 = question_broker.clone();
+    let ev3 = agent_events.clone();
+    let q_task_2 =
+        tokio::spawn(async move { qb2.ask(q_req_2, &ev3, CancellationToken::new()).await });
+
+    let ab2 = approval_broker.clone();
+    let ev4 = agent_events.clone();
+    let a_task_2 =
+        tokio::spawn(async move { ab2.request(a_req_2, &ev4, CancellationToken::new()).await });
+
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 2)
+    })
+    .await;
+    assert_eq!(
+        question_broker.pending_for_session(&sess.id).map(|r| r.id),
+        Some("q-next-2".to_string())
+    );
+    assert_eq!(
+        approval_broker.pending_for_session(&sess.id).map(|r| r.id),
+        Some("appr-next-2".to_string())
+    );
+
+    // stop_session must also cancel both brokers and dismiss DB rows even without TurnEnd.
+    let _ = handle.state.stop_session(&sess.id).await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), q_task_2)
+            .await
+            .expect("stop_session must wake QuestionBroker::ask")
+            .unwrap(),
+        Err(AgentError::Interrupted)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), a_task_2)
+            .await
+            .expect("stop_session must wake ApprovalBroker::request")
+            .unwrap(),
+        Err(AgentError::Interrupted)
+    ));
+    assert_eq!(
+        handle
+            .state
+            .store
+            .count_open_user_inbox_items(Some(&space.id))
+            .unwrap(),
+        0
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_get_user_inbox_all_never_returns_stale_open_orphan() {
+    let dir = TempDir::new("horsie-user-inbox-concurrent-all");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let base = handle.base_url();
+    let http = Client::new();
+    let auth = "Bearer test-token";
+
+    let space = handle.state.store.create_space("ConcurrentSpace").unwrap();
+    let sess = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Race".into()), "demo", "demo-1")
+        .unwrap();
+
+    // Seed orphaned approval & question rows with no broker entries.
+    for i in 0..4 {
+        handle
+            .state
+            .store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some(sess.id.clone()),
+                title: format!("Ghost approval {i}"),
+                summary: "Orphaned".into(),
+                kind: UserInboxKind::Approval,
+                urgency: UserInboxUrgency::Urgent,
+                link: Some(format!("horsie://session/{}", sess.id)),
+                dedup_key: Some(format!("approval:race-{i}")),
+            })
+            .unwrap();
+        handle
+            .state
+            .store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some(sess.id.clone()),
+                title: format!("Ghost question {i}"),
+                summary: "Orphaned".into(),
+                kind: UserInboxKind::Decision,
+                urgency: UserInboxUrgency::High,
+                link: Some(format!("horsie://session/{}", sess.id)),
+                dedup_key: Some(format!("question:race-{i}")),
+            })
+            .unwrap();
+    }
+
+    // Fire 12 concurrent GET requests (mix of omitted status and status=all).
+    let mut tasks = Vec::new();
+    for idx in 0..12 {
+        let client = http.clone();
+        let url = if idx % 2 == 0 {
+            format!("{base}/api/v1/user-inbox")
+        } else {
+            format!("{base}/api/v1/user-inbox?status=all")
+        };
+        tasks.push(tokio::spawn(async move {
+            client
+                .get(url)
+                .header("Authorization", auth)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<UserInboxListResponse>()
+                .await
+                .unwrap()
+        }));
+    }
+
+    for task in tasks {
+        let resp = task.await.unwrap();
+        assert_eq!(resp.open_count, 0, "open_count must be 0 after self-heal");
+        assert_eq!(resp.items.len(), 8);
+        for item in &resp.items {
+            assert_eq!(
+                item.status, ApiStatus::Dismissed,
+                "concurrent GET must never return stale open orphan {}",
+                item.id
+            );
+            assert_eq!(item.resolution_note.as_deref(), Some("No longer pending"));
+        }
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn get_user_inbox_open_with_limit_heals_orphans_before_limit() {
+    let dir = TempDir::new("horsie-user-inbox-limit-heal");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let base = handle.base_url();
+    let http = Client::new();
+    let auth = "Bearer test-token";
+
+    let space = handle.state.store.create_space("LimitHealSpace").unwrap();
+    let sess = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Limit".into()), "demo", "demo-1")
+        .unwrap();
+
+    // Seed 5 Urgent/High orphans that sort ahead of normal items.
+    let mut orphan_ids = Vec::new();
+    for i in 0..3 {
+        let item = handle
+            .state
+            .store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some(sess.id.clone()),
+                title: format!("Orphan approval {i}"),
+                summary: "Dead".into(),
+                kind: UserInboxKind::Approval,
+                urgency: UserInboxUrgency::Urgent,
+                link: Some(format!("horsie://session/{}", sess.id)),
+                dedup_key: Some(format!("approval:limit-orphan-{i}")),
+            })
+            .unwrap();
+        orphan_ids.push(item.id);
+    }
+    for i in 0..2 {
+        let item = handle
+            .state
+            .store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some(sess.id.clone()),
+                title: format!("Orphan question {i}"),
+                summary: "Dead".into(),
+                kind: UserInboxKind::Decision,
+                urgency: UserInboxUrgency::High,
+                link: Some(format!("horsie://session/{}", sess.id)),
+                dedup_key: Some(format!("question:limit-orphan-{i}")),
+            })
+            .unwrap();
+        orphan_ids.push(item.id);
+    }
+
+    // Seed 3 live normal items.
+    let mut normal_ids = Vec::new();
+    for i in 0..3 {
+        let item = handle
+            .state
+            .store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some(sess.id.clone()),
+                title: format!("Live task {i}"),
+                summary: "Still open".into(),
+                kind: UserInboxKind::Action,
+                urgency: UserInboxUrgency::Normal,
+                link: None,
+                dedup_key: Some(format!("task:live-{i}")),
+            })
+            .unwrap();
+        normal_ids.push(item.id);
+    }
+
+    // GET with status=open&limit=2 must heal all 5 orphans first and return 2 live items (not []).
+    let resp: UserInboxListResponse = http
+        .get(format!("{base}/api/v1/user-inbox?status=open&limit=2"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp.open_count, 3);
+    assert_eq!(resp.items.len(), 2);
+    for item in &resp.items {
+        assert_eq!(item.status, ApiStatus::Open);
+        assert!(
+            normal_ids.contains(&item.id),
+            "expected live normal item, got {}",
+            item.id
+        );
+    }
+
+    for oid in orphan_ids {
+        let rec = handle
+            .state
+            .store
+            .get_user_inbox_item(&oid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.status, UserInboxStatus::Dismissed);
+        assert_eq!(rec.resolution_note.as_deref(), Some("No longer pending"));
+    }
+
+    handle.shutdown().await.unwrap();
+}

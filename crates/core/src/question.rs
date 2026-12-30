@@ -146,6 +146,21 @@ impl QuestionBroker {
             .map(|(req, _)| req.clone())
     }
 
+    pub fn cancel_by_id(&self, question_id: &str) -> bool {
+        let removed = {
+            let mut guard = self.pending.lock().expect("question broker mutex poisoned");
+            guard.remove(question_id).is_some()
+        };
+        if removed {
+            let mut gates = self
+                .session_gates
+                .lock()
+                .expect("question broker session gates mutex poisoned");
+            gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        }
+        removed
+    }
+
     pub fn cancel_session(&self, session_id: &str) {
         let mut guard = self.pending.lock().expect("question broker mutex poisoned");
         guard.retain(|_, (req, _)| req.session_id != session_id);

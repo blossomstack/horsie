@@ -57,73 +57,64 @@ pub async fn list_user_inbox(
         })?),
     };
 
+    // Reconcile any orphaned open `approval:*` / `question:*` items whose in-memory broker entry
+    // is no longer pending BEFORE applying `LIMIT` and reading the response list. Batching all
+    // orphan dismissals into a single `IMMEDIATE` transaction avoids per-row lock churn and
+    // ensures concurrent `GET /api/v1/user-inbox` requests always observe committed dismissed
+    // rows instead of stale `open` snapshots.
+    let open_transients = state
+        .store
+        .list_open_transient_user_inbox_items(space_filter)?;
+    let orphan_ids: Vec<String> = open_transients
+        .into_iter()
+        .filter_map(|(id, key)| {
+            let is_orphan = if let Some(approval_id) = key.strip_prefix("approval:") {
+                state
+                    .agent
+                    .approval_broker
+                    .get_pending_by_id(approval_id)
+                    .is_none()
+            } else if let Some(question_id) = key.strip_prefix("question:") {
+                state
+                    .agent
+                    .question_broker
+                    .get_pending_by_id(question_id)
+                    .is_none()
+            } else {
+                false
+            };
+            is_orphan.then_some(id)
+        })
+        .collect();
+
+    if !orphan_ids.is_empty() {
+        match state
+            .store
+            .dismiss_open_user_inbox_items_by_ids(&orphan_ids, Some("No longer pending"))
+        {
+            Ok(dismissed) => {
+                for d in dismissed {
+                    state.emit_user_inbox_updated(Some(d.id), Some(d.space_id));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    count = orphan_ids.len(),
+                    error = %err,
+                    "failed to self-heal orphaned transient user inbox items"
+                );
+            }
+        }
+    }
+
     let raw_items =
         state
             .store
             .list_user_inbox_items(status_filter, space_filter, urgency_filter, query.limit)?;
-    let mut items = Vec::with_capacity(raw_items.len());
-    for item in raw_items {
-        let orphan_key = if item.status == UserInboxStatus::Open {
-            item.dedup_key.as_deref().and_then(|key| {
-                if let Some(approval_id) = key.strip_prefix("approval:") {
-                    if state
-                        .agent
-                        .approval_broker
-                        .get_pending_by_id(approval_id)
-                        .is_none()
-                    {
-                        return Some(key);
-                    }
-                } else if let Some(question_id) = key.strip_prefix("question:") {
-                    if state
-                        .agent
-                        .question_broker
-                        .get_pending_by_id(question_id)
-                        .is_none()
-                    {
-                        return Some(key);
-                    }
-                }
-                None
-            })
-        } else {
-            None
-        };
-
-        if let Some(dedup_key) = orphan_key {
-            match state
-                .store
-                .dismiss_user_inbox_by_dedup_key(dedup_key, Some("No longer pending"))
-            {
-                Ok(dismissed) => {
-                    let mut updated_self = None;
-                    for d in dismissed {
-                        state.emit_user_inbox_updated(Some(d.id.clone()), Some(d.space_id.clone()));
-                        if d.id == item.id {
-                            updated_self = Some(d);
-                        }
-                    }
-                    if status_filter == Some(UserInboxStatus::Open) {
-                        continue;
-                    }
-                    if let Some(updated) = updated_self {
-                        items.push(state.to_api_user_inbox_item(&updated));
-                        continue;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        item_id = %item.id,
-                        dedup_key = %dedup_key,
-                        error = %err,
-                        "failed to self-heal orphaned transient user inbox item"
-                    );
-                }
-            }
-        }
-
-        items.push(state.to_api_user_inbox_item(&item));
-    }
+    let items = raw_items
+        .iter()
+        .map(|item| state.to_api_user_inbox_item(item))
+        .collect();
     let open_count = state.store.count_open_user_inbox_items(space_filter)?;
 
     Ok(Json(UserInboxListResponse::new(items, open_count)))

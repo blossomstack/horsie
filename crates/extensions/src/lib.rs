@@ -139,7 +139,8 @@ pub use skills::{
     parse_skill_frontmatter,
 };
 pub use user_inbox::{
-    DEFAULT_USER_INBOX_LIST_LIMIT, MAX_USER_INBOX_LIST_LIMIT, UpdateUserInboxItem,
-    UpsertUserInboxItem, UserInboxError, UserInboxItemRecord, UserInboxKind, UserInboxStatus,
-    UserInboxUrgency,
+    DEFAULT_USER_INBOX_LIST_LIMIT, MAX_USER_INBOX_LIST_LIMIT,
+    RESERVED_TRANSIENT_USER_INBOX_DEDUP_PREFIXES, UpdateUserInboxItem, UpsertUserInboxItem,
+    UserInboxError, UserInboxItemRecord, UserInboxKind, UserInboxStatus, UserInboxUrgency,
+    is_reserved_transient_dedup_key,
 };
