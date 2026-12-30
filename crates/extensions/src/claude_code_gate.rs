@@ -4332,7 +4332,10 @@ mod tests {
         }
         horsie_core::policy::write_bot_readonly_bin_manifest(
             &bot_a.bot_dir,
-            &["ghs".to_string(), "cycle-check.sh".to_string()],
+            &[
+                horsie_core::policy::ReadonlyBinEntry::script("ghs"),
+                horsie_core::policy::ReadonlyBinEntry::script("cycle-check.sh"),
+            ],
         )
         .unwrap();
 
@@ -5273,6 +5276,128 @@ mod tests {
                 !err.contains("Modifying protected Ti data path"),
                 "error message should not misleadingly say 'Modifying protected Ti data path': {err}"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn maintainer_gate_enforces_arg_pinned_readonly_bin_entries() {
+        let dir = make_temp_dir("ti-cc-gate-arg-pinned-ro-bin");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("space B");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("bot A");
+        let ws_a = store.workspace_dir(&space_a.id);
+        let ws_b = store.workspace_dir(&space_b.id);
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let bot_a_bin = bot_a.bot_dir.join("bin");
+        let bot_a_asc = bot_a_bin.join("asc");
+        std::fs::create_dir_all(&bot_a_asc).unwrap();
+
+        let asc_run = bot_a_asc.join("run.sh");
+        let ghs = bot_a_bin.join("ghs");
+        let cycle = bot_a_bin.join("cycle-check.sh");
+        for p in [&asc_run, &ghs, &cycle] {
+            write_file_with_mode(p, b"#!/bin/sh\necho ok\n", 0o755).unwrap();
+        }
+
+        horsie_core::policy::write_bot_readonly_bin_manifest(
+            &bot_a.bot_dir,
+            &[
+                horsie_core::policy::ReadonlyBinEntry::script("cycle-check.sh"),
+                horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                    "asc/run.sh",
+                    vec!["state.mjs".to_string()],
+                    false,
+                ),
+                horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                    "asc/run.sh",
+                    vec!["crashes.mjs".to_string()],
+                    false,
+                ),
+                horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                    "ghs",
+                    vec!["pr".to_string(), "list".to_string()],
+                    true,
+                ),
+                horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                    "ghs",
+                    vec!["pr".to_string(), "view".to_string()],
+                    true,
+                ),
+            ],
+        )
+        .unwrap();
+
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            bot_a.session_id.clone(),
+            dir.join("gate-dir"),
+        );
+        let cfg = make_config(&bot_a.session_id, &ws_a, PermissionMode::FullAuto, true);
+
+        // Allowed: exact arg-pinned matches, prefix matches with safe trailing args,
+        // pipelines, compound && commands, and plain string allowlist entry.
+        for cmd in [
+            format!("{} state.mjs", asc_run.display()),
+            format!("{} crashes.mjs", asc_run.display()),
+            format!("{} state.mjs | jq '.ok'", asc_run.display()),
+            format!(
+                "{} state.mjs && {} crashes.mjs | head -5",
+                asc_run.display(),
+                asc_run.display()
+            ),
+            format!("{} pr list --state open", ghs.display()),
+            format!("{} pr view 42", ghs.display()),
+            format!("{} --summary", cycle.display()),
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_ok(), "expected allowed command '{cmd}', got {res:?}");
+        }
+
+        // Denied: sibling subcommand, extra trailing arg when allow_extra_args=false,
+        // non-allowlisted subcommand, shell/variable/redirect smuggling, and cross-space paths.
+        for cmd in [
+            format!("{} publish.mjs", asc_run.display()),
+            format!("{} state.mjs --write", asc_run.display()),
+            format!("{} $SUBCMD", asc_run.display()),
+            format!("{} $(echo state.mjs)", asc_run.display()),
+            format!("{} pr merge 42", ghs.display()),
+            format!("{} pr list --state $VAR", ghs.display()),
+            format!("{} pr list --state \"$(id)\"", ghs.display()),
+            format!("{} pr list --state open > /tmp/pwn", ghs.display()),
+            format!("{} pr list --state open; rm -rf /", ghs.display()),
+            format!("{} pr list {}/secret.txt", ghs.display(), ws_b.display()),
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "expected blocked command '{cmd}'");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

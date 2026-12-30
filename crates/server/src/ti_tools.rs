@@ -1647,8 +1647,26 @@ impl Tool for TiBotsTool {
                     },
                     "readonly_bin_scripts": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "For update: explicit allowlist of read-only script paths (clean relative paths under `<bot_dir>/bin/`, e.g. `ghs` or `ops/worker-logs.sh`) permitted to execute from this bot's own `<bot_dir>/bin/` directory. Written to `<bot_dir>/readonly-bin.json`. Requires explicit user confirmation."
+                        "items": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "script": { "type": "string" },
+                                        "args_prefix": {
+                                            "type": "array",
+                                            "items": { "type": "string" },
+                                            "minItems": 1
+                                        },
+                                        "allow_extra_args": { "type": "boolean" }
+                                    },
+                                    "required": ["script", "args_prefix"],
+                                    "additionalProperties": false
+                                }
+                            ]
+                        },
+                        "description": "For update: explicit allowlist of read-only scripts under `<bot_dir>/bin/`. Each item may be a plain relative script path string (e.g. `ghs` or `ops/worker-logs.sh`) or an arg-pinned object `{\"script\": \"asc/run.sh\", \"args_prefix\": [\"state.mjs\"], \"allow_extra_args\": false}` (`allow_extra_args` defaults to `false`). Written to `<bot_dir>/readonly-bin.json`. Requires explicit user confirmation."
                     }
                 },
                 "required": ["action"]
@@ -2085,34 +2103,22 @@ impl Tool for TiBotsTool {
                 let readonly_bin_scripts_update = match call.arguments.get("readonly_bin_scripts") {
                     None | Some(serde_json::Value::Null) => None,
                     Some(serde_json::Value::Array(arr)) => {
-                        let mut names = Vec::with_capacity(arr.len());
+                        let mut entries = Vec::with_capacity(arr.len());
                         for item in arr {
-                            let Some(s) = item.as_str() else {
-                                return Ok(ToolResult::error(
-                                    &call.id,
-                                    &call.name,
-                                    "'readonly_bin_scripts' must be an array of strings."
-                                        .to_string(),
-                                ));
-                            };
-                            if !horsie_core::policy::is_valid_readonly_bin_script_name(s) {
-                                return Ok(ToolResult::error(
-                                    &call.id,
-                                    &call.name,
-                                    format!(
-                                        "Invalid readonly bin script name '{s}': must be a plain basename with no '/' or '..'."
-                                    ),
-                                ));
+                            match horsie_core::policy::ReadonlyBinEntry::from_json_value(item) {
+                                Ok(entry) => entries.push(entry),
+                                Err(err) => {
+                                    return Ok(ToolResult::error(&call.id, &call.name, err));
+                                }
                             }
-                            names.push(s.to_string());
                         }
-                        Some(names)
+                        Some(entries)
                     }
                     Some(_) => {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
-                            "'readonly_bin_scripts' must be an array of strings.".to_string(),
+                            "'readonly_bin_scripts' must be an array of script path strings or arg-pinned entry objects.".to_string(),
                         ));
                     }
                 };
@@ -4350,7 +4356,132 @@ for raw in sys.stdin:
         );
         assert_eq!(
             horsie_core::policy::load_bot_readonly_bin_manifest(&bot.bot_dir),
-            vec!["ghs".to_string(), "cycle-check.sh".to_string()]
+            vec![
+                horsie_core::policy::ReadonlyBinEntry::script("ghs"),
+                horsie_core::policy::ReadonlyBinEntry::script("cycle-check.sh"),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn horsie_bots_update_and_list_mixed_arg_pinned_readonly_bin_scripts() {
+        let (dir, admin, host) = make_test_ctx("bots_readonly_bin_arg_pinned");
+        let space = admin.store.create_space("Dev").unwrap();
+        let bot = admin
+            .store
+            .ensure_space_bot(&space.id, ThinkingLevel::Off)
+            .unwrap();
+        let bots_tool = host.tools.get("horsie_bots").unwrap();
+        let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
+
+        let mixed_entries = json!([
+            "cycle-check.sh",
+            {
+                "script": "asc/run.sh",
+                "args_prefix": ["state.mjs"]
+            },
+            {
+                "script": "ghs",
+                "args_prefix": ["pr", "list"],
+                "allow_extra_args": true
+            }
+        ]);
+
+        let update_call = ti_call(
+            "horsie_bots",
+            json!({
+                "action": "update",
+                "bot_id": bot.id,
+                "readonly_bin_scripts": mixed_entries
+            }),
+        );
+        // Confirmation gating stays intact for arg-pinned updates.
+        assert!(bots_tool.confirmation_required(&update_call).is_some());
+
+        // Invalid arg-pinned objects are rejected with error results.
+        for bad_item in [
+            json!({"script": "asc/run.sh", "args_prefix": []}),
+            json!({"script": "../evil.sh", "args_prefix": ["state.mjs"]}),
+            json!({"script": "asc/run.sh", "args_prefix": [""]}),
+            json!({"script": "asc/run.sh", "args_prefix": ["state.mjs\n"]}),
+            json!({"script": "asc/run.sh", "args_prefix": ["$SUBCMD"]}),
+            json!({"script": "asc/run.sh", "args_prefix": ["state.mjs"], "allow_extra_args": "yes"}),
+            json!({"script": "asc/run.sh", "args_prefix": ["state.mjs"], "bogus": true}),
+            json!(42),
+        ] {
+            let bad_res = bots_tool
+                .execute(
+                    &ti_call(
+                        "horsie_bots",
+                        json!({
+                            "action": "update",
+                            "bot_id": bot.id,
+                            "readonly_bin_scripts": [bad_item]
+                        }),
+                    ),
+                    &tctx,
+                )
+                .await
+                .unwrap();
+            assert!(
+                bad_res.is_error,
+                "expected invalid readonly_bin_scripts item to error"
+            );
+        }
+
+        // Valid mixed update persists to readonly-bin.json and round-trips in update & list.
+        let ok_res = bots_tool.execute(&update_call, &tctx).await.unwrap();
+        assert!(!ok_res.is_error, "{}", ok_res.text_summary());
+        let expected_json = json!([
+            "cycle-check.sh",
+            {
+                "script": "asc/run.sh",
+                "args_prefix": ["state.mjs"],
+                "allow_extra_args": false
+            },
+            {
+                "script": "ghs",
+                "args_prefix": ["pr", "list"],
+                "allow_extra_args": true
+            }
+        ]);
+        let parsed: Value = serde_json::from_str(&ok_res.text_summary()).unwrap();
+        assert_eq!(parsed["bot"]["readonly_bin_scripts"], expected_json);
+
+        let list_res = bots_tool
+            .execute(
+                &ti_call("horsie_bots", json!({ "action": "list", "space_id": space.id })),
+                &tctx,
+            )
+            .await
+            .unwrap();
+        assert!(!list_res.is_error, "{}", list_res.text_summary());
+        let listed: Value = serde_json::from_str(&list_res.text_summary()).unwrap();
+        let listed_bot = listed["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == bot.id)
+            .expect("bot in list");
+        assert_eq!(listed_bot["readonly_bin_scripts"], expected_json);
+
+        assert_eq!(
+            horsie_core::policy::load_bot_readonly_bin_manifest(&bot.bot_dir),
+            vec![
+                horsie_core::policy::ReadonlyBinEntry::script("cycle-check.sh"),
+                horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                    "asc/run.sh",
+                    vec!["state.mjs".to_string()],
+                    false
+                ),
+                horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                    "ghs",
+                    vec!["pr".to_string(), "list".to_string()],
+                    true
+                ),
+            ]
         );
 
         let _ = std::fs::remove_dir_all(&dir);
