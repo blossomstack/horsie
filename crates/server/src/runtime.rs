@@ -567,7 +567,6 @@ impl ServerState {
             let cc_runtime = ClaudeCodeRuntime::new(
                 store.clone(),
                 agent.clone(),
-                mcp_manager.clone(),
                 Arc::new(move || cc_settings.read(|s| s.external_agents.claude_code.clone())),
             );
             cc_runtime.set_pending_messages_drainer(make_drainer(
@@ -595,7 +594,6 @@ impl ServerState {
             let agy_runtime = AgyRuntime::new(
                 store.clone(),
                 agent.clone(),
-                mcp_manager.clone(),
                 Arc::new(move || agy_settings.read(|s| s.external_agents.agy.clone())),
             );
             agy_runtime.set_pending_messages_drainer(make_drainer(

@@ -127,18 +127,6 @@ impl McpTransportConfig {
     }
 }
 
-/// Returns `true` if `transport` is an HTTP MCP server whose `url` or any `headers` value
-/// contains a `{{secret:...}}` handle prefix (`SECRET_HANDLE_PREFIX`).
-pub fn mcp_transport_has_secret_handles(transport: &McpTransportConfig) -> bool {
-    match transport {
-        McpTransportConfig::Http { url, headers } => {
-            url.contains(SECRET_HANDLE_PREFIX)
-                || headers.values().any(|v| v.contains(SECRET_HANDLE_PREFIX))
-        }
-        McpTransportConfig::Stdio { .. } => false,
-    }
-}
-
 /// A discovered MCP server definition from `.mcp.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredMcpServer {
@@ -1731,9 +1719,8 @@ impl McpManager {
             McpTransportConfig::Http { url, headers } => {
                 // Always check `contains(SECRET_HANDLE_PREFIX)` before skipping detokenization so
                 // malformed `{{secret:...}}` handles fail closed.
-                let has_secret_url = url.contains(SECRET_HANDLE_PREFIX);
                 let has_secret_headers = headers.values().any(|v| v.contains(SECRET_HANDLE_PREFIX));
-                if !has_secret_url && !has_secret_headers {
+                if !has_secret_headers {
                     return Ok((
                         ResolvedMcpTransport::Http {
                             url: url.clone(),
@@ -1745,52 +1732,10 @@ impl McpManager {
                 }
 
                 let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
-                    "MCP HTTP config contains a secret handle, but no secret resolver is configured"
+                    "MCP HTTP headers contain a secret handle, but no secret resolver is configured"
                         .to_string()
                 })?;
                 let (space_id, is_admin) = self.resolve_scope_secret_identity(scope_id)?;
-
-                let resolved_url = if has_secret_url {
-                    let expected_host = crate::secrets::normalize_http_url_host(url)
-                        .map_err(|err| scrubber.scrub_str(&err.to_string()))?;
-                    let store = &self.store;
-                    let scrubber_ref = &scrubber;
-                    let space_id_ref = space_id.as_str();
-                    let url_ref = url.as_str();
-                    let detokenized = detokenize_template_async(url, |alias| async move {
-                        let policy = store
-                            .get_secret_policy(&alias)?
-                            .ok_or_else(|| SecretError::NotFound(alias.clone()))?;
-                        let eval = evaluate_secret_policy(
-                            &policy,
-                            &SecretAccessRequest {
-                                space_id: space_id_ref,
-                                is_admin,
-                                destination: SecretDestination::HttpUrl(url_ref),
-                            },
-                        )?;
-                        let resolved = resolver
-                            .resolve(&alias, space_id_ref, eval.normalized_host.as_deref())
-                            .await?;
-                        scrubber_ref.register(&alias, &resolved.value);
-                        Ok(resolved.value)
-                    })
-                    .await
-                    .map_err(|err| scrubber.scrub_str(&err.to_string()))?;
-
-                    let post_host = crate::secrets::normalize_http_url_host(detokenized.expose())
-                        .map_err(|err| scrubber.scrub_str(&err.to_string()))?;
-                    if post_host != expected_host {
-                        return Err(
-                            "MCP HTTP URL secret detokenization altered destination host; refusing request"
-                                .to_string(),
-                        );
-                    }
-                    detokenized.expose().to_string()
-                } else {
-                    url.clone()
-                };
-
                 let mut header_map = HeaderMap::new();
 
                 for (k, v) in headers {
@@ -1838,10 +1783,10 @@ impl McpManager {
 
                 Ok((
                     ResolvedMcpTransport::Http {
-                        url: resolved_url,
+                        url: url.clone(),
                         headers: header_map,
-                        // Prevent cross-host 3xx redirect header/URL leaks whenever detokenized
-                        // secrets are attached.
+                        // Prevent cross-host 3xx redirect header leaks whenever detokenized
+                        // secret headers are attached.
                         disable_redirects: true,
                     },
                     scrubber,
@@ -2125,91 +2070,6 @@ impl McpManager {
         for client in clients {
             client.shutdown().await;
         }
-    }
-
-    /// Connects (or reuses a pooled connection for) a single allowlisted MCP server in `scope_id`,
-    /// running secret policy checks, detokenization, redirect disabling, and `SecretScrubber`
-    /// registration inside `resolve_transport_for_connect`.
-    ///
-    /// Fails closed with a scrubbed error string if the server is disabled, policy is denied,
-    /// secret resolution fails, or the upstream connection fails.
-    pub async fn get_or_connect_server(
-        &self,
-        scope_id: &str,
-        cfg: &DiscoveredMcpServer,
-    ) -> std::result::Result<Arc<McpClient>, String> {
-        if !cfg.enabled {
-            return Err(format!("MCP server '{}' is disabled", cfg.name));
-        }
-        let key = (scope_id.to_string(), cfg.name.clone());
-        let stale_client = {
-            let mut pool = self.pool.lock().await;
-            if let Some(existing) = pool.get(&key) {
-                if existing.config.transport == cfg.transport
-                    && matches!(existing.status, McpServerStatus::Connected)
-                    && let Some(client) = existing.client.clone()
-                {
-                    return Ok(client);
-                }
-            }
-            pool.remove(&key).and_then(|prev| prev.client)
-        };
-
-        if let Some(client) = stale_client {
-            client.shutdown().await;
-        }
-
-        let (resolved_transport, scrubber) = self
-            .resolve_transport_for_connect(scope_id, cfg)
-            .await?;
-        let client = McpClient::connect_resolved(cfg, resolved_transport, scrubber).await?;
-        let client = Arc::new(client);
-
-        {
-            let mut pool = self.pool.lock().await;
-            pool.insert(
-                key,
-                ManagedMcpServer {
-                    config: cfg.clone(),
-                    client: Some(client.clone()),
-                    tools: Vec::new(),
-                    status: McpServerStatus::Connected,
-                },
-            );
-        }
-
-        Ok(client)
-    }
-
-    /// Proxies `tools/list` for a single allowlisted MCP server in `scope_id`, ensuring all tool
-    /// metadata and error strings are scrubbed by `SecretScrubber`.
-    pub async fn proxy_list_tools(
-        &self,
-        scope_id: &str,
-        cfg: &DiscoveredMcpServer,
-    ) -> std::result::Result<Vec<McpRemoteTool>, String> {
-        let client = self.get_or_connect_server(scope_id, cfg).await?;
-        let tools = client.list_tools().await?;
-        {
-            let mut pool = self.pool.lock().await;
-            if let Some(managed) = pool.get_mut(&(scope_id.to_string(), cfg.name.clone())) {
-                managed.tools = tools.clone();
-            }
-        }
-        Ok(tools)
-    }
-
-    /// Proxies `tools/call` for a single allowlisted MCP server in `scope_id`, ensuring all tool
-    /// output blocks and error strings are scrubbed by `SecretScrubber`.
-    pub async fn proxy_call_tool(
-        &self,
-        scope_id: &str,
-        cfg: &DiscoveredMcpServer,
-        tool_name: &str,
-        arguments: Value,
-    ) -> std::result::Result<McpCallToolResult, String> {
-        let client = self.get_or_connect_server(scope_id, cfg).await?;
-        client.call_tool(tool_name, arguments).await
     }
 
     /// Returns dynamic `Tool` adapters for all connected MCP servers in `scope_id`.

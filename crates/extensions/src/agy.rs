@@ -27,11 +27,8 @@ use crate::claude_code::ExternalAgentConfigResolver;
 use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, parse_agy_models, parse_agy_version, resolve_cli_binary, run_cli_capture,
 };
-use crate::mcp::{
-    DiscoveredMcpServer, McpManager, McpTransportConfig, discover_mcp_servers_from_store,
-    mcp_transport_has_secret_handles,
-};
-use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, McpProxyConfig, prepare_bridge_context};
+use crate::mcp::{DiscoveredMcpServer, McpTransportConfig, discover_mcp_servers_from_store};
+use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -122,7 +119,6 @@ struct ActiveWorker {
 pub struct AgyRuntime {
     store: Arc<SessionStore>,
     agent: Arc<Agent>,
-    mcp_manager: Arc<McpManager>,
     extensions: Arc<ExtensionHost>,
     question_broker: Arc<QuestionBroker>,
     approval_broker: Arc<ApprovalBroker>,
@@ -200,18 +196,12 @@ pub fn map_agy_thought_level(level: ThinkingLevel) -> &'static str {
 
 /// Builds the ACP `mcpServers` list combining Ti's loopback MCP bridge with any enabled
 /// space- or bot-scoped `.mcp.json` servers.
-///
-/// Any enabled HTTP MCP server whose `url` or `headers` contain `{{secret:` is rewritten to
-/// `bridge.proxy_url(&srv.name)` with the bridge's ephemeral bearer token (and fails closed by
-/// omitting the entry if it is not allowlisted on `bridge`).
 pub fn build_acp_mcp_servers(
     bridge: Option<&LocalMcpBridge>,
     extra_servers: &[DiscoveredMcpServer],
 ) -> Vec<Value> {
     let mut out = Vec::new();
-    if let Some(b) = bridge
-        && !b.tool_names().is_empty()
-    {
+    if let Some(b) = bridge {
         out.push(json!({
             "type": "http",
             "name": TI_MCP_SERVER,
@@ -237,37 +227,16 @@ pub fn build_acp_mcp_servers(
                 }));
             }
             McpTransportConfig::Http { url, headers } => {
-                if mcp_transport_has_secret_handles(&srv.transport) {
-                    if let Some(b) = bridge
-                        && b.is_server_proxied(&srv.name)
-                    {
-                        out.push(json!({
-                            "type": "http",
-                            "name": srv.name,
-                            "url": b.proxy_url(&srv.name),
-                            "headers": [{
-                                "name": "Authorization",
-                                "value": format!("Bearer {}", b.bearer_token())
-                            }],
-                        }));
-                    } else {
-                        tracing::warn!(
-                            server = %srv.name,
-                            "omitting secret-bearing HTTP MCP server from ACP config because it is not allowlisted on LocalMcpBridge"
-                        );
-                    }
-                } else {
-                    let header_list: Vec<Value> = headers
-                        .iter()
-                        .map(|(k, v)| json!({"name": k, "value": v}))
-                        .collect();
-                    out.push(json!({
-                        "type": "http",
-                        "name": srv.name,
-                        "url": url,
-                        "headers": header_list,
-                    }));
-                }
+                let header_list: Vec<Value> = headers
+                    .iter()
+                    .map(|(k, v)| json!({"name": k, "value": v}))
+                    .collect();
+                out.push(json!({
+                    "type": "http",
+                    "name": srv.name,
+                    "url": url,
+                    "headers": header_list,
+                }));
             }
         }
     }
@@ -462,13 +431,11 @@ impl AgyRuntime {
     pub fn new(
         store: Arc<SessionStore>,
         agent: Arc<Agent>,
-        mcp_manager: Arc<McpManager>,
         config_resolver: ExternalAgentConfigResolver,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(2048);
         Arc::new(Self {
             store,
-            mcp_manager,
             extensions: agent.extensions.clone(),
             question_broker: agent.question_broker.clone(),
             approval_broker: agent.approval_broker.clone(),
@@ -835,11 +802,17 @@ impl AgyRuntime {
     /// Discovers enabled `.mcp.json` servers strictly scoped to the session's bot or space
     /// directly from SQLite (`agent_plugin_files` + `agent_plugin_state`).
     fn collect_scoped_mcp_servers(&self, session_id: &str) -> Vec<DiscoveredMcpServer> {
-        let Some((scope_id, plugins_root)) = self.mcp_manager.resolve_session_scope(session_id)
-        else {
-            return Vec::new();
-        };
-        discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_root, false)
+        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
+            let profile_id = SessionStore::bot_profile_id(&bot.id);
+            let plugins_root = self.store.bot_plugins_dir(&bot.id);
+            return discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false);
+        }
+        if let Ok(Some(meta)) = self.store.get_session(session_id) {
+            let profile_id = SessionStore::space_profile_id(&meta.space_id);
+            let plugins_root = self.store.space_plugins_dir(&meta.space_id);
+            return discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false);
+        }
+        Vec::new()
     }
 
     async fn fail_turn(&self, session_id: &str, msg: String) -> Result<StopReason> {
@@ -1793,27 +1766,7 @@ impl AgyRuntime {
         cancel: &CancellationToken,
     ) -> std::result::Result<LiveAgyProcess, BootError> {
         let session_id = config.session_id.as_str();
-        let proxied_servers: Vec<DiscoveredMcpServer> = scoped_mcp
-            .iter()
-            .filter(|s| {
-                s.enabled
-                    && s.name != TI_MCP_SERVER
-                    && mcp_transport_has_secret_handles(&s.transport)
-            })
-            .cloned()
-            .collect();
-        let proxy_config = if proxied_servers.is_empty() {
-            None
-        } else {
-            self.mcp_manager
-                .resolve_session_scope(session_id)
-                .map(|(scope_id, _)| McpProxyConfig {
-                    scope_id,
-                    mcp_manager: self.mcp_manager.clone(),
-                    servers: proxied_servers,
-                })
-        };
-        let bridge = if bridge_tools.is_empty() && proxy_config.is_none() {
+        let bridge = if bridge_tools.is_empty() {
             None
         } else {
             let tool_ctx = ToolContext {
@@ -1825,15 +1778,9 @@ impl AgyRuntime {
                 subagent_executor: None,
             };
             let policy = BridgePolicy::new(self.agent.clone(), config.clone(), history.to_vec());
-            let b = LocalMcpBridge::start_with_options(
-                bridge_tools.to_vec(),
-                tool_ctx,
-                Some(policy),
-                None,
-                proxy_config,
-            )
-            .await
-            .map_err(|e| BootError::Spawn(e.to_string()))?;
+            let b = LocalMcpBridge::start(bridge_tools.to_vec(), tool_ctx, Some(policy))
+                .await
+                .map_err(|e| BootError::Spawn(e.to_string()))?;
             b.set_turn(config, cancel);
             Some(b)
         };
@@ -1899,7 +1846,7 @@ impl AgyRuntime {
 
             let mcp_servers = build_acp_mcp_servers(bridge.as_ref(), scoped_mcp);
             let mut meta = json!({"antigravity": {}});
-            if bridge.as_ref().is_some_and(|b| !b.tool_names().is_empty()) {
+            if bridge.is_some() {
                 // Load Ti's tools eagerly, so they're named `mcp_ti_<tool>` and always visible.
                 meta["antigravity"]["eagerMcpServers"] = json!([TI_MCP_SERVER]);
             }
@@ -2280,7 +2227,6 @@ mod tests {
         let runtime = AgyRuntime::new(
             store.clone(),
             Agent::new(extensions),
-            McpManager::new(store.clone()),
             Arc::new(move || cfg.clone()),
         );
         (store, runtime, space_id, meta.id)

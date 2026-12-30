@@ -2191,78 +2191,6 @@ impl Drop for EphemeralPluginDir {
     }
 }
 
-/// Filters a `.mcp.json` document before writing it into an ephemeral `--plugin-dir` on disk,
-/// removing any HTTP MCP server entry whose `url` or `headers` contains `{{secret:` so external
-/// runtimes receive those servers exclusively via `LocalMcpBridge`'s `/mcp-proxy/<server_name>`
-/// in `--mcp-config` with zero duplicates or secret handles on disk.
-///
-/// Returns `Some(filtered_json)` if the file should still be written, or `None` if all entries
-/// were stripped (or the file is unparseable while containing secret handles).
-fn filter_ephemeral_mcp_json(raw: &str) -> Option<String> {
-    let parsed: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(_) => {
-            if raw.contains(crate::secrets::SECRET_HANDLE_PREFIX) {
-                return None;
-            }
-            return Some(raw.to_string());
-        }
-    };
-    let Some(mut root) = parsed.as_object().cloned() else {
-        if raw.contains(crate::secrets::SECRET_HANDLE_PREFIX) {
-            return None;
-        }
-        return Some(raw.to_string());
-    };
-    let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
-        if raw.contains(crate::secrets::SECRET_HANDLE_PREFIX) {
-            return None;
-        }
-        return Some(raw.to_string());
-    };
-
-    let mut removed_any = false;
-    servers.retain(|_name, entry| {
-        let Some(obj) = entry.as_object() else {
-            return true;
-        };
-        let has_command = obj
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if has_command {
-            return true;
-        }
-        let url_has_secret = obj
-            .get("url")
-            .and_then(Value::as_str)
-            .is_some_and(|u| u.contains(crate::secrets::SECRET_HANDLE_PREFIX));
-        let headers_have_secret = obj
-            .get("headers")
-            .and_then(Value::as_object)
-            .is_some_and(|hdrs| {
-                hdrs.values().any(|v| {
-                    v.as_str()
-                        .is_some_and(|s| s.contains(crate::secrets::SECRET_HANDLE_PREFIX))
-                })
-            });
-        if url_has_secret || headers_have_secret {
-            removed_any = true;
-            false
-        } else {
-            true
-        }
-    });
-
-    if !removed_any {
-        return Some(raw.to_string());
-    }
-    if servers.is_empty() {
-        return None;
-    }
-    serde_json::to_string_pretty(&Value::Object(root)).ok()
-}
-
 /// Materializes all enabled plugin bundles for `profile_id` from SQLite into an ephemeral `0700`
 /// temporary directory. Returns `Ok(None)` when the profile has no enabled plugin files.
 pub fn materialize_ephemeral_plugins(
@@ -2291,34 +2219,18 @@ pub fn materialize_ephemeral_plugins(
         match rec.kind.as_str() {
             PLUGIN_KIND_DIRECT => {
                 if state.is_enabled(DIRECT_PLUGIN_ID) {
-                    let content = if norm_path == crate::mcp::MCP_CONFIG_FILENAME {
-                        match filter_ephemeral_mcp_json(&rec.content) {
-                            Some(filtered) => filtered,
-                            None => continue,
-                        }
-                    } else {
-                        rec.content
-                    };
                     by_bundle
                         .entry(DIRECT_PLUGIN_ID.to_string())
                         .or_default()
-                        .push((norm_path, content));
+                        .push((norm_path, rec.content));
                 }
             }
             PLUGIN_KIND_CUSTOM => {
                 if state.is_enabled(CUSTOM_PLUGIN_ID) {
-                    let content = if norm_path == crate::mcp::MCP_CONFIG_FILENAME {
-                        match filter_ephemeral_mcp_json(&rec.content) {
-                            Some(filtered) => filtered,
-                            None => continue,
-                        }
-                    } else {
-                        rec.content
-                    };
                     by_bundle
                         .entry(CUSTOM_PLUGIN_ID.to_string())
                         .or_default()
-                        .push((norm_path, content));
+                        .push((norm_path, rec.content));
                 }
             }
             PLUGIN_KIND_INSTALLED => {
@@ -2330,18 +2242,10 @@ pub fn materialize_ephemeral_plugins(
                         && !is_reserved_plugin_entry(bundle_id)
                         && state.is_enabled(bundle_id)
                     {
-                        let content = if norm_rel == crate::mcp::MCP_CONFIG_FILENAME {
-                            match filter_ephemeral_mcp_json(&rec.content) {
-                                Some(filtered) => filtered,
-                                None => continue,
-                            }
-                        } else {
-                            rec.content
-                        };
                         by_bundle
                             .entry(bundle_id.to_string())
                             .or_default()
-                            .push((norm_rel, content));
+                            .push((norm_rel, rec.content));
                     }
                 }
             }

@@ -69,13 +69,12 @@ pub use mcp::{
     McpConfigMutationOutcome, McpManager, McpRemoteTool, McpServerSnapshot, McpServerStatus,
     McpTransportConfig, discover_mcp_servers_from_store, discover_mcp_servers_in_plugins_dir,
     format_mcp_tool_name, is_mcp_server_shadowed_by_direct, load_mcp_servers_from_file,
-    mcp_bot_scope_id, mcp_space_scope_id, mcp_transport_has_secret_handles, parse_mcp_json,
-    parse_sse_jsonrpc_response,
+    mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json, parse_sse_jsonrpc_response,
     read_custom_mcp_servers, remove_custom_mcp_server, sanitize_mcp_identifier,
     set_custom_mcp_server_enabled, upsert_custom_mcp_server, validate_mcp_http_url,
 };
 pub use mcp_bridge::{
-    CORE_NATIVE_TOOLS, LocalMcpBridge, McpProxyConfig, PreToolUseGate, PreparedBridgeContext,
+    CORE_NATIVE_TOOLS, LocalMcpBridge, PreToolUseGate, PreparedBridgeContext,
     prepare_bridge_context,
 };
 pub use metrics_store::{
