@@ -17,9 +17,10 @@ use horsie_api::settings::{
     UpdateSettingsRequest,
 };
 use horsie_extensions::{
-    SessionStore, check_agy_auth_status, claude_code_token_status, delete_claude_code_token,
-    discover_plugins_from_store, install_plugin_from_source_to_store, logout_agy,
-    mcp_bot_scope_id, mcp_space_scope_id, resolve_cli_binary, set_plugin_enabled_in_store,
+    MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES, SessionStore, check_agy_auth_status,
+    claude_code_token_status, delete_claude_code_token, discover_plugins_from_store,
+    install_plugin_from_source_to_store, logout_agy, mcp_bot_scope_id, mcp_space_scope_id,
+    resolve_cli_binary, set_plugin_enabled_in_store,
 };
 use std::sync::Arc;
 
@@ -31,6 +32,14 @@ pub async fn update_settings(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<UpdateSettingsRequest>,
 ) -> ApiResult<Json<Settings>> {
+    if let Some(ref fleet_md) = req.fleet_maintainer_instructions_md {
+        if fleet_md.len() > MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES {
+            return Err(ServerError::bad_request(format!(
+                "fleet_maintainer_instructions_md exceeds maximum size of {MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES} bytes (got {} bytes)",
+                fleet_md.len()
+            )));
+        }
+    }
     let updated = state
         .settings
         .update(|guard| {
@@ -70,6 +79,9 @@ pub async fn update_settings(
             if let Some(notifications) = req.notifications {
                 guard.notifications =
                     from_api_notifications_config(&notifications, &guard.notifications);
+            }
+            if let Some(fleet_md) = req.fleet_maintainer_instructions_md {
+                guard.fleet_maintainer_instructions_md = fleet_md;
             }
         })
         .map_err(|e| ServerError::internal(format!("failed to save settings: {e}")))?;

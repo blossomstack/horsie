@@ -244,7 +244,9 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
         // 8. Settings, Providers, Models, Plugins & MCP
         .route(
             "/settings",
-            get(settings::get_settings).patch(settings::update_settings),
+            get(settings::get_settings)
+                .patch(settings::update_settings)
+                .put(settings::update_settings),
         )
         .route("/providers", get(settings::list_providers))
         .route(

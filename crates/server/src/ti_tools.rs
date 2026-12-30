@@ -6,7 +6,8 @@ use horsie_core::{
     SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use horsie_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CustomMcpServerConfig, McpManager,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CustomMcpServerConfig,
+    MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES, McpManager,
     McpServerSnapshot, McpServerStatus, McpTransportConfig, ROOT_SPACE_ID, SessionStore,
     mcp_bot_scope_id, mcp_space_scope_id, remove_custom_mcp_server,
     set_custom_mcp_server_enabled, upsert_custom_mcp_server, validate_mcp_http_url,
@@ -536,7 +537,7 @@ impl Tool for TiSettingsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_settings".to_string(),
-            description: "Inspect or update general Ti Agent application settings (theme, thinking_level, archive_retention_days, max_subagents_per_session, active_space_id).".to_string(),
+            description: "Inspect or update general Ti Agent application settings (theme, thinking_level, archive_retention_days, max_subagents_per_session, active_space_id, fleet_maintainer_instructions_md).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -568,6 +569,10 @@ impl Tool for TiSettingsTool {
                     "active_space_id": {
                         "type": "string",
                         "description": "Space ID or name to switch the UI to."
+                    },
+                    "fleet_maintainer_instructions_md": {
+                        "type": "string",
+                        "description": "Shared base instructions Markdown injected into every Space Maintainer bot (max 64 KiB; empty string clears it)."
                     }
                 },
                 "required": ["action"]
@@ -591,6 +596,7 @@ impl Tool for TiSettingsTool {
                     "archive_retention_days": s.archive_retention_days,
                     "max_subagents_per_session": s.max_subagents_per_session,
                     "last_space_id": s.last_space_id,
+                    "fleet_maintainer_instructions_md": s.fleet_maintainer_instructions_md,
                     "data_dir": self.admin.data_dir.display().to_string(),
                 });
                 Ok(ToolResult::text(
@@ -653,6 +659,27 @@ impl Tool for TiSettingsTool {
                     None => None,
                 };
 
+                let fleet_instructions = match call
+                    .arguments
+                    .get("fleet_maintainer_instructions_md")
+                    .and_then(|v| v.as_str())
+                {
+                    Some(raw) => {
+                        if raw.len() > MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                format!(
+                                    "fleet_maintainer_instructions_md exceeds maximum size of {MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES} bytes (got {} bytes).",
+                                    raw.len()
+                                ),
+                            ));
+                        }
+                        Some(raw.to_string())
+                    }
+                    None => None,
+                };
+
                 let updated = match self.admin.save_settings_with(|s| {
                     if let Some(ref t) = theme {
                         s.theme = t.clone();
@@ -668,6 +695,9 @@ impl Tool for TiSettingsTool {
                     }
                     if let Some(ref sp) = switch_space {
                         s.last_space_id = Some(sp.clone());
+                    }
+                    if let Some(ref md) = fleet_instructions {
+                        s.fleet_maintainer_instructions_md = md.clone();
                     }
                 }) {
                     Ok(s) => s,
@@ -695,6 +725,7 @@ impl Tool for TiSettingsTool {
                     "archive_retention_days": updated.archive_retention_days,
                     "max_subagents_per_session": updated.max_subagents_per_session,
                     "last_space_id": updated.last_space_id,
+                    "fleet_maintainer_instructions_md": updated.fleet_maintainer_instructions_md,
                 });
                 Ok(ToolResult::text(
                     &call.id,
@@ -3148,6 +3179,10 @@ mod tests {
             ti_call(
                 "horsie_settings",
                 json!({ "action": "update", "theme": "dark" }),
+            ),
+            ti_call(
+                "horsie_settings",
+                json!({ "action": "update", "fleet_maintainer_instructions_md": "Rule 1" }),
             ),
             ti_call(
                 "horsie_mcp_servers",

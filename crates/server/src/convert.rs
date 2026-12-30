@@ -1276,6 +1276,7 @@ pub fn to_api_settings(v: &ServerSettings) -> settings::Settings {
         v.archive_retention_days,
         v.max_subagents_per_session as u64,
         Some(to_api_notifications_config(&v.notifications)),
+        Some(v.fleet_maintainer_instructions_md.clone()),
     )
 }
 

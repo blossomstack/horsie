@@ -152,6 +152,7 @@ async fn patch_notifications(
         None,
         None,
         Some(cfg),
+        None,
     );
     let resp = client
         .patch(format!("{base}/api/v1/settings"))
