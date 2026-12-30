@@ -91,7 +91,7 @@ scripts/restart-ti.sh
 
 How graceful handoff works:
 1. **Pre-flight gates**: Runs `cargo test --workspace` (unless `--skip-tests`) and `cargo build --release -p horsie-app` (unless `--skip-build` or `--profile debug`), verifying the resulting binary exists and is executable.
-2. **Safe PID detection**: Reads `<data-dir>/horsie.pid` (falling back to a `--data-dir`-aware `ps` scan) so isolated test instances are never touched.
-3. **Idle-aware detached shutdown**: Spawns a detached helper process (`nohup ... &`) that writes `<data-dir>/horsie.shutdown`. Horsie checks this marker every second and waits until all active agent turns finish (`running_count == 0`), then calls `cx.quit()` cleanly so SQLite WAL/state flushes without corruption.
+2. **Safe PID detection**: Reads `<data-dir>/ti.pid` (falling back to a `--data-dir`-aware `ps` scan) so isolated test instances are never touched.
+3. **Idle-aware detached shutdown**: Spawns a detached helper process (`nohup ... &`) that writes `<data-dir>/ti.shutdown`. Horsie checks this marker every second and waits until all active agent turns finish (`running_count == 0`), then calls `cx.quit()` cleanly so SQLite WAL/state flushes without corruption.
 4. **No abrupt `SIGKILL`**: If the old instance does not exit within `--timeout` seconds (default `60`), the helper aborts cleanly without launching a duplicate unless `--force` is explicitly passed.
-5. **Clean relaunch**: Launches the new binary against `<data-dir>` with logs redirected to `<data-dir>/logs/horsie-<timestamp>.log`.
+5. **Clean relaunch**: Launches the new binary against `<data-dir>` with logs redirected to `<data-dir>/logs/ti-<timestamp>.log`.
